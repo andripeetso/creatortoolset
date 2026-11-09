@@ -1,9 +1,10 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { cachedStatus, createCloudflare } from './cloudflare.ts';
 import { openDb } from './db.ts';
 import { loadSigningKey } from './keys.ts';
-import { freeLimit } from './limits.ts';
+import { freeLimit, loadLimitModule } from './limits.ts';
 import { reap } from './reaper.ts';
 import { startServer } from './server.ts';
 import { apnsConfig, createApns } from './push.ts';
@@ -43,7 +44,9 @@ const deps = {
   db: openDb(join(dataDir, 'relay.sqlite')),
   cf,
   now,
-  limitFor: freeLimit(Number(env.RELAY_FREE_LIMIT ?? 3)),
+  limitFor: env.RELAY_LIMITS_MODULE
+    ? await loadLimitModule(pathToFileURL(env.RELAY_LIMITS_MODULE).href)
+    : freeLimit(Number(env.RELAY_FREE_LIMIT ?? 3)),
   tunnelDomain: need('RELAY_TUNNEL_DOMAIN'),
   publicUrl: need('RELAY_PUBLIC_URL'),
   selfUrl: env.RELAY_SELF_URL?.replace(/\/$/, '') || undefined,
