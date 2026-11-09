@@ -5,7 +5,7 @@ import type { Server } from 'node:http';
 import { createCloudflare } from '../src/cloudflare.ts';
 import { openDb } from '../src/db.ts';
 import { loadSigningKey, publicKeyB64 } from '../src/keys.ts';
-import { freeLimit } from '../src/limits.ts';
+import { freeLimit, loadLimitModule } from '../src/limits.ts';
 import { reap } from '../src/reaper.ts';
 import { startServer, type Deps } from '../src/server.ts';
 import { checkAccountToken, mintAccountToken, verifyTicket } from '../src/tickets.ts';
@@ -250,6 +250,35 @@ test('limit: a limit given by a plug-in replaces the free number', async () => {
   deps.limitFor = () => 10;
   for (let i = 0; i < 4; i++) await linkOne(acct(), `Mac ${i}`);
   assert.equal(fake.tunnels.size, 4);
+});
+
+test('limit: a tier module loaded by RELAY_LIMITS_MODULE caps the 4th computer on the free tier', async () => {
+  deps.limitFor = await loadLimitModule('data:text/javascript,export default () => 3');
+  for (let i = 0; i < 3; i++) await linkOne(acct(), `Mac ${i}`);
+  const r = await api('POST', '/v1/computers', { token: acct() });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error, 'limit_reached');
+  assert.equal(fake.tunnels.size, 3);
+});
+
+test('limit: a tier module that gives anything but a whole number 0 or more refuses every link (fail closed)', async () => {
+  for (const body of ['() => "10"', '() => NaN', '() => -1', '() => 2.5', '() => { throw new Error("db") }']) {
+    deps.limitFor = await loadLimitModule(`data:text/javascript,export default ${body}`);
+    const r = await api('POST', '/v1/computers', { token: acct() });
+    assert.equal(r.status, 403, body);
+    assert.equal(r.json.error, 'limit_reached', body);
+  }
+  assert.equal(fake.tunnels.size, 0);
+});
+
+test('limit: a module without a default function is refused at boot', async () => {
+  await assert.rejects(loadLimitModule('data:text/javascript,export const x = 1'), /default-export a function/);
+});
+
+test('limit: a free number that is not a whole number 0 or more is refused at boot', () => {
+  assert.throws(() => freeLimit(NaN), /RELAY_FREE_LIMIT/);
+  assert.throws(() => freeLimit(-1), /RELAY_FREE_LIMIT/);
+  assert.equal(freeLimit(0)('acct-1'), 0);
 });
 
 // --- tickets and the computer's side of them ---
