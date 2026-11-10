@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import {
   AtSign,
@@ -34,9 +34,9 @@ import { HowPicker } from "@/components/setup/HowPicker";
 import { ToolsPicker } from "@/components/setup/ToolNeeds";
 import { canUse, useAuth, useMe } from "@/lib/auth";
 import { openAssistant } from "@/lib/assistant";
+import { isPhoneHub } from "@/lib/mobile";
 import {
   MAKE_NAMES,
-  STAGES,
   STAGE_NAME,
   dismissSetup,
   neighbours,
@@ -45,8 +45,7 @@ import {
   setupOpen,
   setupOpensItself,
   setupStepFromParam,
-  stageOf,
-  stepsFor,
+  stageBar,
   toolsFor,
   useSetup,
   useSetupLive,
@@ -67,7 +66,7 @@ const STEP: Record<SetupStep, { title: string; hint: string }> = {
   make: { title: "What will you make?", hint: "Pick what fits. Each one turns on the tools you'll use. You can change this any time in Settings → Setup." },
   project: {
     title: "Your first project",
-    hint: "Name it and pick a colour. Add where you post if you like. All optional, and you can add more later.",
+    hint: "A project is one thing you make, like a reel or a course. It keeps its own look and posting accounts.",
   },
   connect: {
     title: "Connect your computers",
@@ -94,6 +93,8 @@ const MAKE_ICONS: Record<Make, LucideIcon> = {
 
 const PROJECT_FORM = "ct-setup-project";
 const SAVED_NOTE = "Your setup is saved. You'll find the rest on Home.";
+const SAVE_FAILED = "Couldn't save that. Try again.";
+const UNREACHABLE = "Couldn't reach Creator Toolset. Check your connection, then try again.";
 
 const isKey = (h: Have): h is MyKeyEnv => MY_KEYS.some((k) => k.env === h);
 
@@ -136,6 +137,28 @@ function MoreRow({ need }: { need: Need }) {
   );
 }
 
+/** Setup could not be read from the server (asked for, so it is open): one plain line and Try again, never a blank window. */
+function Unreachable({ onRetry, onClose }: { onRetry: () => void; onClose: () => void }) {
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent
+        showCloseButton={false}
+        onInteractOutside={(e) => e.preventDefault()}
+        className="w-[min(420px,calc(100vw-3rem))] max-w-none gap-4 rounded-2xl p-6 sm:max-w-none"
+      >
+        <DialogTitle className="text-lg font-semibold">Setup isn't loading</DialogTitle>
+        <DialogDescription className="text-sm">{UNREACHABLE}</DialogDescription>
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" className="text-muted-foreground" onClick={onClose}>
+            Not now
+          </Button>
+          <Button onClick={onRetry}>Try again</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /**
  * First-run setup in one window: how you work → your computers → your agents → your video folders → what you make (ticks
  * the tools) → your first project → ready. Not now (the X, the footer link, Escape) hides
@@ -158,6 +181,8 @@ export function SetupDialog() {
   const [named, setNamed] = useState(false); // the project form reports when it has a name: Create stays off until then
   const [footerSlot, setFooterSlot] = useState<HTMLElement | null>(null); // the folders step portals its buttons in
   const [unsure, setUnsure] = useState<boolean | null>(null); // "Not sure yet" ticked here; null = read it from the saved answers
+  const [saveError, setSaveError] = useState<string | null>(null); // a save that did not go through: the step stays and says so
+  const [unreachable, setUnreachable] = useState(false); // the setup or its prefs could not be read: Try again, not an empty window
   // the computers picked on the Connect step: this computer first and checked, the others unchecked until picked
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const hosted = useAuth((s) => s.hosted);
@@ -179,14 +204,18 @@ export function SetupDialog() {
   const asked = params.get("setup");
   // by itself only on a first sign-in (setupOpensItself); Settings → Setup and ?setup= always open it
   const firstRun = setupOpensItself({ logins: me?.logins, loaded, projects: projects.length });
-  const open = real && !!prefs && setupOpen(view, asked) && (asked !== null || firstRun);
+  // a phone (/m) has no setup window: the desktop steps (folders, agents) are done on the computer, and the phone follows it
+  const phone = isPhoneHub();
+  const open = !phone && real && !!prefs && setupOpen(view, asked) && (asked !== null || firstRun);
 
+  // the setup and its prefs are read together; a failed read is "unreachable" (Try again), never an empty setup
+  const reach = useCallback(
+    () => Promise.all([load(), loadPrefs()]).then(() => setUnreachable(!useSetup.getState().view || !useWorkPrefs.getState().prefs)),
+    [load, loadPrefs],
+  );
   useEffect(() => {
-    if (real) void load();
-  }, [real, load]);
-  useEffect(() => {
-    if (real) void loadPrefs();
-  }, [real, loadPrefs]);
+    if (real) void reach();
+  }, [real, reach]);
   useEffect(() => {
     if (real && !loaded) void loadProjects();
   }, [real, loaded, loadProjects]);
@@ -203,7 +232,19 @@ export function SetupDialog() {
     </p>
   ) : null;
 
-  if (!real || !view || !prefs) return null;
+  if (!real || phone) return null;
+  if (!view || !prefs) {
+    if (asked === null || !unreachable) return null;
+    return (
+      <Unreachable
+        onRetry={() => void reach()}
+        onClose={() => {
+          dismissSetup();
+          setParams((p) => (p.delete("setup"), p), { replace: true });
+        }}
+      />
+    );
+  }
   if (!open) return savedNote;
 
   const mine = TOOLS.filter((t) => canUse(me, t));
@@ -212,8 +253,7 @@ export function SetupDialog() {
   const step: SetupStep = setupStepFromParam(asked) ?? "how";
   // the mode decides which steps there are (In the app: no Agents; In my own AI: no Folders)
   // from a step the mode skips (Agents opened from the assistant in In the app), Back and Continue still go the right way
-  const order = stepsFor(talk);
-  const stage = stageOf(step);
+  const bar = stageBar(step, talk);
   const last = step === "done";
   const { before, after } = neighbours(step, talk);
   const newProject = step === "project" && !projects.length;
@@ -225,15 +265,28 @@ export function SetupDialog() {
     setNote(true);
     setParams((p) => (p.delete("setup"), p), { replace: true });
   };
+  // a save that fails keeps the step and says so: Continue presses again, nothing is lost
   const next = async () => {
-    if (step === "make") {
-      await useWorkPrefs.getState().put({ makes });
-      await save({ tools });
+    setSaveError(null);
+    try {
+      if (step === "make") {
+        if (!(await useWorkPrefs.getState().put({ makes }))) throw new Error(SAVE_FAILED);
+        await save({ tools });
+      }
+    } catch {
+      setSaveError(SAVE_FAILED);
+      return;
     }
     to(after);
   };
   const finish = async () => {
-    await save({ done: true }).catch(() => {});
+    setSaveError(null);
+    try {
+      await save({ done: true });
+    } catch {
+      setSaveError(SAVE_FAILED);
+      return; // setup stays open until Done is saved
+    }
     dismissSetup();
     setParams((p) => (p.delete("setup"), p), { replace: true });
     // working in the app: setup ends on the assistant, where a dropped video and one sentence get it done
@@ -276,37 +329,35 @@ export function SetupDialog() {
         >
           <header className="shrink-0 px-6 pt-5 sm:px-8">
             <div className="flex items-center gap-3">
-              {/* the welcome has no bar; the bar shows the three stages on the steps that belong to one. A stage passed on this path is ticked */}
-              {stage >= 0 && (
-                <ol className="flex flex-1 items-center gap-2" aria-label={`Stage ${stage + 1} of ${STAGES.length}`}>
-                  {STAGES.map((s, i) => {
-                    const passed = i < stage && order.includes(s);
-                    return (
+              {/* the bar: the stages on this mode's path, from Connect on. A stage before this step is ticked and can be
+                  opened again; the welcome has no bar */}
+              {bar && (
+                <ol className="flex flex-1 items-center gap-2" aria-label="Setup stages">
+                  {bar.map(({ stage: s, state }, i) => (
                     <li key={s} className="flex min-w-0 flex-1 items-center gap-2">
                       <button
                         type="button"
                         onClick={() => to(s)}
-                        disabled={i >= stage}
-                        aria-current={i === stage ? "step" : undefined}
-                        className={cn("flex min-w-0 items-center gap-2 text-sm enabled:cursor-pointer enabled:hover:text-foreground", i > stage ? "text-muted-foreground" : "text-foreground")}
+                        disabled={state !== "passed"}
+                        aria-current={state === "current" ? "step" : undefined}
+                        className={cn("flex min-w-0 items-center gap-2 text-sm enabled:cursor-pointer enabled:hover:text-foreground", state === "next" ? "text-muted-foreground" : "text-foreground")}
                       >
                         <span
                           className={cn(
                             "flex size-6 shrink-0 items-center justify-center rounded-full border text-xs font-medium tabular-nums transition-colors",
-                            passed ? "border-[var(--tint)] bg-[var(--tint)] text-white" : i === stage ? "border-[var(--tint)] text-[var(--tint-text)]" : "border-border text-muted-foreground",
+                            state === "passed" ? "border-[var(--tint)] bg-[var(--tint)] text-white" : state === "current" ? "border-[var(--tint)] text-[var(--tint-text)]" : "border-border text-muted-foreground",
                           )}
                         >
-                          {passed ? <Check className="size-3.5" strokeWidth={3} /> : i + 1}
+                          {state === "passed" ? <Check className="size-3.5" strokeWidth={3} /> : i + 1}
                         </span>
                         <span className="truncate">{STAGE_NAME[s]}</span>
                       </button>
-                      {i < STAGES.length - 1 && <span className="h-px flex-1 bg-border" />}
+                      {i < bar.length - 1 && <span className="h-px flex-1 bg-border" />}
                     </li>
-                    );
-                  })}
+                  ))}
                 </ol>
               )}
-              {stage < 0 && <span className="flex-1" />}
+              {!bar && <span className="flex-1" />}
               <button
                 type="button"
                 onClick={close}
@@ -350,7 +401,12 @@ export function SetupDialog() {
                 busy={false}
                 initial={projects[0]}
                 onReady={setNamed}
-                onSave={(f) => (projects.length ? patchProject(projects[0]!.id, f) : createProject(f)).then(() => void next())}
+                onSave={(f) =>
+                  (projects.length ? patchProject(projects[0]!.id, f) : createProject(f)).then(
+                    () => next(),
+                    () => setSaveError(SAVE_FAILED),
+                  )
+                }
               />
             )}
 
@@ -389,6 +445,11 @@ export function SetupDialog() {
             )}
           </div>
 
+          {saveError && (
+            <p role="alert" className="shrink-0 px-6 pt-3 text-sm text-destructive sm:px-8">
+              {saveError}
+            </p>
+          )}
           <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 px-6 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-8">
             <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={close}>
               Not now

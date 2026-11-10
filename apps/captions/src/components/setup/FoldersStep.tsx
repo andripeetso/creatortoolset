@@ -30,6 +30,7 @@ export function FoldersStep({ onNext, actions }: { onNext: () => void; actions: 
   const me = useMe();
   const [storage, setStorage] = useState<StorageView | null>(null);
   const [found, setFound] = useState<ScannedFolder[] | null>(null);
+  const [scanFailed, setScanFailed] = useState(false);
   const [truncated, setTruncated] = useState(false);
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [busy, setBusy] = useState(false);
@@ -48,6 +49,18 @@ export function FoldersStep({ onNext, actions }: { onNext: () => void; actions: 
     void reload();
   };
 
+  // a failed look says so with Try again; it is not read as "no folders here"
+  const scan = () => {
+    setScanFailed(false);
+    fetch("/api/setup/folders/scan")
+      .then((r) => (r.ok ? (r.json() as Promise<{ folders: ScannedFolder[]; truncated: boolean }>) : Promise.reject(new Error("scan"))))
+      .then((v) => {
+        setFound(v.folders ?? []);
+        setTruncated(!!v.truncated);
+      })
+      .catch(() => setScanFailed(true));
+  };
+
   useEffect(() => {
     if (hosted) {
       loadHosted();
@@ -62,13 +75,7 @@ export function FoldersStep({ onNext, actions }: { onNext: () => void; actions: 
         await reload();
       }
     })();
-    fetch("/api/setup/folders/scan")
-      .then((r) => (r.ok ? (r.json() as Promise<{ folders: ScannedFolder[]; truncated: boolean }>) : null))
-      .then((v) => {
-        setFound(v?.folders ?? []);
-        setTruncated(!!v?.truncated);
-      })
-      .catch(() => setFound([]));
+    scan();
   }, [hosted]);
 
   // folders the person already uses are not listed again
@@ -146,7 +153,14 @@ export function FoldersStep({ onNext, actions }: { onNext: () => void; actions: 
         Finished videos are saved to <span className="font-mono text-foreground">{libraryShown}</span>.
       </p>
 
-      {found === null ? (
+      {found === null && scanFailed ? (
+        <div className="space-y-2">
+          <p className="text-sm text-muted-foreground">Couldn't look in your folders. Try again.</p>
+          <Button variant="outline" size="sm" onClick={scan}>
+            Try again
+          </Button>
+        </div>
+      ) : found === null ? (
         <p className="text-sm text-muted-foreground">Looking for footage and music on this computer…</p>
       ) : offered.length === 0 ? (
         <p className="text-sm text-muted-foreground">

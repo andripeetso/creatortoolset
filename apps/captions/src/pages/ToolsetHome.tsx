@@ -198,7 +198,11 @@ export default function ToolsetHome() {
       {phone && <div className="h-16 shrink-0" />}
 
       <div className="flex w-[520px] max-w-[94vw] flex-col gap-3 min-[900px]:w-[1120px] min-[900px]:gap-6 2xl:w-[1280px]">
-        {view && !setupFinished(view) && !setupOpen(view, asked) && (
+        {/* a phone has no setup window: the folders and agents are set up on the computer, and the phone follows it */}
+        {view && !setupFinished(view) && phone && (
+          <p className="rounded-xl border border-violet-500/30 bg-violet-500/5 px-4 py-3 text-sm text-zinc-300">Set up folders and agents on your computer. Your phone follows it.</p>
+        )}
+        {view && !setupFinished(view) && !phone && !setupOpen(view, asked) && (
           <button
             type="button"
             onClick={() => openSetupAt(resumeStep())}

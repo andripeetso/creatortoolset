@@ -9,19 +9,33 @@ export type { SetupView };
 
 /**
  * The steps in order: the mode cards first, then the three stages (Connect your computers, Connect your agents, Where are
- * your videos?), then what you make, the first project and done. "In the app" skips Agents (its AI runs in the app).
+ * your videos?), then what you make, the first project and done. "In the app" skips Agents (its AI runs in the app), and
+ * "In my own AI" skips Folders (the footage is not the AI's to read there).
  */
 export const SETUP_STEPS = ["how", "connect", "agents", "folders", "make", "project", "done"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 
-/** The bar's stages, shown on the three steps that have one. */
+/** The bar's stages. Each mode's path keeps some of them (see stageBar). */
 export const STAGES = ["connect", "agents", "folders"] as const satisfies readonly SetupStep[];
-export const STAGE_NAME: Record<(typeof STAGES)[number], string> = { connect: "Connect", agents: "Agents", folders: "Folders" };
-/** Which stage (0-2) a step is in, or -1 for a step with no stage (the bar is not shown for those). */
-export const stageOf = (s: SetupStep): number => STAGES.indexOf(s as (typeof STAGES)[number]);
+export type StageId = (typeof STAGES)[number];
+export const STAGE_NAME: Record<StageId, string> = { connect: "Connect", agents: "Agents", folders: "Folders" };
 
-/** The click path a mode shows: "In the app" skips Agents (its AI runs in the app). */
-export const stepsFor = (talk: WorkPrefs["talk"] | null): SetupStep[] => SETUP_STEPS.filter((s) => !(talk === "app" && s === "agents"));
+/** The click path a mode shows. */
+export const stepsFor = (talk: WorkPrefs["talk"] | null): SetupStep[] =>
+  SETUP_STEPS.filter((s) => !(talk === "app" && s === "agents") && !(talk === "chat" && s === "folders"));
+
+/**
+ * The bar for `step`, or null before Connect (the welcome has no bar). Only the stages on the mode's path are listed.
+ * A stage before `step` is passed, the one `step` is in is current (for a step the mode skips, the next stage on the
+ * path), and the rest are still to come. Make, project and done come after every stage, so all of them are passed.
+ */
+export function stageBar(step: SetupStep, talk: WorkPrefs["talk"] | null): Array<{ stage: StageId; state: "passed" | "current" | "next" }> | null {
+  const at = SETUP_STEPS.indexOf(step);
+  if (at < SETUP_STEPS.indexOf("connect")) return null;
+  const stages = STAGES.filter((s) => stepsFor(talk).includes(s));
+  const cur = stages.findIndex((s) => SETUP_STEPS.indexOf(s) >= at);
+  return stages.map((stage, i) => ({ stage, state: cur === -1 || i < cur ? "passed" : i === cur ? "current" : "next" }));
+}
 
 /**
  * The step Back and Continue go to from `step`: the nearest step on the mode's path, in the order above. A side step
@@ -175,7 +189,8 @@ export const openToolSetup = (tool: Tool) => window.dispatchEvent(new CustomEven
 interface WorkPrefsState {
   prefs: WorkPrefs | null;
   load: () => Promise<void>;
-  put: (p: Partial<WorkPrefs>) => Promise<void>;
+  /** Resolves true when the server kept the change; false (the change still shows here) when it could not be saved. */
+  put: (p: Partial<WorkPrefs>) => Promise<boolean>;
 }
 export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
   prefs: null,
@@ -191,8 +206,9 @@ export const useWorkPrefs = create<WorkPrefsState>((set, get) => ({
       .then((r) => (r.ok ? (r.json() as Promise<WorkPrefs>) : null))
       .then((w) => {
         if (w) set({ prefs: w });
+        return !!w;
       })
-      .catch(() => {});
+      .catch(() => false);
   },
 }));
 
@@ -203,7 +219,7 @@ export function useWorkTalk(): { talk: WorkPrefs["talk"] | null; setTalk: (v: Wo
   useEffect(() => {
     if (!prefs) void load();
   }, [prefs, load]);
-  return { talk: prefs?.talk ?? null, setTalk: (v) => useWorkPrefs.getState().put({ talk: v }) };
+  return { talk: prefs?.talk ?? null, setTalk: (v) => useWorkPrefs.getState().put({ talk: v }).then(() => {}) };
 }
 
 /**

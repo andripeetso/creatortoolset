@@ -226,10 +226,21 @@ export interface AiPanelViewProps {
   onInstall?: (id: CliId) => void;
   onUseForApp?: (id: CliId) => void;
   onRefresh: () => void;
+  /** the read of this computer failed (no server, or it did not answer): Try again reads it once more */
+  loadFailed?: boolean;
 }
 
 /** The agents on this computer: one row each, found or not, and the desktop apps it can see. Pure, for tests. */
-export function AiPanelView({ view, results, phases, installing = null, installMsg, appAi, onAction, onInstall, onUseForApp, onRefresh }: AiPanelViewProps) {
+export function AiPanelView({ view, results, phases, installing = null, installMsg, appAi, onAction, onInstall, onUseForApp, onRefresh, loadFailed = false }: AiPanelViewProps) {
+  if (!view && loadFailed)
+    return (
+      <div className="space-y-2">
+        <p className="text-sm text-muted-foreground">Couldn't reach this computer. Try again.</p>
+        <Button size="sm" variant="outline" onClick={onRefresh}>
+          Try again
+        </Button>
+      </div>
+    );
   if (!view) return <p className="text-sm text-muted-foreground">Looking for your AI on this computer…</p>;
   if (!view.local)
     return <p className="text-sm text-muted-foreground">Ask the owner of this server to connect the AI it runs on.</p>;
@@ -329,12 +340,14 @@ export function AiPanel({ onConnectedChange }: { onConnectedChange?: (on: boolea
   const [installing, setInstalling] = useState<CliId | null>(null);
   const [installMsg, setInstallMsg] = useState<InstallMsg | null>(null);
   const [providers, setProviders] = useState<ProvidersView | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const timers = useRef<number[]>([]);
 
   // fresh: Check again. The server re-reads PATH and the sign-in; a plain read may answer from its last look.
   const refresh = useCallback(async (fresh = false) => {
     const v = await getJson<LocalAiView>(fresh ? "/api/setup/ai?fresh=1" : "/api/setup/ai");
     if (v) setView(v);
+    setLoadFailed(!v);
     return v;
   }, []);
   const loadProviders = useCallback(() => getProviders().then(setProviders, () => {}), []);
@@ -425,6 +438,7 @@ export function AiPanel({ onConnectedChange }: { onConnectedChange?: (on: boolea
         onInstall={(id) => void install(id)}
         onUseForApp={useForApp}
         onRefresh={() => void refresh(true)}
+        loadFailed={loadFailed}
       />
     </div>
   );

@@ -306,6 +306,9 @@ export const listProjects = () => fetch("/api/workshop/projects").then((r) => js
 export const createProject = async (fields: Partial<ProjectFields>) => {
   const p = await fetch("/api/workshop/projects", jsonInit(fields)).then((r) => json<WorkshopProject>(r));
   await useWorkspace.getState().load();
+  // a failed reload leaves the list empty: the project just made stays in it, so the next save edits it, not a copy
+  const ws = useWorkspace.getState();
+  if (!ws.projects.some((x) => x.id === p.id)) useWorkspace.setState({ projects: [...ws.projects, p] });
   return p;
 };
 export const patchProject = async (id: string, fields: Partial<ProjectFields>) => {

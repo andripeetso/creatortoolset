@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { dismissSetup, MAKE_NAMES, neighbours, resumeStep, SETUP_STEPS, setupDismissed, setupFinished, setupOpensItself, setupStepFromParam, stageOf, stepsFor, toolForPath, toolsFor } from "./setup";
+import { dismissSetup, MAKE_NAMES, neighbours, resumeStep, SETUP_STEPS, setupDismissed, setupFinished, setupOpensItself, setupStepFromParam, stageBar, stepsFor, toolForPath, toolsFor } from "./setup";
 import { TOOLS } from "@contracts/tools";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -11,17 +11,27 @@ describe("setup steps", () => {
     expect(stepsFor(null)).toEqual(["how", "connect", "agents", "folders", "make", "project", "done"]);
   });
 
-  it("skips Agents on the In the app path, and keeps Connect and Folders on every path", () => {
+  it("skips Agents on the In the app path and Folders on the In my own AI path, and keeps Connect on every path", () => {
     expect(stepsFor("app")).toEqual(["how", "connect", "folders", "make", "project", "done"]);
-    expect(stepsFor("chat")).toContain("agents");
-    for (const t of ["app", "chat", "both", null] as const) {
-      expect(stepsFor(t)).toContain("connect");
-      expect(stepsFor(t)).toContain("folders");
-    }
+    expect(stepsFor("chat")).toEqual(["how", "connect", "agents", "make", "project", "done"]);
+    expect(stepsFor("both")).toContain("folders");
+    for (const t of ["app", "chat", "both", null] as const) expect(stepsFor(t)).toContain("connect");
   });
 
-  it("gives the three bar stages to Connect, Agents and Folders, and none to the other steps", () => {
-    expect(SETUP_STEPS.map(stageOf)).toEqual([-1, 0, 1, 2, -1, -1, -1]);
+  it("shows the bar from Connect on, with only the stages on the mode's path", () => {
+    const names = (talk: "app" | "chat" | "both", step: (typeof SETUP_STEPS)[number]) => stageBar(step, talk)?.map((s) => s.stage);
+    expect(stageBar("how", "both")).toBeNull();
+    expect(names("both", "connect")).toEqual(["connect", "agents", "folders"]);
+    expect(names("app", "folders")).toEqual(["connect", "folders"]);
+    expect(names("chat", "agents")).toEqual(["connect", "agents"]);
+    expect(names("both", "make")).toEqual(["connect", "agents", "folders"]);
+  });
+
+  it("ticks the stages before the step, marks the current one, and leaves later ones to come", () => {
+    expect(stageBar("agents", "both")!.map((s) => s.state)).toEqual(["passed", "current", "next"]);
+    expect(stageBar("make", "both")!.map((s) => s.state)).toEqual(["passed", "passed", "passed"]);
+    // a step the mode skips (Agents in In the app) is followed by the next stage on the path
+    expect(stageBar("agents", "app")!.map((s) => s.state)).toEqual(["passed", "current"]);
   });
 
   it("goes Back and Continue along the mode's path", () => {
