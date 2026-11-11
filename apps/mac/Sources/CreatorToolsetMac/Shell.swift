@@ -64,6 +64,8 @@ final class Shell: NSObject, ObservableObject {
     private let museLogin = MuseLogin()
 
     private var lastBlankReload = Date.distantPast
+    /// The editor's packed see-through videos on their way in (AlphaVideo.swift): where each is kept, and what it becomes.
+    private var alphaDownloads: [WKDownload: (file: URL, name: String, stacked: Bool)] = [:]
 
     override init() {
         AppLog.trim()
@@ -845,12 +847,36 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        // the screen recording editor's packed picture is not a video to keep: it waits aside for downloadDidFinish
+        if let alpha = alphaDownload(named: suggestedFilename) {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            alphaDownloads[download] = (file, alpha.name, alpha.stacked)
+            return completionHandler(file)
+        }
         let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         completionHandler(uniqueURL(in: folder, named: suggestedFilename))
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let alpha = alphaDownloads.removeValue(forKey: download) { try? FileManager.default.removeItem(at: alpha.file) }
         _ = dialog("The download failed: \(error.localizedDescription)", buttons: ["OK"])
+    }
+
+    /// A packed see-through video has arrived: it becomes "<name>.mov" in Downloads, shown in Finder when it is there.
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let alpha = alphaDownloads.removeValue(forKey: download) else { return }
+        Task {
+            do {
+                let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+                let made = try await makeAlphaVideo(packed: alpha.file, name: alpha.name, stacked: alpha.stacked, into: folder)
+                NSWorkspace.shared.activateFileViewerSelecting([made])
+            } catch {
+                // the system's own errors say little alone ("Cannot Open"): its reason goes with it ("This media may be damaged.")
+                let e = error as NSError
+                let why = [e.localizedDescription, e.localizedFailureReason].compactMap { $0 }.joined(separator: ". ")
+                _ = dialog("The transparent video could not be made: \(why)", buttons: ["OK"])
+            }
+        }
     }
 
     /// The assistant's mic: the open server's page gets it without a second WebKit prompt; macOS still asks once

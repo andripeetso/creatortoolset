@@ -7,6 +7,10 @@ import { confirmDialog } from "./dialogs";
  *  (see LocalRecording) until they are sent somewhere. */
 export const canRecordScreen = () => typeof document !== "undefined" && document.documentElement.dataset.macRecord === "1";
 
+/** The app turns the editor's packed download into a see-through video (apps/mac AlphaVideo.swift; it sets
+ *  <html data-mac-record-alpha>). In a browser or an older app there is no such video, so no "None" background. */
+export const canSaveTransparent = () => typeof document !== "undefined" && document.documentElement.dataset.macRecordAlpha === "1";
+
 /** Where a local recording is sent from the page or the /record list. */
 export type ShareDest = "review" | "notes" | "guide";
 
