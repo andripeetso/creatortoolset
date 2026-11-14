@@ -65,6 +65,8 @@ const REPLY: Components = {
   // carries, and an AI can be talked into writing one (a pasted source, a page it read). It shows as a link.
   img: ({ src, alt }) => (inApp(src) ? <img src={src} alt={alt ?? ""} className="my-2 max-w-full rounded-md" /> : <ReplyLink href={src}>{alt || src}</ReplyLink>),
   code: ({ children }) => <code className="rounded bg-muted px-1 py-0.5 text-[0.9em]">{children}</code>,
+  // a code block wraps its long lines inside its box: left as written, one long line widened the whole chat sideways
+  pre: ({ children }) => <pre className="my-2 whitespace-pre-wrap break-words rounded-md bg-muted p-3 text-[0.9em] [overflow-wrap:anywhere] [&>code]:bg-transparent [&>code]:p-0 first:mt-0 last:mb-0">{children}</pre>,
   blockquote: ({ children }) => <blockquote className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>,
   table: ({ children }) => (
     <div className="my-2 overflow-x-auto">
