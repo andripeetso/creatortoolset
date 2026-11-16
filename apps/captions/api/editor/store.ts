@@ -18,6 +18,8 @@ import { lineOf } from "./progress";
 import { findStyle, rememberStyle, styleCopy } from "./styles";
 import type { Cdl } from "./grade";
 import { accountOf, givenLibrary, homeOf, libraryRole } from "../library/access";
+import { readerOf } from "../library/reader";
+import { assetRef, canSee } from "../library/sources";
 import { sharedTo } from "../lib/project-of";
 import { ownedTeamWithMembers } from "../lib/workspaces";
 import { libraryDb } from "../library/db";
@@ -270,7 +272,40 @@ export async function editRole(username: string, e: EditMeta | null): Promise<"o
   if (!e || e.trashedAt) return null;
   if (e.workspaceId === homeOf(username)) return "owner";
   const owner = accountOf(e.workspaceId);
-  return owner && (await sharedTo({ username } as SessionUser, owner, e.projectId)) ? "member" : null;
+  // a teammate sees an edit only while they see every clip in it as the library shows it to them: a preview holds the
+  // footage as filmed, so one a source policy keeps from them (footage they may only see blurred, say) is not shared
+  return owner && (await sharedTo({ username } as SessionUser, owner, e.projectId)) && (await teammateSees(username, clipsOf(e))) ? "member" : null;
+}
+
+/** Every library clip the edit uses: its sources, its song, and whatever its drafts cut in (B-roll). */
+function clipsOf(e: EditMeta): string[] {
+  const cut = draftNames(e.id).flatMap((n) => Object.entries(readDraft(e.id, n)?.timeline.sources ?? {}).filter(([, s]) => !s.file).map(([k]) => k));
+  return [...new Set([...e.sources, ...(e.song ? [e.song] : []), ...cut])];
+}
+
+/** A clip the library keeps from this teammate (a plug-in's source policy): it goes into no edit of theirs. */
+export class FootageRefused extends Error {}
+const REFUSED = "Some of this footage is not open to you, so it can't go into an edit";
+
+/**
+ * Whether `username` sees every one of these library clips as the library's own routes show them to them: a reader of
+ * its library (readerOf), and, for anyone but its owner, every source policy (canSee). A clip that is gone refuses
+ * nothing here: the worker fails its step.
+ */
+// ponytail: a query and a policy call per clip, per edit in a list; cache by asset if teams' lists get slow
+async function teammateSees(username: string, versionIds: string[]): Promise<boolean> {
+  const readers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
+  for (const id of versionIds) {
+    const row = libraryDb().prepare("SELECT a.id AS asset_id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as
+      | { asset_id: string; library_id: string }
+      | undefined;
+    if (!row) continue;
+    if (!readers.has(row.library_id)) readers.set(row.library_id, await readerOf(username, row.library_id));
+    const viewer = readers.get(row.library_id);
+    if (!viewer) return false;
+    if (viewer.role !== "owner" && !(await canSee(viewer, assetRef(row.library_id, row.asset_id, id)))) return false;
+  }
+  return true;
 }
 
 /** Rename and delete: the edit's maker, or its workspace's owner. */
@@ -307,7 +342,10 @@ export function sourcesWorkspace(username: string, versionIds: string[]): string
   return ws;
 }
 
-/** sourcesWorkspace, also for footage in a workspace the team's owner gave `username` (givenLibrary): what an edit is made from. */
+/**
+ * sourcesWorkspace, also for footage in a workspace the team's owner gave `username` (givenLibrary): what an edit is
+ * made from. Throws FootageRefused on a clip of a given library that a source policy keeps from them (teammateSees).
+ */
 export async function editSources(username: string, versionIds: string[]): Promise<string | null> {
   let ws: string | null = null;
   for (const id of versionIds) {
@@ -316,6 +354,7 @@ export async function editSources(username: string, versionIds: string[]): Promi
     if (!libraryRole(username, row.library_id) && !(await givenLibrary(username, row.library_id))) return null;
     ws = row.workspace_id;
   }
+  if (ws && !(await teammateSees(username, versionIds))) throw new FootageRefused(REFUSED);
   return ws;
 }
 
@@ -401,7 +440,13 @@ async function collectionOk(username: string, ws: string, id: string): Promise<b
   const row = libraryDb().prepare("SELECT l.id, l.workspace_id FROM collections c JOIN libraries l ON l.id = c.library_id WHERE c.id = ?").get(id) as
     | { id: string; workspace_id: string }
     | undefined;
-  return !!row && row.workspace_id === ws && (!!libraryRole(username, row.id) || (await givenLibrary(username, row.id)));
+  if (!row || row.workspace_id !== ws) return false;
+  if (libraryRole(username, row.id)) return true;
+  if (!(await givenLibrary(username, row.id))) return false;
+  // a teammate's B-roll folder: any of its clips may be cut in, so every one must be open to them
+  const { brollRows } = await import("./broll");
+  if (!(await teammateSees(username, brollRows(id).map((r) => r.id)))) throw new FootageRefused(REFUSED);
+  return true;
 }
 
 const text = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
@@ -464,9 +509,10 @@ export class NoStyle extends Error {}
  * What an editing style gives an edit in workspace `ws`: its choices, and the copy the edit keeps. `username` is the
  * account the workspace is (ownerOf): the style and grades are its. A B-roll folder the edit cannot read and a grade
  * that account no longer has are left out, not an error. `on` is an edit that already exists (PATCH): where the style
- * names no folder or grade, that edit keeps its own.
+ * names no folder or grade, that edit keeps its own. `asker`: who puts the style on (a teammate): the folder must be
+ * open to them, else it is left out.
  */
-export async function styleFields(username: string, ws: string, id: string, on?: Pick<EditMeta, "bundle" | "brollCollectionId">): Promise<Partial<EditMeta>> {
+export async function styleFields(username: string, ws: string, id: string, on?: Pick<EditMeta, "bundle" | "brollCollectionId">, asker = username): Promise<Partial<EditMeta>> {
   const s = findStyle(username, id);
   if (!s) throw new NoStyle("No such style");
   const d = await editorDefaults(username);
@@ -474,7 +520,7 @@ export async function styleFields(username: string, ws: string, id: string, on?:
     versions: s.versions,
     targetS: s.targetS,
     framing: { punch: s.punch },
-    brollCollectionId: s.brollCollectionId && (await collectionOk(username, ws, s.brollCollectionId)) ? s.brollCollectionId : (on?.brollCollectionId ?? null),
+    brollCollectionId: s.brollCollectionId && (await collectionOk(asker, ws, s.brollCollectionId).catch(() => false)) ? s.brollCollectionId : (on?.brollCollectionId ?? null),
     bundle: { ...(on?.bundle ?? d.bundle), ...(s.grade && d.items.grade.some((i) => i.id === s.grade) ? { grade: s.grade } : {}) },
     ...(s.steps ? { steps: s.steps } : {}),
     // always set, so a style that names none takes another style's size off an edit
@@ -542,7 +588,7 @@ export async function createEdit(username: string, body: Record<string, unknown>
   const now = Date.now();
   const brief = await cleanBrief(body, username, ws);
   // `style` names an editing style: its choices go under the request's own. No `style` key at all: none, as before.
-  const styled = typeof body.style === "string" ? await styleFields(account, ws, body.style) : {};
+  const styled = typeof body.style === "string" ? await styleFields(account, ws, body.style, undefined, username) : {};
   const e: EditMeta = {
     id: randomUUID(),
     workspaceId: ws,

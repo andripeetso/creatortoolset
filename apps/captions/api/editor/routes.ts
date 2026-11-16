@@ -12,7 +12,7 @@ import { LINK_TTL_S, mediaPaths } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, newestDraft, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft } from "./store";
+import { addFeedback, newestDraft, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editorDefaults, editRole, editSources, FootageRefused, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft } from "./store";
 import { cleanEdits } from "../../contracts/edit-timeline";
 import { applyEdits, EditRefused } from "./edits";
 import { animationApp } from "./animation-styles";
@@ -91,7 +91,7 @@ editorApp.post("/", async (c) => {
     return e ? c.json({ id: e.id }) : notFound(c);
   } catch (e) {
     if (e instanceof NoCollection) return notFound(c);
-    if (e instanceof NoStyle) return c.json({ error: e.message, code: "not_found" }, 404);
+    if (e instanceof NoStyle || e instanceof FootageRefused) return c.json({ error: e.message, code: "not_found" }, 404);
     throw e;
   }
 });
@@ -252,10 +252,10 @@ editorApp.patch("/:id", async (c) => {
   try {
     patch = await cleanBrief(b, r.user, r.e.workspaceId);
     // `style` puts an editing style's choices on the edit, under what this patch sets itself; null takes the style off
-    if (typeof b.style === "string") styled = await styleFields(ownerOf(r.e), r.e.workspaceId, b.style, r.e);
+    if (typeof b.style === "string") styled = await styleFields(ownerOf(r.e), r.e.workspaceId, b.style, r.e, r.user);
   } catch (e) {
     if (e instanceof NoCollection) return notFound(c);
-    if (e instanceof NoStyle) return c.json({ error: e.message, code: "not_found" }, 404);
+    if (e instanceof NoStyle || e instanceof FootageRefused) return c.json({ error: e.message, code: "not_found" }, 404);
     throw e;
   }
   if (patch.name !== undefined && !mayRename(r.user, r.e, r.role)) return c.json(NOT_YOURS, 403);
@@ -446,7 +446,7 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   const tl = d.timeline;
   // read again, as the worker does: footage trashed or a library left since means no new links or download URLs
   // (a card is the edit's own file, not footage: TimelineSource.file)
-  if ((await editSources(r.user, Object.keys(tl.sources).filter((k) => !tl.sources[k]!.file))) !== r.e.workspaceId) return notFound(c);
+  if ((await editSources(r.user, Object.keys(tl.sources).filter((k) => !tl.sources[k]!.file)).catch(() => null)) !== r.e.workspaceId) return notFound(c);
   if (postUnfinished(r.e.id, name)) return c.json({ error: POST_UNFINISHED, code: "post_unfinished" }, 409);
   const m = await mediaPaths(r.e, Object.keys(tl.sources), tl.sources, format === "zip");
   Object.assign(m.files, postFiles(r.e.id, name));   // the post-processing copies, as the preview plays them

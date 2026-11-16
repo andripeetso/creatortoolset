@@ -8,7 +8,8 @@ import type { Pack } from "../../contracts/packs";
 // Edits are shared in their workspace (store.ts editRole): everyone the team's owner gave it sees every edit there with
 // its maker, anyone with Read & write makes the next version as themselves, renaming and the trash are the maker's and
 // the owner's, and the grade, styles and context are the workspace's. ana owns the team; bo and dee (Read) are given
-// FIRST, cy is in the team with no workspace, eve is not in it.
+// FIRST, cy is in the team with no workspace, eve is not in it. fay is given FIRST too, but a source policy keeps
+// footage flagged as showing children from her (she may only see it blurred).
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-shared-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-shared-test-secret";
@@ -24,7 +25,7 @@ const member = (username: string, workspaces?: string[]) => ({ username, role: "
 writeFileSync(
   path.join(dir, "workspaces.json"),
   JSON.stringify({
-    workspaces: [{ id: "t", name: "Team", plan: "team", comped: false, createdAt: 0, members: [{ ...member("ana"), role: "owner" }, member("bo", [FIRST]), member("cy"), member("dee", [FIRST])] }],
+    workspaces: [{ id: "t", name: "Team", plan: "team", comped: false, createdAt: 0, members: [{ ...member("ana"), role: "owner" }, member("bo", [FIRST]), member("cy"), member("dee", [FIRST]), member("fay", [FIRST])] }],
     invites: [],
     spend: {},
   }),
@@ -36,7 +37,9 @@ const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor
 const { libraryDb } = await import("../library/db");
 const { installPack } = await import("../lib/packs");
 const { STEPS, tick } = await import("./worker");
-const { createEdit, gradeOf, ownerOf, readEdit, setChosenDefault } = await import("./store");
+const { createEdit, gradeOf, ownerOf, readEdit, saveDraft, setChosenDefault } = await import("./store");
+const { registerLibrarySlot, resetLibrarySlots } = await import("../library/sources");
+const { emptyTracks } = await import("./timeline");
 const { workspaceSetup } = await import("./plan");
 
 const cookies: Record<string, string> = {};
@@ -62,15 +65,17 @@ let anasOther = "";
 let bos = "";
 
 beforeAll(async () => {
-  for (const u of ["ana", "bo", "cy", "dee", "eve"]) await login(u);
+  for (const u of ["ana", "bo", "cy", "dee", "eve", "fay"]) await login(u);
   setRead(findUser("dee")!, ["editor"]);
   // ana's libraries carry her team's id (homeOf): one in each of her workspaces
   libraryDb().exec(`
     INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES
       ('lib_one', 't', 'One', 'local', '{"projectId":"${FIRST}"}', 0), ('lib_two', 't', 'Two', 'local', '{"projectId":"${SECOND}"}', 1);
-    INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_1', 'lib_one', 'video', 'Take 1', 'ana', 0), ('ast_2', 'lib_two', 'video', 'Take 2', 'ana', 0);
+    INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_1', 'lib_one', 'video', 'Take 1', 'ana', 0), ('ast_2', 'lib_two', 'video', 'Take 2', 'ana', 0),
+      ('ast_flag', 'lib_one', 'video', 'Class, as filmed', 'ana', 0);
     INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES
-      ('ver_1', 'ast_1', 1, 'k1', 1, 'x1', 'ready', 'ana', 0), ('ver_2', 'ast_2', 1, 'k2', 1, 'x2', 'ready', 'ana', 0);
+      ('ver_1', 'ast_1', 1, 'k1', 1, 'x1', 'ready', 'ana', 0), ('ver_2', 'ast_2', 1, 'k2', 1, 'x2', 'ready', 'ana', 0),
+      ('ver_flag', 'ast_flag', 1, 'k3', 1, 'x3', 'ready', 'ana', 0);
   `);
   // the workspace's grade: ana's pack, ana's default; bo has neither
   await installPack("ana", looks, 0);
@@ -177,5 +182,54 @@ describe.skipIf(rootReplaced)("AI Editor: edits shared in their workspace", () =
     // seen (not ready yet: 409) by the owner, the maker and a reader of the workspace; nobody else
     for (const u of ["ana", "bo", "dee"]) expect((await play(u)).status).toBe(409);
     for (const u of ["cy", "eve"]) expect((await play(u)).status).toBe(404);
+  });
+});
+
+/** A Review video of `edit`'s v1, owned by ana, still processing: a viewer who may watch it gets 409 (not ready), anyone else 404. */
+function previewOf(edit: string, asset: string) {
+  mkdirSync(path.join(dir, "review", asset), { recursive: true });
+  const version = { n: 1, name: "cut v1.mp4", mime: "video/mp4", bytes: 1, duration: 1, fps: 30, width: 1, height: 1, status: "processing", progress: 0, createdAt: 0, draft: { edit, name: "v1" } };
+  writeFileSync(path.join(dir, "review", asset, "meta.json"), JSON.stringify({ id: asset, name: "cut v1.mp4", owner: "ana", versions: [version], approval: { status: "needs_review" }, createdAt: 0, updatedAt: 0 }));
+  return (u: string) => call(u, "GET", `/api/review/assets/${asset}/v/1/play`);
+}
+
+describe.skipIf(rootReplaced)("AI Editor: a source policy holds for teammates", () => {
+  // the stand-in plug-in: footage flagged as showing children is open to the library's owner and to a teammate with the
+  // unblurred tick (bo), never to one without it (fay)
+  const children = new Set(["ast_flag"]);
+  const unblurred = new Set(["bo"]);
+  beforeAll(() => registerLibrarySlot("test-children", { policies: [{ sourceId: "library", canSee: (v, a) => !children.has(a.assetId) || v.role === "owner" || unblurred.has(v.username) }] }));
+  afterAll(() => resetLibrarySlots());
+
+  it("a refused teammate can't make an edit from that footage; an allowed one can", async () => {
+    const refused = await call("fay", "POST", "/api/editor", { sources: ["ver_flag"], projectId: FIRST });
+    expect(refused.status).toBe(404);
+    expect(((await refused.json()) as { error: string }).error).toMatch(/not open to you/);
+    expect((await call("fay", "POST", "/api/editor", { sources: ["ver_1", "ver_flag"], projectId: FIRST })).status).toBe(404);
+    expect((await call("fay", "PATCH", `/api/editor/${anas}`, { song: "ver_flag" })).status).toBe(404);
+    expect((await call("fay", "POST", "/api/editor", { sources: ["ver_1"], projectId: FIRST })).status).toBe(200);
+    expect((await call("bo", "POST", "/api/editor", { sources: ["ver_flag"], projectId: FIRST })).status).toBe(200);
+  });
+
+  it("an edit the owner made from it is not shared with the refused teammate: no page, no run, no preview", async () => {
+    const flagged = await make("ana", ["ver_flag"]);
+    const play = previewOf(flagged, "cccccccc-0000-4000-8000-0000000000bb");
+    for (const u of ["ana", "bo"]) expect((await play(u)).status).toBe(409);
+    expect((await play("fay")).status).toBe(404);
+    expect((await call("fay", "GET", `/api/editor/${flagged}`)).status).toBe(404);
+    expect((await call("fay", "POST", `/api/editor/${flagged}/run`, {})).status).toBe(404);
+    expect(await listed("fay")).not.toContain(flagged);
+    expect(await listed("bo")).toContain(flagged);
+  });
+
+  it("footage a draft cut in counts too: B-roll from it takes the edit away from the refused teammate", async () => {
+    const plain = await make("ana", ["ver_1"]);
+    const play = previewOf(plain, "cccccccc-0000-4000-8000-0000000000cc");
+    expect((await play("fay")).status).toBe(409);
+    const tl = { name: "cut v1", fps: 30, width: 1, height: 1, sources: { ver_flag: { versionId: "ver_flag", name: "Class", fps: 30, tc: 0, dur: 30, w: 1, h: 1 } }, tracks: emptyTracks(), markers: [] };
+    await saveDraft(plain, "v1", { timeline: tl, notes: [] });
+    expect((await play("fay")).status).toBe(404);
+    expect((await call("fay", "GET", `/api/editor/${plain}`)).status).toBe(404);
+    expect((await play("bo")).status).toBe(409);
   });
 });
