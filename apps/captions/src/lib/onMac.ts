@@ -1,4 +1,4 @@
-import { hostsOriginals, hostsProxies, SPRITE_FRAMES, type LibraryUpload } from "@contracts/library";
+import { hostsOriginals, hostsProxies, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
 import { importThumb, thisMacBridge } from "@/lib/thisMac";
 
 /**
@@ -141,12 +141,15 @@ export async function readIndex(file: File | MacFile, signal?: AbortSignal, path
       const sh = el.videoHeight;
       await at(duration * 0.1);
       const thumb = await toB64(draw(el, sw, sh, 480));
+      // each frame in the clip's own shape, as the server makes them (api/library/media/sprite.ts)
+      const k = SPRITE_SIDE / Math.max(sw, sh, 1);
+      const [cw, ch] = [sw, sh].map((n) => Math.max(2, Math.round((n * k) / 2) * 2));
       const strip = document.createElement("canvas");
-      strip.width = 160 * SPRITE_FRAMES;
-      strip.height = 90;
+      strip.width = cw * SPRITE_FRAMES;
+      strip.height = ch;
       for (let i = 0; i < SPRITE_FRAMES; i++) {
         await at(frameAt(i, SPRITE_FRAMES, duration));
-        strip.getContext("2d")!.drawImage(draw(el, sw, sh, 160, 90), i * 160, 0);
+        strip.getContext("2d")!.drawImage(draw(el, sw, sh, cw, ch), i * cw, 0);
       }
       const frames: string[] = [];
       for (let i = 0; i < STILLS; i++) {

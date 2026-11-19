@@ -1,14 +1,12 @@
 import { execFile } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { promisify } from "node:util";
-import { SPRITE_FRAMES } from "../../../contracts/library";
+import { SPRITE_FRAMES, SPRITE_SIDE } from "../../../contracts/library";
 import { turned } from "../turn";
 import { ffmpegTo } from "./run";
 
-/** One frame of the strip, cut to the card's own shape (a card shows its picture 16:9, cover). */
-export const SPRITE_W = 160;
-export const SPRITE_H = 90;
-const CELL = `scale=${SPRITE_W}:${SPRITE_H}:force_original_aspect_ratio=increase,crop=${SPRITE_W}:${SPRITE_H},setsar=1`;
+/** One frame of the strip, in the clip's own shape at most SPRITE_SIDE on its longer side: each card cuts it to its own box. */
+const CELL = `scale=${SPRITE_SIDE}:${SPRITE_SIDE}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`;
 /** Seeks per ffmpeg run. */
 const BATCH = 5;
 
@@ -30,7 +28,7 @@ async function lastFrame(src: string, duration: number): Promise<number> {
 }
 
 /**
- * A strip of SPRITE_FRAMES frames across the clip, side by side in one JPEG (SPRITE_W × SPRITE_H each): the card's
+ * A strip of SPRITE_FRAMES frames across the clip, side by side in one JPEG (CELL each): the card's
  * hover scrub and the clip window's filmstrip. Each frame is one seek; nothing decodes the whole clip.
  * Measured on a 2-minute 3840×2160 10-bit H.264 clip (a busy Linux box): decoding all of it took 10 to 12 s and
  * grows with the clip's length; 20 seeks in one run took 1.4 s at 1.5 GB (5.4 to 12.8 GB with ffmpeg's own threads),
@@ -38,7 +36,7 @@ async function lastFrame(src: string, duration: number): Promise<number> {
  * of 4K (about 20 s in all), still bounded by the gap, not the clip's length. From a 720p lighter copy it is quick.
  */
 export async function makeSprite(src: string, out: string, duration: number, turn = 0): Promise<void> {
-  const cell = turned(turn, CELL); // upright first, then cut to the card's shape
+  const cell = turned(turn, CELL); // upright first, then made small
   if (!(duration > 0)) throw new Error("No length to take frames from");
   const last = await lastFrame(src, duration);
   const parts: string[] = [];
