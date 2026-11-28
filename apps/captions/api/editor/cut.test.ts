@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { TimedWord } from "../library/transcribe";
 import { relisten } from "../lib/device-transcribe";
 import { ENERGY_PER_SECOND, sentencesOf } from "./analyze";
-import { CUT, cutTake, restarts, trim } from "./cut";
+import { CUT, cutTake, frameEnergy, restarts, speechPieces, trim } from "./cut";
 
 /** Words from 0.5 s, each 0.25 s long; a number is a pause (seconds) before the next word. */
 function say(...parts: (string | number)[]): TimedWord[] {
@@ -165,6 +165,23 @@ describe("AI Editor cut", () => {
     const res = cutTake(soft, 0, soft.length, "start ja finish", es, fps);
     expect(res.segments).toHaveLength(1);
     expect(covers(res.segments, 1.3)).toBe(true);
+  });
+
+  it("keeps a short first or last word that a pause sets apart; a click with no word in it still goes", () => {
+    const w: TimedWord[] = [
+      { w: "I", s: 0.5, e: 0.56 },
+      { w: "think", s: 1.2, e: 1.9 },
+      { w: "so", s: 2.6, e: 2.7 },
+    ];
+    // "so" trails off: only its first 30 ms are loud
+    const e = frameEnergy(loudness([w[0]!, w[1]!, { w: "so", s: 2.6, e: 2.63 }]), 30);
+    const has = (segs: [number, number][], s: number) => segs.some(([a, b]) => a <= Math.round(s * 30) && Math.round(s * 30) < b);
+    const said = speechPieces(e, 0, 94, 30, CUT, w);
+    expect(has(said, 0.53) && has(said, 2.61)).toBe(true);
+    // the same loudness with only the middle word written down: the edges are clicks
+    const clicks = speechPieces(e, 0, 94, 30, CUT, [w[1]!]);
+    expect(has(clicks, 0.53) || has(clicks, 2.61)).toBe(false);
+    expect(has(clicks, 1.5)).toBe(true);
   });
 
   it("does not trim through a quiet onset on the first word or a quiet trail on the last word", () => {

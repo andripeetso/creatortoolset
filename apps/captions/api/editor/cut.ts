@@ -235,8 +235,10 @@ export function speechPieces(e: Float32Array, a: number, b: number, fps: number,
   if (we) stop = Math.min(b, Math.ceil(we.e * fps));
   pieces[pieces.length - 1]![1] = stop;
   const len = (p: [number, number]) => p[1] - p[0];
-  while (pieces.length && len(pieces[0]!) < fr(c.minPieceS)) pieces.shift();
-  while (pieces.length && len(pieces[pieces.length - 1]!) < fr(c.minPieceS)) pieces.pop();
+  // a short edge piece with a word in it is speech ("I", then a pause), not a breath: it stays, joined to its neighbour below
+  const blip = (p: [number, number]) => len(p) < fr(c.minPieceS) && !words?.some((w) => ((w.s + w.e) / 2) * fps >= p[0] && ((w.s + w.e) / 2) * fps < p[1]);
+  while (pieces.length && blip(pieces[0]!)) pieces.shift();
+  while (pieces.length && blip(pieces[pieces.length - 1]!)) pieces.pop();
   const out: [number, number][] = [];
   for (const p of pieces) {
     const prev = out[out.length - 1];
