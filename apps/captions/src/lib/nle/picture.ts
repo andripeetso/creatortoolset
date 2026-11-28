@@ -308,3 +308,19 @@ export function scrubSeek(s: { at: number; want: number; seeking: boolean; since
   if (fast && s.slow) return s.rough && s.aim === s.want ? "none" : "fast";
   return "exact";
 }
+
+/** A clip about to start plays for this long before its first frame shows (not seen, not heard). Started on the cut's
+ *  own frame, a video stands for 100 to 250 ms in WebKit before it moves: a hitch at every cut, and a second of
+ *  catching up. */
+export const ROLL_S = 1;
+
+/**
+ * Where a clip that starts in `until` s of timeline waits or plays, in seconds into its file: `first` is its first frame
+ * there, `speed` the file's seconds a timeline second plays. Within ROLL_S of its start (less at a file's very start,
+ * with nothing before `first`) it plays towards `first`, there exactly as the cut comes; before that it waits where
+ * that run begins.
+ */
+export function rollAhead(first: number, until: number, speed: number): { at: number; play: boolean } {
+  const roll = Math.max(0, Math.min(ROLL_S, first / speed));
+  return { at: first - Math.min(Math.max(0, until), roll) * speed, play: roll > 0.05 && until <= roll };
+}

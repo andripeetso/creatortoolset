@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { KeyProp } from "@contracts/editor";
 import { KEY_STATIC } from "./keyframes";
 import { withKeys, type NleItem, type NleTimeline } from "./model";
-import { chains, continues, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, scrubSeek, soundPieces, sourceTime, steer } from "./picture";
+import { chains, continues, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, rollAhead, scrubSeek, soundPieces, sourceTime, steer } from "./picture";
 
 type Case = { name: string; timeline: [number, number]; track: string; source: [number, number]; item: object; place: { matrix: number[]; crop: number[]; opacity: number } };
 // the renderer's own answers for these clips (its geometry check writes them)
@@ -89,6 +89,23 @@ describe("a stopped video moved to the playhead", () => {
     expect(scrubSeek({ ...going, since: 200, aim: 12 })).toBe("none");
     expect(scrubSeek({ ...going, since: 200, quick: false })).toBe("none");
     expect(scrubSeek({ ...going, since: 200, rough: true })).toBe("none");
+  });
+});
+
+describe("the next clip before its cut", () => {
+  it("waits a second before its first frame, then plays towards it and is on it as the cut comes", () => {
+    expect(rollAhead(10, 1.8, 1)).toEqual({ at: 9, play: false });
+    expect(rollAhead(10, 1, 1)).toEqual({ at: 9, play: true });
+    expect(rollAhead(10, 0.25, 1)).toEqual({ at: 9.75, play: true });
+    expect(rollAhead(10, 0, 1)).toEqual({ at: 10, play: true });
+    // at twice the speed a second of timeline is two of the file
+    expect(rollAhead(10, 0.5, 2)).toEqual({ at: 9, play: true });
+  });
+  it("rolls for as long as the file has before that frame, and not at all from a file's very start", () => {
+    expect(rollAhead(0.4, 1, 1)).toEqual({ at: 0, play: false });
+    expect(rollAhead(0.4, 0.3, 1).play).toBe(true);
+    expect(rollAhead(0.4, 0.3, 1).at).toBeCloseTo(0.1);
+    expect(rollAhead(0, 0.3, 1)).toEqual({ at: 0, play: false });
   });
 });
 
