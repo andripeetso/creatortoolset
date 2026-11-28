@@ -3,6 +3,7 @@ import { DRIVERS } from "../../contracts/providers";
 import { aiFor, anthropicParams, onApiKey } from "../ai-complete";
 import { PICTURE_MODEL } from "../lib/device-picture";
 import { deviceOf, isOnline, listDevices } from "../lib/devices";
+import { serverKind } from "../lib/env";
 import { pluginDeviceJobs } from "../lib/plugin";
 import { libraryWorkspace, serverWorks } from "../work/server-work";
 import { libraryRole } from "./access";
@@ -218,8 +219,11 @@ function computersWhere(username: string): string {
   return names.length ? names.join(" or ") : "one of your computers, once one is online";
 }
 
+/** This server as a line names it: the server in the Mac app is the person's own Mac. */
+const here = (): string => (serverKind() === "mac" ? "this Mac" : "this server");
+
 /** Where `username`'s video work runs now: this server, else their computers. */
-const videoWhere = (libraryId: string, username: string): string => (serverWorks(libraryWorkspace(libraryId), username) ? "this server" : computersWhere(username));
+const videoWhere = (libraryId: string, username: string): string => (serverWorks(libraryWorkspace(libraryId), username) ? here() : computersWhere(username));
 
 /** What makes `kind` on `username`'s settings now, and where: the same choices the worker makes. Empty when nothing can (makeCost says what it needs). */
 export function engineOf(libraryId: string, kind: MadeKind, username: string): Pick<LibraryMade, "engine" | "where"> {
@@ -238,8 +242,8 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
         const r = transcribeRoute(username);
         if (r.provider === "deepgram") return { engine: "Deepgram nova-3", where: "Deepgram" };
         if (r.provider === "openai") return { engine: `OpenAI ${process.env.OPENAI_TRANSCRIBE_MODEL || "whisper-1"}`, where: "OpenAI" };
-        if (r.provider === "device") return { engine: "the speech model on this server", where: "this server" };
-        return "model" in r ? { engine: r.model, where: computersWhere(username) } : { engine: "the speech model on this server", where: "this server" };
+        if (r.provider === "device") return { engine: `the speech model on ${here()}`, where: here() };
+        return "model" in r ? { engine: r.model, where: computersWhere(username) } : { engine: `the speech model on ${here()}`, where: here() };
       }
       case "describe":
       case "look": {
@@ -253,7 +257,7 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
       }
       case "embed": {
         const r = embedRoute(username);
-        return "device" in r ? { engine: "the search model on this server", where: "this server" } : { engine: `OpenAI ${r.model}`, where: "OpenAI" };
+        return "device" in r ? { engine: `the search model on ${here()}`, where: here() } : { engine: `OpenAI ${r.model}`, where: "OpenAI" };
       }
       case "pictures":
         return { engine: "SigLIP 2 picture model", where: videoWhere(libraryId, username) };
@@ -262,9 +266,9 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
         return { engine: WATCH_MODELS.find((x) => x.value === m)?.label ?? m, where: m === "antigravity" ? "your Antigravity sign-in" : "your Gemini key" };
       }
       case "sound":
-        return { engine: "the file's name, folders and length", where: "this server" };
+        return { engine: "the file's name, folders and length", where: here() };
       case "roll":
-        return { engine: "the transcript's speech and the clip's length", where: "this server" };
+        return { engine: "the transcript's speech and the clip's length", where: here() };
     }
   } catch {
     // no route (a key missing): makeCost's `needs` says it

@@ -303,7 +303,7 @@ describe("Media Library page", () => {
     const host = await mount();
     expect(host.querySelector('[role="searchbox"]')).toBeNull();
     expect(more(host)).toBeNull();
-    expect(buttons(host)).not.toContain("Upload");
+    expect(buttons(host)).not.toContain("Add files");
     expect(buttons(host)).not.toContain("New folder");
     expect(host.querySelector('[aria-label^="Sort by"]')).toBeNull();
     expect(host.textContent).toContain("Drop media here");
@@ -881,12 +881,15 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
   };
   const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((x) => x.textContent?.includes(text));
 
-  it("the bar on top keeps the workspace and leaves Upload, New folder and Trash to the page's own row", async () => {
+  // on This Mac nothing is uploaded, so the button says Add files; on a server others open it is Upload
+  it("the bar on top keeps the workspace and leaves Add files, New folder and Trash to the page's own row", async () => {
     const host = await mount();
     const bar = host.querySelector("[data-appbar]")!;
-    expect(bar.textContent).not.toContain("Upload");
+    expect(bar.textContent).not.toContain("Add files");
     expect(bar.querySelector('a[aria-label="Trash"]')).toBeNull();
-    expect(buttons(host)).toEqual(expect.arrayContaining(["Upload", "New folder"]));
+    expect(buttons(host)).toEqual(expect.arrayContaining(["Add files", "New folder"]));
+    await act(async () => void useAuth.setState({ kind: "server" }));
+    expect(buttons(host)).toContain("Upload");
     await openMore(host);
     expect(moreItem("Trash")).toBeDefined();
     expect(host.querySelector('[aria-label="Kind"]')).toBeNull(); // the tabs pick the kind
@@ -1033,13 +1036,13 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.at(-1)).toEqual(["lib_tiny", "col_b", ["talk"], false]);
   });
 
-  it("right-click on the empty space offers New folder and Upload; the browser's own menu never shows", async () => {
+  it("right-click on the empty space offers New folder and Add files; the browser's own menu never shows", async () => {
     const host = await mount();
     let e!: MouseEvent;
     await act(async () => void (e = rightClick(host.querySelector("[data-space-menu]")!)));
     expect(e.defaultPrevented).toBe(true);
     expect(menuItem("New folder")).toBeDefined();
-    expect(menuItem("Upload…")).toBeDefined();
+    expect(menuItem("Add files…")).toBeDefined();
     let elsewhere!: MouseEvent;
     await act(async () => void (elsewhere = rightClick(host.querySelector("main")!)));
     expect(elsewhere.defaultPrevented).toBe(true);
@@ -1114,12 +1117,12 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(localStorage.getItem("library:view")).toBe("gallery");
   });
 
-  it("a library given to look at has no Upload, New folder, Trash, page menu or drops", async () => {
+  it("a library given to look at has no Add files, New folder, Trash, page menu or drops", async () => {
     localStorage.setItem("library:view", "gallery"); // the tabs are the Gallery's
     server.readOnly = true;
     server.folders = folders;
     const host = await mount();
-    expect(buttons(host)).not.toContain("Upload");
+    expect(buttons(host)).not.toContain("Add files");
     expect(buttons(host)).not.toContain("New folder");
     if (more(host)) await openMore(host);
     expect(moreItem("Trash")).toBeUndefined();

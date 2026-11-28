@@ -346,10 +346,13 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   ];
   // one file, the clip's own, needs no name
   const named = filesHere.length > 1 || !own;
+  const kind = useAuth((s) => s.kind);
+  // This Mac's server is this computer: what it holds is here
+  const server = kind === "mac" ? placeLine({ word: "here" }) : WORDS.server;
   // where the shown file is: the proxy on this computer or on the server, else the original's place
-  const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? WORDS.server : placeLine({ word: "here" })) : placeWord ? placeLine(placeWord) : (filesHere[0]?.path ?? WORDS.server);
+  const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" })) : placeWord ? placeLine(placeWord) : (filesHere[0]?.path ?? server);
   // a server others open has a link to the clip; This Mac's own address opens on this Mac only
-  const linkable = hasTeam(useAuth((s) => s.kind));
+  const linkable = hasTeam(kind);
   // no clipboard (a server opened over plain http) and a write the browser refuses both say so
   const copyText = (p: string) =>
     void (navigator.clipboard?.writeText(p) ?? Promise.reject(new Error("no clipboard"))).then(

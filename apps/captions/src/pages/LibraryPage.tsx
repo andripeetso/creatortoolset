@@ -1071,6 +1071,8 @@ export default function LibraryPage() {
   const chooseFiles = () => picker.current?.click();
   const [instagramOpen, setInstagramOpen] = useState(false);
   const serverKind = useAuth((s) => s.kind);
+  // on This Mac, or where this Mac's files are indexed where they are, nothing is uploaded: the button doesn't say it is
+  const addWord = serverKind === "mac" || onMac ? "Add files" : "Upload";
   const mayAdd = !!library && (!readOnly || (!!library.canAdd && (!me || canChange(me, "media")))) && !trash;
   // the Instagram sign-in opens a Chrome window on the server's own screen: its owner, never on Creator Toolset Cloud
   const instagramAdd = mayAdd && me?.role === "admin" && serverKind !== "cloud";
@@ -1322,7 +1324,7 @@ export default function LibraryPage() {
                 {mayAdd && (
                   <Button size="sm" className="h-8" onClick={chooseFiles}>
                     <Upload className="h-4 w-4" />
-                    Upload
+                    {addWord}
                   </Button>
                 )}
               </BrowseBar>
@@ -1335,7 +1337,7 @@ export default function LibraryPage() {
                   mayAdd && (
                     <>
                       {changing && (!smart || !!nestHere) && <ContextMenuItem onSelect={() => void newFolder()}>New folder</ContextMenuItem>}
-                      <ContextMenuItem onSelect={chooseFiles}>Upload…</ContextMenuItem>
+                      <ContextMenuItem onSelect={chooseFiles}>{addWord}…</ContextMenuItem>
                       {instagramAdd && <ContextMenuItem onSelect={() => setInstagramOpen(true)}>Add from Instagram…</ContextMenuItem>}
                       {(pickable.length > 0 || canLook) && <ContextMenuSeparator />}
                       {pickable.length > 0 && <ContextMenuItem onSelect={() => void pickAll()}>Select all</ContextMenuItem>}
