@@ -753,6 +753,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
     try {
       const sources = filmed && picked.size ? [...picked.keys()] : undefined;
       const made = await createEmpty({ name: name.trim() || undefined, ...(sources ? { sources } : {}) });
+      if (made.skipped) toast(made.skipped === 1 ? "1 clip not added" : `${made.skipped} clips not added`);
       navigate(`/editor/${made.id}/${made.draft}`);
     } catch (e) {
       setError(message(e));

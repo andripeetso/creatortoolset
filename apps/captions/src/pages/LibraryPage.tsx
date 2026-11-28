@@ -1018,6 +1018,7 @@ export default function LibraryPage() {
     setOpeningTimeline(true);
     try {
       const made = await createEmpty({ ...(ready.length === 1 ? { name: ready[0]!.title } : {}), sources: ready.map((x) => x.versionId) });
+      if (made.skipped) toast(`${plural(made.skipped)} not added`);
       navigate(`/editor/${made.id}/${made.draft}`);
     } catch (e) {
       setError(message(e));

@@ -207,13 +207,16 @@ function newestStill(id: string, names: string[]): { asset: string; n: number } 
   return best && { asset: best.asset, n: best.n };
 }
 
-/** A timeline with `ids` laid end to end in order: video on V1 (with linked A1 when it has sound), audio on A1. */
-function clipsTimeline(name: string, ids: string[], size?: { w: number; h: number } | null): { timeline: Timeline; placed: number; skipped: number } {
+/** A timeline with `ids` laid end to end in order: video on V1 (with linked A1 when it has sound), audio on A1.
+ *  `unread`: how many of the skipped the Media Library has not read yet (the others have no video or sound: a still). */
+function clipsTimeline(name: string, ids: string[], size?: { w: number; h: number } | null): { timeline: Timeline; placed: number; skipped: number; unread: number } {
   const rowOf = libraryDb().prepare("SELECT a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
   const ready: { id: string; src: ReturnType<typeof sourceOf>; sound: boolean }[] = [];
+  let unread = 0;
   for (const id of ids) {
     const row = rowOf.get(id) as { title: string; probe: string | null } | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+    if (!probe) unread++;
     if (!row || !probe?.duration) continue;
     ready.push({ id, src: sourceOf(id, row.title, probe), sound: !!probe.acodec });
   }
@@ -238,7 +241,7 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
     }
     rec += len;
   }
-  return { timeline, placed, skipped: ids.length - placed };
+  return { timeline, placed, skipped: ids.length - placed, unread };
 }
 
 /**
@@ -257,7 +260,11 @@ editorApp.post("/empty", async (c) => {
   if (sources.length) {
     if (!(await editSources(user.username, sources))) return notFound(c);
     built = clipsTimeline("", sources);
-    if (!built.placed) return c.json({ error: "These clips are still being read by the Media Library — try again in a moment", code: "conflict" }, 409);
+    // not read yet: a moment later it works; read, with nothing to lay (a still, a broken file): it never will
+    if (!built.placed)
+      return built.unread
+        ? c.json({ error: "These clips are still being read by the Media Library — try again in a moment", code: "conflict" }, 409)
+        : c.json({ error: "These clips have no video or sound", code: "invalid" }, 400);
   }
   const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
   const e = sources.length
