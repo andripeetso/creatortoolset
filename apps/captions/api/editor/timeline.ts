@@ -15,7 +15,7 @@ import { draftPlan } from "./plan";
 import { sayFor } from "./progress";
 import { facesIn, turnsOf } from "./speakers";
 import { describedSeeds, faceless, subjectTargets, trackSubject } from "./subject";
-import { draftNames, editDir, type EditMeta, readStep, saveDraft, saveStep } from "./store";
+import { cutByHand, draftNames, editDir, type EditMeta, readDraft, readStep, saveDraft, saveStep } from "./store";
 import type { Roll } from "./sync";
 import type { StepContext } from "./worker";
 
@@ -208,8 +208,10 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   if (!plan) throw new Error("Write the script first");
   const db = libraryDb();
   if (!variant) {
-    // the whole edit: one draft per version planned, and drafts of versions no longer planned go, with their post copies
-    const keep = new Set(plan.plans.map((p) => p.name));
+    // the whole edit: one draft per version planned, and drafts of versions no longer planned go, with their post copies.
+    // Never one the person made theirs (cut by hand, named, or a copy they made): a run takes away only what a run made
+    const mine = (n: string) => !!edit.marks?.[n]?.label || cutByHand(readDraft(edit.id, n));
+    const keep = new Set([...plan.plans.map((p) => p.name), ...draftNames(edit.id).filter(mine)]);
     for (const n of draftNames(edit.id)) if (!keep.has(n)) await rm(path.join(editDir(edit.id), "drafts", `${n}.json`), { force: true });
     const postDir = path.join(editDir(edit.id), "post");
     for (const n of await readdir(postDir).catch(() => [])) if (!keep.has(n) && n !== "_") await rm(path.join(postDir, n), { recursive: true, force: true });

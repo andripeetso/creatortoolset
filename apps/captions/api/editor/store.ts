@@ -241,6 +241,40 @@ export async function saveDraft(id: string, name: string, d: DraftFile): Promise
   await writeJsonAtomic(cur, d);
 }
 
+/** A cut's note starts with one of these (routes.ts saveCutDraft, revise.ts): the person made the cut by hand, or an AI did. */
+export const HAND_NOTE = "Cut by hand";
+export const AI_NOTE = "Cut by the AI";
+/** Whether a draft's newest cut is the person's own: saved by hand, with no run, revise or AI cut since. */
+export const cutByHand = (d: Pick<DraftFile, "notes"> | null): boolean =>
+  !!d?.notes.filter((n) => n.startsWith(HAND_NOTE) || n.startsWith(AI_NOTE)).at(-1)?.startsWith(HAND_NOTE);
+
+function readRevision(id: string, name: string, n: number): DraftFile | null {
+  try {
+    return JSON.parse(readFileSync(path.join(editDir(id), "drafts", `${name}.r${n}.json`), "utf8")) as DraftFile;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The revision that holds the person's newest cut by hand of a version, when a cut not their own took its place (a run,
+ * a revise, the AI's cut): what the version's card restores. Null while the draft `d` is their own cut, or they made none.
+ */
+export function handCut(id: string, name: string, d: DraftFile): number | null {
+  if (!DRAFT.test(name) || cutByHand(d)) return null;
+  const file = new RegExp(`^${name}\\.r(\\d+)\\.json$`);
+  const revisions = readdirSync(path.join(editDir(id), "drafts")).flatMap((f) => (file.test(f) ? [Number(file.exec(f)![1])] : [])).sort((a, b) => b - a);
+  // shortcut: the newest 40 revisions (a run saves about five for a version); an older hand cut stays on disk, list them all if one is missed
+  return revisions.slice(0, 40).find((n) => cutByHand(readRevision(id, name, n))) ?? null;
+}
+
+/** Puts revision `n` back as the version's draft; the cut it replaces is kept as a revision (saveDraft). False: no such revision. */
+export async function restoreRevision(id: string, name: string, n: number): Promise<boolean> {
+  const d = DRAFT.test(name) && Number.isInteger(n) && n > 0 ? readRevision(id, name, n) : null;
+  if (d) await saveDraft(id, name, d);
+  return !!d;
+}
+
 /** Writes what a step learned about a draft into it, with no new revision: the cut is the same (critique.ts). */
 export const markDraft = (id: string, name: string, d: DraftFile) => writeJsonAtomic(path.join(editDir(id), "drafts", `${name}.json`), d);
 

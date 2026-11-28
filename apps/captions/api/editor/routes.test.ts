@@ -373,6 +373,47 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     await stopAll(id);
   });
 
+  it("a cut made by hand that a run replaced is kept: the draft says so and restore brings it back; a cut in Review never starts from the one before it", async () => {
+    const id = await made();
+    const hand = { timeline: cutOf(), notes: ["Cut by hand on the timeline: the whole timeline saved"] };
+    await saveDraft(id, "v1", hand);
+    const draft = () => json<{ handCut: number | null }>(call("maker", "GET", `/api/editor/${id}/drafts/v1`));
+    const restore = (user = "maker") => call(user, "POST", `/api/editor/${id}/drafts/v1/restore`);
+    // the person's own cut still: nothing to restore
+    expect((await draft()).handCut).toBeNull();
+    expect((await restore()).status).toBe(404);
+    // Review has the cut before the hand one, whose own render never got there: an edit made in Review is refused, not cut into the old one
+    await saveStep(id, "review", { v1: { assetId: "rev-h", n: 1 } });
+    await saveFiled(id, "rev-h", 1, { variant: "v1", timeline: { ...cutOf(), name: "Before" } });
+    const inReview = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, { asset: "rev-h", n: 1, edits: [{ key: "V1:30", label: "Second line", remove: true }] });
+    expect(inReview.status).toBe(409);
+    expect(readDraft(id, "v1")).toEqual(hand);
+    // a run's draft takes its place, and a later step of the run saves that one again
+    await saveDraft(id, "v1", { timeline: { ...cutOf(), name: "The run's" }, notes: [], due: 1 });
+    await saveDraft(id, "v1", { ...readDraft(id, "v1")!, notes: ["a note"] });
+    expect((await draft()).handCut).toBe(1);
+    expect((await restore("other")).status).toBe(404);
+    expect(queued(await json<Edit>(restore()))).toEqual([["post", "v1"]]);
+    expect(readDraft(id, "v1")).toEqual(hand);
+    expect((await restore()).status).toBe(409);
+    await stopAll(id);
+    expect((await draft()).handCut).toBeNull();
+  });
+
+  it("a run drafts the planned versions and takes away the ones no longer planned, never one the person cut by hand, named or copied", async () => {
+    const id = await made();
+    const { draftStep } = await import("./timeline");
+    const { draftNames, readEdit } = await import("./store");
+    await saveStep(id, "plan", { lines: [], plans: [{ name: "v1", title: "A", lines: [] }], notes: [] });
+    await saveDraft(id, "v2", { timeline: cutOf(), notes: [] });
+    await saveDraft(id, "v3", { timeline: cutOf(), notes: ["Cut by hand on the timeline: the whole timeline saved"] });
+    await saveDraft(id, "v4", { timeline: cutOf(), notes: [] });
+    await call("maker", "PATCH", `/api/editor/${id}/versions/v4`, { label: "Hook first copy" });
+    await draftStep({ edit: readEdit(id)!, job: { actor: "maker" } as never, variant: "", signal: new AbortController().signal });
+    expect(draftNames(id)).toEqual(["v3", "v4"]);
+    await stopAll(id);
+  });
+
   it("the timeline page: a draft's view and the Review version it is; edits cut in without a Review version; a changed draft renders as it is", async () => {
     const id = await made();
     const timeline = cutOf();

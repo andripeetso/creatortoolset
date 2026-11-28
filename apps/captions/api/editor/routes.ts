@@ -15,7 +15,7 @@ import { LINK_TTL_S, mediaPaths } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, cleanVoice, MAX_SOURCES, newestDraft, serial, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, cleanVoice, cutByHand, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, restoreRevision, serial, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
@@ -672,7 +672,11 @@ editorApp.post("/:id/feedback", async (c) => {
   const db = libraryDb();
   const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
   if (!busy) queueVersion(r.e, r.user);
-  return c.json({ ...viewFor(r, readEdit(r.e.id)!), queued: !busy });
+  // the next version is made from the script or the shot list, never from a timeline: the planned versions the person
+  // cut by hand since their last run are named, so whoever sent the note can say that cut is replaced (and kept: /restore)
+  const planned = new Set(readStep(r.e.id, "plan")?.plans.map((p) => p.name));
+  const byHand = draftNames(r.e.id).filter((n) => planned.has(n) && cutByHand(readDraft(r.e.id, n)));
+  return c.json({ ...viewFor(r, readEdit(r.e.id)!), queued: !busy, ...(byHand.length ? { byHand } : {}) });
 });
 
 editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
@@ -847,10 +851,6 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   return c.json(viewFor(r));
 });
 
-/** Notes this route writes start with this, so the next hand cut replaces them. */
-const HAND_NOTE = "Cut by hand";
-const AI_NOTE = "Cut by the AI";
-
 /** The Review version whose cut is exactly the draft as it is now; null when the draft changed since, or was never filed. */
 function filedAs(id: string, name: string, tl: Timeline) {
   const at = readStep(id, "review")?.[name];
@@ -884,6 +884,8 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     on = ` on version ${at.n}`;
   }
   if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+  // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
+  if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
   const edits = cleanEdits(b.edits);
   if (!edits.length && (inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
   if (edits.length) {
@@ -946,6 +948,22 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   await saveCutDraft(c, r, name, d, timeline, "on the timeline: the whole timeline saved");
   if (added.length) await saveEdit({ ...r.e, sources: [...new Set([...r.e.sources, ...added])] });
   enqueueJob(db, r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+  return c.json(viewFor(r));
+});
+
+/**
+ * The person's newest cut by hand back as the draft (the draft's GET says there is one: `handCut`), after a run, a revise
+ * or the AI's cut took its place; that cut is kept as a revision in turn. Then post-processing, its render, and Review, as /cut.
+ */
+editorApp.post("/:id/drafts/:name/restore", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  const d = r && readDraft(r.e.id, name);
+  if (!r || !d) return notFound(c);
+  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+  const rev = handCut(r.e.id, name, d);
+  if (rev === null || !(await restoreRevision(r.e.id, name, rev))) return notFound(c);
+  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
   return c.json(viewFor(r));
 });
 
@@ -1017,7 +1035,7 @@ editorApp.get("/:id/drafts/:name", async (c) => {
         return o ? [[n, o.timeline]] : [];
       }),
   );
-  return c.json({ ...d, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, wordsFor(d.timeline)), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline) });
+  return c.json({ ...d, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, wordsFor(d.timeline)), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
 });
 
 /**

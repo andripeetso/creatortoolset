@@ -137,6 +137,8 @@ export const ensureEditProxies = (editId: string, versions?: string[], opts?: { 
 export const getDraft = (id: string, name: string) => send<Draft>(`${base(id)}/drafts/${encodeURIComponent(name)}`);
 /** The version's timeline as a new version (no AI); its preview is made. */
 export const duplicateVersion = (id: string, name: string) => send<{ name: string }>(`${base(id)}/drafts/${name}/duplicate`, "POST");
+/** The person's cut by hand back as the draft, after a run or a revise took its place (Draft.handCut). */
+export const restoreCut = (id: string, name: string) => send<Edit>(`${base(id)}/drafts/${name}/restore`, "POST");
 /** Rename ({ label }, "" clears) or delete ({ trashed: true }; false is its Undo) a version. */
 export const markVersion = (id: string, name: string, change: { label: string } | { trashed: boolean }) => send<Record<string, VersionMark>>(`${base(id)}/versions/${name}`, "PATCH", change);
 /** An edit with one timeline (empty, or with `sources` laid end to end on it). */

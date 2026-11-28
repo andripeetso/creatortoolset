@@ -575,6 +575,8 @@ export interface Draft {
   view?: TimelineView;
   /** GET only: the Review version whose cut is exactly this draft; null when the draft changed since (or was never filed) */
   filed?: ReviewPreview | null;
+  /** GET only: the person's newest cut by hand is kept and a cut not theirs (a run, a revise) took its place: POST …/restore brings it back */
+  handCut?: number | null;
   /** GET only: what this server's renders draw of this draft (the editor greys the rest) */
   renders?: Renders;
 }

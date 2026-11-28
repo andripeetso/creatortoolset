@@ -159,10 +159,15 @@ export const editorTools: ToolModule = {
       const e = await ctx.json(`${path}/feedback`, "POST", { text });
       // a cut around what is said is written again with the notes (script.ts); a shot list is made from its last version
       const spoken = ((e.lines as unknown[] | undefined) ?? []).length > 0;
+      // versions the person cut by hand since their last run (the route's byHand): the next one is not made from that cut
+      const byHand = Array.isArray(e.byHand) ? (e.byHand as string[]) : [];
       return {
         ...pick(e, ["id", "name"]),
         kept: ((e.feedback as unknown[] | undefined) ?? []).length,
         queued: e.queued === true,
+        ...(byHand.length
+          ? { cut_by_hand: `${byHand.join(", ")}: the user changed ${byHand.length === 1 ? "this version" : "these versions"} by hand on the timeline. The next version is made from the ${spoken ? "script" : "shot list"}, not from that timeline, so those changes are not in it. Tell the user, and that Restore your cut on the version's card on the edit's page brings their cut back.` }
+          : {}),
         note:
           e.queued === true
             ? `The next version is being ${spoken ? "cut with" : "made from the last one with"} these notes; the chat says when it is in Review, so end your reply rather than wait.`

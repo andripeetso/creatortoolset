@@ -19,7 +19,7 @@ import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
 import {
   cardStillUrl, carryOn, createStyle, deleteEdit, duplicateVersion, exportUrl, getEdit, getSentences, goJob, likeCard, sheetUrl, makeCardsAgain, markVersion, reviseDraft, sendBack,
-  listStyles, patchEdit, putLines, restoreEdit, retryJob, reviewDraft, runEdit, setEyeline, stopEdit, swapTake, takeSpan,
+  listStyles, patchEdit, putLines, restoreCut, restoreEdit, retryJob, reviewDraft, runEdit, setEyeline, stopEdit, swapTake, takeSpan,
 } from "@/lib/editor";
 import { useCachedLoad } from "@/lib/local-cache";
 import { confirmHeavy } from "@/lib/setup";
@@ -371,6 +371,13 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
           <button type="button" disabled={!editable || !d || !!job} onClick={() => void run(async () => onEdit(await reviseDraft(e.id, n)))} className={cardButton}
             title="Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved">
             <MessageSquareText /> <span className="truncate">Revise from comments</span>
+          </button>
+        )}
+        {/* a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here */}
+        {d?.handCut && (
+          <button type="button" disabled={!editable || !!job} onClick={() => void run(async () => onEdit(await restoreCut(e.id, n)))} className={cardButton}
+            title="The cut made by hand, in place of this one made after it">
+            <RotateCcw /> <span className="truncate">Restore your cut</span>
           </button>
         )}
         {editor && (
