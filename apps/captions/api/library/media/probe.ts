@@ -91,6 +91,12 @@ export async function probe(file: string): Promise<ProbeSummary> {
   // stream groups (a HEIC's tile grid) need ffprobe 7.1; an older one on PATH refuses the option and is asked without it
   const json = await ffprobe(file, ["-show_format", "-show_streams", "-show_stream_groups"]).catch(() => ffprobe(file, ["-show_format", "-show_streams"]));
   const p = parseProbe(json);
+  // a recording that was never finished (the recorder crashed) carries no length, and a video with none is read as a
+  // still picture: its length is its picture's packets at its rate, counted in one pass over the file
+  if (!p.duration && p.fps && !p.cover && p.format.includes("matroska")) {
+    const n = await ffprobe(file, ["-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets"]).then((j) => Number(j.streams?.[0]?.nb_read_packets), () => 0);
+    p.duration = Math.round((n / p.fps) * 1000) / 1000 || 0;
+  }
   const exif = await photoExif(file);
   return {
     ...p,
@@ -140,7 +146,9 @@ export function browserPlayable(p: Pick<ProbeSummary, "format" | "vcodec" | "pix
   // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
   // on any other the clip stood as Media Offline with no proxy ever made
   const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
-  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec);
+  // WebM holds Opus or Vorbis alone: with any other sound it is a Matroska file (ffprobe names both "matroska,webm"),
+  // which Safari and the Mac and iPhone apps don't play
+  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec) && ["", "opus", "vorbis"].includes(p.acodec);
   return audioOk && pixOk && (mp4 || webm);
 }
 

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -52,6 +52,17 @@ describe("probe", () => {
     expect(browserPlayable(p)).toBe(true);
     // the same file in AV1 gets a proxy: it plays only where a chip decodes it
     expect(needsProxy({ ...p, vcodec: "av1" })).toBe(true);
+    // WebM holds Opus or Vorbis alone: VP9 with AAC is a Matroska file (a downloaded .mkv), which Safari and the apps don't play
+    expect(browserPlayable({ ...p, format: "matroska,webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
+    expect(needsProxy({ ...p, format: "matroska,webm", vcodec: "vp9" })).toBe(true);
+  });
+
+  it("a recording that was never finished gets its length from its frames", async () => {
+    const out = path.join(dir, "cut.mkv");
+    // written to a pipe, ffmpeg can't go back and write the length: what a recorder that crashed leaves
+    writeFileSync(out, ff(["-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "matroska", "pipe:1"]));
+    expect(parseProbe(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", out], { encoding: "utf8" }))).duration).toBe(0);
+    expect((await probe(out)).duration).toBe(1);
   });
 
   it("stores no GPS and no tags, and reads the capture time from creation_time", async () => {

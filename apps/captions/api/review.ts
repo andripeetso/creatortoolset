@@ -474,7 +474,9 @@ export function browserPlayable(p: Probe): boolean {
   // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
   // on any other the clip stood as Media Offline with no proxy ever made
   const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
-  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec);
+  // WebM holds Opus or Vorbis alone: with any other sound it is a Matroska file (ffprobe names both "matroska,webm"),
+  // which Safari and the Mac and iPhone apps don't play
+  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec) && ["", "opus", "vorbis"].includes(p.acodec);
   return audioOk && pixOk && (mp4 || webm);
 }
 
