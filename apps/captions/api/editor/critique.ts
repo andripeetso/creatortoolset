@@ -24,7 +24,7 @@ import { noteLines, sourceSpan, workspaceSetup } from "./plan";
 import { fileInReview, previewFile, saidOf } from "./preview";
 import { saidUnder } from "./broll";
 import { macAway } from "./script";
-import { editDir, markDraft, readDraft, readStep, type DraftFile, type EditMeta } from "./store";
+import { editDir, markDraft, plainWhy, readDraft, readStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
 
 /**
@@ -340,8 +340,9 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (signal.aborted) return null;
     const limit = (await import("./worker")).limitWait(e);
     if (!limit && !(e instanceof NeedsKey) && !(e instanceof Waiting) && job.attempts < MAX_ATTEMPTS) return null;
-    const why = limit ? (isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached") : e instanceof Waiting ? (e.line ?? "The footage is still being read") : e instanceof Error ? e.message : String(e);
-    return why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX);
+    // any other failure: its own line when it wrote one for a person, never what a program printed (ffmpeg's lines, a path)
+    const why = limit ? (isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached") : e instanceof Waiting ? (e.line ?? "The footage is still being read") : plainWhy(e instanceof Error ? e.message : String(e));
+    return `Not checked before Review${why ? `: ${why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX)}` : ""}`;
   };
   if (!due) return file(d.critique);
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
@@ -353,7 +354,7 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     cut = saved ? await plannedCut(saved.plan, d) : talkingCut(d.timeline, words);
   } catch (e) {
     const why = await cant(e);
-    if (why) return file(d.critique, `Not checked before Review: ${why}`);
+    if (why) return file(d.critique, why);
     throw e;
   }
   // the checks on the render itself: named on the cut, never a reason to hold it (a check that fails to run is skipped)
@@ -370,7 +371,7 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       c = await look(edit, job.actor!, variant, cut, 1, signal);
     } catch (e) {
       const why = await cant(e);
-      if (why) return file(checked(undefined), `Not checked before Review: ${why}`);
+      if (why) return file(checked(undefined), why);
       throw e;
     }
     if (signal.aborted) return;

@@ -8,7 +8,7 @@ const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "edito
 // set before the modules load: env.ts reads DATA_DIR once, at import
 process.env.DATA_DIR = dir;
 
-const { draftNames, editDir, handCut, readDraft, restoreRevision, saveDraft } = await import("./store");
+const { draftNames, editDir, handCut, plainWhy, readDraft, restoreRevision, saveDraft } = await import("./store");
 const { emptyTracks } = await import("./timeline");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -49,5 +49,24 @@ describe("AI Editor draft revisions", () => {
     expect(readDraft(id, "v1")).toEqual({ timeline: draft("by hand"), notes: [hand, "Post: note"] });
     // the cut it replaced is a revision in turn
     expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r5.json"), "utf8")).timeline.name).toBe("the run's second");
+  });
+});
+
+describe("why a step failed, as a person reads it", () => {
+  it("keeps a line a step wrote and leaves out what a program printed", () => {
+    for (const line of ["Write the script first", "Needs an AI provider: Settings → Providers", "Take 1.mov is not ready yet", "Your Claude plan's 5-hour limit is reached; it resets 5pm"])
+      expect(plainWhy(` ${line} `)).toBe(line);
+    for (const printed of [
+      "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x148e0b0] moov atom not found\n/data/a.mp4: Invalid data found when processing input",
+      "ENOENT: no such file or directory, open '/data/editor/x/drafts/v1.json'",
+      "spawn ffmpeg ENOENT",
+      "Cannot read properties of undefined (reading 'items')",
+      "Unexpected token < in JSON at position 0",
+      "ffmpeg exited 234",
+      "Error opening output files: Invalid argument",
+      "TypeError: fetch failed",
+    ])
+      expect(plainWhy(printed)).toBeNull();
+    expect(plainWhy(null)).toBeNull();
   });
 });

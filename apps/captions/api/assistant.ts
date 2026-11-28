@@ -753,9 +753,10 @@ const cardOf = (id: string, idStart: string) => id === idStart || id.startsWith(
  * its own words, once. With `wake` (work that failed), the chat then answers that line by itself (wake). Returns
  * whether a card was running.
  */
-export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; redone?: boolean }): boolean {
+export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; redone?: boolean; error?: string }): boolean {
   // every tool's work ends here, started in the chat or not: a failure is kept for the person's next report
-  if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.detail, ref: idStart });
+  // (`error`: what failed as a program printed it, where the card's `detail` leaves that out)
+  if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.error ?? end.detail, ref: idStart });
   const conv = load(username);
   let hit = false;
   let said = false;

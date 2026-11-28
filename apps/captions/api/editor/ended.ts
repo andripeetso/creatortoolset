@@ -6,7 +6,7 @@ import { emitEvent } from "../lib/events";
 import type { JobRow } from "../library/jobs";
 import { nextPass, PASS_WORD } from "./passes";
 import { saidOf, saidWords } from "./preview";
-import { readDraft, readEdit, readStep, type EditMeta } from "./store";
+import { plainWhy, readDraft, readEdit, readStep, type EditMeta } from "./store";
 
 /**
  * An edit's run has ended, for the chat it was started from. The worker calls runEnded each time a step moves
@@ -78,10 +78,12 @@ export function runEnded(job: JobRow): void {
     let end: Parameters<typeof workEnded>[2] = { status: "done", detail: "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
     if (bad(row)) {
-      const why = (row.error ?? "failed").replace(/\s+/g, " ").trim().slice(0, 200);
+      // the step's own line; what a program printed (ffmpeg's lines, a path) is never said, and goes in the person's next report only
+      const why = plainWhy(row.error)?.slice(0, 200);
       const what = `“${variant ? `${edit.name} ${variant}` : edit.name}”`;
-      end = { status: "failed", detail: why, say: `${what} ${row.state === "needs_key" ? "needs setup" : "did not finish"}: ${why}` };
-      waits = `${row.state === "needs_key" ? "Needs setup" : "Did not finish"}: ${why}`;
+      const said = row.state === "needs_key" ? "needs setup" : "did not finish";
+      end = { status: "failed", detail: why ?? "Failed", say: `${what} ${said}${why ? `: ${why}` : "."}`, ...(row.error ? { error: row.error } : {}) };
+      waits = `${said[0]!.toUpperCase()}${said.slice(1)}${why ? `: ${why}` : ""}`;
     } else if (row.kind === "file") {
       // ready = a planned version whose preview is filed and none of whose own steps failed (a file step done before a
       // step above it failed is from an earlier run)
@@ -130,5 +132,5 @@ void import("../assistant").then(({ checkWork }) => checkWork("edit", (id) => {
   if (rows.some((r) => r.state === "queued" || r.state === "running")) return null;
   if (rows.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
   const failed = rows.find(bad);
-  return failed ? { status: "failed", detail: (failed.error ?? "failed").replace(/\s+/g, " ").trim().slice(0, 200) } : { status: "done", detail: "Done" };
+  return failed ? { status: "failed", detail: plainWhy(failed.error)?.slice(0, 200) ?? "Failed" } : { status: "done", detail: "Done" };
 }));
