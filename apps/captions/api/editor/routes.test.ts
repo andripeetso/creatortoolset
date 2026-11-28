@@ -519,6 +519,10 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     // clips still waiting for probe return 409 instead of opening an empty timeline
     libraryDb().prepare("UPDATE asset_versions SET probe = NULL WHERE id = 'ver_a2'").run();
     expect((await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] })).status).toBe(409);
+    // one read with nothing to lay (a still has no length) never will be: 400, and beside a clip it is counted as skipped
+    libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a2'").run(JSON.stringify({ duration: 0, width: 1920, height: 1080, fps: 0, rotation: 0, format: "png", vcodec: "png", pixFmt: "rgb24" }));
+    expect((await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] })).status).toBe(400);
+    expect(await json(await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a1", "ver_a2"] }))).toMatchObject({ placed: 1, skipped: 1 });
   });
 
   it("POST /:id/proxies queues proxies for heavy/unplayable clips, skips playable/proxied ones, and reports pending", async () => {
@@ -560,10 +564,6 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(again).toEqual({ queued: [], pending: ["ver_4k", "ver_mkv"] });
     // once ver_4k gets a proxy and ver_mkv fails, check: true reports neither pending and does NOT re-queue failed jobs
     db.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_4k', 'proxy', 'p/ver_4k.mp4', 100)").run();
-    // one read with nothing to lay (a still has no length) never will be: 400, and beside a clip it is counted as skipped
-    libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a2'").run(JSON.stringify({ duration: 0, width: 1920, height: 1080, fps: 0, rotation: 0, format: "png", vcodec: "png", pixFmt: "rgb24" }));
-    expect((await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] })).status).toBe(400);
-    expect(await json(await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a1", "ver_a2"] }))).toMatchObject({ placed: 1, skipped: 1 });
     db.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'ver_4k' AND kind = 'proxy'").run();
     db.prepare("UPDATE jobs SET state = 'failed', error = 'bad' WHERE version_id = 'ver_mkv' AND kind = 'proxy'").run();
     const checked = await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_4k", "ver_mkv"], check: true }));

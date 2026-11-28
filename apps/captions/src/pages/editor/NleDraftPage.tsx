@@ -251,6 +251,7 @@ function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: stri
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [q, setQ] = useState("");
   const [items, setItems] = useState<AssetCard[] | null>(null);
+  const [next, setNext] = useState<string>();
   const lib = libraries[0]?.id;
   useEffect(() => void listLibraries(workspace).then(setLibraries, () => setItems([])), [workspace]);
   const query = { q: q.trim() || undefined, kind: ["video", "audio"] as ("video" | "audio")[] };
@@ -264,7 +265,7 @@ function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: stri
       live = false;
       clearTimeout(t);
     };
-  const [next, setNext] = useState<string>();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the query is its search words
   }, [lib, q]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -277,7 +278,6 @@ function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: stri
           <li key={a.id}>
             <button type="button" draggable title={a.title}
               onDragStart={(x) => { x.dataTransfer.setData(BIN_MIME, JSON.stringify({ versionId: a.versionId } satisfies BinClip)); x.dataTransfer.effectAllowed = "copy"; }}
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the query is its search words
               onClick={() => onUse(a.versionId)}
               className="flex w-full flex-col overflow-hidden rounded-md border border-zinc-500/20 text-left hover:border-zinc-500/50">
               <span className="relative block aspect-video w-full overflow-hidden bg-zinc-800">
@@ -287,10 +287,6 @@ function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: stri
             </button>
           </li>
         ))}
-      </ul>
-    </div>
-  );
-}
         {next && lib && (
           <li className="col-span-2 text-center">
             <Button type="button" size="sm" variant="ghost" onClick={() => void listAssets(lib, { ...query, cursor: next }).then((p) => (setItems((x) => [...(x ?? []), ...p.items]), setNext(p.next)), () => {})}>
@@ -298,3 +294,7 @@ function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: stri
             </Button>
           </li>
         )}
+      </ul>
+    </div>
+  );
+}
