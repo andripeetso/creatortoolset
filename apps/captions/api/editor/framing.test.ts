@@ -123,6 +123,9 @@ describe("reframing: a crop window that follows the subject", () => {
     // close together: one window over both, never a cut between them
     const near = speakerTargets(frames.map((f) => ({ ...f, faces: [{ ...left, x: 0.4 }, { ...right, x: 0.52 }] })), turns, { 1: [1], 2: [2] }, 0.32);
     expect(new Set(near.map((o) => o.c))).toEqual(new Set([0.51]));
+    // one of the two missed for a moment: the window stays over both, never a cut to the one still seen
+    const blink = speakerTargets(frames.map((f) => ({ ...f, faces: f.t === 0.1 ? [{ ...right, x: 0.52 }] : [{ ...left, x: 0.4 }, { ...right, x: 0.52 }] })), turns, { 1: [1], 2: [2] }, 0.32);
+    expect(blink.map((o) => [o.c, !!o.jump])).toEqual(near.map((o) => [o.c, !!o.jump]));
   });
 
   it("does not cut to a turn too short to hold (a 'yes' from the one listening)", () => {

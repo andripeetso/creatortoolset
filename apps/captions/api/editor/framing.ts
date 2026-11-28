@@ -186,7 +186,8 @@ export function speakerTargets(
   if (!held.length && turns.length) held.push(turns.reduce((a, b) => (b.e - b.s > a.e - a.s ? b : a)));
   const out: { t: number; c: number; jump?: boolean }[] = [];
   let was: string | null = null;
-  const seen = new Map<number, { t: number; c: number }>();
+  // where and when the kept face (or the faces framed together) was last found
+  let last = { t: -9, c: 0 };
   for (const fr of frames) {
     if (!fr.faces.length) continue;
     const turn = [...held].reverse().find((x) => x.s <= fr.t + 1e-6) ?? held[0];
@@ -195,15 +196,16 @@ export function speakerTargets(
     const left = Math.min(...together.map((f) => f.x));
     const right = Math.max(...together.map((f) => f.x + f.w));
     let pick: { key: string; c: number };
+    let missed = false;
     if (together.length > 1 && right - left <= 0.85 * win) pick = { key: together.map((f) => f.id).sort().join("+"), c: (left + right) / 2 };
     else {
       const f = fr.faces.find((x) => mine.has(x.id));
-      // a face missed for a moment is held where it was, not swapped for another one
-      const missed = !f && was && mine.has(Number(was)) && fr.t - (seen.get(Number(was))?.t ?? -9) <= 1 ? seen.get(Number(was)) : undefined;
-      const g = f ?? (missed ? null : [...fr.faces].sort((a, b) => b.w - a.w)[0]!);
-      pick = g ? { key: String(g.id), c: g.x + g.w / 2 } : { key: was!, c: missed!.c };
+      // a face missed for a moment is held where it was (alone, or framed with another), not swapped for another one
+      missed = !f && !!was && was.split("+").some((id) => mine.has(Number(id))) && fr.t - last.t <= 1;
+      const g = f ?? [...fr.faces].sort((a, b) => b.w - a.w)[0]!;
+      pick = missed ? { key: was!, c: last.c } : { key: String(g.id), c: g.x + g.w / 2 };
     }
-    for (const f of fr.faces) seen.set(f.id, { t: fr.t, c: f.x + f.w / 2 });
+    if (!missed) last = { t: fr.t, c: pick.c };
     out.push({ t: fr.t, c: pick.c, ...(was !== null && pick.key !== was ? { jump: true } : {}) });
     was = pick.key;
   }
