@@ -142,7 +142,8 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const sfps = (src: string) => tl.sources[src]?.fps || tl.fps;
   const toSrc = (frames: number, src: string) => Math.round((frames * sfps(src)) / tl.fps);
   const inOf = (i: TimelineItem) => Math.round((i.ins ?? 0) * sfps(i.src!));
-  const tracks = Object.fromEntries(TRACKS.map((t) => [t, { name: tl.tracks[t].name, items: [] as Item[] }])) as Timeline["tracks"];
+  // each track as it was set (hidden, muted), its clips made below
+  const tracks = Object.fromEntries(TRACKS.map((t) => [t, { ...tl.tracks[t], items: [] as Item[] }])) as Timeline["tracks"];
 
   // the speaker and his voice: each shot as its edit leaves it, cut where its voice goes silent or comes back
   let links = 0;
@@ -207,7 +208,10 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     for (let n = 0; q.copyOf && n < 50; n++) q = items.find((i) => i.key === q.copyOf) ?? { ...q, copyOf: undefined };
     return tl.tracks[q.track as TrackId]?.items.find((i) => i.rec <= q.rec && q.rec < end(i));
   };
-  const overlays = items.filter((p) => p.track !== "V1" && p.track !== "A1" && !editOf.get(p.key)?.remove);
+  // a sound put on A1 by hand, no shot's voice: carried as the other sound is, never left out with the voices made above
+  const voices = new Set(tl.tracks.V1.items.map((i) => i.link).filter(Boolean));
+  const loose = (p: TimelineItem) => !voices.has(origin(p)?.link);
+  const overlays = items.filter((p) => p.track !== "V1" && (p.track !== "A1" || loose(p)) && !editOf.get(p.key)?.remove);
   for (const edited of [false, true]) {
     for (const p of overlays) {
       const e = editOf.get(p.key);
@@ -234,15 +238,11 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   for (const t of TRACKS) tracks[t].items.sort((x, y) => x.rec - y.rec);
   const used = new Set(TRACKS.flatMap((t) => tracks[t].items.map((i) => i.src)));
   return {
-    name: tl.name,
-    fps: tl.fps,
-    width: tl.width,
-    height: tl.height,
+    // everything the timeline carries that a cut doesn't touch (its size, its processing, its reframe paths, its plan)
+    ...tl,
     sources: Object.fromEntries(Object.entries(tl.sources).filter(([k]) => used.has(k))),
     tracks,
     markers: tl.markers.map((m) => ({ ...m, rec: at(m.rec) })),
     ...(tl.speakers ? { speakers: tl.speakers.map((x) => ({ ...x, rec: at(x.rec), len: at(x.rec + x.len) - at(x.rec) })).filter((x) => x.len > 0) } : {}),
-    ...(tl.reframe ? { reframe: tl.reframe } : {}),
-    ...(tl.plan ? { plan: tl.plan } : {}),
   };
 }

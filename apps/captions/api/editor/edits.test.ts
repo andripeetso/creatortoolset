@@ -56,6 +56,20 @@ describe("timeline edits made into a cut", () => {
     expect(at(before, "V1")).toHaveLength(3); // the input is untouched
   });
 
+  it("keeps what the editor's page put on the timeline: a sound on A1 that is no shot's voice, a muted track, the timeline's processing", () => {
+    const before = three();
+    // the third shot's voice unlinked from it by hand, music muted, a processing set for the timeline
+    delete before.tracks.A1.items[2]!.link;
+    delete before.tracks.V1.items[2]!.link;
+    before.tracks.A2 = { ...before.tracks.A2, mute: true };
+    before.processing = { denoise: { on: true } };
+    const t = make(before, { key: "V1:30", remove: true });
+    expect(at(t, "A1")).toEqual([[0, 30, 100], [30, 30, 300]]);
+    expect(t.tracks.A1.items[1]!.link).toBeUndefined();
+    expect(t.tracks.A2.mute).toBe(true);
+    expect(t.processing).toEqual({ denoise: { on: true } });
+  });
+
   it("an edge pulled in takes those words out; B-roll over it gets shorter at its end, its clip unbroken", () => {
     const t = make(three(), { key: "V1:30", tail: -10 });
     expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 20, 200], [50, 30, 300]]);
