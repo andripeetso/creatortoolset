@@ -100,6 +100,8 @@ describe("Inspector keyframes", () => {
     expect(p.v1().keys?.zoom).toEqual([[0, 1, "linear"], [50, 1.5, "linear"]]);
     // halfway between the keys: valueAt
     await p.seek(1);
+    // a second seek in a row is a scrub: the Inspector follows once the playhead rests
+    await act(() => new Promise<void>((r) => setTimeout(r, 150)));
     expect(byLabel<HTMLInputElement>("Zoom X").value).toBe("1.250");
     // ▶ goes to the next key, where the value moves the key and ◆ is filled
     await click(byLabel("Zoom: next keyframe"));

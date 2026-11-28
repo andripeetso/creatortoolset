@@ -42,6 +42,10 @@ type Job = { url: string; maxBytes?: number; done: (l: Levels) => void; fail: (e
 const queue: Job[] = [];
 let holds = 0;
 let reading: AbortController | null = null;
+const waiting: (() => void)[] = [];
+/** While something plays or the playhead is scrubbed: a promise for when it stops (null: nothing does). The timeline's
+ *  pictures wait on it too (nle/thumbs.ts). */
+export const whenIdle = (): Promise<void> | null => (holds ? new Promise((r) => waiting.push(r)) : null);
 const later = (f: () => void) => (typeof requestIdleCallback === "function" ? requestIdleCallback(f, { timeout: 2000 }) : setTimeout(f, 200));
 
 function pump() {
@@ -73,7 +77,7 @@ export function idleLevels(url: string, maxBytes?: number): Promise<Levels> {
   }));
 }
 
-/** Playback running: the waveform reads stop until the returned function is called. */
+/** Playback running, or a scrub: the waveform reads stop until the returned function is called. */
 export function holdWaves(): () => void {
   holds++;
   reading?.abort();
@@ -82,6 +86,7 @@ export function holdWaves(): () => void {
     if (once) return;
     once = true;
     holds--;
+    if (!holds) for (const f of waiting.splice(0)) f();
     pump();
   };
 }

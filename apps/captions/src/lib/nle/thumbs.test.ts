@@ -57,6 +57,19 @@ describe("timeline thumbnails", () => {
     expect(made).toHaveLength(3);
   });
 
+  it("opens nothing while the timeline plays or is scrubbed", async () => {
+    const { thumbAt } = await import("./thumbs");
+    const { holdWaves } = await import("../waveform");
+    made.length = 0;
+    const release = holdWaves();
+    const got = thumbAt("/m/h.mp4", 3);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(made).toHaveLength(0);
+    release();
+    expect(await got).toBeTruthy();
+    expect(made).toHaveLength(1);
+  });
+
   it("a file that won't load is opened once, its other pictures give up at once", async () => {
     const { thumbAt } = await import("./thumbs");
     made.length = 0;

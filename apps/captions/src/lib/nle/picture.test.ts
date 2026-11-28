@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { KeyProp } from "@contracts/editor";
 import { KEY_STATIC } from "./keyframes";
 import { withKeys, type NleItem, type NleTimeline } from "./model";
-import { chains, continues, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, soundPieces, sourceTime, steer } from "./picture";
+import { chains, continues, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, scrubSeek, soundPieces, sourceTime, steer } from "./picture";
 
 type Case = { name: string; timeline: [number, number]; track: string; source: [number, number]; item: object; place: { matrix: number[]; crop: number[]; opacity: number } };
 // the renderer's own answers for these clips (its geometry check writes them)
@@ -61,6 +61,34 @@ describe("a playing video kept to the clock", () => {
     expect(steer(0.1, 2, 25).rate).toBeCloseTo(1.8);
     expect(steer(0.4, 1, 25)).toEqual({ rate: 0.75, seek: false });
     expect(steer(-0.7, 1, 25).seek).toBe(true);
+  });
+});
+
+describe("a stopped video moved to the playhead", () => {
+  const at = { at: 10, want: 12, seeking: false, since: 0, aim: null, rough: false, slow: false, quick: false, canFast: true };
+  it("goes to the exact frame, and nowhere when it is there", () => {
+    expect(scrubSeek(at)).toBe("exact");
+    expect(scrubSeek({ ...at, at: 12.005 })).toBe("none");
+    // a quick scrub over a file whose moves are fast stays exact, and so does any browser without fastSeek
+    expect(scrubSeek({ ...at, quick: true })).toBe("exact");
+    expect(scrubSeek({ ...at, quick: true, slow: true, canFast: false })).toBe("exact");
+  });
+  it("in a quick scrub over a slow file shows the nearest keyframe, then the exact frame once the playhead rests", () => {
+    const scrub = { ...at, quick: true, slow: true };
+    expect(scrubSeek(scrub)).toBe("fast");
+    // the keyframe landed (at 11, not 12): it stays while the playhead is still there, a new place is a new keyframe
+    const landed = { ...scrub, at: 11, aim: 12, rough: true };
+    expect(scrubSeek(landed)).toBe("none");
+    expect(scrubSeek({ ...landed, want: 15 })).toBe("fast");
+    expect(scrubSeek({ ...landed, quick: false })).toBe("exact");
+  });
+  it("an exact move still on its way gives way to a keyframe only when it is slow and the playhead has gone on", () => {
+    const going = { ...at, seeking: true, aim: 11, quick: true };
+    expect(scrubSeek({ ...going, since: 50 })).toBe("none");
+    expect(scrubSeek({ ...going, since: 200 })).toBe("fast");
+    expect(scrubSeek({ ...going, since: 200, aim: 12 })).toBe("none");
+    expect(scrubSeek({ ...going, since: 200, quick: false })).toBe("none");
+    expect(scrubSeek({ ...going, since: 200, rough: true })).toBe("none");
   });
 });
 

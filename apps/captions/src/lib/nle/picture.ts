@@ -284,3 +284,27 @@ export function steer(ahead: number, speed: number, fps: number): { rate: number
   // in steps of 5 %: a speed set on every frame is a hitch of its own
   return { rate: speed * (1 - Math.round(clamp(ahead, -0.25, 0.25) * 20) / 20), seek: false };
 }
+
+/** An exact move that takes longer than this is slow: a file with few keyframes, where every frame from the one before
+ *  the place asked is decoded on the way. */
+export const SLOW_SEEK_MS = 120;
+/** The playhead rests once it hasn't moved for this long. */
+export const REST_MS = 150;
+/** A step of more than this many timeline frames, twice in a row, is a quick scrub. */
+export const QUICK_FRAMES = 4;
+
+/**
+ * What a stopped video does to show `want` (seconds into its file) when it is `at`: nothing, an exact move, or a move to
+ * the keyframe nearest (fastSeek, where the browser has it). The keyframe is for a quick scrub (`quick`) over a file
+ * whose exact moves are `slow`: it shows at once, the exact frame once the playhead rests or slows. An exact move still
+ * on its way (`seeking`, for `since` ms) while the playhead has gone on gives way to the keyframe by where it is now.
+ * `aim`: where the last move was to; `rough`: that move was to a keyframe.
+ */
+export function scrubSeek(s: { at: number; want: number; seeking: boolean; since: number; aim: number | null; rough: boolean; slow: boolean; quick: boolean; canFast: boolean }): "none" | "exact" | "fast" {
+  const fast = s.quick && s.canFast;
+  if (s.seeking) return fast && !s.rough && s.since > SLOW_SEEK_MS && s.aim !== s.want ? "fast" : "none";
+  if (Math.abs(s.at - s.want) <= 0.01) return "none";
+  // the keyframe for this very frame is the one on screen
+  if (fast && s.slow) return s.rough && s.aim === s.want ? "none" : "fast";
+  return "exact";
+}

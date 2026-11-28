@@ -266,8 +266,9 @@ export const NleTracks = memo(function NleTracks({
   useEffect(() => follow.current(clock.now()), [paused]);
   useEffect(() => clock.subscribe((t) => {
     const x = t * ppsRef.current;
-    if (rulerHead.current) rulerHead.current.style.left = `${x}px`;
-    if (laneHead.current) laneHead.current.style.left = `${LABEL_W + x}px`;
+    // a transform, not `left`: follow() reads the scroller's width next, which would lay the page out again every frame
+    if (rulerHead.current) rulerHead.current.style.transform = `translateX(${x}px)`;
+    if (laneHead.current) laneHead.current.style.transform = `translateX(${LABEL_W + x}px)`;
     follow.current(t);
   }), [clock]);
   const [scale, setScale] = useState(readHeight);
@@ -307,7 +308,7 @@ export const NleTracks = memo(function NleTracks({
     e.stopPropagation();
     if (tool === "blade") {
       const f = frameAt(e.clientX);
-      const ph = Math.round(time * fps);
+      const ph = Math.round(clock.now() * fps);
       onBlade(snap && Math.abs(f - ph) * (pps / fps) < SNAP_PX ? ph : f, key);
       return;
     }
@@ -709,7 +710,7 @@ export const NleTracks = memo(function NleTracks({
               <span className="absolute bottom-0 left-0 h-3 w-[10px] [clip-path:polygon(0_0,100%_0,100%_60%,50%_100%,0_60%)]" style={{ background: MARKER_HEX[m.color] ?? MARKER_HEX.Blue }} />
             </div>
           ))}
-          <div ref={rulerHead} className="pointer-events-none absolute inset-y-0 z-10" style={{ left: time * pps }}>
+          <div ref={rulerHead} className="pointer-events-none absolute inset-y-0 left-0 z-10" style={{ transform: `translateX(${time * pps}px)` }}>
             <div className="absolute inset-y-0 left-0 w-px bg-red-500" />
             <div className="absolute top-0 left-px h-[15px] w-[13px] -translate-x-1/2 bg-red-500 [clip-path:polygon(0_0,100%_0,100%_62%,50%_100%,0_62%)]" />
           </div>
@@ -889,7 +890,7 @@ export const NleTracks = memo(function NleTracks({
         );
       })}
       <div className="flex flex-1"><div data-head className={headCol} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
-      <div ref={laneHead} className="pointer-events-none absolute top-0 bottom-0 z-[15] w-px bg-red-500" style={{ left: ph }} />
+      <div ref={laneHead} className="pointer-events-none absolute top-0 bottom-0 left-0 z-[15] w-px bg-red-500" style={{ transform: `translateX(${ph}px)` }} />
       <div ref={boxEl} data-box className="pointer-events-none absolute z-[16] hidden border border-zinc-300/50 bg-zinc-300/15" />
       {ghostEls.map((g, i) => (
         <div key={i} ref={g} data-ghost className="pointer-events-none absolute z-[16] hidden truncate rounded-[3px] border border-white/70 bg-white/20 px-1 text-[10px] leading-4 text-white" />

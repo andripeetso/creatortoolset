@@ -142,7 +142,10 @@ const openOf = (initial: NleTimeline, key: string) => ({ key, base: fingerprint(
 
 /** A playhead and its clock (lib/nle/audio.ts NleClock): played on the sound's time (backwards for J), it stops on the
  *  last frame, or with `loop` (seconds) goes round that part. `time` is React's only at a pause, a seek or a stop; while
- *  it plays, whatever moves with it reads `clock` (nothing else renders again 60 times a second). */
+ *  it plays, whatever moves with it reads `clock` (nothing else renders again 60 times a second). A scrub is a seek at
+ *  every frame: the clock takes each at once, `time` the first and then where the playhead rests (REST_MS after the
+ *  last), so the editor isn't drawn again at every step, and the timeline's pictures and waveforms wait meanwhile. */
+const REST_MS = 100;
 function useTransport(last: number, fps: number, loop: [number, number] | null) {
   const [clock] = useState(() => new NleClock());
   const [time, setTime] = useState(0);
@@ -181,10 +184,24 @@ function useTransport(last: number, fps: number, loop: [number, number] | null) 
     };
   }, [playing, rate, clock]);
 
+  const rest = useRef<{ timer: ReturnType<typeof setTimeout>; release?: () => void } | null>(null);
   const seek = useCallback((t: number) => {
+    const was = rest.current;
     clock.seek(Math.max(0, t));
-    setTime(Math.max(0, t));
+    if (was) clearTimeout(was.timer);
+    else setTime(Math.max(0, t));
+    // one seek alone stops no read: the second in a row is a scrub
+    const release = was ? was.release ?? holdWaves() : undefined;
+    rest.current = { release, timer: setTimeout(() => {
+      rest.current = null;
+      release?.();
+      setTime(clock.now());
+    }, REST_MS) };
   }, [clock]);
+  useEffect(() => () => {
+    if (rest.current) clearTimeout(rest.current.timer);
+    rest.current?.release?.();
+  }, []);
   const play = (on: boolean, r = 1) => {
     nleAudio();
     if (on && r > 0 && !loopRef.current && clock.now() >= last - 0.5 / fps) seek(0);

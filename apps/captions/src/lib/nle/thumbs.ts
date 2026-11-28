@@ -1,7 +1,11 @@
 // Small pictures of a video file at whole seconds, for the clips on the editor's timeline: one seek at a time across the
 // page (after the player's own work), each picture kept for the page's life. One hidden <video> at a time, let go when
 // another file's turn comes and when nothing is left to draw: an open one goes on loading its file, and one per file
-// (30 camera files on a timeline) kept loading under Play until the Mac app's file serving and the page froze.
+// (30 camera files on a timeline) kept loading under Play until the Mac app's file serving and the page froze. While
+// the timeline plays or is scrubbed none is open and none is made (waveform.ts whenIdle): the viewer's own <video>
+// reads the same files then.
+
+import { whenIdle } from "@/lib/waveform";
 
 const HEIGHT = 44;
 const kept = new Map<string, Promise<ImageBitmap | null>>();
@@ -51,6 +55,11 @@ async function pump() {
   if (running) return;
   running = true;
   while (jobs.length) {
+    const idle = whenIdle();
+    if (idle) {
+      shut();
+      await idle;
+    }
     // the open file's pictures first: a file opens once per run, not again for every clip that cuts back to it
     const [job] = jobs.splice(Math.max(0, jobs.findIndex((j) => j.url === open?.url)), 1);
     job.done(await draw(job).catch(() => null));
