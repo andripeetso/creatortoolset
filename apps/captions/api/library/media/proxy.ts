@@ -1,6 +1,6 @@
 import { rm, stat } from "node:fs/promises";
 import { ffmpegTo, NO_DECODER } from "./run";
-import { browserPlayable, type ProbeSummary } from "./probe";
+import { browserPlayable, ffprobe, type ProbeSummary } from "./probe";
 import { PROXY_QUALITIES, type ProxyQuality } from "../../../contracts/library";
 
 /** A proxy is made only when the browser cannot play the source, or the source is above 1080p. */
@@ -27,6 +27,35 @@ export function needsProxy(p: ProbeSummary): boolean {
 export function wantsProxy(p: ProbeSummary, opts: { cloud: boolean; on: boolean }): boolean {
   if (opts.cloud) return (!!p.vcodec && !p.cover && p.duration > 0) || needsProxy(p);
   return opts.on && needsProxy(p);
+}
+
+/**
+ * A proxy has a keyframe every second. A video that plays as it is still gets one for the editor when its own are more
+ * than this many seconds apart: a phone's and a camera's are 0.5 to 2 s apart, so a proxy would gain them nothing; a
+ * screen recording's, a stream's or a download's are 4 to 10 s apart, and every seek decodes the frames since the last.
+ */
+export const SPARSE_S = 2;
+/** How much of the file's start is read for it: 0.05 to 0.08 s a file, an 80 Mbit/s 4K one too. */
+const GAP_READ_S = 8;
+
+/** A summary as kept (asset_versions.probe), with what only the editor's ask measures (places.ts ensureLibraryProxies). */
+export type Keyed = ProbeSummary & { /** seconds: the longest wait between two keyframes in the file's first seconds (keyGap) */ keyGap?: number };
+
+/** Its keyframes are too far apart to scrub: its proxy is kept whatever its size, and made at the quality's own rate. */
+export const farApart = (p: Keyed): boolean => (p.keyGap ?? 0) > SPARSE_S;
+
+/** The longest wait between two keyframes among `packets` (ffprobe's, in any order), the wait after the last one too. */
+export function gapOf(packets: { pts_time?: string; flags?: string }[]): number {
+  const at = packets.map((x) => Number(x.pts_time)).filter(Number.isFinite);
+  const keys = packets.filter((x) => x.flags?.includes("K")).map((x) => Number(x.pts_time)).filter(Number.isFinite).sort((a, b) => a - b);
+  if (!keys.length) return 0;
+  return Math.max(Math.max(...at) - keys[keys.length - 1]!, ...keys.slice(1).map((k, i) => k - keys[i]!));
+}
+
+/** The longest wait between two keyframes in the first seconds of a video file. Only packet headers are read, no frame is decoded. */
+export async function keyGap(file: string): Promise<number> {
+  const json = (await ffprobe(file, ["-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-read_intervals", `%+${GAP_READ_S}`])) as { packets?: { pts_time?: string; flags?: string }[] };
+  return gapOf(json.packets ?? []);
 }
 
 /**

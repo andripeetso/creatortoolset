@@ -16,7 +16,7 @@ import { MacClaudeError, usageIn, wakeEditorPolls } from "../lib/mac-claude";
 import { limitLine } from "../../contracts/plans";
 import { hostsOriginals, hostsProxies, SOUNDS } from "../../contracts/library";
 import { tagSoundType } from "./sfx-type";
-import { isUnplayable, makeProxy, needsProxy, wantsProxy } from "./media/proxy";
+import { farApart, isUnplayable, makeProxy, needsProxy, wantsProxy } from "./media/proxy";
 import { makeSprite, noteStrip, OLD_CELL, strayStrip, watchedAspect } from "./media/sprite";
 import { looksLikeSong, probe, type ProbeSummary } from "./media/probe";
 import { placeUnplaced } from "./media/probe";
@@ -775,7 +775,11 @@ async function run(job: JobRow): Promise<void> {
     // an Originals only library keeps none, whatever asked for one (a backfill queued before the setting changed)
     const file = out("mp4");
     const soundOnly = !!p.cover || !p.vcodec;
-    if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), p.duration, isUnplayable(p)))) await keep("proxy", file, `${base}/proxy.mp4`);
+    // a clip that plays as it is, asked for by an edit for its far-apart keyframes (places.ts ensureLibraryProxies): its
+    // proxy is for seeking, not for its size, so the source's rate does not cap it (a keyframe a second of a screen
+    // recording takes more than the recording did)
+    const far = farApart(p);
+    if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), far ? 0 : p.duration, far || isUnplayable(p)))) await keep("proxy", file, `${base}/proxy.mp4`);
   } else if (job.kind === "sprite") {
     // after the proxies in the lane: a 4K original's frames come from its 720p copy
     const file = out("jpg");

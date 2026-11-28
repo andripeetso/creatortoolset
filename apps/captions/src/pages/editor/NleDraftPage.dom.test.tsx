@@ -31,6 +31,8 @@ const fake = vi.hoisted(() => ({
   draft: null as unknown as Draft,
   proxyCalls: [] as Array<[string, string[] | undefined, { check?: boolean } | undefined]>,
   pending: [] as string[],
+  light: [] as string[],
+  failed: [] as string[],
   onLibraryChange: null as (() => void) | null,
   libraries: [] as Array<{ id: string; name: string }>,
   assets: [] as Array<{ id: string; libraryId: string; kind: string; title: string; versionId: string; state: string }>,
@@ -45,7 +47,7 @@ vi.mock("@/lib/editor", async (orig) => ({
   ensureEditProxies: async (editId: string, versions?: string[], opts?: { check?: boolean }) => {
     fake.proxyCalls.push([editId, versions, opts]);
     const list = versions ? fake.pending.filter((v) => versions.includes(v)) : [...fake.pending];
-    return { queued: opts?.check ? [] : list, pending: list };
+    return { queued: opts?.check ? [] : list, pending: list, light: fake.light, failed: fake.failed };
   },
   clipSource: async (_editId: string, clip: string) => ({
     source: { versionId: clip, name: "Extra 4K", fps: 25, tc: 0, dur: 100, w: 1920, h: 1080 },
@@ -84,6 +86,8 @@ beforeEach(() => {
   fake.saved.length = 0;
   fake.proxyCalls.length = 0;
   fake.pending = [];
+  fake.light = [];
+  fake.failed = [];
   fake.onLibraryChange = null;
   fake.libraries = [];
   fake.assets = [];
@@ -167,6 +171,27 @@ describe("the public timeline page on the editor", () => {
     expect(sources.some((s) => s.includes("/api/library/media/ver_a/play?r=1"))).toBe(true);
     spy.mockRestore();
     ctxSpy.mockRestore();
+    act(() => root.unmount());
+  });
+
+  it("a clip that plays while its proxy is made keeps the Viewer on the timeline; a proxy that could not be made says so, with Retry", async () => {
+    fake.pending = fake.light = ["ver_a"];
+    fake.draft = { ...fake.draft, filed: { assetId: "rev-2", n: 1 } };
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+    await flush();
+    await flush();
+    expect(host.textContent).toContain("Making proxy…");
+    expect(host.querySelector('video[aria-label="Rendered"]')).toBeNull();
+    fake.pending = fake.light = [];
+    fake.failed = ["ver_a"];
+    act(() => fake.onLibraryChange?.());
+    await flush();
+    expect(host.textContent).toContain("Could not make proxy");
+    const retry = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Retry")!;
+    await act(async () => retry.click());
+    expect(fake.proxyCalls.at(-1)).toEqual(["e1", ["ver_a"], undefined]);
     act(() => root.unmount());
   });
 

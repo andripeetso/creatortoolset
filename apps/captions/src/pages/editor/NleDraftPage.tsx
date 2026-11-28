@@ -12,7 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from "@/components/ui/input";
 import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
-import { clipSource, duplicateVersion, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, saveTimeline } from "@/lib/editor";
+import { clipSource, duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, saveTimeline } from "@/lib/editor";
 import { listAssets, listLibraries, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { toNle } from "@/lib/nle/draft";
@@ -59,31 +59,30 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const control = useRef<NleControl | null>(null);
   // the Review version that is exactly the saved timeline
   const [filed, setFiled] = useState<Draft["filed"]>(null);
-  // clips whose proxy job is queued/running; leaving this set bumps retryRev so NlePlayer reloads /play seamlessly
-  const [pendingProxies, setPendingProxies] = useState<ReadonlySet<string>>(() => new Set());
+  // what the server said of each library clip's proxy (none until it answers): on its way ("light": its original plays
+  // meanwhile), or not made. A clip whose proxy lands gets a new retryRev, so NlePlayer loads /play again and plays it
+  const [proxies, setProxies] = useState<Readonly<Record<string, "making" | "light" | "failed" | "none">>>({});
   const [retryRev, setRetryRev] = useState<Record<string, number>>({});
-  const pendingRef = useRef(pendingProxies);
-  pendingRef.current = pendingProxies;
+  const proxiesRef = useRef(proxies);
+  proxiesRef.current = proxies;
   const scopeRef = useRef(`${id}/${name}`);
   scopeRef.current = `${id}/${name}`;
   const seenSources = useRef<Set<string>>(new Set());
 
   const ensureProxies = useCallback((versions: string[], check = false) => {
-    if (!editable || !versions.length) return;
+    if (!versions.length) return;
     const scope = `${id}/${name}`;
-    void ensureEditProxies(id, versions, check ? { check: true } : undefined).then(({ pending }) => {
+    // someone who may only read the edit learns what is on its way, and queues nothing
+    const ask = editable ? ensureEditProxies(id, versions, check ? { check: true } : undefined) : editProxies(id, name);
+    void ask.catch(() => null).then((r) => {
       if (scopeRef.current !== scope) return;
-      const asked = new Set(versions);
-      const still = new Set(pending);
-      const done = [...pendingRef.current].filter((v) => asked.has(v) && !still.has(v));
-      setPendingProxies((prev) => {
-        const next = new Set(prev);
-        for (const v of asked) {
-          if (still.has(v)) next.add(v);
-          else next.delete(v);
-        }
-        return next.size === prev.size && [...next].every((v) => prev.has(v)) ? prev : next;
-      });
+      const was = proxiesRef.current;
+      const now = { ...was };
+      // no answer: as it was, and a clip never answered for is no longer taken for one whose proxy is on its way
+      for (const v of versions) now[v] = !r ? (was[v] ?? "none") : r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? "none" : r.light?.includes(v) ? "light" : "making";
+      proxiesRef.current = now;
+      setProxies(now);
+      const done = versions.filter((v) => (was[v] === "making" || was[v] === "light") && now[v] === "none");
       if (done.length) {
         setRetryRev((prev) => {
           const next = { ...prev };
@@ -91,13 +90,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           return next;
         });
       }
-    }, () => {});
+    });
   }, [id, name, editable]);
+  const waiting = Object.keys(proxies).filter((v) => proxies[v] === "making" || proxies[v] === "light");
+  const failed = Object.keys(proxies).filter((v) => proxies[v] === "failed");
 
   useEffect(() => {
     let gone = false;
     setDraft(null);
-    setPendingProxies(new Set());
+    setProxies({});
     setRetryRev({});
     seenSources.current = new Set();
     getDraft(id, name).then((d) => {
@@ -109,14 +110,16 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   }, [id, name]);
 
   useEffect(() => {
-    if (!draft || !editable) return;
+    if (!draft) return;
     const versions = [...new Set(Object.entries(draft.timeline.sources).flatMap(([k, s]) => (s.file ? [] : [String(s.versionId ?? k)])))];
     seenSources.current = new Set(versions);
     ensureProxies(versions);
-  }, [draft, editable, ensureProxies]);
+  }, [draft, ensureProxies]);
 
+  const waitingRef = useRef(waiting);
+  waitingRef.current = waiting;
   useLibraryChanges(() => {
-    if (pendingRef.current.size) ensureProxies([...pendingRef.current], true);
+    if (waitingRef.current.length) ensureProxies(waitingRef.current, true);
   });
 
   const initial = useMemo(() => (draft ? toNle(draft.timeline) : null), [draft]);
@@ -137,8 +140,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     const ver = String(s.versionId ?? src);
     const rev = retryRev[ver];
     const url = `/api/library/media/${encodeURIComponent(ver)}/play${rev ? `?r=${rev}` : ""}`;
-    return pendingProxies.has(ver) ? { url, preparing: true } : { url };
-  }, [pendingProxies, retryRev]);
+    // until the server answers, a clip that won't play may be one whose proxy is on its way: drawn as that, never a
+    // flash of Media Offline
+    const st = proxies[ver];
+    return st === undefined || st === "making" ? { url, preparing: true } : { url };
+  }, [proxies, retryRev]);
   const save = async (tl: NleTimeline) => {
     setSaving(true);
     setRefused(null);
@@ -223,7 +229,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               }
             }}
             renders={draft.renders ?? OLD_SERVER}
-            rendered={filed ? { url: `/api/review/assets/${filed.assetId}/v/${filed.n}/play`, first: !!draft.timeline.plan || pendingProxies.size > 0 } : null}
+            rendered={filed ? { url: `/api/review/assets/${filed.assetId}/v/${filed.n}/play`, first: !!draft.timeline.plan || waiting.some((v) => proxies[v] === "making") } : null}
             readOnly={!editable}
             saving={saving ? { line: "Saving" } : null}
             bin={editable ? <MediaBin workspace={e?.projectId} onUse={(clip) => void dropOf(id, clip).then((d) => control.current?.put(d), (x) => toast.error(message(x)))} /> : undefined}
@@ -234,7 +240,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             status={
               refused ? <span className="min-w-0 truncate text-red-400" title={refused}>{refused}</span>
               : making ? <span className="text-zinc-500">Rendering this version</span>
-              : pendingProxies.size ? <span className="text-zinc-400">{pendingProxies.size === 1 ? "Making proxy…" : `Making ${pendingProxies.size} proxies…`}</span>
+              : failed.length ? (
+                <span className="flex items-center gap-2 text-red-400">
+                  {failed.length === 1 ? "Could not make proxy" : `Could not make ${failed.length} proxies`}
+                  {editable && <button type="button" className="text-zinc-300 underline hover:text-white" onClick={() => ensureProxies(failed)}>Retry</button>}
+                </span>
+              )
+              : waiting.length ? <span className="text-zinc-400">{waiting.length === 1 ? "Making proxy…" : `Making ${waiting.length} proxies…`}</span>
               : null
             } />
         ) : (

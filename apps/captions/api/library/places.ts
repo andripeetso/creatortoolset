@@ -5,11 +5,12 @@ import { derivedMove, joinRoot, PLACES_MAX, rootKey, type GoneVersion, type Path
 import type { Device } from "../../contracts/providers";
 import type { Disk, StorageFolder } from "../../contracts/storage";
 import { deviceOf, listDevices } from "../lib/devices";
+import { serverKind } from "../lib/env";
 import { hostPath, rootAt } from "../lib/storage";
 import { libraryChanged } from "./access";
-import { libraryDb } from "./db";
+import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
-import { needsProxy } from "./media/proxy";
+import { keyGap, needsProxy, SPARSE_S, type Keyed } from "./media/proxy";
 import { mayLeave } from "./upload-gate";
 import type { ProbeSummary } from "./media/probe";
 import { mergeSamePath } from "./place-rows";
@@ -408,14 +409,20 @@ placesApp.get("/:id/places/moves", async (c) => {
 
 /**
  * Checks/queues proxies for `ids` in `libraryId` visible to `username` (readerOf + canSee + not left-hidden).
- * Returns `{ queued, pending }` or null when the caller cannot read the library.
+ * `pending`: a proxy is on its way; `light`: those of them whose original plays meanwhile; `failed` (a check only): its
+ * proxy could not be made. `edit`: the editor asks, so a video that plays as it is gets one too when its keyframes are
+ * far apart (media/proxy.ts SPARSE_S), measured here once and kept in its summary. Null when the caller cannot read the
+ * library.
+ * shortcut: far-apart keyframes are measured on the Mac app's own server only, where the file is on this disk and the
+ * job runs here; on another server the job may go to a computer, which would download the original to measure it.
+ * Upgrade with a flag in the job's package when a server's own uploads scrub slowly.
  */
 export async function ensureLibraryProxies(
   username: string,
   libraryId: string,
   ids: string[],
-  opts: { check?: boolean; prioritize?: boolean } = {},
-): Promise<{ queued: string[]; pending: string[] } | null> {
+  opts: { check?: boolean; prioritize?: boolean; edit?: boolean } = {},
+): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[] } | null> {
   const viewer = await readerOf(username, libraryId);
   if (!viewer) return null;
   const d = libraryDb();
@@ -425,37 +432,65 @@ export async function ensureLibraryProxies(
      SELECT 1 FROM version_places p WHERE p.version_id = ? AND p.kind = 'proxy' AND p.state IN ('verified','found')
      LIMIT 1`,
   );
-  const activeProxy = d.prepare("SELECT 1 FROM jobs j WHERE j.version_id = ? AND j.kind = 'proxy' AND j.state IN ('queued','running') LIMIT 1");
+  const jobOf = d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'proxy'");
   const info = d.prepare(
-    "SELECT v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind = 'video' AND a.current_version_id = v.id AND a.left_hidden_at IS NULL",
+    "SELECT v.probe, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind = 'video' AND a.current_version_id = v.id AND a.left_hidden_at IS NULL",
   );
   const queued: string[] = [];
   const pending: string[] = [];
+  const light: string[] = [];
+  const failed: string[] = [];
+  const maybe: { id: string; key: string; p: Keyed }[] = [];
+  const queue = (id: string) => {
+    enqueueJob(d, libraryId, id, "proxy", username, true);
+    if (opts.prioritize) prepareFirst(id);
+    queued.push(id);
+    pending.push(id);
+  };
+  const measures = !!opts.edit && serverKind() === "mac" && !proxiesInCloud(libraryId);
   for (const v of await versionsOf(libraryId, viewer, "", ids)) {
     if (hasProxy.get(v.id, v.id)) continue;
-    if (activeProxy.get(v.id)) {
+    const state = (jobOf.get(v.id) as { state: string } | undefined)?.state;
+    const r = info.get(v.id) as { probe: string | null; source_key: string } | undefined;
+    const p = r?.probe ? (JSON.parse(r.probe) as Keyed) : null;
+    // the page plays the original while its proxy is made (never a file indexed on a Mac: it is not on this server)
+    const plays = !!p && p.vcodec !== "mac" && !needsProxy(p);
+    if (state === "queued" || state === "running") {
       pending.push(v.id);
+      if (plays) light.push(v.id);
       continue;
     }
-    if (opts.check) continue;
-    const r = info.get(v.id) as { probe: string | null } | undefined;
-    const p = r?.probe ? (JSON.parse(r.probe) as ProbeSummary) : null;
-    if (!p?.width || !p.height) continue;
-    // a file indexed on a Mac carries no codec (on-mac.ts): its size alone says it is heavy
-    if (!(p.vcodec === "mac" ? Math.min(p.width, p.height) > 1080 : needsProxy(p))) continue;
+    if (opts.check) {
+      if (state === "failed") failed.push(v.id);
+      continue;
+    }
+    if (!r || !p?.width || !p.height) continue;
     // never of an original waiting for its blur: its proxy is made from its blurred copy (docs/media-library-proxies-prd.md §1)
     if (!mayLeave(libraryId, { versionId: v.id }).ok) continue;
-    enqueueJob(d, libraryId, v.id, "proxy", username, true);
-    if (opts.prioritize) prepareFirst(v.id);
-    queued.push(v.id);
-    pending.push(v.id);
+    // a file indexed on a Mac carries no codec (on-mac.ts): its size alone says it is heavy
+    if (p.vcodec === "mac" ? Math.min(p.width, p.height) > 1080 : needsProxy(p)) queue(v.id);
+    else if (measures && plays && p.vcodec && !p.cover) maybe.push({ id: v.id, key: r.source_key, p });
   }
+  // after the heavy ones are queued, eight files at a time: each read takes 0.05 to 0.08 s
+  for (let i = 0; i < maybe.length; i += 8)
+    await Promise.all(
+      maybe.slice(i, i + 8).map(async (m) => {
+        // a file that can't be read now (its disk is away) is measured at the next ask
+        const gap = m.p.keyGap ?? (await blobs.localCopy(m.key).then(keyGap).catch(() => undefined));
+        if (gap === undefined) return;
+        if (m.p.keyGap === undefined) d.prepare("UPDATE asset_versions SET probe = json_set(probe, '$.keyGap', ?) WHERE id = ?").run(gap, m.id);
+        if (gap <= SPARSE_S) return;
+        queue(m.id);
+        light.push(m.id);
+      }),
+    );
   if (queued.length) libraryChanged(libraryId);
-  return { queued, pending };
+  return { queued, pending, light, failed };
 }
 
 /**
- * POST /api/library/:id/proxies {versions} → { queued }: an edit opened in the editor. Each of its videos that plays
+ * POST /api/library/:id/proxies {versions} → { queued }: the clip player's ask for a clip that won't play (an edit asks
+ * through the editor's own route, api/editor/routes.ts). Each video that plays
  * slowly as it is (above 1080p, or a file the browser can't play: a phone's 4K HEVC; media/proxy.ts needsProxy) and has
  * no proxy on the server or on any computer gets a proxy job. The job takes the usual road (library-package.ts): the
  * server, or the computer that has the file; where the server hosts no proxies that computer keeps it and sends nothing.
@@ -465,6 +500,7 @@ placesApp.post("/:id/proxies", async (c) => {
   const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
   const ids = Array.isArray(b.versions) ? b.versions.filter(isId) : [];
   if (ids.length > PLACES_MAX) return c.json({ error: `At most ${PLACES_MAX} versions`, code: "invalid" }, 400);
-  const res = await ensureLibraryProxies(c.get("user").username, c.req.param("id"), ids);
+  // the person is looking at this clip (the clip player's ask): its steps go first
+  const res = await ensureLibraryProxies(c.get("user").username, c.req.param("id"), ids, { prioritize: true });
   return res ? c.json({ queued: res.queued }) : c.json({ error: "Not found", code: "not_found" }, 404);
 });

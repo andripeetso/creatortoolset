@@ -500,15 +500,16 @@ editorApp.post("/:id/pass", async (c) => {
 });
 
 /**
- * Ensures local proxies exist or are queued for heavy / browser-unplayable clips used by this edit (4K, OBS .mkv,
- * HEVC, 10-bit). With `versions`, checks those version ids (capped at PLACES_MAX); else every non-own-file source across
- * the edit and its draft(s). With `check: true`, only reports active proxy jobs without enqueueing new ones.
+ * An opened edit's proxies. POST queues one for each of its clips that plays slowly as it is and has none: a heavy one
+ * or one the page can't play (4K, HEVC, 10-bit, an .mkv), and one whose keyframes are far apart (a screen recording:
+ * library/places.ts ensureLibraryProxies). With `versions`, those version ids (capped at PLACES_MAX); else every
+ * library clip of the edit and its draft(s). `check: true` queues nothing; GET is that check for someone who may only
+ * read the edit (?draft=). Answers `pending` (on its way), `light` (those of them whose original plays meanwhile) and,
+ * from a check, `failed`.
  */
-editorApp.post("/:id/proxies", async (c) => {
+async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
   const r = await load(c);
   if (!r) return notFound(c);
-  const b = await body(c);
-  const checkOnly = b.check === true;
   let ids: string[];
   if (Array.isArray(b.versions)) {
     ids = [...new Set(b.versions.filter(isId))];
@@ -523,7 +524,8 @@ editorApp.post("/:id/proxies", async (c) => {
     }
     ids = [...set].filter(isId).slice(0, PLACES_MAX);
   }
-  if (!ids.length) return c.json({ queued: [], pending: [] });
+  const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[] };
+  if (!ids.length) return c.json(out);
   const rows = libraryDb()
     .prepare(
       `SELECT v.id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
@@ -536,16 +538,17 @@ editorApp.post("/:id/proxies", async (c) => {
     list.push(row.id);
     byLib.set(row.library_id, list);
   }
-  const queued: string[] = [];
-  const pending: string[] = [];
   for (const [libId, libIds] of byLib) {
-    const res = await ensureLibraryProxies(r.user, libId, libIds, { check: checkOnly, prioritize: true });
-    if (!res) continue;
-    queued.push(...res.queued);
-    pending.push(...res.pending);
+    const res = await ensureLibraryProxies(r.user, libId, libIds, { check: checkOnly, prioritize: true, edit: true });
+    if (res) for (const k of ["queued", "pending", "light", "failed"] as const) out[k].push(...res[k]);
   }
-  return c.json({ queued, pending });
+  return c.json(out);
+}
+editorApp.post("/:id/proxies", async (c) => {
+  const b = await body(c);
+  return proxies(c, b, b.check === true);
 });
+editorApp.get("/:id/proxies", (c) => proxies(c, { draft: c.req.query("draft") }, true));
 
 editorApp.get("/:id", async (c) => {
   const r = await load(c);

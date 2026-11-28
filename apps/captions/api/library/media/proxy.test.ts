@@ -10,7 +10,7 @@ vi.mock("./run", async (real) => {
   return { ...m, ffmpeg: vi.fn(m.ffmpeg), ffmpegTo: vi.fn(m.ffmpegTo), spawnKillable: vi.fn(m.spawnKillable) };
 });
 const { ffmpeg, ffmpegTo, spawnKillable } = await import("./run");
-const { makeProxy } = await import("./proxy");
+const { gapOf, keyGap, makeProxy } = await import("./proxy");
 const { makeWave, soundMiddle } = await import("./wave");
 const { cutSound, soundArgs } = await import("../transcribe");
 
@@ -165,5 +165,21 @@ describe.skipIf(!ffmpegHere)("makeProxy: never bigger than its source, at every 
     expect(times(src)).toHaveLength(90);
     expect(new Set(times(src).map((t, i, all) => (i ? Math.round((t - all[i - 1]!) * 600) : 20))).size).toBeGreaterThan(2); // the sample is uneven
     expect(times(out)).toEqual(times(src));
+  }, 60_000);
+});
+
+describe("how far apart a video's keyframes are", () => {
+  const pk = (t: number, key = false) => ({ pts_time: String(t), flags: key ? "K__" : "___" });
+  it("the longest wait between two, in whatever order the packets come, and the wait after the last one", () => {
+    expect(gapOf([pk(0, true), pk(1, true), pk(0.5), pk(4, true), pk(1.5), pk(4.5)])).toBe(3);
+    expect(gapOf([pk(0, true), pk(2.5), pk(5)])).toBe(5); // one keyframe: every frame read after it waits on it
+    expect(gapOf([])).toBe(0);
+  });
+
+  it.skipIf(!ffmpegHere)("read from a file's first seconds", async () => {
+    const file = path.join(dir, "screen.mp4");
+    // a keyframe every 75 frames at 25 a second, as a screen recorder writes them: 3 s apart
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "7", "-c:v", "libx264", "-g", "75", "-keyint_min", "75", "-sc_threshold", "0", "-pix_fmt", "yuv420p", file]);
+    expect(await keyGap(file)).toBeCloseTo(3, 1);
   }, 60_000);
 });
