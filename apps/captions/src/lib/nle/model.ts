@@ -721,7 +721,10 @@ export function markedPart(m: Marks | undefined, fps: number, seconds?: number):
 export function clipOfPart(src: string, rec: number, fps: number, sfps: number, p: { seconds?: number; from?: number; to?: number }): NleItem {
   const from = Math.max(0, p.from ?? 0);
   const to = p.to ?? p.seconds ?? from + 5;
-  return { src, rec, in: Math.round(from * sfps), len: Math.max(1, Math.round((to - from) * fps)) };
+  const start = Math.round(from * sfps);
+  // never past the file's last frame: at another frame rate the length can round up over it, and Save refuses that (check.ts)
+  const fits = p.seconds === undefined ? Infinity : Math.floor(((Math.round(p.seconds * sfps) - start) * fps) / sfps + 1e-9);
+  return { src, rec, in: start, len: Math.max(1, Math.min(Math.round((to - from) * fps), fits)) };
 }
 
 /** A one-clip timeline playing a source on its own (the source viewer): its picture on V1 and its sound on A1, as far as
@@ -864,8 +867,10 @@ export function boxPick(tl: NleTimeline, tracks: string[], a: number, b: number)
 }
 
 /** Where a drop of `len` frames at `frame` on `track` lands, as the editor lays it: on that track, and a picture's sound
- *  with it on the first free sound track (from A1 under V1, from A2 under the others). */
-export function dropPlan(tl: NleTimeline, track: string, frame: number, len: number, sound: boolean): { track: string; rec: number; len: number }[] {
+ *  with it on the first free sound track (from A1 under V1, from A2 under the others). A sound (`picture` false) let go
+ *  on a video track has nothing to lay there: it lands on the first free sound track alone. */
+export function dropPlan(tl: NleTimeline, track: string, frame: number, len: number, sound: boolean, picture = true): { track: string; rec: number; len: number }[] {
+  if (isVideo(track) && !picture) return [{ track: freeTrack(tl, "A", frame, frame + len).id, rec: frame, len }];
   const out = [{ track, rec: frame, len }];
   if (isVideo(track) && sound) out.push({ track: freeTrack(tl, "A", frame, frame + len, track === "V1" ? 1 : 2).id, rec: frame, len });
   return out;

@@ -602,7 +602,7 @@ export const NleTracks = memo(function NleTracks({
     const d = dragging.current;
     if (!d) return hideGhost();
     const len = Math.max(1, Math.round((d.seconds ?? GHOST_SECONDS) * fps));
-    const plan = dropPlan(tl, track, dropFrame(e.clientX, len), len, d.sound);
+    const plan = dropPlan(tl, track, dropFrame(e.clientX, len), len, d.sound, d.picture);
     const r = inner.current!.getBoundingClientRect();
     ghostEls.forEach((g, i) => {
       const el = g.current;

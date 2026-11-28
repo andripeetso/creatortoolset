@@ -695,6 +695,15 @@ describe("markers, transitions, lift and extract on the page", () => {
     vi.unstubAllGlobals();
     p.done();
   });
+
+  it("a sound laid from the bin has no picture: it lands on a sound track alone, never on a video track", async () => {
+    const control = { current: null as NleControl | null };
+    const p = await mount(tl, { control });
+    // a library song: its title carries no extension, and the server read no picture in it (its width is 0)
+    await act(async () => control.current!.put({ path: "Song", name: "Song", seconds: 2, fps: 25, w: 0, h: 0, src: "ver_song", source: { name: "Song", dur: 50 } }));
+    expect(Object.entries(p.now().tracks).filter(([, t]) => t.items.some((i) => i.src === "ver_song")).map(([id]) => id[0])).toEqual(["A"]);
+    p.done();
+  });
 });
 
 describe("the clip's right-click menu", () => {

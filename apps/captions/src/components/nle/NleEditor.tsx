@@ -72,6 +72,9 @@ export interface NleDrop {
   source?: Record<string, unknown>;
 }
 
+/** A drop with no picture: a sound file by its name, or a library clip the server read no picture in (its width is 0). */
+const soundOnly = (d: Pick<NleDrop, "path" | "w">) => SOUND.test(d.path) || d.w === 0;
+
 /** What the chat-mode foot (NleEditor `foot`) is told: the person's own edits since the timeline opened, and a save. */
 export interface NleFoot {
   /** edits by hand since it opened (undo steps) */
@@ -436,7 +439,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const sfps = source ? sfpsOf(source) : fps;
   const srcSecs = source ? source.seconds ?? (srcRec?.dur ? srcRec.dur / sfps : 5) : 0;
   const srcFrames = Math.max(1, Math.round(srcSecs * sfps));
-  const srcPicture = !!source && !SOUND.test(source.path);
+  const srcPicture = !!source && !soundOnly(source);
   const srcJson = JSON.stringify([srcKey, srcRec, sfps, srcFrames, source?.sound, source?.path]);
   const srcTl = useMemo(() => source && srcRec
     ? sourceTimeline(srcKey ?? "source", srcRec, { fps: sfps, frames: srcFrames, picture: srcPicture, sound: source.sound !== false && !STILL.test(source.path) })
@@ -592,9 +595,12 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     let next = s.tl;
     // a file picked on the computer comes with no length: 5 s, pulled out on the timeline
     const item = clipOfPart(s.src, at.frame, fps, Number(next.sources[s.src].fps) || fps, d);
-    const clips: { track: string; item: NleItem }[] = [{ track: at.track, item }];
-    if (isVideo(at.track) && d.sound !== false) {
-      const a = at.sound && next.tracks[at.sound] ? { tl: next, id: at.sound } : freeTrack(next, "A", at.frame, endOf(item), at.track === "V1" ? 1 : 2);
+    // a sound has no picture to lay on a video track: it goes to the first free sound track (model.ts dropPlan)
+    let track = at.track;
+    if (isVideo(track) && soundOnly(d)) ({ tl: next, id: track } = freeTrack(next, "A", at.frame, endOf(item)));
+    const clips: { track: string; item: NleItem }[] = [{ track, item }];
+    if (isVideo(track) && d.sound !== false) {
+      const a = at.sound && next.tracks[at.sound] ? { tl: next, id: at.sound } : freeTrack(next, "A", at.frame, endOf(item), track === "V1" ? 1 : 2);
       next = a.tl;
       const link = `l${Date.now().toString(36)}`;
       item.link = link;
@@ -603,7 +609,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     const made = place(next, clips, how);
     commit(made.tl);
     setSelected(made.keys.slice(0, 1));
-    if (isVideo(at.track)) lookCamera(s.src, d.path, made.tl);
+    if (isVideo(track)) lookCamera(s.src, d.path, made.tl);
   };
   // the camera curve its file names, read in the background onto its source: never in the way of laying the clip, and a
   // failed read records nothing
@@ -629,7 +635,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const noteOf = (d: NleDrop): Dragged => {
     const p = marked(d);
     const to = p.to ?? p.seconds;
-    return { name: d.name, seconds: to !== undefined ? to - (p.from ?? 0) : null, picture: !SOUND.test(d.path), sound: d.sound !== false && !STILL.test(d.path) };
+    return { name: d.name, seconds: to !== undefined ? to - (p.from ?? 0) : null, picture: !soundOnly(d), sound: d.sound !== false && !STILL.test(d.path) };
   };
   const note = (d: NleDrop | null) => void (dragging.current = d && noteOf(d));
   const openSource = (d: NleDrop) => {

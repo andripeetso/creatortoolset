@@ -47,8 +47,9 @@ async function json<T>(r: Response): Promise<T> {
   return body;
 }
 
-export const listLibraries = () =>
-  fetch("/api/library")
+/** `workspace`: that workspace's libraries, whatever workspace the window is in (X-CT-Workspace). */
+export const listLibraries = (workspace?: string) =>
+  fetch("/api/library", workspace ? { headers: { "X-CT-Workspace": workspace } } : undefined)
     .then((r) => json<{ libraries: LibrarySummary[] }>(r))
     .then((x) => x.libraries);
 

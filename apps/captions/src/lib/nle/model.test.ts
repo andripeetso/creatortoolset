@@ -340,6 +340,15 @@ describe("source viewer: marks, the marked part, laying it, looping", () => {
     expect(clipOfPart("x", 0, 25, 25, {})).toEqual({ src: "x", rec: 0, in: 0, len: 125 });
   });
 
+  it("a whole file at another frame rate never runs past its last frame", () => {
+    // 103 frames at 30 fps are 85.83 at 25: rounded up to 86 they would need a 104th source frame, and Save refuses that
+    expect(clipOfPart("b", 0, 25, 30, { seconds: 103 / 30 })).toMatchObject({ in: 0, len: 85 });
+    // an odd count at 60 fps on a 30 fps timeline
+    expect(clipOfPart("b", 0, 30, 60, { seconds: 101 / 60 })).toMatchObject({ len: 50 });
+    // a marked part ending inside the file still rounds to the nearest frame
+    expect(clipOfPart("b", 0, 25, 30, { seconds: 10, from: 1, to: 3.44 })).toMatchObject({ in: 30, len: 61 });
+  });
+
   it("F9 inserts the marked part at the playhead and pushes what is after; F10 overwrites", () => {
     const tl = reel();
     const item = clipOfPart("b", 50, 25, 50, { from: 1, to: 2 });

@@ -119,6 +119,8 @@ describe("where a drop lands", () => {
     expect(dropPlan(tl, "V3", 10, 50, true)[1].track).toBe("A3");
     expect(dropPlan(tl, "V3", 10, 50, false)).toHaveLength(1);
     expect(dropPlan(tl, "A2", 10, 50, true)).toEqual([{ track: "A2", rec: 10, len: 50 }]);
+    // a sound let go on a video track: no picture to lay there, the first free sound track alone
+    expect(dropPlan(tl, "V1", 200, 50, true, false)).toEqual([{ track: "A1", rec: 200, len: 50 }]);
   });
 });
 

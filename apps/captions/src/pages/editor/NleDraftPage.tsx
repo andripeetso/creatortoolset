@@ -226,7 +226,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             rendered={filed ? { url: `/api/review/assets/${filed.assetId}/v/${filed.n}/play`, first: !!draft.timeline.plan || pendingProxies.size > 0 } : null}
             readOnly={!editable}
             saving={saving ? { line: "Saving" } : null}
-            bin={editable ? <MediaBin onUse={(clip) => void dropOf(id, clip).then((d) => control.current?.put(d), (x) => toast.error(message(x)))} /> : undefined}
+            bin={editable ? <MediaBin workspace={e?.projectId} onUse={(clip) => void dropOf(id, clip).then((d) => control.current?.put(d), (x) => toast.error(message(x)))} /> : undefined}
             readDrop={async (dt) => {
               const raw = dt.getData(BIN_MIME);
               return raw ? dropOf(id, (JSON.parse(raw) as BinClip).versionId) : null;
@@ -245,23 +245,26 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   );
 }
 
-/** The Media Library's clips, searched: drag one onto a track, or click a video to put it at the playhead on V1. */
-function MediaBin({ onUse }: { onUse: (clip: string) => void }) {
+/** The Media Library's clips, searched: drag one onto a track, or click one to put it at the playhead (a video on V1, a
+ *  sound on the first free sound track). `workspace`: the edit's, whose library it lists whatever workspace the window is in. */
+function MediaBin({ workspace, onUse }: { workspace?: string; onUse: (clip: string) => void }) {
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [q, setQ] = useState("");
   const [items, setItems] = useState<AssetCard[] | null>(null);
   const lib = libraries[0]?.id;
-  useEffect(() => void listLibraries().then(setLibraries, () => setItems([])), []);
+  useEffect(() => void listLibraries(workspace).then(setLibraries, () => setItems([])), [workspace]);
+  const query = { q: q.trim() || undefined, kind: ["video", "audio"] as ("video" | "audio")[] };
   useEffect(() => {
     if (!lib) return;
     let live = true;
     const t = setTimeout(() => {
-      listAssets(lib, { q: q.trim() || undefined, kind: ["video", "audio"] }).then((p) => live && setItems(p.items), () => live && setItems([]));
+      listAssets(lib, query).then((p) => live && (setItems(p.items), setNext(p.next)), () => live && setItems([]));
     }, 200);
     return () => {
       live = false;
       clearTimeout(t);
     };
+  const [next, setNext] = useState<string>();
   }, [lib, q]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -274,7 +277,8 @@ function MediaBin({ onUse }: { onUse: (clip: string) => void }) {
           <li key={a.id}>
             <button type="button" draggable title={a.title}
               onDragStart={(x) => { x.dataTransfer.setData(BIN_MIME, JSON.stringify({ versionId: a.versionId } satisfies BinClip)); x.dataTransfer.effectAllowed = "copy"; }}
-              onClick={a.kind === "video" ? () => onUse(a.versionId) : undefined}
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the query is its search words
+              onClick={() => onUse(a.versionId)}
               className="flex w-full flex-col overflow-hidden rounded-md border border-zinc-500/20 text-left hover:border-zinc-500/50">
               <span className="relative block aspect-video w-full overflow-hidden bg-zinc-800">
                 <Picture src={a.thumbUrl ?? `/api/library/media/${a.versionId}/thumb`} alt="" className="absolute inset-0 h-full w-full object-cover" />
@@ -287,3 +291,10 @@ function MediaBin({ onUse }: { onUse: (clip: string) => void }) {
     </div>
   );
 }
+        {next && lib && (
+          <li className="col-span-2 text-center">
+            <Button type="button" size="sm" variant="ghost" onClick={() => void listAssets(lib, { ...query, cursor: next }).then((p) => (setItems((x) => [...(x ?? []), ...p.items]), setNext(p.next)), () => {})}>
+              Load more
+            </Button>
+          </li>
+        )}
