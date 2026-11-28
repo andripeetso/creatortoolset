@@ -87,14 +87,14 @@ export async function readable(versionId: string, sourceKey: string): Promise<st
   try {
     return await blobs.localCopy(sourceKey);
   } catch (e) {
-    // indexed on a Mac (library/on-mac.ts): neither the file nor a proxy is here
-    const mac = libraryDb().prepare("SELECT mac_path FROM asset_versions WHERE id = ?").get(versionId) as { mac_path: string | null } | undefined;
-    if (mac?.mac_path) throw new Error(`${mac.mac_path} is on a computer and was not uploaded: set Upload to the server in the Media Library's settings and add it again`);
     const proxy = libraryDb().prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(versionId) as
       | { storage_key: string | null }
       | undefined;
-    if (!proxy?.storage_key) throw e;
-    return blobs.localCopy(proxy.storage_key);
+    if (proxy?.storage_key) return blobs.localCopy(proxy.storage_key);
+    // indexed on a Mac (library/on-mac.ts) with no proxy here either
+    const mac = libraryDb().prepare("SELECT mac_path FROM asset_versions WHERE id = ?").get(versionId) as { mac_path: string | null } | undefined;
+    if (mac?.mac_path) throw new Error(`${mac.mac_path} is on a computer and was not uploaded: set Upload to the server in the Media Library's settings and add it again`);
+    throw e;
   }
 }
 

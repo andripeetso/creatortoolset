@@ -73,7 +73,7 @@ describe("checks on a cut", () => {
     const file = path.join(dir, "flash.mp4");
     // 1 s red, one white frame, 1 s blue, then 1 s black
     execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=1", "-f", "lavfi", "-i", "color=white:s=64x64:r=30:d=1", "-f", "lavfi", "-i", "color=blue:s=64x64:r=30:d=1", "-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=1",
-      "-filter_complex", "[1]trim=end_frame=1,setpts=PTS-STARTPTS[w];[0][w][2][3]concat=n=4:v=1[v]", "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
+      "-filter_complex", "[1]trim=end_frame=1[w];[0][w][2][3]concat=n=4:v=1[v]", "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
     // the cut put the blue at 31: frame 30 is the white one, in neither shot
     expect((await flashFrames(file, [31], 30)).map((f) => f.rec)).toEqual([30]);
     expect(await endsOnBlack(file, 3.03)).toBe(true);

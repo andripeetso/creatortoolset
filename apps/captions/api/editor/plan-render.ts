@@ -4,6 +4,7 @@ import { isVertical } from "../../contracts/design";
 import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
 import type { Item, Timeline, TrackId } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
+import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
@@ -135,7 +136,9 @@ export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, 
   }
   if (extra) {
     const [num, den] = frameDuration(tl.fps);
-    out.push(`setpts=N*${num}/${den}/TB`);
+    // fps after it: ffmpeg 7.1's setpts leaves each frame with no length, and its constant-rate output then drops about
+    // one frame in six of a chain that ends on one (the shot came out short)
+    out.push(`setpts=N*${num}/${den}/TB`, `fps=${den}/${num}`);
   }
 
   // the frame's scale over time (punch, zoom) and a margin to shake in, drawn by one scale and a crop
@@ -230,11 +233,12 @@ export function atempo(k: number): string[] {
 /**
  * The clips on sound `tracks` (the sound effects on A3) as ffmpeg inputs (from input `first` on) and a filter that mixes
  * them under `bed` (a label) into [sfxm]: each one trimmed, at its level and fades, delayed to its place. Null when none
- * is heard. `files`: source key → file.
+ * is heard. `files`: source key → file. `only`: which of the tracks' clips (a draft's render leaves out the voice it has
+ * put under its shot, and a clip of a file with no sound).
  */
-export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: TrackId[] = ["A3"]): { inputs: string[]; filter: string } | null {
+export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: TrackId[] = ["A3"], only: (it: Item) => boolean = () => true): { inputs: string[]; filter: string } | null {
   // a muted track and a clip switched off are not heard
-  const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false);
+  const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
   if (!items.length) return null;
   const inputs: string[] = [];
   const chains: string[] = [];
@@ -247,6 +251,17 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
   return { inputs, filter: chains.join(";") };
+}
+
+/**
+ * The sources on the sound tracks whose file has no sound (a screen recording made with no microphone): ffmpeg fails on
+ * a map of a stream that is not there, so their clips are silence.
+ */
+export async function soundless(tl: Timeline, files: Record<string, string>): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const src of new Set((["A1", "A2", "A3"] as const).flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src))))
+    if (files[src] && !(await hasSound(files[src]!))) out.add(src);
+  return out;
 }
 
 /**
@@ -271,8 +286,10 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     const list: string[] = [];
     let total = 0;
     const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
+    const silent = await soundless(tl, files);
+    const voices = tl.tracks.A1.items.filter((x) => !silent.has(x.src));
     for (const [j, v] of shots.entries()) {
-      const a = tl.tracks.A1.items.find((x) => v.link && x.link === v.link);
+      const a = voices.find((x) => v.link && x.link === v.link);
       const src = tl.sources[v.src]!;
       // an inset plays over the shot before it, from where that shot ends (pulled back when its source ends sooner)
       const prev = v.frame === "inset" ? shots[j - 1] : undefined;
@@ -317,12 +334,12 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     const song = tl.tracks.A2.items[0];
     const songSrc = song && tl.sources[song.src];
     // nothing heard at all (every shot's sound off, no song): silence stays silence, as levelling it divides by zero
-    const norm = songSrc || tl.tracks.A1.items.length || tl.tracks.A3.items.length ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
+    const norm = songSrc || voices.length || tl.tracks.A3.items.length ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     const songMix = songSrc
       ? `[0:a]aresample=48000[x];[1:a]atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS,${song.gainDb ? `volume=${song.gainDb}dB,` : ""}aresample=48000,aformat=channel_layouts=stereo,afade=t=out:st=${Math.max(0, total - 0.6).toFixed(3)}:d=0.6[s];[x][s]amix=inputs=2:duration=first:normalize=0`
       : null;
     // the sound effects (A3) mix under the bed, after the song (sfxMix)
-    const sfx = sfxMix(tl, files, songSrc ? 2 : 1, songMix ? "[m]" : "[0:a]");
+    const sfx = sfxMix(tl, files, songSrc ? 2 : 1, songMix ? "[m]" : "[0:a]", ["A3"], (it) => !silent.has(it.src));
     const mix = sfx
       ? `${songMix ? `${songMix}[m];` : ""}${sfx.filter};[sfxm]${norm}[a]`
       : songMix ? `${songMix},${norm}[a]` : `[0:a]${norm}[a]`;

@@ -25,7 +25,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
-import { renderPlanPreview, sfxMix } from "./plan-render";
+import { renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
@@ -130,6 +130,8 @@ export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number,
   const cw = Math.min(sw - cx, PW - Math.max(0, x));
   const ch = Math.min(sh - cy, PH - Math.max(0, y));
   const [num, den] = frameDuration(tl.fps);
+  // moved wholly out of the frame by its pan or tilt: nothing of it shows, and ffmpeg takes no crop of no size
+  if (cw < 2 || ch < 2) return [`scale=${PW}:${PH}`, ...(clear ? ["format=yuva420p"] : []), `drawbox=c=black${clear ? "@0" : ""}:t=fill:replace=1`, "setsar=1", `fps=${den}/${num}`, clear ? "format=yuva420p" : "format=yuv420p"].join(",");
   const colour = cdlFilter(grade);
   const moving = item.path && item.path.length > 1 && sw > PW;
   return [
@@ -171,14 +173,21 @@ export function piecesOf(shot: Item, cutaways: Item[]): Piece[] {
   return out;
 }
 
+/** The clips a draft's render draws or plays: V1's, V2's unless it is hidden, each sound track's unless it is muted; never one switched off. */
+const played = (tl: Timeline): Item[] =>
+  (["V1", "V2", "A1", "A2", "A3"] as const).flatMap((t) => (tl.tracks[t]?.mute || (t === "V2" && tl.tracks.V2.hidden) ? [] : (tl.tracks[t]?.items ?? []).filter((i) => i.enabled !== false)));
+/** Where a draft's render ends, in frames: with the last clip it draws or plays, as the editor's timeline does. */
+const endOf = (tl: Timeline) => Math.max(0, ...played(tl).map((i) => i.rec + i.len));
+
 let tool: Promise<string> | null = null;
 /** The encoder's version line: a cached segment another build made is not reused (segcache.ts). */
 const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-version"]).then((r) => r.stdout.split("\n", 1)[0] ?? "", () => ""));
 
 /**
- * Renders the speaker track V1 with its linked voice from A1, and the B-roll cutaways (V2) laid over it, into `out`
- * (an .mp4). A cutaway shows its own clip's picture and keeps his voice underneath, as the timeline does. `files`:
- * source key → a local file. `grade` (optional) colours his shots, not the cutaways (the Resolve grade is on V1 only).
+ * Renders the speaker track V1 with its voice from A1, and the B-roll cutaways (V2) laid over it, into `out`
+ * (an .mp4), to where the last clip on any track ends. A cutaway shows its own clip's picture and keeps his voice
+ * underneath, as the timeline does. `files`: source key → a local file. `grade` (optional) colours his shots, not the
+ * cutaways (the Resolve grade is on V1 only).
  */
 export async function renderPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
@@ -198,16 +207,27 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
     const on = (it: Item) => it.enabled !== false;
     const shots = tl.tracks.V1.items.filter(on).sort((a, b) => a.rec - b.rec);
     const cutaways = tl.tracks.V2.hidden ? [] : tl.tracks.V2.items.filter(on).sort((a, b) => a.rec - b.rec);
-    // a gap on V1 (a clip taken out or switched off) is black under silence, with any cutaway over it, as the editor plays it
+    // his voice goes with his shot where it lies exactly under it; any other clip on A1 (unlinked, or slid or trimmed
+    // apart from its picture: an L or a J cut) is mixed in at its own place, as the music is
+    const silent = await soundless(tl, files);
+    const a1 = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src));
+    const voiceOf = (v: Item) => (v.src && v.link ? a1.find((x) => x.link === v.link && x.rec === v.rec && x.len === v.len) : undefined);
+    const under = new Set(shots.map(voiceOf));
+    // a gap on V1 (a clip taken out or switched off) is black under silence, with any cutaway over it, as the editor
+    // plays it; so is what a cutaway or a sound runs on for past the last shot
     const spans: Item[] = [];
-    for (const v of shots) {
+    const gapTo = (f: number) => {
       const at = spans.length ? spans.at(-1)!.rec + spans.at(-1)!.len : 0;
-      if (v.rec > at) spans.push({ src: "", in: 0, len: v.rec - at, rec: at });
+      if (f > at) spans.push({ src: "", in: 0, len: f - at, rec: at });
+    };
+    for (const v of shots) {
+      gapTo(v.rec);
       spans.push(v);
     }
+    gapTo(endOf(tl));
     let heard = false;
     for (const v of spans) {
-      const a = v.src && !tl.tracks.A1.mute ? tl.tracks.A1.items.find((x) => on(x) && v.link && x.link === v.link) : undefined;
+      const a = voiceOf(v);
       const vs = v.src ? tl.sources[v.src]! : { fps: tl.fps, w: 0 };
       heard ||= !!a;
       for (const p of piecesOf(v, cutaways)) {
@@ -236,7 +256,6 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         const voiceAf = a ? [...(a.gainDb ? [`volume=${a.gainDb}dB`] : []), ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true)] : [];
         // a take with no picture (a voice recording) under no cutaway: black, as a gap in the picture is
         const picture = pic ? ["-ss", pic.at.toFixed(6), "-i", pic.file] : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
-        // ponytail: a linked voice from a file with no sound stream fails the render; the editor's sources are transcribed, so they have one
         // reset PTS and lock CFR + 90 kHz timescale on every segment so VFR/OBS sources join cleanly under concat -c:v copy
         const vf = pic ? pic.filter : "format=yuv420p";
         const args = [
@@ -249,7 +268,8 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
               "-map", "[v]", "-map", "1:a:0",
             ]
             : ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf]),
-          "-af", ["asetpts=PTS-STARTPTS", ...voiceAf, "aresample=48000", "aformat=channel_layouts=stereo"].join(","),
+          // padded to the piece's length: a voice that ends before its picture (the file's last frames) left every later shot's sound early
+          "-af", ["asetpts=PTS-STARTPTS", ...voiceAf, "aresample=48000", "aformat=channel_layouts=stereo", "apad"].join(","),
           "-frames:v", String(p.frames), "-t", secs(p.frames),
           "-fps_mode", "cfr", "-video_track_timescale", "90000",
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
@@ -263,11 +283,11 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         list.push(`file '${seg.replace(/'/g, "'\\''")}'`);
       }
     }
-    if (!list.length) throw new Error("The draft has no speaker shots");
+    if (!list.length) throw new Error("The draft has no clip switched on");
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    // the music on A2 and the sound effects on A3 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
-    const sfx = sfxMix(tl, files, 1, "[0:a]", ["A2", "A3"]);
+    // the music on A2, the sound effects on A3 and the rest of A1 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
+    const sfx = sfxMix(tl, files, 1, "[0:a]", ["A1", "A2", "A3"], (it) => !under.has(it) && !silent.has(it.src));
     // nothing heard at all: silence stays silence, as levelling it divides by zero (plan-render.ts does the same)
     const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     await ffmpegTo(out, [
@@ -433,11 +453,10 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
 }
 
-/** How long the joined preview is: a plan's shots one after another (plan-render.ts), else up to the last shot switched on, gaps black. */
+/** How long the joined preview is: a plan's shots one after another (plan-render.ts), else up to the last clip that plays on any track, gaps black. */
 export function previewSeconds(tl: Timeline): number {
   const [num, den] = frameDuration(tl.fps);
-  const v1 = tl.tracks.V1.items;
-  const frames = tl.plan ? v1.reduce((n, i) => n + i.len, 0) : Math.max(0, ...v1.filter((i) => i.enabled !== false).map((i) => i.rec + i.len));
+  const frames = tl.plan ? tl.tracks.V1.items.reduce((n, i) => n + i.len, 0) : endOf(tl);
   return (frames * num) / den;
 }
 

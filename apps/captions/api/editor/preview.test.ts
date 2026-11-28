@@ -36,6 +36,13 @@ const ffprobe = (file: string, ...args: string[]) =>
 const frame = (file: string, n: number) =>
   execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]);
 
+/** How loud `file` is from second `a` to `b` (0..1; silence is 0). */
+const loud = (file: string, a: number, b: number) => {
+  const raw = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]);
+  const pcm = new Int16Array(raw.buffer, raw.byteOffset, raw.length >> 1).subarray(Math.round(a * 8000), Math.round(b * 8000));
+  return Math.sqrt(pcm.reduce((n, v) => n + v * v, 0) / Math.max(1, pcm.length)) / 32768;
+};
+
 /** Two shots of the same source frames, 15 frames each: the second punched in and tilted. */
 const timeline = (): Timeline => {
   const t: Timeline = {
@@ -302,6 +309,76 @@ describe("AI Editor preview", () => {
     expect(m.owner).toBe("mem-a");
     expect(m.versions[0]!.draft).toMatchObject({ edit: made.id, name: "v1", by: "mem-c" });
   }, 60_000);
+
+  it("plays a voice clip at its own place, linked or not, and runs on past the last shot for a cutaway or a sound", async () => {
+    const t = timeline();
+    t.sources.ver_b = { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    // the first shot moved out of the frame and unlinked from its voice; the second's voice slid half a second late
+    t.tracks.V1.items = [{ src: "ver_a", in: 0, len: 15, rec: 0, pan: 5000 }, { src: "ver_a", in: 0, len: 30, rec: 15, link: "c2" }];
+    t.tracks.A1.items = [{ src: "ver_a", in: 0, len: 15, rec: 0 }, { src: "ver_a", in: 0, len: 15, rec: 30, link: "c2" }];
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 15, rec: 45 }];
+    const out = path.join(dir, "apart.mp4");
+    await renderPreview(t, { ver_a: fixture, ver_b: blue }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
+    expect(previewSeconds(t)).toBe(2);
+    expect(loud(out, 0.1, 0.4)).toBeGreaterThan(0.02);
+    expect(loud(out, 0.6, 0.9)).toBeLessThan(0.002);
+    expect(loud(out, 1.1, 1.4)).toBeGreaterThan(0.02);
+    expect(loud(out, 1.6, 1.9)).toBeLessThan(0.002);
+    expect(frame(out, 5).every((b) => b <= 20)).toBe(true); // nothing of the moved shot shows
+    expect(new Set(frame(out, 50)).size).toBe(1); // the cutaway, past the last shot
+    expect(frame(out, 50)[0]).toBeGreaterThan(20);
+
+    // a timeline of sound alone is black under it
+    t.tracks.V1.items = [];
+    t.tracks.V2.items = [];
+    const sound = path.join(dir, "sound-only.mp4");
+    await renderPreview(t, { ver_a: fixture }, sound);
+    expect(Number(ffprobe(sound, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(45);
+    expect(loud(sound, 1.1, 1.4)).toBeGreaterThan(0.02);
+  }, 60_000);
+
+  it("a voice that ends before its picture leaves the next shot's sound in place, and a voice clip of a file with no sound is silence", async () => {
+    // 3 s of picture with 1 s of sound
+    const short = path.join(dir, "Tiny Acrobatics short sound.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=duration=3:size=360x640:rate=30",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", short,
+    ]);
+    const t = timeline();
+    t.sources.ver_b = { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    t.tracks.V1.items = [
+      { src: "ver_a", in: 30, len: 30, rec: 0, link: "c1" }, // its sound ends where it starts
+      { src: "ver_a", in: 0, len: 15, rec: 30, link: "c2" },
+      { src: "ver_b", in: 0, len: 15, rec: 45, link: "c3" }, // the blue clip has no sound
+    ];
+    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
+    const out = path.join(dir, "short-sound.mp4");
+    await renderPreview(t, { ver_a: short, ver_b: blue }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
+    expect(loud(out, 0.2, 0.8)).toBeLessThan(0.002);
+    expect(loud(out, 1.1, 1.4)).toBeGreaterThan(0.02);
+    expect(loud(out, 1.6, 1.9)).toBeLessThan(0.002);
+    expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
+  }, 60_000);
+
+  it("reads a clip that is on a computer as its proxy when one is here, and names the clip when none is", async () => {
+    const { readable } = await import("./media");
+    const d = libraryDb();
+    d.exec(`
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_m', 'lib_a', 'video', 'Away', 'mem-a', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, mac_path)
+        VALUES ('ver_m', 'ast_m', 1, 'mac:ver_m', 1, 'sha-m', 'ready', 'mem-a', 0, '/Volumes/Footage/Away.mp4');
+    `);
+    await expect(readable("ver_m", "mac:ver_m")).rejects.toThrow("/Volumes/Footage/Away.mp4 is on a computer and was not uploaded");
+    const copy = path.join(dir, "copy-m.mp4");
+    execFileSync("cp", [blue, copy]);
+    await blobs.put("libraries/lib_a/v/ver_m/proxy.mp4", copy);
+    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_m', 'proxy', 'libraries/lib_a/v/ver_m/proxy.mp4', 1)").run();
+    expect(await readable("ver_m", "mac:ver_m")).toMatch(/proxy\.mp4$/);
+  });
 
   it("joins segments from a VFR / non-standard-timescale recording with uniform 90 kHz timescale and monotonic timestamps", async () => {
     // a 1000 Hz timescale clip (as screen/OBS MKV/MP4 recordings produce) cut into 3 segments
