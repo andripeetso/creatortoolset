@@ -96,5 +96,8 @@ describe("what is a photo", () => {
   it("camera RAW and HEIC are photos, so they get a picture like any other", () => {
     for (const f of ["a.DNG", "b.cr2", "c.CR3", "d.arw", "e.nef", "f.raf", "g.rw2", "h.orf", "i.heic", "j.HEIF", "k.jpg", "l.tif"]) expect(kindOf(f)).toBe("image");
     expect(kindOf("m.pdf")).toBe("doc");
+    // what the Mac app lists in a folder is a video or a sound here too, never a document
+    expect(kindOf("a.MXF")).toBe("video");
+    for (const f of ["a.aif", "b.AIFF", "c.caf"]) expect(kindOf(f)).toBe("audio");
   });
 });

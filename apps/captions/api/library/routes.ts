@@ -88,9 +88,11 @@ const busy = new Set<string>();
 /** Bytes as people read them: "12.4 GB", "8 GB", "300 MB". */
 const gb = (bytes: number) => (bytes >= GiB ? `${Number((bytes / GiB).toFixed(1))} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
 
+// every kind the Mac app lists in a folder (its MediaFiles.swift) is one here too: a file it listed and this refused
+// (.mxf, .aiff, .caf) was asked for again on every pass, and never came in
 const KIND_OF: [RegExp, "video" | "image" | "audio"][] = [
-  [/\.(mp4|mov|m4v|webm|mkv|avi)$/i, "video"],
-  [/\.(mp3|m4a|wav|aac|ogg|opus|flac)$/i, "audio"],
+  [/\.(mp4|mov|m4v|webm|mkv|avi|mxf)$/i, "video"],
+  [/\.(mp3|m4a|wav|aac|ogg|opus|flac|aiff?|caf)$/i, "audio"],
   [PICTURE_FILE, "image"],
 ];
 export const kindOf = (filename: string) => KIND_OF.find(([re]) => re.test(filename))?.[1] ?? "doc";
@@ -101,11 +103,14 @@ const MIME: [RegExp, string][] = [
   [/\.webm$/i, "video/webm"],
   [/\.mkv$/i, "video/x-matroska"],
   [/\.avi$/i, "video/x-msvideo"],
+  [/\.mxf$/i, "application/mxf"],
   [/\.(m4a|aac)$/i, "audio/mp4"],
   [/\.mp3$/i, "audio/mpeg"],
   [/\.wav$/i, "audio/wav"],
   [/\.(ogg|opus)$/i, "audio/ogg"],
   [/\.flac$/i, "audio/flac"],
+  [/\.aiff?$/i, "audio/aiff"],
+  [/\.caf$/i, "audio/x-caf"],
   [/\.(jpe?g)$/i, "image/jpeg"],
   [/\.png$/i, "image/png"],
   [/\.webp$/i, "image/webp"],
