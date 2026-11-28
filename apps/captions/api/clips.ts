@@ -24,7 +24,7 @@ import {
 import { deviceStatus, deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import { env } from "./lib/env";
-import { FILE_HEADERS, servedType } from "./lib/send-file";
+import { FILE_HEADERS, sendFile, servedType } from "./lib/send-file";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { mayLeave, workspaceLibrary } from "./library/upload-gate";
 import { videoLanguages } from "./lib/video-languages";
@@ -920,48 +920,6 @@ export function cancel(id: string): void {
   stops.delete(id);
 }
 
-async function streamFile(
-  c: { req: { header: (h: string) => string | undefined } },
-  p: string,
-  type: string,
-): Promise<Response> {
-  const st = await stat(p);
-  const size = st.size;
-  const range = c.req.header("range");
-  const base = {
-    ...FILE_HEADERS,
-    "Content-Type": servedType(type),
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "private, max-age=3600",
-    "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-    ETag: `"${size}-${Math.floor(st.mtimeMs)}"`,
-  };
-  // Streamed from disk: buffering a whole range per viewer ran the server out of memory (2026-11-12).
-  const body = (start: number, end: number) =>
-    Readable.toWeb(createReadStream(p, { start, end })) as unknown as ReadableStream;
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = m?.[1] ? parseInt(m[1], 10) : 0;
-    const end = Math.min(m?.[2] ? parseInt(m[2], 10) : size - 1, size - 1);
-    if (start >= size || start > end) {
-      return new Response(null, {
-        status: 416,
-        headers: { "Content-Range": `bytes */${size}` },
-      });
-    }
-    return new Response(body(start, end), {
-      status: 206,
-      headers: {
-        ...base,
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": String(end - start + 1),
-      },
-    });
-  }
-  return new Response(body(0, size - 1), {
-    headers: { ...base, "Content-Length": String(size) },
-  });
-}
 
 clipsApp.get("/availability", (c) => {
   const user = c.get("user");
@@ -1291,7 +1249,7 @@ clipsApp.get("/:id/play", async (c) => {
   if (!meta) return c.json({ error: "Not found" }, 404);
   const p = recordingPath(id);
   if (!existsSync(p)) return c.json({ error: "Not ready" }, 409);
-  return streamFile(c, p, meta.mime || "video/webm");
+  return sendFile(c, p, meta.mime || "video/webm");
 });
 
 clipsApp.get("/:id/thumb", async (c) => {
@@ -1300,7 +1258,7 @@ clipsApp.get("/:id/thumb", async (c) => {
   if (!meta) return c.json({ error: "Not found" }, 404);
   const p = thumbPath(id);
   if (!existsSync(p)) return c.json({ error: "No thumbnail" }, 404);
-  return streamFile(c, p, "image/jpeg");
+  return sendFile(c, p, "image/jpeg");
 });
 
 clipsApp.get("/:id/transcript", async (c) => {

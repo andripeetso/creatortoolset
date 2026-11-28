@@ -46,13 +46,13 @@ COPY apps/captions/scripts/install-ffmpeg-runtime.sh /tmp/install-ffmpeg-runtime
 # libnss/libatk/libgbm & co: the Chromium shared libraries the export renderer loads
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-    ca-certificates curl xz-utils zip fontconfig fonts-dejavu-core \
+    ca-certificates curl xz-utils zip unzip fontconfig fonts-dejavu-core \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 \
     libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
     libgbm1 libpango-1.0-0 libcairo2 libasound2 \
   && rm -rf /var/lib/apt/lists/* \
   && /tmp/install-ffmpeg-runtime.sh /app/runtime \
-  && rm -f /tmp/install-ffmpeg-runtime.sh
+  && rm -f /tmp/install-ffmpeg-runtime.sh /tmp/captions-ffmpeg-*.tar.xz
 
 # what changes least first: dependencies and Chromium, then the source-made files
 COPY --from=build /deploy/package.json ./package.json

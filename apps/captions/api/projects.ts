@@ -439,6 +439,7 @@ async function applyProjectUpdate(
 }
 
 const projectWrites = new Map<string, Promise<void>>();
+const clipUploadBusy = new Set<string>();
 
 function sourceMultipartPartSize(size: number): number {
   const minPartSize = 16 * 1024 * 1024;
@@ -977,39 +978,60 @@ projectsApp.post("/", async (c) => {
 /* add a clip to an existing project's pool */
 projectsApp.post("/:id/clips", async (c) => {
   const id = c.req.param("id");
-  const meta = await ownedMeta(id, c.get("user"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
+  const initial = await ownedMeta(id, user);
+  if (!initial) return c.json({ error: "Not found" }, 404);
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "No video body" }, 400);
   const clipName = (c.req.query("name") || "clip").slice(0, 120);
   const reqClipId = c.req.query("clipId") ?? "";
   const clipId = okId(reqClipId) ? reqClipId : randomUUID();
-  if (meta.clips.some((x) => x.id === clipId)) {
+  if (initial.clips.some((x) => x.id === clipId)) {
     return c.json({ error: "Clip already exists" }, 409);
   }
   const cdir = clipDir(id, clipId);
-  const src = path.join(cdir, "src.tmp");
+  const src = path.join(cdir, `src.tmp-${process.pid}-${randomUUID()}`);
+  let registered = false;
   try {
     await mkdir(cdir, { recursive: true });
     await pipeline(Readable.fromWeb(body as never), createWriteStream(src));
     // register the clip before the transcode so the pool reflects it
     // immediately (proxy generation can take minutes on big clips)
-    const cm: ClipMeta = {
-      id: clipId,
-      name: clipName,
-      duration: 0,
-      createdAt: Date.now(),
-    };
-    meta.clips.push(cm);
-    meta.updatedAt = Date.now();
-    await writeMeta(meta);
-    await rename(src, clipOriginalPath(id, clipId));
+    const outcome = await withProjectWrite(id, async () => {
+      const meta = await ownedMeta(id, user);
+      if (!meta) return { status: 404 as const, error: "Not found" };
+      if (meta.clips.some((x) => x.id === clipId)) {
+        return { status: 409 as const, error: "Clip already exists" };
+      }
+      const cm: ClipMeta = {
+        id: clipId,
+        name: clipName,
+        duration: 0,
+        createdAt: Date.now(),
+      };
+      meta.clips.push(cm);
+      meta.updatedAt = Date.now();
+      await writeMeta(meta);
+      await rename(src, clipOriginalPath(id, clipId));
+      registered = true;
+      return null;
+    });
+    if (outcome) {
+      if (outcome.status === 404) await rm(cdir, { recursive: true, force: true }).catch(() => {});
+      return c.json({ error: outcome.error }, outcome.status);
+    }
     return c.json({ clipId, ...ingestAnswer(await buildProxyFromOriginal(id, clipId)) });
   } catch (e) {
     // roll back both the files and the registry entry
-    meta.clips = meta.clips.filter((x) => x.id !== clipId);
-    await writeMeta(meta).catch(() => {});
-    await rm(cdir, { recursive: true, force: true }).catch(() => {});
+    if (registered) {
+      await withProjectWrite(id, async () => {
+        const latest = await readMeta(id);
+        if (!latest) return;
+        latest.clips = latest.clips.filter((x) => x.id !== clipId);
+        await writeMeta(latest);
+      }).catch(() => {});
+      await rm(cdir, { recursive: true, force: true }).catch(() => {});
+    }
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
   } finally {
     await rm(src, { force: true }).catch(() => {});
@@ -1116,8 +1138,7 @@ projectsApp.put("/:id", async (c) => {
 /* rename a project — touches meta.json only, data.json stays intact */
 projectsApp.patch("/:id", async (c) => {
   const id = c.req.param("id");
-  const meta = await ownedMeta(id, c.get("user"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (!okId(id)) return c.json({ error: "Not found" }, 404);
   let body: { name?: unknown };
   try {
     body = await c.req.json();
@@ -1127,10 +1148,16 @@ projectsApp.patch("/:id", async (c) => {
   if (typeof body.name !== "string" || !body.name.trim()) {
     return c.json({ error: "Invalid name" }, 400);
   }
-  meta.name = body.name.trim().slice(0, 120);
-  meta.updatedAt = Date.now();
-  await writeMeta(meta);
-  return c.json({ ok: true, name: meta.name });
+  const name = body.name.trim().slice(0, 120);
+  const user = c.get("user");
+  return withProjectWrite(id, async () => {
+    const meta = await ownedMeta(id, user);
+    if (!meta) return c.json({ error: "Not found" }, 404);
+    meta.name = name;
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return c.json({ ok: true, name: meta.name });
+  });
 });
 
 /* Duplicate editor state into the admin's library; video stays on the source. Hosted mode only. */
@@ -1267,27 +1294,30 @@ projectsApp.post("/:id/clips/draft", async (c) => {
 projectsApp.delete("/:id/clips/:clipId", async (c) => {
   const id = c.req.param("id");
   const clipId = c.req.param("clipId");
-  if (!okId(clipId)) return c.json({ error: "Not found" }, 404);
-  const meta = await ownedMeta(id, c.get("user"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  const clip = meta.clips.find((entry) => entry.id === clipId);
-  if (!clip) return c.json({ error: "Not found" }, 404);
-  if (clip.objectUpload) {
-    await abortSourceMultipart(
-      clip.objectUpload.key,
-      clip.objectUpload.id,
-    ).catch(() => {});
-  }
-  if (clip.originalObjectKey && clipOwnsStoredSource(id, clip)) {
-    await deleteStoredSource(clip.originalObjectKey).catch((error) =>
-      console.error(`[projects] object delete ${id}/${clipId} failed:`, error),
-    );
-  }
-  meta.clips = meta.clips.filter((x) => x.id !== clipId);
-  meta.updatedAt = Date.now();
-  await rm(clipDir(id, clipId), { recursive: true, force: true });
-  await writeMeta(meta);
-  return c.json({ ok: true });
+  if (!okId(id) || !okId(clipId)) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
+  return withProjectWrite(id, async () => {
+    const meta = await ownedMeta(id, user);
+    if (!meta) return c.json({ error: "Not found" }, 404);
+    const clip = meta.clips.find((entry) => entry.id === clipId);
+    if (!clip) return c.json({ error: "Not found" }, 404);
+    if (clip.objectUpload) {
+      await abortSourceMultipart(
+        clip.objectUpload.key,
+        clip.objectUpload.id,
+      ).catch(() => {});
+    }
+    if (clip.originalObjectKey && clipOwnsStoredSource(id, clip)) {
+      await deleteStoredSource(clip.originalObjectKey).catch((error) =>
+        console.error(`[projects] object delete ${id}/${clipId} failed:`, error),
+      );
+    }
+    meta.clips = meta.clips.filter((x) => x.id !== clipId);
+    meta.updatedAt = Date.now();
+    await rm(clipDir(id, clipId), { recursive: true, force: true });
+    await writeMeta(meta);
+    return c.json({ ok: true });
+  });
 });
 
 /* Direct-to-object-storage multipart upload. The app server signs requests;
@@ -1537,7 +1567,8 @@ projectsApp.post("/:id/clips/:clipId/original/chunk", async (c) => {
   const id = c.req.param("id");
   const clipId = c.req.param("clipId");
   if (!okId(clipId)) return c.json({ error: "Not found" }, 404);
-  const meta = await ownedMeta(id, c.get("user"));
+  const user = c.get("user");
+  const meta = await ownedMeta(id, user);
   if (!meta || !meta.clips.some((entry) => entry.id === clipId)) {
     return c.json({ error: "Not found" }, 404);
   }
@@ -1567,20 +1598,25 @@ projectsApp.post("/:id/clips/:clipId/original/chunk", async (c) => {
       ...original,
     });
   }
+  const busyKey = `${id}/${clipId}`;
+  if (clipUploadBusy.has(busyKey)) {
+    return c.json({ error: "Upload already in progress" }, 409);
+  }
+  clipUploadBusy.add(busyKey);
   const part = clipUploadPath(id, clipId);
   let offset = 0;
   try {
-    offset = (await stat(part)).size;
-  } catch {
-    /* first chunk */
-  }
-  if (offset !== requestedOffset) {
-    return c.json({ error: "Upload offset changed", offset }, 409);
-  }
-  if (offset + contentLength > total) {
-    return c.json({ error: "Chunk exceeds upload length", offset }, 400);
-  }
-  try {
+    try {
+      offset = (await stat(part)).size;
+    } catch {
+      /* first chunk */
+    }
+    if (offset !== requestedOffset) {
+      return c.json({ error: "Upload offset changed", offset }, 409);
+    }
+    if (offset + contentLength > total) {
+      return c.json({ error: "Chunk exceeds upload length", offset }, 400);
+    }
     await pipeline(
       Readable.fromWeb(body as never),
       createWriteStream(part, { flags: "a" }),
@@ -1593,13 +1629,15 @@ projectsApp.post("/:id/clips/:clipId/original/chunk", async (c) => {
     if (nextOffset === total) {
       await rename(part, clipOriginalPath(id, clipId));
       // The transcript autosave may have updated meta.json while this chunk
-      // was streaming. Re-read it now so upload completion never writes an
-      // older project name/order/duration back over newer editor state.
-      const latestMeta = await ownedMeta(id, c.get("user"));
-      if (latestMeta) {
-        latestMeta.updatedAt = Date.now();
-        await writeMeta(latestMeta);
-      }
+      // was streaming. Re-read and write under withProjectWrite so upload
+      // completion never clobbers newer editor state.
+      const latestMeta = await withProjectWrite(id, async () => {
+        const current = await ownedMeta(id, user);
+        if (!current) return null;
+        current.updatedAt = Date.now();
+        await writeMeta(current);
+        return current;
+      });
       void buildProxyFromOriginal(id, clipId).catch((error) =>
         console.error(`[projects] proxy ${id}/${clipId} failed:`, error),
       );
@@ -1628,6 +1666,8 @@ projectsApp.post("/:id/clips/:clipId/original/chunk", async (c) => {
       },
       500,
     );
+  } finally {
+    clipUploadBusy.delete(busyKey);
   }
 });
 
@@ -1752,7 +1792,8 @@ projectsApp.post("/:id/clips/:clipId/original/complete", async (c) => {
   const id = c.req.param("id");
   const clipId = c.req.param("clipId");
   if (!okId(clipId)) return c.json({ error: "Not found" }, 404);
-  const meta = await ownedMeta(id, c.get("user"));
+  const user = c.get("user");
+  const meta = await ownedMeta(id, user);
   if (!meta || !meta.clips.some((entry) => entry.id === clipId)) {
     return c.json({ error: "Not found" }, 404);
   }
@@ -1761,23 +1802,28 @@ projectsApp.post("/:id/clips/:clipId/original/complete", async (c) => {
   if (existing.hasOriginal) {
     return c.json({ ok: true, complete: true, ...existing });
   }
-  const state = await readPartsUploadState(id, clipId);
-  if (!state) {
-    return c.json({ error: "No multipart upload in progress" }, 409);
+  const busyKey = `${id}/${clipId}`;
+  if (clipUploadBusy.has(busyKey)) {
+    return c.json({ error: "Upload already in progress" }, 409);
   }
-  const count = partCount(state.total, state.partSize);
-  for (let n = 1; n <= count; n++) {
-    const expected = expectedPartSize(state.total, state.partSize, n);
-    const st = await stat(path.join(clipPartsDir(id, clipId), String(n))).catch(
-      () => null,
-    );
-    if (!st || st.size !== expected) {
-      return c.json({ error: `Part ${n} is missing or incomplete` }, 409);
-    }
-  }
+  clipUploadBusy.add(busyKey);
   const dir = clipPartsDir(id, clipId);
   const outTmp = `${clipOriginalPath(id, clipId)}.assemble-${process.pid}-${randomUUID()}`;
   try {
+    const state = await readPartsUploadState(id, clipId);
+    if (!state) {
+      return c.json({ error: "No multipart upload in progress" }, 409);
+    }
+    const count = partCount(state.total, state.partSize);
+    for (let n = 1; n <= count; n++) {
+      const expected = expectedPartSize(state.total, state.partSize, n);
+      const st = await stat(path.join(dir, String(n))).catch(
+        () => null,
+      );
+      if (!st || st.size !== expected) {
+        return c.json({ error: `Part ${n} is missing or incomplete` }, 409);
+      }
+    }
     const out = createWriteStream(outTmp);
     for (let n = 1; n <= count; n++) {
       await pipeline(createReadStream(path.join(dir, String(n))), out, {
@@ -1795,13 +1841,15 @@ projectsApp.post("/:id/clips/:clipId/original/complete", async (c) => {
     }
     await rename(outTmp, clipOriginalPath(id, clipId));
     await rm(dir, { recursive: true, force: true });
-    // Mirror the append route: re-read meta so concurrent autosaves win, and
-    // build the editing proxy off the request path.
-    const latestMeta = await ownedMeta(id, c.get("user"));
-    if (latestMeta) {
-      latestMeta.updatedAt = Date.now();
-      await writeMeta(latestMeta);
-    }
+    // Mirror the append route: re-read and write meta under withProjectWrite
+    // so concurrent autosaves win, and build the editing proxy off the request path.
+    const latestMeta = await withProjectWrite(id, async () => {
+      const current = await ownedMeta(id, user);
+      if (!current) return null;
+      current.updatedAt = Date.now();
+      await writeMeta(current);
+      return current;
+    });
     void buildProxyFromOriginal(id, clipId).catch((error) =>
       console.error(`[projects] proxy ${id}/${clipId} failed:`, error),
     );
@@ -1820,6 +1868,8 @@ projectsApp.post("/:id/clips/:clipId/original/complete", async (c) => {
       { error: error instanceof Error ? error.message : String(error) },
       500,
     );
+  } finally {
+    clipUploadBusy.delete(busyKey);
   }
 });
 
@@ -1834,7 +1884,7 @@ projectsApp.post("/:id/clips/:clipId/original", async (c) => {
   }
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "No video body" }, 400);
-  const tmp = clipOriginalPath(id, clipId) + ".part";
+  const tmp = `${clipOriginalPath(id, clipId)}.tmp-${process.pid}-${randomUUID()}`;
   try {
     await pipeline(Readable.fromWeb(body as never), createWriteStream(tmp));
     await rename(tmp, clipOriginalPath(id, clipId));
@@ -1856,33 +1906,36 @@ projectsApp.post("/:id/clips/:clipId/original", async (c) => {
 projectsApp.delete("/:id/clips/:clipId/original", async (c) => {
   const id = c.req.param("id");
   const clipId = c.req.param("clipId");
-  if (!okId(clipId)) return c.json({ error: "Not found" }, 404);
-  const meta = await ownedMeta(id, c.get("user"));
-  const clip = meta?.clips.find((entry) => entry.id === clipId);
-  if (!meta || !clip) {
-    return c.json({ error: "Not found" }, 404);
-  }
-  if (clip.objectUpload) {
-    await abortSourceMultipart(
-      clip.objectUpload.key,
-      clip.objectUpload.id,
-    ).catch(() => {});
-    delete clip.objectUpload;
-  }
-  if (clip.originalObjectKey && clipOwnsStoredSource(id, clip)) {
-    await deleteStoredSource(clip.originalObjectKey);
-  }
-  if (clip.originalObjectKey) {
-    delete clip.originalObjectKey;
-    delete clip.originalBytes;
-  }
-  delete clip.mediaProjectId;
-  await rm(clipOriginalPath(id, clipId), { force: true });
-  await rm(clipUploadPath(id, clipId), { force: true });
-  await rm(clipPartsDir(id, clipId), { recursive: true, force: true });
-  meta.updatedAt = Date.now();
-  await writeMeta(meta);
-  return c.json({ ok: true });
+  if (!okId(id) || !okId(clipId)) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
+  return withProjectWrite(id, async () => {
+    const meta = await ownedMeta(id, user);
+    const clip = meta?.clips.find((entry) => entry.id === clipId);
+    if (!meta || !clip) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    if (clip.objectUpload) {
+      await abortSourceMultipart(
+        clip.objectUpload.key,
+        clip.objectUpload.id,
+      ).catch(() => {});
+      delete clip.objectUpload;
+    }
+    if (clip.originalObjectKey && clipOwnsStoredSource(id, clip)) {
+      await deleteStoredSource(clip.originalObjectKey);
+    }
+    if (clip.originalObjectKey) {
+      delete clip.originalObjectKey;
+      delete clip.originalBytes;
+    }
+    delete clip.mediaProjectId;
+    await rm(clipOriginalPath(id, clipId), { force: true });
+    await rm(clipUploadPath(id, clipId), { force: true });
+    await rm(clipPartsDir(id, clipId), { recursive: true, force: true });
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return c.json({ ok: true });
+  });
 });
 
 /* clip thumbnail for the project picker — generated on ingest, lazily
@@ -1959,10 +2012,16 @@ projectsApp.get("/:id/clips/:clipId/video", async (c) => {
         .on("end", () => resolve(Buffer.concat(chunks)))
         .on("error", reject);
     });
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = m?.[1] ? parseInt(m[1], 10) : 0;
-    const end = Math.min(m?.[2] ? parseInt(m[2], 10) : size - 1, size - 1);
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range ?? "");
+  if (m && (m[1] || m[2])) {
+    let start = 0;
+    let end = size - 1;
+    if (m[1]) {
+      start = parseInt(m[1], 10);
+      if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
+    } else {
+      start = Math.max(0, size - parseInt(m[2]!, 10));
+    }
     if (start >= size || start > end) {
       return new Response(null, {
         status: 416,
@@ -1979,6 +2038,9 @@ projectsApp.get("/:id/clips/:clipId/video", async (c) => {
       },
     });
   }
+  if (!size) {
+    return new Response("", { headers: { ...base, "Content-Length": "0" } });
+  }
   const body = await slice(0, size - 1);
   return new Response(new Uint8Array(body), {
     headers: { ...base, "Content-Length": String(size) },
@@ -1988,28 +2050,35 @@ projectsApp.get("/:id/clips/:clipId/video", async (c) => {
 /* Move a project to recoverable trash; the sweep hard-deletes it after 5d. */
 projectsApp.delete("/:id", async (c) => {
   const id = c.req.param("id");
-  const meta = await ownedMeta(id, c.get("user"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  meta.deletedAt = Date.now();
-  meta.updatedAt = meta.deletedAt;
-  await writeMeta(meta);
-  return c.json({
-    ok: true,
-    recoverableUntil: meta.deletedAt + TRASH_KEEP_MS,
+  if (!okId(id)) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
+  return withProjectWrite(id, async () => {
+    const meta = await ownedMeta(id, user);
+    if (!meta) return c.json({ error: "Not found" }, 404);
+    meta.deletedAt = Date.now();
+    meta.updatedAt = meta.deletedAt;
+    await writeMeta(meta);
+    return c.json({
+      ok: true,
+      recoverableUntil: meta.deletedAt + TRASH_KEEP_MS,
+    });
   });
 });
 
 projectsApp.post("/:id/restore", async (c) => {
   const id = c.req.param("id");
   if (!okId(id)) return c.json({ error: "Not found" }, 404);
-  const meta = await readMeta(id);
-  if (!meta || !meta.deletedAt || !canAccess(meta, c.get("user"))) {
-    return c.json({ error: "Not found" }, 404);
-  }
-  delete meta.deletedAt;
-  meta.updatedAt = Date.now();
-  await writeMeta(meta);
-  return c.json({ ok: true });
+  const user = c.get("user");
+  return withProjectWrite(id, async () => {
+    const meta = await readMeta(id);
+    if (!meta || !meta.deletedAt || !canAccess(meta, user)) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    delete meta.deletedAt;
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return c.json({ ok: true });
+  });
 });
 
 async function projectIds(): Promise<string[]> {

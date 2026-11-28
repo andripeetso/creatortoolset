@@ -5,10 +5,14 @@ import Foundation
 enum LaunchAgent {
     /// What a button may ask for; any other word is refused.
     static let verbs = ["start", "stop", "restart"]
+    /// Only LaunchAgents in Creator Toolset's own namespace may be started, stopped or restarted.
+    static let allowedPrefixes = ["com.creatortoolset.", "creatortoolset."]
 
-    /// A reverse-DNS label: letters, digits, dots, dashes and underscores, not empty, not long.
+    /// A reverse-DNS label in Creator Toolset's namespace: letters, digits, dots, dashes and underscores, not empty, not long.
     static func isValid(_ label: String) -> Bool {
-        !label.isEmpty && label.count <= 200 && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }
+        guard !label.isEmpty, label.count <= 200, !label.contains(".."), !label.hasSuffix("."),
+              label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }) else { return false }
+        return allowedPrefixes.contains { label.hasPrefix($0) && label.count > $0.count }
     }
 
     /// The launchctl arguments for a verb on one agent of the user's session (`uid`), or nil for a bad verb or label.

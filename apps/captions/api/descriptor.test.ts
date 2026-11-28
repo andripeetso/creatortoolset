@@ -37,6 +37,25 @@ describe("the iPhone app's link file", () => {
     vi.stubEnv("IOS_APP_IDS", "ABCDE12345.com.example.app, FGHIJ67890.com.example.other");
     expect((await read()).appIDs).toEqual(["ABCDE12345.com.example.app", "FGHIJ67890.com.example.other"]);
   });
+
+  it("keeps descriptor, apple-app-site-association and POST /oauth/token working when APP_SECRET is unset", async () => {
+    const { env } = await import("./lib/env");
+    const before = env.appSecret;
+    try {
+      env.appSecret = "";
+      expect((await app.request("http://localhost/.well-known/creator-toolset/server")).status).toBe(200);
+      expect((await app.request("http://localhost/.well-known/apple-app-site-association")).status).toBe(200);
+      const token = await app.request("http://localhost/oauth/token", { method: "POST" });
+      expect(token.status).toBe(400);
+      expect(await token.json()).toMatchObject({ error: "invalid_request" });
+      // MCP OAuth routes still stay 404 when APP_SECRET is unset
+      expect((await app.request("http://localhost/.well-known/oauth-authorization-server")).status).toBe(404);
+      expect((await app.request("http://localhost/oauth/authorize")).status).toBe(404);
+      expect((await app.request("http://localhost/api/oauth/register", { method: "POST" })).status).toBe(404);
+    } finally {
+      env.appSecret = before;
+    }
+  });
 });
 
 describe("endpoints", () => {

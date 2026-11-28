@@ -46,4 +46,35 @@ it("a browser whose copy is current gets no body, and a kept picture says so", a
   const older = await app.request("/pic", { headers: { "if-modified-since": new Date(0).toUTCString() } });
   expect(older.status).toBe(200);
   expect(await older.text()).toBe("jpeg");
+  expect(first.headers.get("etag")).toMatch(/^"4-\d+"$/);
+});
+
+it("handles RFC 9110 suffix ranges (bytes=-500) and 0-byte files safely", async () => {
+  const payload = "A".repeat(700) + "B".repeat(500);
+  const big = path.join(dir, "big.mp4");
+  writeFileSync(big, payload);
+  const empty = path.join(dir, "empty2.mp4");
+  writeFileSync(empty, "");
+  const app = new Hono();
+  app.get("/big", (c) => sendFile(c, big, "video/mp4"));
+  app.get("/empty", (c) => sendFile(c, empty, "video/mp4"));
+
+  const suffix = await app.request("/big", { headers: { Range: "bytes=-500" } });
+  expect(suffix.status).toBe(206);
+  expect(suffix.headers.get("content-range")).toBe("bytes 700-1199/1200");
+  expect(suffix.headers.get("content-length")).toBe("500");
+  expect(await suffix.text()).toBe("B".repeat(500));
+
+  const oversizedSuffix = await app.request("/big", { headers: { Range: "bytes=-5000" } });
+  expect(oversizedSuffix.status).toBe(206);
+  expect(oversizedSuffix.headers.get("content-range")).toBe("bytes 0-1199/1200");
+
+  const emptyRange = await app.request("/empty", { headers: { Range: "bytes=-500" } });
+  expect(emptyRange.status).toBe(416);
+  expect(emptyRange.headers.get("content-range")).toBe("bytes */0");
+
+  const emptyFull = await app.request("/empty");
+  expect(emptyFull.status).toBe(200);
+  expect(emptyFull.headers.get("content-length")).toBe("0");
+  expect(await emptyFull.text()).toBe("");
 });

@@ -1,3 +1,4 @@
+import CreatorToolsetShared
 import Foundation
 
 // An edit's original video and sound files for the page's player, as `ctlocal://media/<base64url of the path>`
@@ -373,20 +374,14 @@ enum MediaFiles {
     }
 
     static func url(path: String) -> URL {
-        let b64 = Data(path.utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return URL(string: "\(ProjectScheme.scheme)://\(host)/\(b64)")!
+        URL(string: "\(ProjectScheme.scheme)://\(host)/\(Base64URL.encode(Data(path.utf8)))")!
     }
 
     /// The absolute path in a ctlocal://media/<base64url, no padding> URL; nil for anything else.
     static func path(from url: URL) -> String? {
         guard url.host == host else { return nil }
-        var b64 = String(url.path.dropFirst())
-        guard !b64.isEmpty, b64.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
-        b64 = b64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
-        guard let data = Data(base64Encoded: b64), let path = String(data: data, encoding: .utf8), path.hasPrefix("/") else { return nil }
+        let b64 = String(url.path.dropFirst())
+        guard !b64.isEmpty, let data = Base64URL.decode(b64), let path = String(data: data, encoding: .utf8), path.hasPrefix("/") else { return nil }
         return path
     }
 

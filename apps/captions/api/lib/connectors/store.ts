@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { env } from "../env";
@@ -111,6 +111,11 @@ export function removeAccount(user: string, key: string): boolean {
   if (accounts.length === cur.length) return false;
   write(user, { accounts });
   return true;
+}
+
+export function dropConnectors(user: string): void {
+  rmSync(fileOf(user), { force: true });
+  cache.delete(user);
 }
 
 export const findAccount = (user: string, key: string) => readConnectors(user).accounts.find((a) => a.key === key) ?? null;

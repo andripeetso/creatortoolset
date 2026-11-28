@@ -38,6 +38,7 @@ export async function sendFile(c: Context, p: string, type: string, download?: s
     "Accept-Ranges": "bytes",
     "Cache-Control": cache,
     "Last-Modified": new Date(st.mtimeMs).toUTCString(),
+    ETag: `"${size}-${Math.floor(st.mtimeMs)}"`,
   };
   // the browser's copy is still this file: no body (HTTP dates are whole seconds)
   const since = Date.parse(c.req.header("if-modified-since") ?? "");
@@ -49,7 +50,7 @@ export async function sendFile(c: Context, p: string, type: string, download?: s
   let end = size - 1;
   let status = 200;
   const m = !download && /^bytes=(\d*)-(\d*)$/.exec(c.req.header("range") ?? "");
-  if (m) {
+  if (m && (m[1] || m[2])) {
     if (m[1]) {
       start = Number(m[1]);
       if (m[2]) end = Math.min(Number(m[2]), size - 1);

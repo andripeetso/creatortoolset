@@ -54,6 +54,7 @@ const COMPUTER_KEY = /^ctk_[a-f0-9]{48}$/;
 export const UNREACHABLE = "Your computer isn't reachable right now. Open Creator Toolset on it and ask again.";
 /** AI apps by where they send the person back: the same names the app's Headless access rows use. */
 const KNOWN: Record<string, string> = { 'chatgpt.com': 'ChatGPT', 'chat.openai.com': 'ChatGPT', 'claude.ai': 'Claude', 'claude.com': 'Claude' };
+const RESERVED_NAMES = new Set(Object.values(KNOWN).map((v) => v.toLowerCase()));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
@@ -147,8 +148,11 @@ export function registerClient(gw: GatewayDeps, b: Record<string, unknown>): Res
     return json(400, { error: 'invalid_redirect_uri', error_description: 'redirect_uris: 1 to 5 https links (http only on localhost)' });
   }
   const m: Client['m'] = b.token_endpoint_auth_method === 'client_secret_post' || b.token_endpoint_auth_method === 'client_secret_basic' ? b.token_endpoint_auth_method : 'none';
-  const host = new URL(uris[0] as string).hostname;
-  const name = KNOWN[host] ?? ((typeof b.client_name === 'string' && b.client_name.trim().slice(0, 60)) || host);
+  const hosts = (uris as string[]).map((u) => new URL(u).hostname);
+  const brands = hosts.map((h) => KNOWN[h]);
+  const known = brands[0] && brands.every((v) => v === brands[0]) ? brands[0] : undefined;
+  const asked = typeof b.client_name === 'string' ? b.client_name.trim().slice(0, 60) : '';
+  const name = known ?? (asked && !RESERVED_NAMES.has(asked.toLowerCase()) ? asked : hosts[0]!);
   const body = Buffer.from(JSON.stringify({ n: name, r: uris, m } satisfies Client)).toString('base64url');
   const id = `${body}.${tag(gw, `client:${body}`).slice(0, 32)}`;
   return json(201, {
@@ -325,7 +329,15 @@ export async function computerCallback(gw: GatewayDeps, url: URL): Promise<Respo
 /** POST /oauth/token (grant_type=authorization_code): the AI app swaps its code for its token here. PKCE proves it started the sign-in. */
 export function exchangeCode(gw: GatewayDeps, p: Record<string, string>, authorization: string | null): Response {
   const basic = /^Basic (.+)$/i.exec(authorization ?? '')?.[1];
-  const [basicId, basicSecret] = basic ? Buffer.from(basic, 'base64').toString().split(':').map(decodeURIComponent) : [];
+  let basicId: string | undefined;
+  let basicSecret: string | undefined;
+  if (basic) {
+    try {
+      [basicId, basicSecret] = Buffer.from(basic, 'base64').toString().split(':').map(decodeURIComponent);
+    } catch {
+      return json(401, { error: 'invalid_client' });
+    }
+  }
   const clientId = p.client_id || basicId || '';
   const client = clientOf(gw, clientId);
   if (!client) return json(401, { error: 'invalid_client' });

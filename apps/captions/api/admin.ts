@@ -7,6 +7,7 @@ import { secureAttr, type AuthVars } from "./auth";
 import { VIEW_AS } from "./lib/view-as";
 import { addMember, forgetAccount, ownedTeamWithMembers, workspaceOf } from "./lib/workspaces";
 import { forgetGrants } from "./library/grants";
+import { dropUserDevices } from "./lib/devices";
 import { deleteUserContent, keepDaysFor } from "./retention";
 import { dirBytes, keptView, type Stores } from "./kept";
 import { cpuProfile } from "./lib/cpu-profile";
@@ -204,10 +205,11 @@ adminApp.delete("/users/:username", async (c) => {
   }
   const team = ownedTeamWithMembers(target.username);
   if (team) return c.json({ error: `${target.username} owns ${team.name}, which has other members: remove them first` }, 409);
-  await deleteUserContent(target.username);
   deleteUser(target.username);
   forgetAccount(target.username);
   forgetGrants(target.username);
+  dropUserDevices(target.username);
+  await deleteUserContent(target.username);
   return c.json({ ok: true });
 });
 

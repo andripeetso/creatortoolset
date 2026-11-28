@@ -4,7 +4,7 @@
 // go to the server on this Mac as its owner's profile. An empty account server (This Mac) means no account step.
 import AppKit
 import AuthenticationServices
-import CryptoKit
+import CreatorToolsetShared
 import Foundation
 
 /// The optional account server for the first run's Apple or Google sign-in, when none is set. It has nothing to do with
@@ -77,28 +77,7 @@ struct AccountProfile: Codable, Equatable {
     }
 }
 
-/// A PKCE pair: the app keeps `verifier` (32 random bytes, base64url, 43 chars) and sends `challenge`
-/// (base64url of its SHA-256) when it starts a sign-in, so only this app can redeem the code that sign-in ends with.
-struct Pkce {
-    let verifier: String
-    let challenge: String
-
-    init(verifier: String) {
-        self.verifier = verifier
-        challenge = base64url(Data(SHA256.hash(data: Data(verifier.utf8))))
-    }
-
-    static func make() -> Pkce {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return Pkce(verifier: base64url(Data(bytes)))
-    }
-}
-
-func base64url(_ data: Data) -> String {
-    data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-        .replacingOccurrences(of: "=", with: "")
-}
+typealias Pkce = CreatorToolsetShared.Pkce
 
 enum AccountError: LocalizedError, Equatable {
     /// The server has no sign-in yet (404 or 501).

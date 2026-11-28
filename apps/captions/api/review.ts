@@ -1645,7 +1645,7 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
   const v = await viewer(c);
   const n = Number(c.req.param("n"));
   const version = v?.meta.versions.find((x) => x.n === n);
-  if (!v || !version) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage || !version) return c.json({ error: "Not found" }, 404);
   const user = c.get("user");
   const id = v.meta.id;
   if (version.removed) return c.json(REMOVED, 410);
@@ -1680,7 +1680,7 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
 
 reviewApp.patch("/assets/:id", async (c) => {
   const v = await viewer(c);
-  if (!v) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage) return c.json({ error: "Not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as {
     name?: unknown;
     projectId?: unknown;
@@ -1733,7 +1733,7 @@ reviewApp.post("/:id/retry", async (c) => {
 
 reviewApp.delete("/assets/:id", async (c) => {
   const v = await viewer(c);
-  if (!v) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage) return c.json({ error: "Not found" }, 404);
   await trashAsset(v.meta.id);
   return c.json({ ok: true });
 });
@@ -1957,7 +1957,7 @@ reviewApp.post("/assets/:id/stack", async (c) => {
   const v = await viewer(c);
   const body = (await c.req.json().catch(() => null)) as { from?: unknown } | null;
   const fromId = typeof body?.from === "string" ? body.from : "";
-  if (!v || !UUID.test(fromId) || fromId === v.meta.id) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage || !UUID.test(fromId) || fromId === v.meta.id) return c.json({ error: "Not found" }, 404);
   const toId = v.meta.id;
   // Both locks are held: read and write the files directly, never updateMeta.
   const result = await withReviewLocks(toId, fromId, async () => {
@@ -2023,7 +2023,7 @@ async function saveOrder(meta: Meta, comments: Comment[], order: number[]): Prom
 reviewApp.post("/assets/:id/order", async (c) => {
   const v = await viewer(c);
   const body = (await c.req.json().catch(() => null)) as { order?: unknown } | null;
-  if (!v) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage) return c.json({ error: "Not found" }, 404);
   const order = Array.isArray(body?.order) ? body.order.map(Number) : [];
   const id = v.meta.id;
   const result = await withLock(id, async () => {
@@ -2050,7 +2050,7 @@ reviewApp.post("/assets/:id/order", async (c) => {
 reviewApp.post("/assets/:id/unstack", async (c) => {
   const v = await viewer(c);
   const body = (await c.req.json().catch(() => null)) as { n?: unknown } | null;
-  if (!v) return c.json({ error: "Not found" }, 404);
+  if (!v?.manage) return c.json({ error: "Not found" }, 404);
   const id = v.meta.id;
   let made: string[] = [];
   const result = await withLock(id, async () => {
@@ -2465,7 +2465,8 @@ reviewApp.post("/notifications/read", async (c) => {
 reviewApp.get("/p/:token", async (c) => {
   const project = await sharedProject(c.req.param("token"));
   if (!project) return c.json({ error: "Not found" }, 404);
-  const metas = (await allMetas()).filter((m) => m.projectId === project.id && m.owner === project.owner);
+  const blur = await blurFacesIn(project.owner, project.workspace);
+  const metas = (await allMetas()).filter((m) => m.projectId === project.id && m.owner === project.owner && (!blur || !showsUnblurred(m)));
   metas.sort((a, b) => b.updatedAt - a.updatedAt);
   return c.json(
     { name: project.name, assets: metas.map((m) => publicAsset(m, false, project.share!.download)) },

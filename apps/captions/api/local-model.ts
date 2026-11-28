@@ -131,6 +131,13 @@ function saved(username: string): LocalModel | null {
  */
 export const localModelOf = (username: string): LocalModel | null => (mayHave(username) ? saved(username) : null);
 
+export function dropLocalModel(username: string): void {
+  const file = fileOf(username);
+  if (file) rmSync(file, { force: true });
+  cache.delete(username);
+  cache.delete(username.toLowerCase());
+}
+
 /** The names a model server lists at GET /v1/models, 200 at most; none when it does not answer within 3 seconds. */
 async function modelsAt(url: string): Promise<string[]> {
   try {

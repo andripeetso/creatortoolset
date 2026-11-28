@@ -182,4 +182,58 @@ describe("Workshop share progress and uploads", () => {
       delete process.env.LIBRARY_DISK_RESERVE_GB;
     }
   });
+
+  it("serializes parallel delivery uploads and progress updates without dropping entries", async () => {
+    const token = await makeAll();
+    const shares = JSON.parse(readFileSync(sharesFile, "utf8")) as Shares;
+    shares[token]!.deliveries = [];
+    writeFileSync(sharesFile, JSON.stringify(shares));
+
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    try {
+      const names = Array.from({ length: 8 }, (_, i) => `slide-${i + 1}.png`);
+      const uploads = names.map((name) =>
+        app.request(`/api/workshop-share/${token}/deliveries?name=${name}`, {
+          method: "POST",
+          headers: { "Content-Type": "image/png", "Content-Length": "4" },
+          body: "data",
+        }),
+      );
+      const progress = call("POST", `/api/workshop-share/${token}/progress`, { state: "producing", by: "Ada" });
+      const responses = await Promise.all([...uploads, progress]);
+      for (const r of responses) expect(r.status).toBe(200);
+
+      const saved = JSON.parse(readFileSync(sharesFile, "utf8"))[token] as {
+        deliveries: Array<{ name: string }>;
+        progress: { state: string; by: string };
+      };
+      expect(saved.deliveries.map((d) => d.name).sort()).toEqual([...names].sort());
+      expect(saved.progress).toMatchObject({ state: "producing", by: "Ada" });
+    } finally {
+      delete process.env.LIBRARY_DISK_RESERVE_GB;
+    }
+  });
+
+  it("sanitizes untrusted Content-Type and sets sandbox/nosniff headers on ?download=1", async () => {
+    const token = await makeAll();
+    const html = "<script>alert(1)</script>";
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    try {
+      const up = await app.request(`/api/workshop-share/${token}/deliveries?name=evil.html`, {
+        method: "POST",
+        headers: { "Content-Type": "text/html", "Content-Length": String(html.length) },
+        body: html,
+      });
+      expect(up.status).toBe(200);
+      const { id } = (await up.json()) as { id: string };
+      const down = await app.request(`/api/workshop-share/${token}/deliveries/${id}?download=1`);
+      expect(down.status).toBe(200);
+      expect(down.headers.get("content-type")).toBe("application/octet-stream");
+      expect(down.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(down.headers.get("content-security-policy")).toBe("sandbox");
+      expect(down.headers.get("content-disposition")).toContain("evil.html");
+    } finally {
+      delete process.env.LIBRARY_DISK_RESERVE_GB;
+    }
+  });
 });

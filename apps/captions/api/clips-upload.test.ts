@@ -80,6 +80,20 @@ describe("a clip's stored type", () => {
     expect(down.headers.get("content-type")).toBe("application/octet-stream");
     expect(down.headers.get("x-content-type-options")).toBe("nosniff");
   });
+
+  it("handles RFC 9110 suffix ranges (bytes=-500) on /play", async () => {
+    const payload = Buffer.from("A".repeat(700) + "B".repeat(500));
+    const res = await app.request("/api/clips?name=r.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "content-length": String(payload.length) },
+      body: payload,
+    });
+    const { id } = (await res.json()) as { id: string };
+    const suffix = await app.request(`/api/clips/${id}/play`, { headers: { Range: "bytes=-500" } });
+    expect(suffix.status).toBe(206);
+    expect(suffix.headers.get("content-range")).toBe("bytes 700-1199/1200");
+    expect(await suffix.text()).toBe("B".repeat(500));
+  });
 });
 
 describe("Video Notes under Blur faces", () => {

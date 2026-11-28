@@ -287,7 +287,10 @@ final class LocationAgent: @unchecked Sendable {
         body["folders"] = [folder]
         guard let r = try? api.call("POST", "/api/devices/relay/report", body, tries: 2, timeout: 60), r.status == 200,
               let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any], let list = o["index"] as? [[String: Any]] else { return [] }
-        let pairs = { (l: [[String: Any]]) in l.compactMap { x in (x["folder"] as? String).flatMap { f in (x["path"] as? String).map { (folder: f, path: $0, blur: x["blur"] as? Bool ?? false) } } } }
+        let pairs = { (l: [[String: Any]]) in l.compactMap { x -> (folder: String, path: String, blur: Bool)? in
+            guard let f = x["folder"] as? String, let p = x["path"] as? String, MediaFiles.isPlainMedia(p) else { return nil }
+            return (folder: f, path: p, blur: x["blur"] as? Bool ?? false)
+        } }
         filmedAsked += pairs(o["filmed"] as? [[String: Any]] ?? []).map { (folder: $0.folder, path: $0.path) }
         return pairs(list)
     }
@@ -295,9 +298,17 @@ final class LocationAgent: @unchecked Sendable {
     /// The known files a report asked when they were filmed (ReportAnswer.filmed), answered after the scan.
     private var filmedAsked: [(folder: String, path: String)] = []
 
-    private func sendFilmed(folder: String, path: String) {
-        guard let size = places.guarded(path, { Places.size(path) }) ?? nil,
-              let read = places.guarded(path, deadline: 30, { MacIndex.filmed(path) }) else { return }
+    /// The real path of a server-named media file when it lies inside a folder granted to this server (MediaFiles.gate).
+    func gated(_ path: String, granted: [String]? = nil) -> String? {
+        let allowed = granted ?? MediaFiles.granted(server: server, workspace: nil)
+        guard case .file(let real, _) = MediaFiles.gate(path, granted: allowed, places: places) else { return nil }
+        return real
+    }
+
+    func sendFilmed(folder: String, path: String, granted: [String]? = nil) {
+        guard let real = gated(path, granted: granted),
+              let size = places.guarded(real, { Places.size(real) }) ?? nil,
+              let read = places.guarded(real, deadline: 30, { MacIndex.filmed(real) }) else { return }
         var body = read
         body["folder"] = folder
         body["path"] = path
@@ -307,15 +318,16 @@ final class LocationAgent: @unchecked Sendable {
 
     /// `blur`: the server's library has Blur faces on (contracts/places.ts ReportAnswer): the whole file's SHA-256 goes with it
     /// (the key its blurred render links on) and no card picture or strip, which the server would not keep anyway.
-    private func indexFile(folder: String, path: String, blur: Bool, cache: QuickCache) {
-        guard let size = places.guarded(path, { Places.size(path) }) ?? nil,
-              let quick = cache.read(ListedFile(path: path, bytes: size, mtime: Self.mtime(path)), places: places) else { return }
-        var body = MacIndex.read(path)
+    func indexFile(folder: String, path: String, blur: Bool, cache: QuickCache, granted: [String]? = nil) {
+        guard let real = gated(path, granted: granted),
+              let size = places.guarded(real, { Places.size(real) }) ?? nil,
+              let quick = cache.read(ListedFile(path: real, bytes: size, mtime: Self.mtime(real)), places: places) else { return }
+        var body = MacIndex.read(real)
         if blur {
             body["thumb"] = nil
             body["sprite"] = nil
             // a whole read of a big file on a network disk: an hour at most, else it is indexed without it
-            if let sha = places.guarded(path, deadline: 3600, { try? LibraryCopyJob.sha256(of: URL(fileURLWithPath: path)) }) ?? nil { body["sha256"] = sha }
+            if let sha = places.guarded(real, deadline: 3600, { try? LibraryCopyJob.sha256(of: URL(fileURLWithPath: real)) }) ?? nil { body["sha256"] = sha }
         }
         body["folder"] = folder
         body["name"] = (path as NSString).lastPathComponent

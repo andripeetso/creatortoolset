@@ -239,3 +239,47 @@ it("under Blur faces a share link serves no picture of a removed version that wa
     blurFaces(false);
   }
 });
+
+it("a teammate with manage: false can view a shared edit preview, but gets 404 on all 6 mutating owner routes", async () => {
+  const added = await addVersion(undefined, { owner: "ana", name: "Shared.mp4", mime: "video/mp4", bytes: 1, workspace: OWN, blurred: true, draft: { edit: "e_ro", name: "v1" } }, async (dest) => writeFileSync(dest, "x"));
+  const other = await cut(OWN, false);
+  await reviewJobsDone();
+  const id = added!.meta.id;
+  await cut(OWN, false, id); // 2 versions so order/unstack have valid targets
+  vi.doMock("./editor/store", async (orig) => ({ ...(await orig<object>()), readEdit: () => ({ id: "e_ro" }), editRole: async () => "member", seesEdit: async () => true }));
+  try {
+    expect((await app.request(`/assets/${id}`, { headers: { "x-as": "ben" } })).status).toBe(200);
+    const routes: [string, string, unknown?][] = [
+      ["POST", `/assets/${id}/v/1/captions`],
+      ["PATCH", `/assets/${id}`, { name: "Hijacked" }],
+      ["DELETE", `/assets/${id}`],
+      ["POST", `/assets/${id}/stack`, { from: other }],
+      ["POST", `/assets/${id}/order`, { order: [2, 1] }],
+      ["POST", `/assets/${id}/unstack`, { n: 2 }],
+    ];
+    for (const [method, url, body] of routes) {
+      const r = await app.request(url, body ? send(method, body, "ben") : { method, headers: { "x-as": "ben" } });
+      expect([method, url, r.status]).toEqual([method, url, 404]);
+    }
+    expect((await asset(id)).name).toBe("Cut"); // untouched and still live
+  } finally {
+    vi.doUnmock("./editor/store");
+  }
+});
+
+it("under Blur faces a shared project link (GET /p/:token) excludes unblurred videos", async () => {
+  const blurredId = await cut(STORE, false);
+  const unblurredId = await cut(STORE, true);
+  const project = await json(app.request("/projects", { ...send("POST", { name: "Mixed shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": STORE } }));
+  await app.request(`/assets/${blurredId}`, send("PATCH", { projectId: project.id }));
+  await app.request(`/assets/${unblurredId}`, send("PATCH", { projectId: project.id }));
+  const token = (await json(app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } })))).share.token;
+  expect((await json(app.request(`/p/${token}`, { headers: { "x-as": "ben" } }))).assets.map((a: { id: string }) => a.id).sort()).toEqual([blurredId, unblurredId].sort());
+  blurFaces(true);
+  try {
+    const view = await json(app.request(`/p/${token}`, { headers: { "x-as": "ben" } }));
+    expect(view.assets.map((a: { id: string }) => a.id)).toEqual([blurredId]);
+  } finally {
+    blurFaces(false);
+  }
+});

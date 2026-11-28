@@ -71,5 +71,5 @@ export function safeVaultPath(input: string): string | null {
 
 /** "Folder/Name.md" → "Folder/Name (2).md" for the second copy of a file that was changed by hand. */
 export function copyName(path: string, n: number): string {
-  return path.replace(/\.md$/, ` (${n}).md`);
+  return path.replace(/\.md$/i, ` (${n}).md`);
 }

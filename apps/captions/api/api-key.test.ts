@@ -86,9 +86,11 @@ describe("AI access key", () => {
     expect((await app.request("/api/review", { headers: full })).status).toBe(200);
     expect((await app.request("/api/projects", { headers: full })).status).toBe(200);
 
-    for (const p of ["/api/service-keys", "/api/providers", "/api/devices"]) {
-      expect((await app.request(p, { headers: full })).status).toBe(401);
+    for (const p of ["/api/service-keys", "/api/providers", "/api/devices", "/api/connect", "/api/connect/ai", "/api/server-update", "/api/server-update/apply", "/api/plugins/folder", "/api/plugins/folder/x/prepare"]) {
+      expect([p, (await app.request(p, { headers: full })).status]).toEqual([p, 401]);
     }
+    expect((await app.request("/api/connect/ai", { method: "POST", headers: json, body: JSON.stringify({ app: "Claude", on: true }) })).status).toBe(401);
+    expect((await app.request("/api/plugins/folder/x/prepare", { method: "POST", headers: json, body: "{}" })).status).toBe(401);
     // a new Full key turns the old Full key off
     newApiKey(user, "full");
     expect((await app.request("/api/workshop/sessions", { headers: full })).status).toBe(401);

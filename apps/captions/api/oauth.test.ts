@@ -134,6 +134,22 @@ describe("OAuth for the MCP server", () => {
     const basic = Buffer.from(`${encodeURIComponent(reg.client_id)}:${encodeURIComponent(reg.client_secret)}`).toString("base64");
     expect((await token({ code: b.code, code_verifier: b.verifier }, { authorization: `Basic ${basic}` })).status).toBe(200);
   });
+
+  it("assigns a known brand name only when every redirect_uri matches that brand, and returns 401 on malformed Basic auth", async () => {
+    const nameOf = async (body: Record<string, unknown>) =>
+      ((await (await register(body)).json()) as { client_name: string }).client_name;
+
+    expect(await nameOf({ client_name: "custom", redirect_uris: ["https://claude.ai/cb", "https://claude.com/cb"] })).toBe("Claude");
+    expect(await nameOf({ client_name: "ChatGPT", redirect_uris: ["https://chatgpt.com/cb", "https://evil.example/cb"] })).toBe("chatgpt.com");
+    expect(await nameOf({ client_name: "Claude", redirect_uris: ["https://chatgpt.com/cb", "https://claude.ai/cb"] })).toBe("chatgpt.com");
+    expect(await nameOf({ client_name: "  cLaUdE  ", redirect_uris: ["https://evil.example/cb"] })).toBe("evil.example");
+    expect(await nameOf({ client_name: "chatgpt", redirect_uris: ["https://evil.example/cb"] })).toBe("evil.example");
+
+    const badBasic = Buffer.from("%ZZ:secret").toString("base64");
+    const res = await token({ code: "x", code_verifier: "a".repeat(43) }, { authorization: `Basic ${badBasic}` });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "invalid_client" });
+  });
 });
 
 it("names a known app's key after its Settings row, and connecting again replaces the key", async () => {

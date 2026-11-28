@@ -1,5 +1,5 @@
 import AuthenticationServices
-import CryptoKit
+import CreatorToolsetShared
 import SwiftUI
 
 /// The person's Creator Toolset account on this phone: one Sign in with Apple, Google or GitHub, and the phone knows
@@ -292,28 +292,7 @@ struct Computer: Identifiable, Equatable {
     #endif
 }
 
-/// The app keeps `verifier` (32 random bytes, base64url) and sends `challenge` (base64url of its SHA-256) when it
-/// starts a sign-in, so only this app can swap the code that sign-in ends with.
-struct Pkce {
-    let verifier: String
-    let challenge: String
-
-    init(verifier: String) {
-        self.verifier = verifier
-        challenge = Self.base64url(Data(SHA256.hash(data: Data(verifier.utf8))))
-    }
-
-    static func make() -> Pkce {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return Pkce(verifier: base64url(Data(bytes)))
-    }
-
-    static func base64url(_ data: Data) -> String {
-        data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-}
+typealias Pkce = CreatorToolsetShared.Pkce
 
 /// Where a sign-in sheet ended: creatortoolset://account (the account) or creatortoolset://signin (a hosted server),
 /// with ?code=<a one-time code> or ?error=<the server's words>. Any other link is nil.

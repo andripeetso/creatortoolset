@@ -245,4 +245,25 @@ describe("piece shares and the policies on writes", () => {
       resetLibrarySlots();
     }
   });
+
+  it("trashing a Finals piece makes its public share link return 404 until restored", async () => {
+    const v = seed("pt1", "Trashed piece clip", "owner-a");
+    await putSource(v);
+    const p = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Draft final" }));
+    await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/items`, { versionId: v });
+    const share = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "piece", id: p.id }, scope: "view", password: "secret-piece" }));
+    const unlock = await call("", "POST", `/api/library/s/${share.token}/unlock`, { password: "secret-piece" });
+    const cookie = unlock.headers.get("set-cookie")!.split(";")[0]!;
+    // wrong-length or mismatched unlock cookie stays locked (constant-time check)
+    expect((await data(app.request(`/api/library/s/${share.token}`, { headers: { cookie: `${cookie.split("=")[0]}=short` } }))).locked).toBe(true);
+    expect((await app.request(`/api/library/s/${share.token}`, { headers: { cookie } })).status).toBe(200);
+
+    expect((await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/trash`)).status).toBe(200);
+    expect((await app.request(`/api/library/s/${share.token}`, { headers: { cookie } })).status).toBe(404);
+    expect((await app.request(`/api/library/s/${share.token}/media/${v}/play`, { headers: { cookie } })).status).toBe(404);
+    expect((await call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "piece", id: p.id }, scope: "view" })).status).toBe(404);
+
+    expect((await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/restore`)).status).toBe(200);
+    expect((await app.request(`/api/library/s/${share.token}`, { headers: { cookie } })).status).toBe(200);
+  });
 });

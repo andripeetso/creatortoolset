@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import type { AuthVars } from "./auth";
@@ -57,6 +57,13 @@ export function saveMyKey(username: string, name: MyKeyEnv, value: string | null
   writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
   renameSync(tmp, file);
   cache.set(username, next);
+}
+
+export function dropMyKeys(username: string): void {
+  const file = fileOf(username);
+  if (file) rmSync(file, { force: true });
+  cache.delete(username);
+  cache.delete(username.toLowerCase());
 }
 
 /** Who asks: a session, or a username (background work names its owner). */

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -12,8 +12,8 @@ import {
 } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { sessionOf, type AuthVars } from "./auth";
+import { sendFile } from "./lib/send-file";
 import { aiFor, anyAiConfigured, completeWithFallback, AiProviderError } from "./ai-complete";
 import type { MacUsage } from "./lib/mac-claude";
 import {
@@ -3167,52 +3167,6 @@ function settleIdle(id: string): void {
   for (const done of waiters ?? []) done();
 }
 
-/* ---- streaming ---- */
-
-/**
- * `maxAge` in seconds. A post's slides and thumbnails keep 30 days.
- */
-async function streamFile(
-  c: { req: { header: (h: string) => string | undefined } },
-  p: string,
-  type: string,
-  maxAge = 3600,
-): Promise<Response> {
-  const st = await stat(p);
-  const size = st.size;
-  const range = c.req.header("range");
-  const base = {
-    "Content-Type": type,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": `private, max-age=${maxAge}`,
-    "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-    ETag: `"${size}-${Math.floor(st.mtimeMs)}"`,
-  };
-  const body = (start: number, end: number) =>
-    Readable.toWeb(createReadStream(p, { start, end })) as unknown as ReadableStream;
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = m?.[1] ? parseInt(m[1], 10) : 0;
-    const end = Math.min(m?.[2] ? parseInt(m[2], 10) : size - 1, size - 1);
-    if (start >= size || start > end) {
-      return new Response(null, {
-        status: 416,
-        headers: { "Content-Range": `bytes */${size}` },
-      });
-    }
-    return new Response(body(start, end), {
-      status: 206,
-      headers: {
-        ...base,
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": String(end - start + 1),
-      },
-    });
-  }
-  return new Response(body(0, size - 1), {
-    headers: { ...base, "Content-Length": String(size) },
-  });
-}
 
 /* ---- routes: capability + Apify key (before /:id) ---- */
 
@@ -4316,7 +4270,7 @@ instagramApp.get("/accounts/:id/avatar", async (c) => {
   if (!meta) return c.json({ error: "Not found" }, 404);
   const p = accountAvatarPath(meta.id);
   if (!existsSync(p)) return c.json({ error: "No avatar" }, 404);
-  return streamFile(c, p, "image/jpeg");
+  return sendFile(c, p, "image/jpeg");
 });
 
 instagramApp.get("/accounts/:id", async (c) => {
@@ -4592,7 +4546,7 @@ instagramApp.get("/:id/media/:slide", async (c) => {
   if (!slide?.file) return c.json({ error: "Not ready" }, 409);
   const p = abs(meta.id, slide.file);
   if (!existsSync(p)) return c.json({ error: "Not ready" }, 409);
-  return streamFile(c, p, slide.mime || (slide.kind === "video" ? "video/mp4" : "image/jpeg"), SLIDE_CACHE_S);
+  return sendFile(c, p, slide.mime || (slide.kind === "video" ? "video/mp4" : "image/jpeg"), undefined, `private, max-age=${SLIDE_CACHE_S}`);
 });
 
 instagramApp.get("/:id/thumb/:slide", async (c) => {
@@ -4602,7 +4556,7 @@ instagramApp.get("/:id/thumb/:slide", async (c) => {
   if (!slide) return c.json({ error: "Not found" }, 404);
   const p = slide.thumb ? abs(meta.id, slide.thumb) : "";
   if (!p || !existsSync(p)) return c.json({ error: "No thumbnail" }, 404);
-  return streamFile(c, p, "image/jpeg", SLIDE_CACHE_S);
+  return sendFile(c, p, "image/jpeg", undefined, `private, max-age=${SLIDE_CACHE_S}`);
 });
 
 /** How many of a post's slides an AI is shown, and how big. */

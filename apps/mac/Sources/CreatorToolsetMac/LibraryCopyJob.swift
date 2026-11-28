@@ -46,7 +46,7 @@ struct LibraryCopyJob {
     let api: DeviceAPI
     let step: EditorJob
     var stopped: @Sendable () -> Bool = { false }
-    /// the folders the person gave this app (MediaFiles.swift): a source path outside them is never read; the server's file is
+    /// the folders the person gave this app (MediaFiles.swift): neither source paths nor the copy's folder may lie outside them
     var granted: [String] = []
     var beatEvery: TimeInterval = 30
 
@@ -237,6 +237,29 @@ struct LibraryCopyJob {
         (json?.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String] }) ?? []
     }
 
+    /// Whether two URLs share scheme, host (case-insensitive) and effective port (80 for http, 443 for https).
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        guard let sa = a.scheme?.lowercased(), let sb = b.scheme?.lowercased(), sa == sb,
+              let ha = a.host?.lowercased(), let hb = b.host?.lowercased(), ha == hb else { return false }
+        let port = { (u: URL, s: String) in u.port ?? (s == "https" ? 443 : s == "http" ? 80 : nil) }
+        return port(a, sa) == port(b, sb)
+    }
+
+    /// A server-supplied relative URL path on `base`: starts with one `/` (never `//` or `/\`) and resolves to `base`'s origin.
+    static func serverURL(_ path: String, base: URL) -> URL? {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.hasPrefix("/\\"),
+              let url = URL(string: path, relativeTo: base)?.absoluteURL,
+              sameOrigin(url, base) else { return nil }
+        return url
+    }
+
+    /// Strips `Authorization` when a redirect leaves `base`'s scheme, host or port.
+    static func redirected(_ request: URLRequest, base: URL) -> URLRequest {
+        var next = request
+        if next.url.map({ !sameOrigin($0, base) }) ?? true { next.setValue(nil, forHTTPHeaderField: "Authorization") }
+        return next
+    }
+
     // MARK: the job
 
     func run() -> CardJob.End {
@@ -254,10 +277,13 @@ struct LibraryCopyJob {
         guard let device = o["device"], !device.isEmpty, !device.contains("/") else {
             return fail("The server is older than this app: update it to keep copies on this Mac.")
         }
-        guard let library = o["library"], let copy = o["copy"], let path = o["root"], MediaFiles.isPlain(path), path != "/" else {
+        guard let library = o["library"], let copy = o["copy"], let path = o["root"], MediaFiles.isPlain(path), !path.contains("\0"), path != "/" else {
             return fail("The copy's folder is missing from the job.")
         }
-        let root = URL(fileURLWithPath: path)
+        guard Imports.inside(path, granted) != nil else {
+            return fail("The copy's folder is not in a folder Creator Toolset was given on this Mac.")
+        }
+        let root = URL(fileURLWithPath: Imports.resolved(path))
         func withFree(_ body: [String: Any]) -> [String: Any] {
             var b = body
             if let f = Self.freeBytes(root) { b["free"] = f }
@@ -395,8 +421,13 @@ struct LibraryCopyJob {
     /// from a partial already there). Synced; its size and SHA-256.
     func fetch(into partial: URL, size: Int64, paths: [String], halt: @escaping () -> Bool) throws -> (size: Int64, sha: String) {
         let local = source(paths, size: size)
-        guard local != nil || step.options["url"] != nil else {
-            throw CopyRefused(why: "This Mac can't read the file: it is in none of the folders this app was given, and the server has no copy of it.")
+        if local == nil {
+            guard step.options["url"] != nil else {
+                throw CopyRefused(why: "This Mac can't read the file: it is in none of the folders this app was given, and the server has no copy of it.")
+            }
+            guard Self.serverURL(o("url"), base: api.base) != nil else {
+                throw CopyRefused(why: "The server sent a URL this Mac won't download from.")
+            }
         }
         // App Nap and timer throttling stay off while a file copies, not longer
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Copying a file into a copy of the Media Library")
@@ -436,13 +467,16 @@ struct LibraryCopyJob {
     /// op "send": this Mac holds the original another computer's copy needs. Its bytes, streamed from disk, go to the
     /// server, which hashes them (409: not the original).
     private func send(_ base: String, fail: (String) -> CardJob.End) -> CardJob.End {
-        guard let size = Int64(o("size")), !o("url").isEmpty else { return fail("The server sent a file this Mac can't send.") }
+        let urlPath = o("url")
+        guard let size = Int64(o("size")), Self.serverURL(urlPath, base: api.base) != nil else {
+            return fail("The server sent a file this Mac can't send.")
+        }
         guard let file = source(Self.list(step.options["paths"]), size: size) else { return fail("The original is not on this Mac any more") }
         let beat = beating(base, lost: Flag()) { true }
         defer { beat.cancel() }
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Sending a file for a copy of the Media Library")
         defer { ProcessInfo.processInfo.endActivity(activity) }
-        guard let reply = try? api.uploadFile(o("url"), file: file, type: "application/octet-stream") else {
+        guard let reply = try? api.uploadFile(urlPath, file: file, type: "application/octet-stream") else {
             return .failed("This Mac could not reach the server.")
         }
         switch reply.status {
@@ -455,12 +489,15 @@ struct LibraryCopyJob {
 
     /// GET `path` on the server with the device token, from byte `offset` on (Range), streamed into `sink`.
     private func download(_ path: String, from offset: Int64, into sink: Sink, halt: @escaping () -> Bool) throws {
-        var request = URLRequest(url: URL(string: path, relativeTo: api.base) ?? api.base)
+        guard let url = Self.serverURL(path, base: api.base) else {
+            throw CopyRefused(why: "The server sent a URL this Mac won't download from.")
+        }
+        var request = URLRequest(url: url)
         request.timeoutInterval = 120   // between bytes, not for the whole file
         request.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
         request.setValue("CreatorToolsetMac/\(appVersion)", forHTTPHeaderField: "User-Agent")
         if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
-        let stream = Stream(sink: sink, offset: offset, halt: halt, host: api.base.host)
+        let stream = Stream(sink: sink, offset: offset, halt: halt, base: api.base)
         let session = URLSession(configuration: .ephemeral, delegate: stream, delegateQueue: nil)
         session.dataTask(with: request).resume()
         stream.done.wait()
@@ -518,24 +555,22 @@ private final class Stream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     let sink: Sink
     let offset: Int64
     let halt: () -> Bool
-    let host: String?
+    let base: URL
     let done = DispatchSemaphore(value: 0)
     var status = 0
     var error: Error?
 
-    init(sink: Sink, offset: Int64, halt: @escaping () -> Bool, host: String?) {
+    init(sink: Sink, offset: Int64, halt: @escaping () -> Bool, base: URL) {
         self.sink = sink
         self.offset = offset
         self.halt = halt
-        self.host = host
+        self.base = base
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         // the token is for the server only: a stored file served from elsewhere gets no Authorization
-        var next = request
-        if request.url?.host != host { next.setValue(nil, forHTTPHeaderField: "Authorization") }
-        completionHandler(next)
+        completionHandler(LibraryCopyJob.redirected(request, base: base))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

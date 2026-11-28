@@ -64,11 +64,14 @@ test("safeVaultPath keeps folders, adds .md, and refuses escapes and hidden fold
   assert.equal(safeVaultPath(".obsidian/plugins/x/main.js"), null);
   assert.equal(safeVaultPath("Notes/.obsidian/plugins/x/main"), null);
   assert.equal(safeVaultPath("Notes/.trash/Old"), null);
+  assert.equal(safeVaultPath("Scripts/NOTE.MD"), "Scripts/NOTE.MD");
   assert.equal(safeVaultPath(""), null);
 });
 
 test("copyName numbers a second copy before the extension", () => {
   assert.equal(copyName("Scripts/Name.md", 2), "Scripts/Name (2).md");
+  assert.equal(copyName("Scripts/NOTE.MD", 2), "Scripts/NOTE (2).md");
+  assert.equal(copyName("Scripts/Note.Md", 3), "Scripts/Note (3).md");
 });
 
 test("ymd is the local calendar day", () => {

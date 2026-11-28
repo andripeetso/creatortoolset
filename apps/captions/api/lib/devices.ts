@@ -272,6 +272,25 @@ export async function revokeDevice(id: string): Promise<boolean> {
   return true;
 }
 
+/** Removes every device and pending pair code of a deleted account, and drops providers that ran on them. */
+export async function dropUserDevices(owner: string): Promise<void> {
+  if (!owner || owner === "workspace") return;
+  for (const [k, v] of pairCodes) if (v.owner === owner) pairCodes.delete(k);
+  const ids = all().filter((d) => d.owner === owner).map((d) => d.id);
+  if (!ids.length) return;
+  for (const id of ids) {
+    clearTimeout(goingOff.get(id));
+    goingOff.delete(id);
+  }
+  const shared = !findUser(owner) || findUser(owner)?.role === "admin";
+  list = all().filter((d) => d.owner !== owner);
+  persist();
+  await moveProviders(owner, ids, null);
+  await devicesSaved();
+  if (shared) announceAdmins("devices");
+  else announce(owner, "devices");
+}
+
 /** The editor step kinds a device declares (its claim). Written only when they change. */
 export function setDeviceKinds(id: string, kinds: string[]): void {
   const d = find(id);

@@ -2,7 +2,6 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 import "./index.css";
-import { TRPCProvider } from "@/providers/trpc";
 import { initPersistence } from "@/lib/persist";
 import { initLocalRecovery } from "@/lib/local-recovery";
 import { hydrateLocalCache } from "@/lib/local-cache";
@@ -64,13 +63,11 @@ async function bootstrap() {
     <StrictMode>
       <RootBoundary>
       <BrowserRouter>
-        <TRPCProvider>
-          <ShareThemeProvider>
-            <AuthGate>
-              <App />
-            </AuthGate>
-          </ShareThemeProvider>
-        </TRPCProvider>
+        <ShareThemeProvider>
+          <AuthGate>
+            <App />
+          </AuthGate>
+        </ShareThemeProvider>
       </BrowserRouter>
       </RootBoundary>
     </StrictMode>,

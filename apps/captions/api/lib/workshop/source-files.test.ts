@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import { documentText, markupToText, pinnedFetch, privateAddress, webPageText } from "./source-files";
+import { assertSafeZipEntry, documentText, markupToText, pinnedFetch, privateAddress, webPageText } from "./source-files";
 
 function zip(files: Record<string, string>): Buffer {
   const dir = mkdtempSync(path.join(tmpdir(), "zip-"));
@@ -30,6 +30,26 @@ describe("knowledge files and links", () => {
     });
     expect(await documentText("b.epub", epub)).toBe("# One\nFirst.\n\n# Two\nSecond.");
     await expect(documentText("x.pages", Buffer.from("x"))).rejects.toThrow(/Drop PDF/);
+  });
+
+  it("rejects EPUB entries starting with '-', containing '..', or containing NUL before spawning unzip", async () => {
+    for (const bad of ["-l", "-d", "../secret.xhtml", "OEBPS/../x.xhtml", "a\\..\\b", "a\0b", ""]) {
+      expect(() => assertSafeZipEntry(bad), bad).toThrow(/Unsafe archive entry/);
+    }
+    const dashOpf = zip({ "META-INF/container.xml": '<rootfile full-path="-l"/>' });
+    await expect(documentText("evil.epub", dashOpf)).rejects.toThrow(/Unsafe archive entry/);
+
+    const dashHref = zip({
+      "META-INF/container.xml": '<rootfile full-path="c.opf"/>',
+      "c.opf": '<item id="a" href="-d"/><itemref idref="a"/>',
+    });
+    await expect(documentText("evil-href.epub", dashHref)).rejects.toThrow(/Unsafe archive entry/);
+
+    const traversalHref = zip({
+      "META-INF/container.xml": '<rootfile full-path="OEBPS/c.opf"/>',
+      "OEBPS/c.opf": '<item id="a" href="../secret.xhtml"/><itemref idref="a"/>',
+    });
+    await expect(documentText("evil-trav.epub", traversalHref)).rejects.toThrow(/Unsafe archive entry/);
   });
 
   it("never fetches inside addresses, follows redirects only to public ones", async () => {

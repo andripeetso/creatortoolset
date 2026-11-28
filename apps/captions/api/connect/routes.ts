@@ -1,9 +1,10 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { env } from "../lib/env";
 import { dropAiKey, findUser, newAiKey, type SessionUser } from "../users";
-import type { AuthVars } from "../auth";
+import { viaTunnel, type AuthVars } from "../auth";
 import { BrokerError, accountOfToken, linkThisComputer, pollDeviceGrant, sendAiGrant, startDeviceGrant } from "./broker";
 import { startConnector, stopConnector, unlinkConnector } from "./connector";
 import { computerKey, keyId, parseRelayKey, publicKeyB64, signJws } from "./keys";
@@ -118,13 +119,25 @@ connectApp.post("/ai", async (c) => {
 // ---- Link with the Mac app's own account sign-in (contract.md): the Mac asks the connect service for a challenge,
 // this computer signs it, the service links and answers, and the Mac hands that answer back here.
 
-const loopbackOnly = (url: string, header: (h: string) => string | undefined) =>
-  /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(url).hostname) && header("x-forwarded-host") === undefined && header("x-forwarded-proto") === undefined;
+const FORWARDED_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"];
+const isLoopbackPeer = (c: Context) => {
+  try {
+    const a = (getConnInfo(c).remote.address ?? "").replace(/^::ffff:(?=\d+\.)/i, "");
+    return a === "::1" || /^127\./.test(a);
+  } catch {
+    return false;
+  }
+};
+const loopbackOnly = (c: Context) =>
+  isLoopbackPeer(c) &&
+  /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(c.req.url).hostname.toLowerCase()) &&
+  !viaTunnel(c) &&
+  !FORWARDED_HEADERS.some((h) => c.req.header(h) !== undefined);
 const localOrigin = () => `http://127.0.0.1:${process.env.PORT || "3000"}`;
 
 connectApp.post("/link-proof", async (c) => {
   // the proof names this computer's loopback origin: only a request made on this computer may ask for it
-  if (!loopbackOnly(c.req.url, (h) => c.req.header(h))) return c.json({ error: "Only from this computer" }, 403);
+  if (!loopbackOnly(c)) return c.json({ error: "Only from this computer" }, 403);
   const b = (await c.req.json().catch(() => null)) as { challenge?: unknown; relayUrl?: unknown } | null;
   const challenge = typeof b?.challenge === "string" && b.challenge.length > 0 && b.challenge.length <= 512 ? b.challenge : null;
   let aud: string | null = null;

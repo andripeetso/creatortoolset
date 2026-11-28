@@ -738,7 +738,8 @@ final class Shell: NSObject, ObservableObject {
     }
 
     var rows: (active: [ActivityRow], forYou: [ActivityRow]) {
-        var rows = activityRows(sessions: sessions, aiRunning: runners.running, plugin: pluginRows, drawing: runners.drawing)
+        let plugins = runsHere ? pluginRows : pluginRows.map { var r = $0; r.actions = nil; return r }
+        var rows = activityRows(sessions: sessions, aiRunning: runners.running, plugin: plugins, drawing: runners.drawing)
         rows.active.insert(contentsOf: runners.workRows, at: 0)
         return rows
     }
@@ -891,11 +892,20 @@ final class Shell: NSObject, ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Whether a LaunchAgent button may run: only for This Mac's own server, with an allowed verb and label.
+    nonisolated static func canRunAgent(_ action: PluginAction, runsHere: Bool) -> Bool {
+        runsHere && LaunchAgent.verbs.contains(action.run) && LaunchAgent.isValid(action.label)
+    }
+
     /// A pill row's button (LaunchAgent.swift): start, stop or restart the agent, off the main thread; a failure shows in
-    /// the panel's notice, and the rows load again.
+    /// the panel's notice, and the rows load again. Only This Mac's own server (`runsHere`) may run a LaunchAgent.
     func runAgent(_ action: PluginAction) {
         if action.run.hasPrefix(workCancelVerb + ":") {
             runners.worker(for: String(action.run.dropFirst(workCancelVerb.count + 1)))?.cancel()
+            return
+        }
+        guard Self.canRunAgent(action, runsHere: runsHere) else {
+            notice = "This button can't run here."
             return
         }
         Task.detached {

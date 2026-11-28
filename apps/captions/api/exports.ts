@@ -30,6 +30,7 @@ import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import type { ExportInput } from "./work/tasks/export";
 import { okId } from "./lib/ids";
+import { renameAtomic } from "./lib/write-json";
 
 /** The computer task kind that renders an export (work/tasks/export.ts). */
 const EXPORT_TASK = "export";
@@ -177,10 +178,15 @@ async function projectMeta(projectId: string): Promise<{ owner?: unknown; projec
 }
 const workspaceOf = (meta: { projectId?: unknown } | null) => (typeof meta?.projectId === "string" ? meta.projectId : undefined);
 
-async function persist(job: Job): Promise<void> {
+/** Atomic write without mkdir: a crash never corrupts job.json, and a cancelled (removed) job dir is never recreated. */
+export async function persist(job: Job): Promise<void> {
+  const file = path.join(jobDir(job.id), "job.json");
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    await writeFile(path.join(jobDir(job.id), "job.json"), JSON.stringify(job));
+    await writeFile(tmp, JSON.stringify(job));
+    await renameAtomic(tmp, file);
   } catch {
+    await rm(tmp, { force: true }).catch(() => {});
     /* dir may already be deleted (cancel) */
   }
 }

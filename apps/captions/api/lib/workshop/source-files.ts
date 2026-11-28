@@ -41,7 +41,15 @@ export function markupToText(markup: string): string {
     .trim();
 }
 
+/** Rejects flag injection (`-l`, `-d`), path traversal (`..`), and NUL bytes before spawning `unzip`. */
+export function assertSafeZipEntry(entry: string): void {
+  if (!entry || entry.startsWith("-") || entry.includes("\0") || entry.split(/[\\/]/).includes("..")) {
+    throw new Error(`Unsafe archive entry: ${entry}`);
+  }
+}
+
 async function unzipText(file: string, entry: string): Promise<string> {
+  assertSafeZipEntry(entry);
   const { stdout } = await run("unzip", ["-p", file, entry], { maxBuffer: UNZIP_MAX, encoding: "utf-8" });
   return stdout;
 }
@@ -76,7 +84,9 @@ async function epubText(file: string): Promise<string> {
   for (const m of opf.matchAll(/<itemref\b[^>]*idref="([^"]+)"/g)) {
     const href = manifest.get(m[1]!);
     if (!href) continue;
-    const text = markupToText(await unzipText(file, base === "." ? href : `${base}/${href}`).catch(() => ""));
+    const entry = base === "." ? href : `${base}/${href}`;
+    assertSafeZipEntry(entry);
+    const text = markupToText(await unzipText(file, entry).catch(() => ""));
     if (text) chapters.push(text);
   }
   return chapters.join("\n\n");

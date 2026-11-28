@@ -193,4 +193,55 @@ final class LocationAgentTests: XCTestCase {
         // a known file the server asks about: always says `camera`, so it is asked once
         XCTAssertEqual(MacIndex.filmed(url.path)["camera"] as? Bool, false)
     }
+
+    func testIndexAndFilmedRejectPathsOutsideGrantedFolders() throws {
+        let secretDir = root.appendingPathComponent("Secret", isDirectory: true)
+        try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+        let secretPic = secretDir.appendingPathComponent("private.png")
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        try rep.representation(using: .png, properties: [:])!.write(to: secretPic)
+        let grantedPic = URL(fileURLWithPath: footage).appendingPathComponent("ok.png")
+        try rep.representation(using: .png, properties: [:])!.write(to: grantedPic)
+        let escapeLink = URL(fileURLWithPath: footage).appendingPathComponent("escape.png")
+        try FileManager.default.createSymbolicLink(at: escapeLink, withDestinationURL: secretPic)
+
+        let site = FakeSite()
+        let agent = LocationAgent(base: site.url, token: "ctd_test", places: places())
+        let cache = QuickCache(file: root.appendingPathComponent("gate-quick.json"))
+
+        // outside granted, symlink escaping granted, traversal, and non-media inside granted are all rejected
+        let rejected = [
+            secretPic.path,
+            escapeLink.path,
+            footage + "/../Secret/private.png",
+            footage + "/notes.txt",
+        ]
+        for bad in rejected {
+            XCTAssertNil(agent.gated(bad, granted: [footage]), bad)
+            agent.indexFile(folder: "f1", path: bad, blur: true, cache: cache, granted: [footage])
+            agent.sendFilmed(folder: "f1", path: bad, granted: [footage])
+        }
+        XCTAssertEqual(site.requests.count, 0, "rejected paths must never be indexed or have filmed metadata sent")
+
+        // a media file inside a granted folder succeeds
+        agent.indexFile(folder: "f1", path: grantedPic.path, blur: false, cache: cache, granted: [footage])
+        agent.sendFilmed(folder: "f1", path: grantedPic.path, granted: [footage])
+        XCTAssertEqual(site.requests.map(\.path), ["/api/devices/relay/index", "/api/devices/relay/filmed"])
+
+        // default server-grant lookup (MediaFiles.granted) also rejects ungranted paths and allows granted ones
+        let suite = "com.creatortoolset.mac.location.tests.\(UUID().uuidString)"
+        let saved = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = saved
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let server = MediaFiles.serverKey(site.url)
+        MediaFiles.setServerFolders([.init(id: "f1", path: footage, workspaces: ["*"], use: "media")], server: server)
+        XCTAssertNil(agent.gated(grantedPic.path), "listed folder without Allow on this Mac is still rejected")
+        XCTAssertTrue(MediaFiles.allow(footage, server: server))
+        XCTAssertNotNil(agent.gated(grantedPic.path))
+        XCTAssertNil(agent.gated(secretPic.path))
+    }
 }

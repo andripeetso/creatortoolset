@@ -27,6 +27,7 @@ import { PLACES_MAX } from "../../contracts/places";
 import { isId } from "../lib/ids";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
 import { describeEdits } from "../../contracts/edit-summary";
@@ -1035,7 +1036,7 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   Object.assign(m.files, postFiles(r.e.id, name));   // the post-processing copies, as the preview plays them
   const base = `${r.e.name} ${name}`.replace(/[^\w .-]+/g, "_").trim() || name;
   const otio = async () => otioText(toOtio(tl, m.files, await gradeOf(ownerOf(r.e), r.e.bundle)));
-  const send = (body: string | Buffer, file: string, type: string) =>
+  const send = (body: string | Buffer | ReadableStream, file: string, type: string) =>
     new Response(body, { headers: { "Content-Type": type, "Content-Disposition": `attachment; filename="${file}"`, "Cache-Control": "no-store" } });
   if (format === "otio") return send(await otio(), `${base}.otio`, "application/json");
   if (format === "fcpxml") return send(toFcpxml(tl, m.files), `${base}.fcpxml`, "application/xml");
@@ -1056,9 +1057,7 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
     zip.addBuffer(Buffer.from(list.join("\n")), `${base}/media/Download media.txt`, at);
   }
   zip.end();
-  const chunks: Buffer[] = [];
-  for await (const ch of zip.outputStream) chunks.push(ch as Buffer);
-  return send(Buffer.concat(chunks), `${base}.zip`, "application/zip");
+  return send(Readable.toWeb(zip.outputStream as Readable) as unknown as ReadableStream, `${base}.zip`, "application/zip");
 });
 
 /**

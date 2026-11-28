@@ -36,10 +36,27 @@ beforeEach(() => {
 import { vi } from "vitest";
 const stuck = vi.hoisted(() => ({ model: false }));
 // a strip's JPEG, set by a test (the files here are not media): null = the real makeSprite
-const madeSprite = vi.hoisted(() => ({ jpeg: null as Buffer | null }));
+const madeSprite = vi.hoisted(() => ({ jpeg: null as Buffer | null, calls: 0 }));
 vi.mock("./media/sprite", async (real) => {
   const m = await real<typeof import("./media/sprite")>();
-  return { ...m, makeSprite: (src: string, out: string, duration: number, turn?: number) => (madeSprite.jpeg ? import("node:fs/promises").then((f) => f.writeFile(out, madeSprite.jpeg!)) : m.makeSprite(src, out, duration, turn)) };
+  return {
+    ...m,
+    makeSprite: (src: string, out: string, duration: number, turn?: number) => {
+      madeSprite.calls++;
+      return madeSprite.jpeg ? import("node:fs/promises").then((f) => f.writeFile(out, madeSprite.jpeg!)) : m.makeSprite(src, out, duration, turn);
+    },
+  };
+});
+const madeThumb = vi.hoisted(() => ({ jpeg: null as Buffer | null, calls: 0 }));
+vi.mock("./media/thumb", async (real) => {
+  const m = await real<typeof import("./media/thumb")>();
+  return {
+    ...m,
+    makeThumb: (...args: Parameters<typeof m.makeThumb>) => {
+      madeThumb.calls++;
+      return madeThumb.jpeg ? import("node:fs/promises").then((f) => f.writeFile(args[1], madeThumb.jpeg!)) : m.makeThumb(...args);
+    },
+  };
 });
 /** The smallest JPEG header with a size (pictures.ts jpegSize reads its frame marker). */
 const jpegOf = (w: number, h: number) => Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9]);
@@ -419,6 +436,69 @@ describe("strips of frames", () => {
     expect(await backfillSprite()).toBe(true); // its source is not here: the remake fails
     expect(d.prepare("SELECT storage_key, cell_w, cell_h FROM derivatives WHERE version_id = 'tall2' AND kind = 'sprite'").get()).toEqual({ storage_key: "old/tall2.jpg", cell_w: 160, cell_h: 90 });
     expect(await backfillSprite()).toBe(false);
+  });
+
+  it("backfillSprite, backfillThumb, and backfillStrayStrip do zero work when server video work is off, and skip disabled workspaces without blocking enabled ones", async () => {
+    const { backfillSprite, backfillThumb } = await import("./worker");
+    const { readServerWork, writeServerWork } = await import("../work/server-work");
+    const was = readServerWork();
+    const put = async (key: string) => {
+      const f = path.join(dir, `${key.replace(/\W+/g, "_")}.bin`);
+      writeFileSync(f, key);
+      await blobs.put(key, f);
+    };
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_off', 'local', 'Off', 'local', '{"projectId":"ws_off"}', 1), ('lib_on', 'local', 'On', 'local', '{"projectId":"ws_on"}', 1)`).run();
+    const seed = async (lib: string, id: string, created: number, opts: { fingerprint?: boolean; stray?: boolean } = {}) => {
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, ?, 'video', ?, ?, 'local', ?)").run(`a_${id}`, lib, id, id, created);
+      d.prepare(
+        `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
+         VALUES (?, ?, 1, ?, 1, ?, '{"duration":5,"width":1080,"height":1920,"rotation":0,"vcodec":"h264","acodec":"aac"}', 'ready', 'local', ?)`,
+      ).run(id, `a_${id}`, `k/${id}`, id, created);
+      await put(`k/${id}`);
+      if (opts.fingerprint) d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES (?, ?, 'fingerprint', 'done')").run(lib, id);
+      if (opts.stray) d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, 'sprite', ?, 7)").run(id, `old/${id}.jpg`);
+    };
+    // newer rows in the disabled workspace, older rows in the enabled workspace
+    await seed("lib_off", "off_spr", 9e12 + 20, { fingerprint: true });
+    await seed("lib_on", "on_spr", 9e12 + 10, { fingerprint: true });
+    await seed("lib_off", "off_stray", 9e12 + 21, { stray: true });
+    await seed("lib_on", "on_stray", 9e12 + 11, { stray: true });
+    await seed("lib_off", "off_thm", 9e12 + 22);
+    await seed("lib_on", "on_thm", 9e12 + 12);
+    for (const id of ["off_spr", "on_spr", "off_stray", "on_stray"]) d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, 'thumb', ?, 1)").run(id, `t/${id}.jpg`);
+
+    madeSprite.jpeg = jpegOf(144 * 20, 256);
+    madeThumb.jpeg = jpegOf(320, 180);
+    madeSprite.calls = 0;
+    madeThumb.calls = 0;
+    try {
+      writeServerWork({ on: false });
+      expect(await backfillSprite()).toBe(false);
+      expect(await backfillThumb()).toBe(false);
+      expect(madeSprite.calls).toBe(0);
+      expect(madeThumb.calls).toBe(0);
+      expect(d.prepare("SELECT cell_w FROM derivatives WHERE version_id = 'off_stray' AND kind = 'sprite'").get()).toEqual({ cell_w: null });
+
+      writeServerWork({ on: true, projectIds: ["ws_on"] });
+      expect(await backfillSprite()).toBe(true); // runs on_spr, skipping newer off_spr
+      expect(await backfillSprite()).toBe(true); // runs on_stray, skipping newer off_stray
+      expect(await backfillSprite()).toBe(false); // off_spr and off_stray never run or spin
+      expect(madeSprite.calls).toBe(2);
+      expect(d.prepare("SELECT storage_key FROM derivatives WHERE version_id = 'on_spr' AND kind = 'sprite'").get()).toBeTruthy();
+      expect(d.prepare("SELECT storage_key FROM derivatives WHERE version_id = 'off_spr' AND kind = 'sprite'").get()).toBeUndefined();
+      expect(d.prepare("SELECT cell_w FROM derivatives WHERE version_id = 'on_stray' AND kind = 'sprite'").get()).toEqual({ cell_w: 144 });
+      expect(d.prepare("SELECT cell_w FROM derivatives WHERE version_id = 'off_stray' AND kind = 'sprite'").get()).toEqual({ cell_w: null });
+
+      expect(await backfillThumb()).toBe(true); // runs on_thm, skipping newer off_thm
+      expect(await backfillThumb()).toBe(false);
+      expect(madeThumb.calls).toBe(1);
+      expect(d.prepare("SELECT storage_key FROM derivatives WHERE version_id = 'on_thm' AND kind = 'thumb'").get()).toBeTruthy();
+      expect(d.prepare("SELECT storage_key FROM derivatives WHERE version_id = 'off_thm' AND kind = 'thumb'").get()).toBeUndefined();
+    } finally {
+      madeSprite.jpeg = null;
+      madeThumb.jpeg = null;
+      writeServerWork(was ?? { on: true });
+    }
   });
 });
 

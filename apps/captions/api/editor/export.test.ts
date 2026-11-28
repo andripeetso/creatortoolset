@@ -304,7 +304,12 @@ describe.skipIf(rootReplaced)("AI Editor export", () => {
     expect(edl.headers.get("content-disposition")).toBe('attachment; filename="Bucket edit v1.edl"');
     expect(await edl.text()).toContain("* SOURCE FILE: media/Take A.mp4");
     expect((await get("?format=aaf")).status).toBe(400);
-    const zip = Buffer.from(await (await get("")).arrayBuffer());
+    const zipRes = await get("");
+    expect(zipRes.headers.get("content-type")).toBe("application/zip");
+    expect(zipRes.headers.get("content-disposition")).toBe('attachment; filename="Bucket edit v1.zip"');
+    expect(zipRes.headers.get("cache-control")).toBe("no-store");
+    expect(zipRes.body).toBeInstanceOf(ReadableStream);
+    const zip = Buffer.from(await zipRes.arrayBuffer());
     const text = zip.toString("latin1");
     for (const f of ["Bucket edit v1/Bucket edit v1.otio", "Bucket edit v1/Bucket edit v1.fcpxml", "Bucket edit v1/Bucket edit v1.edl", "Bucket edit v1/README.txt", "Bucket edit v1/media/Download media.txt"]) expect(text).toContain(f);
     expect(text).not.toContain("v1.V2.edl"); // no B-roll, no second EDL

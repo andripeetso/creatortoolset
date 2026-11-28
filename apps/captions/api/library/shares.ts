@@ -65,7 +65,7 @@ function targetExists(libraryId: string, kind: string, id: string): boolean {
       : kind === "version"
         ? "SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL"
         : kind === "piece"
-          ? "SELECT 1 FROM pieces WHERE id = ? AND library_id = ?"
+          ? "SELECT 1 FROM pieces WHERE id = ? AND library_id = ? AND trashed_at IS NULL"
           : "SELECT 1 FROM collections WHERE id = ? AND library_id = ?";
   return !!db().prepare(sql).get(id, libraryId);
 }
@@ -151,7 +151,14 @@ function sharedItem(c: AssetCard, token: string, download: boolean): SharedItem 
 // The unlock cookie: an HMAC over the share's hash and its password hash, so changing the password locks everyone out.
 const unlockName = (tokenHash: string) => `ctl_share_${tokenHash.slice(0, 16)}`;
 const unlockValue = (s: ShareDb) => createHmac("sha256", env.appSecret).update(`${s.token_hash}:${s.password_hash}`).digest("hex");
-const unlocked = (c: Context, s: ShareDb) => !s.password_hash || getCookie(c, unlockName(s.token_hash)) === unlockValue(s);
+const unlocked = (c: Context, s: ShareDb) => {
+  if (!s.password_hash) return true;
+  const got = getCookie(c, unlockName(s.token_hash));
+  if (!got) return false;
+  const a = Buffer.from(got);
+  const b = Buffer.from(unlockValue(s));
+  return a.length === b.length && timingSafeEqual(a, b);
+};
 
 // ---------- members ----------
 

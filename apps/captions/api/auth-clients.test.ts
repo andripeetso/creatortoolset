@@ -234,9 +234,18 @@ describe("a session on /api", () => {
     expect(await (await call("GET", "/api/auth/session", { address: PHONE, token: t.access_token })).json()).toMatchObject({ code: "SESSION_REVOKED" });
   });
 
-  it("never reaches this computer's connect settings, whatever its scopes", async () => {
+  it("never reaches this computer's connect, update or folder-plugin settings, whatever its scopes", async () => {
     const t = await pairBearer();
-    for (const [method, p] of [["GET", "/api/connect"], ["POST", "/api/connect/ai"], ["POST", "/api/connect/relay-config"], ["GET", "/api/connect/notifications"]]) {
+    for (const [method, p] of [
+      ["GET", "/api/connect"],
+      ["POST", "/api/connect/ai"],
+      ["POST", "/api/connect/relay-config"],
+      ["GET", "/api/connect/notifications"],
+      ["GET", "/api/server-update"],
+      ["POST", "/api/server-update/apply"],
+      ["GET", "/api/plugins/folder"],
+      ["POST", "/api/plugins/folder/x/prepare"],
+    ]) {
       const r = await call(method, p, { address: PHONE, token: t.access_token, body: method === "POST" ? {} : undefined });
       expect({ p, status: r.status }).toEqual({ p, status: 403 });
       expect(await r.json()).toMatchObject({ code: "NOT_FOR_CLIENTS" });

@@ -24,7 +24,7 @@ let id = "";
 let host = "";
 let cookie = "";
 
-function call(method: string, p: string, o: { host?: string; headers?: Record<string, string>; body?: unknown; form?: Record<string, string>; cookie?: string } = {}) {
+function call(method: string, p: string, o: { address?: string; host?: string; headers?: Record<string, string>; body?: unknown; form?: Record<string, string>; cookie?: string } = {}) {
   const headers: Record<string, string> = { ...(o.headers ?? {}) };
   if (o.cookie) headers.cookie = o.cookie;
   let body: string | undefined;
@@ -35,8 +35,9 @@ function call(method: string, p: string, o: { host?: string; headers?: Record<st
     headers["content-type"] = "application/json";
     body = JSON.stringify(o.body);
   }
-  const url = o.host ? `https://${o.host}${p}` : `http://localhost${p}`;
-  return app.request(url, { method, headers, body }, { incoming: { socket: { remoteAddress: "127.0.0.1", remotePort: 50000, remoteFamily: "IPv4" } } });
+  const url = o.host ? (/^https?:\/\//.test(o.host) ? `${o.host}${p}` : `https://${o.host}${p}`) : `http://localhost${p}`;
+  const address = o.address ?? "127.0.0.1";
+  return app.request(url, { method, headers, body }, { incoming: { socket: { remoteAddress: address, remotePort: 50000, remoteFamily: address.includes(":") ? "IPv6" : "IPv4" } } });
 }
 
 const jws = (typ: string, payload: object, key = broker.privateKey) => {
@@ -86,6 +87,10 @@ describe("linking with the Mac app's own sign-in", () => {
     expect(verifyJws(a.proof, "ct-link-proof+jwt", key)).toMatchObject({ iss: `ct-computer:${id}`, aud: BROKER, sub: id, challenge: "c-1", origin: a.origin });
     expect((await call("POST", "/api/connect/link-proof", { cookie, headers: { "x-forwarded-host": "evil.example" }, body: { challenge: "c", relayUrl: BROKER } })).status).toBe(403);
     expect((await call("POST", "/api/connect/link-proof", { cookie, headers: { "x-forwarded-proto": "https" }, body: { challenge: "c", relayUrl: BROKER } })).status).toBe(403);
+    expect((await call("POST", "/api/connect/link-proof", { cookie, address: "10.0.0.20", host: "http://127.0.0.1:3000", body: { challenge: "c", relayUrl: BROKER } })).status).toBe(403);
+    for (const h of ["forwarded", "x-forwarded-for", "x-real-ip", "via", "cf-connecting-ip", "cf-ray"]) {
+      expect((await call("POST", "/api/connect/link-proof", { cookie, headers: { [h]: "1.2.3.4" }, body: { challenge: "c", relayUrl: BROKER } })).status).toBe(403);
+    }
     expect((await call("POST", "/api/connect/link-proof", { body: { challenge: "c", relayUrl: BROKER } })).status).toBe(401);
   });
 

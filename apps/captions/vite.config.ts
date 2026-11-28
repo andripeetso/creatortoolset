@@ -5,7 +5,6 @@ import path from "path"
 const __dirname = import.meta.dirname
 import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
-import { inspectAttr } from 'kimi-plugin-inspect-react'
 import {
   clipIdFromPath,
   injectClipAgentDiscovery,
@@ -58,7 +57,7 @@ export default defineConfig({
       },
     },
     devServer({ entry: "api/boot.ts", exclude: [/^\/(?!api\/).*$/] }),
-    inspectAttr(), react()],
+    react()],
   server: {
     // Keep local development well clear of the 3000/3001 range. Failing on
     // a collision is intentional: Vite must never silently roll to 3001.

@@ -1,9 +1,6 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { HttpBindings } from "@hono/node-server";
-import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
-import { appRouter } from "./router";
-import { createContext } from "./context";
 import { aiApp } from "./ai";
 import { clipAgentApp } from "./clip-agent";
 import { clipsApp, resumeStoppedClips } from "./clips";
@@ -256,9 +253,9 @@ export const UPLOAD_RELAY = new RegExp(`^/api/uploads/relay(?:/${PUBLIC_UUID}/(?
 // what an AI access key may call, route by route: Review reads, resolving a comment and uploading a
 // video or a new version (a final cut) for any account.
 const KEY_ROUTES: [string, RegExp][] = [["GET", REVIEW], ["PATCH", REVIEW_COMMENT], ["POST", REVIEW_UPLOAD], ["POST", UPLOAD_RELAY]];
-const FULL_KEY_NEVER = /^\/api\/(?:admin|workspace|providers|devices|service-keys|my-keys)(?:\/|$)/;
-// a phone's session reaches none of those, nor this computer's own connect settings (its link, tunnel and AI key)
-const CLIENT_NEVER = /^\/api\/(?:admin|workspace|providers|devices|service-keys|my-keys|connect)(?:\/|$)/;
+const FULL_KEY_NEVER = /^\/api\/(?:admin|workspace|providers|devices|service-keys|my-keys|connect|server-update|plugins\/folder)(?:\/|$)/;
+// a phone's session reaches none of those either
+const CLIENT_NEVER = FULL_KEY_NEVER;
 // but a chat card's two folder routes (D14), exact method and path only: browse one of the account's own computers, and
 // add the folder picked there. Both need the session's write scope, the browse too: it only leads to that write
 const clientCard = (method: string, p: string) => (method === "GET" && /^\/api\/devices\/[^/]+\/browse$/.test(p)) || (method === "POST" && p === "/api/devices/storage/folders");
@@ -381,13 +378,13 @@ app.route("/api/upload", uploadLinkApp);
 app.route("/api/devices/pair", devicePairApp);
 // a social sign-in's way back may land in the computer's browser, without the session: its state names the account
 app.route("/api/connectors", connectorsCallbackApp);
-// an AI app (ChatGPT, Claude) connecting to /api/mcp by signing in (oauth.ts): each route checks its own access
-app.route("/", oauthApp);
 // phones (auth-clients.ts, connect/mint.ts): who this server is, a code swapped for a session, and the connect
 // service's signed health and mint requests through the tunnel; each checks its own credential
 app.route("/", descriptorApp);
 app.route("/", oauthTokenApp);
 app.route("/api/connect", connectPublicApp);
+// an AI app (ChatGPT, Claude) connecting to /api/mcp by signing in (oauth.ts): each route checks its own access
+app.route("/", oauthApp);
 // a picture or video in a card an AI app shows (mcp-cards.ts): a signed link, since the card's frame has no sign-in
 app.route("/", cardApp((path, init) => Promise.resolve(app.request(path, init))));
 
@@ -566,14 +563,6 @@ app.route("/api/connect", phoneNotifyApp);
 app.route("/api/activity", activityApp(serverPlugins));
 // the Mac app's signed-in account as this server's owner (owner-profile.ts)
 app.route("/api/owner-profile", ownerProfileApp);
-app.use("/api/trpc/*", async (c) => {
-  return fetchRequestHandler({
-    endpoint: "/api/trpc",
-    req: c.req.raw,
-    router: appRouter,
-    createContext,
-  });
-});
 app.route("/api/ai", aiApp);
 app.route("/api/captions", captionLayoutApp);
 // a plug-in that answers old or plug-in paths first (the Analyzer, the old /api/media, /api/enhance and /api/review routes):

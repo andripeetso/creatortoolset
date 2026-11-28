@@ -412,3 +412,28 @@ test('refusals: another account, a forged or late request, a wrong proof, an uns
   assert.equal((await post(`/v1/computers/${c.id}/ai-grant`, c.signed({ purpose: 'ai-grant', computer_id: c.id, at: clock - 1000, app: 'Claude', key: pc.state.key }))).status, 401);
   assert.equal((await post(`/v1/computers/${c.id}/ai-grant`, c.signed({ purpose: 'ai-grant', computer_id: c.id, at: clock, app: 'Claude', key: 'not-a-key' }))).status, 400);
 });
+
+test('brand names require every redirect_uri to match that brand, and malformed Basic auth returns 401', async () => {
+  const reg = async (body: Record<string, unknown>) =>
+    (await (await post('/oauth/register', body)).json()) as { client_id: string; client_name: string };
+
+  // every redirect_uri matches the same brand -> assigned that brand name
+  assert.equal((await reg({ client_name: 'custom', redirect_uris: ['https://claude.ai/cb', 'https://claude.com/cb'] })).client_name, 'Claude');
+  assert.equal((await reg({ client_name: 'custom', redirect_uris: ['https://chatgpt.com/cb', 'https://chat.openai.com/cb'] })).client_name, 'ChatGPT');
+
+  // mixed brand + attacker URI, or two different brands, or attacker URI claiming a brand -> never a reserved brand name
+  assert.equal((await reg({ client_name: 'ChatGPT', redirect_uris: ['https://chatgpt.com/cb', 'https://evil.example/cb'] })).client_name, 'chatgpt.com');
+  assert.equal((await reg({ client_name: 'Claude', redirect_uris: ['https://chatgpt.com/cb', 'https://claude.ai/cb'] })).client_name, 'chatgpt.com');
+  assert.equal((await reg({ client_name: '  cLaUdE  ', redirect_uris: ['https://evil.example/cb'] })).client_name, 'evil.example');
+  assert.equal((await reg({ client_name: 'chatgpt', redirect_uris: ['https://evil.example/cb'] })).client_name, 'evil.example');
+
+  // malformed percent-encoding in Basic auth -> 401 invalid_client, not 500 URIError
+  const badBasic = Buffer.from('%ZZ:secret').toString('base64');
+  const res = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${badBasic}` },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code: 'x', code_verifier: 'a'.repeat(43) }),
+  });
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), { error: 'invalid_client' });
+});

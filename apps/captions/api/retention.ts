@@ -3,7 +3,13 @@ import path from "node:path";
 import { purgeExpiredProjects } from "./projects";
 import { purgeExpiredReview } from "./review";
 import { env } from "./lib/env";
-import { adminCount, findUser, wasDeleted } from "./users";
+import { dropUserDevices } from "./lib/devices";
+import { dropConnectors } from "./lib/connectors/store";
+import { dropOwnSettings } from "./lib/providers";
+import { signOut as signOutInstagram } from "./lib/instagram/session";
+import { dropMyKeys } from "./my-keys";
+import { dropLocalModel } from "./local-model";
+import { USERNAME_RE, adminCount, findUser, wasDeleted } from "./users";
 
 /**
  * What happens to accounts' files. Each account keeps its own work and clears it itself (Settings → Storage lists what
@@ -86,7 +92,25 @@ async function purge(expired: Expired, gone: Expired = expired): Promise<void> {
 }
 
 /** Everything a deleted account owned, now. */
-export const deleteUserContent = (username: string) => purge((owner) => owner === username);
+export async function deleteUserContent(username: string): Promise<void> {
+  const safe = USERNAME_RE.test(username) && username !== "workspace";
+  for (const step of [
+    () => (safe ? dropUserDevices(username) : Promise.resolve()),
+    async () => {
+      dropMyKeys(username);
+      dropConnectors(username);
+      dropLocalModel(username);
+      if (safe) signOutInstagram(username);
+    },
+    () => (safe ? dropOwnSettings(username) : Promise.resolve()),
+    // remove memory file directly instead of importing lib/memory.ts (memory.test.ts pins its importers)
+    () => (safe ? rm(path.join(env.dataDir, "memory", `${username}.json`), { force: true }) : Promise.resolve()),
+    () => (safe ? rm(path.join(env.dataDir, "storage", `${username}.json`), { force: true }) : Promise.resolve()),
+    () => purge((owner) => owner === username),
+  ]) {
+    await step().catch((e) => console.error("[retention]", e));
+  }
+}
 
 export async function sweepUserContent(): Promise<void> {
   // users.json unread = every owner would look deleted

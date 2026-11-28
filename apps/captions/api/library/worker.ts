@@ -454,21 +454,34 @@ export function startLibraryWorker(): () => void {
  * ponytail: one clip per idle turn of the lane, newest first; a new upload's probe waits for one strip at most
  */
 
+/** First candidate row whose library and uploader allow server video work (skips disabled workspaces without blocking others). */
+function firstForServer<T extends { library_id: string; created_by: string | null }>(rows: T[]): T | undefined {
+  const seen = new Map<string, boolean>();
+  return rows.find((r) => {
+    const key = `${r.library_id}\0${r.created_by ?? ""}`;
+    let ok = seen.get(key);
+    if (ok === undefined) seen.set(key, (ok = serverWorks(libraryWorkspace(r.library_id), r.created_by)));
+    return ok;
+  });
+}
+
 export async function backfillSprite(): Promise<boolean> {
   const db = libraryDb();
-  const v = db
-    .prepare(
-      `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
-       WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
-         AND (l.storage_kind = 'local' OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
-         AND EXISTS (SELECT 1 FROM jobs f WHERE f.version_id = v.id AND f.kind = 'fingerprint')
-         AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite')
-         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'sprite')
-       ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
-    )
-    .get() as { id: string; library_id: string; created_by: string | null } | undefined;
+  const v = firstForServer(
+    db
+      .prepare(
+        `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
+         WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
+           AND (l.storage_kind = 'local' OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
+           AND EXISTS (SELECT 1 FROM jobs f WHERE f.version_id = v.id AND f.kind = 'fingerprint')
+           AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite')
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'sprite')
+         ORDER BY a.created_at DESC, a.id DESC`,
+      )
+      .all() as { id: string; library_id: string; created_by: string | null }[],
+  );
   if (!v) return backfillStrayStrip();
-  const job: JobRow = { id: 0, library_id: v.library_id, version_id: v.id, kind: "sprite", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: null, error: null };
+  const job: JobRow = { id: 0, library_id: v.library_id, version_id: v.id, kind: "sprite", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: v.created_by, error: null };
   try {
     await run(job);
   } catch (e) {
@@ -490,18 +503,20 @@ export async function backfillSprite(): Promise<boolean> {
  */
 export async function backfillThumb(): Promise<boolean> {
   const db = libraryDb();
-  const v = db
-    .prepare(
-      `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
-       WHERE a.kind IN ('video', 'image') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
-         AND l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%'
-         AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'thumb')
-         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'thumb' AND j.state <> 'done')
-       ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
-    )
-    .get() as { id: string; library_id: string; created_by: string | null } | undefined;
+  const v = firstForServer(
+    db
+      .prepare(
+        `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
+         WHERE a.kind IN ('video', 'image') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
+           AND l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%'
+           AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'thumb')
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'thumb' AND j.state <> 'done')
+         ORDER BY a.created_at DESC, a.id DESC`,
+      )
+      .all() as { id: string; library_id: string; created_by: string | null }[],
+  );
   if (!v) return false;
-  const job: JobRow = { id: 0, library_id: v.library_id, version_id: v.id, kind: "thumb", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: null, error: null };
+  const job: JobRow = { id: 0, library_id: v.library_id, version_id: v.id, kind: "thumb", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: v.created_by, error: null };
   try {
     await run(job);
     // a run that made nothing (it returned early) is a failure too, else the lane picks this clip at every idle turn
@@ -524,15 +539,17 @@ export async function backfillThumb(): Promise<boolean> {
  */
 async function backfillStrayStrip(): Promise<boolean> {
   const db = libraryDb();
-  const v = db
-    .prepare(
-      `SELECT v.id, v.probe, a.library_id FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
-         JOIN derivatives s ON s.version_id = v.id AND s.kind = 'sprite' AND s.cell_w IS NULL
-       WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
-         AND ((l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%') OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
-       ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
-    )
-    .get() as { id: string; probe: string | null; library_id: string } | undefined;
+  const v = firstForServer(
+    db
+      .prepare(
+        `SELECT v.id, v.probe, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
+           JOIN derivatives s ON s.version_id = v.id AND s.kind = 'sprite' AND s.cell_w IS NULL
+         WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
+           AND ((l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%') OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
+         ORDER BY a.created_at DESC, a.id DESC`,
+      )
+      .all() as { id: string; probe: string | null; library_id: string; created_by: string | null }[],
+  );
   if (!v) return false;
   const settle = () => db.prepare("UPDATE derivatives SET cell_w = ?, cell_h = ? WHERE version_id = ? AND kind = 'sprite' AND cell_w IS NULL").run(OLD_CELL.w, OLD_CELL.h, v.id);
   if (!strayStrip(watchedAspect(v.probe))) {
@@ -540,7 +557,7 @@ async function backfillStrayStrip(): Promise<boolean> {
     return true;
   }
   try {
-    await run({ id: 0, library_id: v.library_id, version_id: v.id, kind: "sprite", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: null, error: null });
+    await run({ id: 0, library_id: v.library_id, version_id: v.id, kind: "sprite", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: v.created_by, error: null });
   } catch {
     /* kept as it was, below */
   }

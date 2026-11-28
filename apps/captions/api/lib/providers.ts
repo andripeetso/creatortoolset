@@ -126,7 +126,8 @@ export const connectedOwn = (username: string): boolean => (ownSettings(username
 export async function dropOwnSettings(username: string): Promise<void> {
   if (!validScope(username) || username === "workspace") throw new Error("Not a provider scope");
   await rm(FILE(username), { force: true });
-  saved.set(username, null);
+  saved.delete(username);
+  for (const k of Object.keys(checks)) if (k.startsWith(`${username}:`)) delete checks[k];
 }
 
 export const providerChecks = () => checks;

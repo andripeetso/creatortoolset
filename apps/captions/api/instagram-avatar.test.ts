@@ -49,4 +49,19 @@ describe("GET /accounts/:id/avatar", () => {
     const res = await app.request("/accounts/acct02-missing-avatar/avatar");
     expect(res.status).toBe(404);
   });
+
+  it("handles suffix ranges (bytes=-500) and 0-byte files safely via sendFile", async () => {
+    const dir = path.join(dataDir, "instagram", "accounts", ID);
+    writeFileSync(path.join(dir, "avatar.jpg"), "X".repeat(700) + "Y".repeat(500));
+    const suffix = await app.request(`/accounts/${ID}/avatar`, { headers: { Range: "bytes=-500" } });
+    expect(suffix.status).toBe(206);
+    expect(suffix.headers.get("content-range")).toBe("bytes 700-1199/1200");
+    expect(await suffix.text()).toBe("Y".repeat(500));
+
+    writeFileSync(path.join(dir, "avatar.jpg"), "");
+    const empty = await app.request(`/accounts/${ID}/avatar`);
+    expect(empty.status).toBe(200);
+    expect(empty.headers.get("content-length")).toBe("0");
+    expect(await empty.text()).toBe("");
+  });
 });

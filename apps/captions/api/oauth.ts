@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import type { Context } from "hono";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { env } from "./lib/env";
+import { connectState } from "./connect/state";
 import { getSessionUser } from "./auth";
 import { originOf } from "./sign-in";
 import { findUser, newAiKey } from "./users";
@@ -83,13 +84,19 @@ export const mcpChallenge = (c: Context) => `Bearer resource_metadata="${originO
 
 /** Mounted before the account gate (boot.ts): every route here checks its own access. */
 export const oauthApp = new Hono();
-// mounted at the root, so each guard names its own paths (a "*" here would stand in front of every route)
-for (const p of ["/.well-known/*", "/api/oauth/*", "/oauth/*"]) {
+const WELL_KNOWN = [
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/openid-configuration",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/api/mcp",
+  "/.well-known/openai-apps-challenge",
+];
+// mounted at the root, so each guard names its own paths (a "*" or wildcard here would shadow descriptorApp / oauthTokenApp)
+for (const p of [...WELL_KNOWN, "/api/oauth/*", "/oauth/authorize"]) {
   oauthApp.use(p, async (c, next) => (env.appSecret ? next() : c.json({ error: "Not Found" }, 404)));
 }
 // AI apps that run in a browser read these from their own page
-oauthApp.use("/.well-known/*", cors());
-oauthApp.use("/api/oauth/*", cors());
+for (const p of [...WELL_KNOWN, "/api/oauth/*"]) oauthApp.use(p, cors());
 
 oauthApp.get("/.well-known/oauth-authorization-server", (c) => c.json(metadata(c)));
 oauthApp.get("/.well-known/openid-configuration", (c) => c.json(metadata(c)));
@@ -102,6 +109,7 @@ oauthApp.get("/.well-known/openai-apps-challenge", (c) =>
 
 /** The AI apps Settings → Headless access has a row for, by where they come back to: their key then has that row's name. */
 const KNOWN: Record<string, string> = { "chatgpt.com": "ChatGPT", "chat.openai.com": "ChatGPT", "claude.ai": "Claude", "claude.com": "Claude" };
+const RESERVED_NAMES = new Set(Object.values(KNOWN).map((v) => v.toLowerCase()));
 
 oauthApp.post("/api/oauth/register", async (c) => {
   const b = (await c.req.json().catch(() => null)) as { redirect_uris?: unknown; client_name?: unknown; token_endpoint_auth_method?: unknown } | null;
@@ -110,7 +118,13 @@ oauthApp.post("/api/oauth/register", async (c) => {
     return c.json({ error: "invalid_redirect_uri", error_description: "redirect_uris: 1 to 5 https links (http only on localhost)" }, 400);
   }
   const m: Client["m"] = b?.token_endpoint_auth_method === "client_secret_post" || b?.token_endpoint_auth_method === "client_secret_basic" ? b.token_endpoint_auth_method : "none";
-  const name = KNOWN[new URL(uris[0] as string).hostname] ?? ((typeof b?.client_name === "string" && b.client_name.trim().slice(0, 60)) || new URL(uris[0] as string).hostname);
+  const hosts = (uris as string[]).map((u) => new URL(u).hostname);
+  const brands = hosts.map((h) => KNOWN[h]);
+  const known = brands[0] && brands.every((v) => v === brands[0]) ? brands[0] : undefined;
+  const brokerUrl = connectState()?.brokerUrl?.replace(/\/+$/, "");
+  const isLinkedBroker = !!brokerUrl && (uris as string[]).every((u) => u === `${brokerUrl}/oauth/computer/callback`);
+  const asked = typeof b?.client_name === "string" ? b.client_name.trim().slice(0, 60) : "";
+  const name = known ?? (asked && (isLinkedBroker || !RESERVED_NAMES.has(asked.toLowerCase())) ? asked : hosts[0]!);
   const id = sign("client", { n: name, r: uris, m } satisfies Client);
   return c.json(
     {
@@ -203,7 +217,15 @@ oauthApp.post("/api/oauth/token", async (c) => {
   if (s("grant_type") !== "authorization_code") return refuse("unsupported_grant_type");
   // a client registered with a secret sends it in the body or as Basic auth
   const basic = /^Basic (.+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
-  const [basicId, basicSecret] = basic ? Buffer.from(basic, "base64").toString().split(":").map(decodeURIComponent) : [];
+  let basicId: string | undefined;
+  let basicSecret: string | undefined;
+  if (basic) {
+    try {
+      [basicId, basicSecret] = Buffer.from(basic, "base64").toString().split(":").map(decodeURIComponent);
+    } catch {
+      return refuse("invalid_client", 401);
+    }
+  }
   const clientId = s("client_id") || basicId || "";
   const client = clientOf(clientId);
   if (!client) return refuse("invalid_client", 401);
