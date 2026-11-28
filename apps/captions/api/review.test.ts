@@ -258,6 +258,9 @@ describe("review", () => {
       }));
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "h264", "yuv420p", "aac")).toBe(true);
     expect(probe("matroska,webm", "vp9", "yuv420p", "opus")).toBe(true);
+    // AV1 plays only where a chip decodes it: an OBS recording in it gets a proxy, in .mp4 and in .mkv
+    expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "av1", "yuv420p", "aac")).toBe(false);
+    expect(probe("matroska,webm", "av1", "yuv420p", "opus")).toBe(false);
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "prores", "yuv422p10le", "pcm_s16le")).toBe(false);
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "hevc", "yuv420p", "aac")).toBe(false);
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "h264", "yuv420p10le", "aac")).toBe(false);

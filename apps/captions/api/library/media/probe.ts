@@ -137,8 +137,10 @@ export function ffprobe(file: string, args: string[]): Promise<{ format?: Json; 
 export function browserPlayable(p: Pick<ProbeSummary, "format" | "vcodec" | "pixFmt" | "acodec">): boolean {
   const audioOk = !p.acodec || ["aac", "mp3", "opus", "vorbis"].includes(p.acodec);
   const pixOk = !p.vcodec || ["yuv420p", "yuvj420p"].includes(p.pixFmt);
-  const mp4 = p.format.includes("mp4") && ["h264", "av1", ""].includes(p.vcodec);
-  const webm = p.format.includes("webm") && ["vp8", "vp9", "av1"].includes(p.vcodec);
+  // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
+  // on any other the clip stood as Media Offline with no proxy ever made
+  const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
+  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec);
   return audioOk && pixOk && (mp4 || webm);
 }
 

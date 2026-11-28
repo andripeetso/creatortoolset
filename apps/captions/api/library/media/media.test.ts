@@ -50,6 +50,8 @@ describe("probe", () => {
     expect(p.duration).toBeLessThan(1.2);
     expect(p).toMatchObject({ width: 320, height: 240, vcodec: "h264", acodec: "aac", pixFmt: "yuv420p" });
     expect(browserPlayable(p)).toBe(true);
+    // the same file in AV1 gets a proxy: it plays only where a chip decodes it
+    expect(needsProxy({ ...p, vcodec: "av1" })).toBe(true);
   });
 
   it("stores no GPS and no tags, and reads the capture time from creation_time", async () => {
