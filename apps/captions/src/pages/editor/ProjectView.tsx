@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
+import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
 import { DEFAULT_EYELINE, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
@@ -399,7 +399,7 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
       </div>
       {/* each button on a line it fits: a name is never cut short */}
       <div className="grid gap-1.5">
-        <Button asChild size="sm"><Link to={timeline}><Play /> Open timeline</Link></Button>
+        <Button asChild size="sm"><Link to={timeline}><Rows3 /> Open timeline</Link></Button>
         <div className="flex gap-1.5">
           {pv ? (
             <Link to={`/review/${pv.assetId}?v=${pv.n}`} className={cn(cardButton, "flex-1")}><Eye /> Open in Review</Link>
@@ -463,7 +463,7 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
     <ContextMenu>
       <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem onSelect={() => navigate(timeline)}><Play /> Open timeline</ContextMenuItem>
+        <ContextMenuItem onSelect={() => navigate(timeline)}><Rows3 /> Open timeline</ContextMenuItem>
         <ContextMenuSeparator />
         {menu(ContextMenuItem, ContextMenuSeparator)}
       </ContextMenuContent>
