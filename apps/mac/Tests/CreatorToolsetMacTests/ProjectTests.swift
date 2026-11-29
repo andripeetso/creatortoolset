@@ -162,6 +162,45 @@ final class ProjectTests: XCTestCase {
         XCTAssertEqual(stopped.calls, [])
     }
 
+    /// A playing video asks for the same file about a hundred times a second: the folder lists are read once, not for
+    /// each, and a file that is another one since goes back to the gate.
+    @MainActor
+    func testAFileTheGateLetThroughIsReadAgainWithoutAsking() throws {
+        let footage = root.appendingPathComponent("Footage", isDirectory: true)
+        try FileManager.default.createDirectory(at: footage, withIntermediateDirectories: true)
+        let file = footage.appendingPathComponent("A001.MOV")
+        try Data(count: 1000).write(to: file)
+        let folder = root!
+        var asked = 0, granted = [footage.path]
+        let scheme = ProjectScheme(root: { folder }, granted: { _, _ in asked += 1; return granted })
+        scheme.gateKept = 60
+        let web = WKWebView(frame: .zero)
+        func get(_ what: String) -> WrittenTask {
+            let task = WrittenTask(MediaFiles.url(path: file.path), expectation(description: what), range: "bytes=0-9")
+            scheme.webView(web, start: task)
+            wait(for: [task.done], timeout: 10)
+            return task
+        }
+        XCTAssertEqual(get("first").bytes, 10)
+        XCTAssertEqual(get("again").bytes, 10)
+        XCTAssertEqual(asked, 1)
+
+        // another file under that name (written beside it and moved over), its folder no longer granted
+        granted = []
+        try Data(count: 500).write(to: file, options: .atomic)
+        let replaced = get("replaced")
+        XCTAssertEqual(replaced.status, 403)
+        XCTAssertEqual(replaced.bytes, 0)
+        XCTAssertEqual(asked, 2)
+
+        // and with nothing kept, every request asks
+        granted = [footage.path]
+        scheme.gateKept = 0
+        XCTAssertEqual(get("anew").bytes, 10)
+        XCTAssertEqual(get("anew again").bytes, 10)
+        XCTAssertEqual(asked, 4)
+    }
+
     /// An empty file is a response with no piece, and a folder named as a file is not one.
     @MainActor
     func testAnEmptyFileAndAFolderNamedAsOne() throws {

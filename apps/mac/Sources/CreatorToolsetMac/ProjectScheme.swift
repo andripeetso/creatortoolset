@@ -45,6 +45,19 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// written on the main thread only (not private: the tests stand in for WebKit).
     var live: [ObjectIdentifier: WKURLSchemeTask] = [:]
 
+    /// A file the gate let through, kept for `gateKept` seconds by the page's server, the workspace and the URL. A
+    /// playing video asks for the same file about a hundred times a second, and the folder lists and the gate, read
+    /// anew for each, were three quarters of every answer (0.6 of 0.8 ms, the lists on the main thread). It is read
+    /// again only while the file there is still that one (`dev` and `ino` of the open file): moved, replaced, or on a
+    /// disk gone since, the gate answers. Never a file on a network disk, which the gate reads under a deadline.
+    // shortcut: a folder no longer allowed, or another account signed in, counts up to `gateKept` late; ask the gate
+    // for every request again (gateKept 0) if a second of that ever matters
+    private struct Passed { let real: String, type: String, dev: dev_t, ino: ino_t, at: CFAbsoluteTime }
+    private var passed: [String: Passed] = [:]
+    private let passedLock = NSLock()
+    /// (not private: the tests set their own)
+    var gateKept: CFTimeInterval = 1
+
     init(root: @escaping @MainActor () -> URL,
          granted: @escaping @MainActor (URL?, String?) -> [String] = { MediaFiles.granted(server: MediaFiles.serverKey($0), workspace: $1) }) {
         self.root = root
@@ -86,6 +99,17 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         if url.host == ThumbCache.host { return serveThumb(url, page: webView.url, store: webView.configuration.websiteDataStore.httpCookieStore, task: task) }
         // with the proxy cache of the account signed in on the page's own server (ProxyCache.swift)
         let workspace = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "ws" }?.value
+        let key = url.host == MediaFiles.host && request.httpMethod == "GET" ? "\(MediaFiles.serverKey(webView.url))|\(workspace ?? "")|\(url.path)" : nil
+        if let key, let hit = passedLock.withLock({ passed[key] }), CFAbsoluteTimeGetCurrent() - hit.at < gateKept {
+            let range = request.value(forHTTPHeaderField: "Range")
+            DispatchQueue.global(qos: .userInitiated).async {
+                if self.stream(URL(fileURLWithPath: hit.real), type: hit.type, url, range: range, task: task, only: hit) { return }
+                // not that file any more: forgotten, and the request starts again at the gate (if WebKit still wants it)
+                self.passedLock.withLock { self.passed[key] = nil }
+                DispatchQueue.main.async { if self.live[ObjectIdentifier(task)] != nil { self.webView(webView, start: task) } }
+            }
+            return
+        }
         let (root, granted, cache) = MainActor.assumeIsolated { (self.root(), self.granted(webView.url, workspace), ProxyCache.allowed(page: webView.url)) }
         // the account may be unknown (no places check ran yet) or another one (signed in again in this window): a refused
         // file in its server's proxy cache asks the page's server for its account once, then is judged again
@@ -101,7 +125,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         }
         DispatchQueue.global(qos: .userInitiated).async {
             self.serve(url, method: request.httpMethod, range: request.value(forHTTPHeaderField: "Range"),
-                       root: root, granted: granted, cache: cache, ask: ask, task: task)
+                       root: root, granted: granted, cache: cache, ask: ask, key: key, task: task)
         }
     }
 
@@ -163,7 +187,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }
 
     func serve(_ url: URL, method: String?, range: String?, root: URL, granted: [String], cache: String?,
-                       ask: (() async -> String?)? = nil, task: WKURLSchemeTask) {
+                       ask: (() async -> String?)? = nil, key: String? = nil, task: WKURLSchemeTask) {
         guard method == "GET" else { return reply(task, url, 405, ["Allow": "GET"]) }
         if url.host == MediaFiles.host {
             guard let path = MediaFiles.path(from: url) else { return reply(task, url, 404) }
@@ -175,7 +199,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 Task {
                     let cache = await ask!()
                     DispatchQueue.global(qos: .userInitiated).async {
-                        self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, task: task)
+                        self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, key: key, task: task)
                     }
                 }
                 return
@@ -188,7 +212,10 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                     t.didFinish()
                 }
                 return
-            case .file(let real, let type): return stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task)
+            case .file(let real, let type):
+                let network = Places.disk(of: real, in: Places.shared.diskList())?.network == true
+                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: network ? nil : key)
+                return
             }
         }
         let name = String(url.path.dropFirst())
@@ -201,12 +228,25 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// One file as the answer to `url`: all of it, or the one range asked for, in 4 MB pieces. The response goes with
     /// the first piece and the end with the last, each in one hop to the main thread: a playing video asks for its
     /// bytes in pieces of 64 KB and less, about a hundred a second, and every hop waits for the main thread.
-    private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask) {
+    /// `only`: the file the gate let through, read again: false, with nothing sent, when the file there is no longer
+    /// that one. `keep`: the key the gate's answer is kept under (`passed`).
+    @discardableResult
+    private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask,
+                        only: Passed? = nil, keep: String? = nil) -> Bool {
         var info = stat()
         guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
-            return reply(task, url, 404)
+            if only == nil { reply(task, url, 404) }
+            return only == nil
         }
         defer { try? handle.close() }
+        if let only, only.dev != info.st_dev || only.ino != info.st_ino { return false }
+        if let keep {
+            let now = CFAbsoluteTimeGetCurrent()
+            passedLock.withLock {
+                passed = passed.filter { now - $0.value.at < gateKept }
+                passed[keep] = Passed(real: file.path, type: type, dev: info.st_dev, ino: info.st_ino, at: now)
+            }
+        }
         let size = Int64(info.st_size)
 
         var start: Int64 = 0, end = size - 1, status = 200
@@ -214,13 +254,17 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         if type == "application/json" { headers["Cache-Control"] = "no-store" }
         if let range {
             guard let r = Self.byteRange(header: range, size: size) else {
-                return reply(task, url, 416, ["Content-Range": "bytes */\(size)"])
+                reply(task, url, 416, ["Content-Range": "bytes */\(size)"])
+                return true
             }
             (start, end, status) = (r.lowerBound, r.upperBound, 206)
             headers["Content-Range"] = "bytes \(start)-\(end)/\(size)"
         }
         headers["Content-Length"] = "\(end - start + 1)"
-        guard (try? handle.seek(toOffset: UInt64(start))) != nil else { return reply(task, url, 500) }
+        guard (try? handle.seek(toOffset: UInt64(start))) != nil else {
+            reply(task, url, 500)
+            return true
+        }
 
         var left = end - start + 1
         var head: HTTPURLResponse? = Self.response(url, status, headers)
@@ -244,6 +288,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 } && !done
             }
         }
+        return true
     }
 
     /// A response with no body, then the end of the task.
