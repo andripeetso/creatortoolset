@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, Pencil, Play, RotateCcw, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
+import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
 import { DEFAULT_EYELINE, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { LanguageSelect } from "@/components/LanguageSelect";
 import { aboutTime, gbOf } from "@/components/LibraryProcessing";
 import { Picture } from "@/components/Picture";
@@ -32,10 +32,13 @@ import { Maker, StateBadge, thumb, useProjectEdits } from "../EditorPage";
 
 /**
  * A project (/editor/p/:folder: every edit in that folder of the list, the versions of one video) and a lone edit
- * (/editor/:id), the same page: every version as a card (its preview, name, length, where it is in Review, and Open in
- * Review, Open timeline, Open in the person's editor, Download), newest first; right-click Duplicate, Rename, Delete
- * (Undo). Under them the tabs Script, Media, Brief and Activity of one edit. For looking and reviewing: what runs shows
- * quietly on the card it will change, and there is no feedback box here (the chat and Review take what to change).
+ * (/editor/:id), the same page: every version as a card (its preview, name, length, where it is in Review), newest
+ * first. A card has one main button, Open timeline, then Review (Send to Review, or Open in Review once it is there) and
+ * Download; everything else (the person's editor, a changed timeline, Duplicate, Rename, Delete with Undo) is in its
+ * More menu and its right-click. Under them the tabs Script, Media, Brief and Activity of one edit; an edit with one
+ * version has them beside it. A timeline cut by hand has no Script, Media or Brief. For looking and reviewing: what
+ * runs shows quietly on the card it will change, and there is no feedback box here (the chat and Review take what to
+ * change).
  */
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -95,20 +98,23 @@ export function EditProjectPage({ id }: { id: string }) {
           </Button>
         )}
       </AppBar>
-      {!p && edit.error ? <p className="px-4 py-4 text-sm text-red-400">{edit.error}</p> : <EditsMain ids={[id]} />}
+      {!p && edit.error ? <p className="px-4 py-4 text-sm text-red-400">{edit.error}</p> : (
+        // one version, and nothing that asks for the page's width (a look sheet, a pass that waits): the tabs stand beside it
+        <EditsMain ids={[id]} beside={!!p && versionsOf(p).length === 1 && !p.passes?.waiting && !p.jobs.some((j) => j.sheet)} />
+      )}
     </div>
   );
 }
 
-function EditsMain({ ids, several = false, empty }: { ids: string[]; several?: boolean; empty?: boolean }) {
+function EditsMain({ ids, several = false, empty, beside = false }: { ids: string[]; several?: boolean; empty?: boolean; beside?: boolean }) {
   const [params, setParams] = useSearchParams();
   const asked = params.get("edit");
   const shown = asked && ids.includes(asked) ? asked : ids[0];
   const named = several && ids.length > 1;
   return (
-    <main className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-[minmax(0,1fr)] content-start gap-8 px-4 py-5 sm:px-6">
+    <main className={cn("mx-auto grid w-full max-w-6xl flex-1 grid-cols-[minmax(0,1fr)] content-start gap-8 px-4 py-5 sm:px-6", beside && "lg:grid-cols-[17rem_minmax(0,1fr)]")}>
       {empty && <div className="rounded-xl border border-dashed border-zinc-500/30 p-10 text-center text-sm text-zinc-500">No edits</div>}
-      {ids.map((id) => <EditVersions key={id} id={id} named={named} />)}
+      {ids.map((id) => <EditVersions key={id} id={id} named={named} beside={beside} />)}
       {shown && (
         <EditTabs key={shown} id={shown} edits={named ? ids : undefined}
           pick={(id) => setParams((cur) => { const n = new URLSearchParams(cur); n.set("edit", id); return n; }, { replace: true })} />
@@ -168,7 +174,7 @@ function useEditorHere(): MacEditor | null {
   return (want && editors.find((x) => `${x.id} ${x.name}`.toLowerCase().includes(want))) || editors[0] || null;
 }
 
-function EditVersions({ id, named }: { id: string; named: boolean }) {
+function EditVersions({ id, named, beside }: { id: string; named: boolean; beside: boolean }) {
   const editable = canChange(useMe(), "editor");
   const edit = useEdit(id);
   const e = edit.data;
@@ -208,7 +214,7 @@ function EditVersions({ id, named }: { id: string; named: boolean }) {
       {versions.length === 0 ? (
         !loose.length && !named && <div className="rounded-xl border border-dashed border-zinc-500/30 p-8 text-center text-sm text-zinc-500">No versions</div>
       ) : (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+        <div className={cn("grid gap-4", beside ? "max-w-xs grid-cols-1 lg:max-w-none" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4")}>
           {versions.map((n) => (
             <VersionCard key={n} e={e} n={n} d={drafts[n]} state={states[n]} editor={editor} editable={editable}
               onEdit={(x) => edit.set(x)} refresh={() => void edit.refresh().catch(() => {})} onError={setError} />
@@ -240,9 +246,13 @@ function LookSheet({ e, job, editable, act }: { e: Edit; job: EditJob; editable:
 }
 
 const cardButton = "inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-md border border-zinc-500/25 px-2 text-xs hover:bg-zinc-500/10 disabled:opacity-50 [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:shrink-0";
+/** One line of a version's More menu, which its right-click shows too. */
+type Act = { label: string; icon?: typeof Copy; on: () => void; off?: boolean; title?: string; red?: boolean };
+const acts = (...a: (Act | false | null | undefined)[]) => a.filter((x): x is Act => !!x);
+type MenuLine = ComponentType<{ disabled?: boolean; title?: string; onSelect?: () => void; className?: string; children?: ReactNode }>;
 const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
 
-/** One version: its preview playing, its name and length, where it stands in Review, the ways into it. */
+/** One version: its preview playing, its name and length, where it stands in Review, then Open timeline, Review, Download and More. */
 function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onError }: {
   e: Edit;
   n: string;
@@ -255,7 +265,6 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
   onError: (e: string | null) => void;
 }) {
   const navigate = useNavigate();
-  const [renaming, setRenaming] = useState(false);
   const [opening, setOpening] = useState(false);
   const pv = e.previews[n];
   const title = versionTitle(e, n);
@@ -284,12 +293,11 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
     marks(await markVersion(e.id, n, { trashed: true }));
     undoable("version deleted", () => markVersion(e.id, n, { trashed: false }).then(marks));
   });
-  const rename = (text: string) => {
-    setRenaming(false);
-    const label = text.trim() === n ? "" : text.trim();
-    if (label === (e.marks?.[n]?.label ?? "") || (!e.marks?.[n]?.label && label === title)) return;
-    void run(async () => marks(await markVersion(e.id, n, { label })));
-  };
+  const rename = () => run(async () => {
+    const to = (await promptDialog({ title: `Rename ${title}`, value: title, ok: "Rename" }))?.trim();
+    if (to == null || to === title) return;
+    marks(await markVersion(e.id, n, { label: to === n ? "" : to }));
+  });
   const openIn = () => {
     if (!editor || !d) return;
     setOpening(true);
@@ -306,6 +314,42 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
     onEdit(await sendBack(e.id, n, r.file ?? "Resolve.otio", r.text));
   });
 
+  const timeline = `/editor/${e.id}/${n}`;
+  const idle = !!d && !job;
+  // nothing lies on any track: there is no video to make for Review
+  const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
+  const review = () => run(async () => onEdit(await reviewDraft(e.id, n)));
+  const groups = [
+    acts(
+      !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle, on: () => void run(async () => onEdit(await reviseDraft(e.id, n))),
+        title: "Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved" },
+      !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle, on: () => void review() },
+      // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here
+      !!d?.handCut && editable && { label: "Restore your cut", icon: RotateCcw, off: !!job, on: () => void run(async () => onEdit(await restoreCut(e.id, n))), title: "The cut made by hand, in place of this one made after it" },
+      !!e.style?.animation && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
+    ),
+    acts(
+      !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || !d || opening, on: openIn },
+      editor?.id === "resolve-studio" && editable && { label: "Take back from Resolve", icon: Upload, off: !idle, on: () => void takeBack(), title: "The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version" },
+      editable && { label: "Import a changed timeline…", icon: Upload, off: !idle, on: () => sentBack.current?.click(),
+        title: "A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version" },
+    ),
+    acts(
+      editable && { label: "Duplicate", icon: Copy, off: !d, on: () => void duplicate() },
+      editable && { label: "Rename", icon: Pencil, on: () => void rename() },
+      editable && { label: "Delete", icon: Trash2, red: true, on: () => void remove() },
+    ),
+  ].filter((g) => g.length);
+  const menu = (Line: MenuLine, Rule: ComponentType) =>
+    groups.flatMap((g, i) => [
+      ...(i ? [<Rule key={`rule-${i}`} />] : []),
+      ...g.map((a) => (
+        <Line key={a.label} disabled={a.off} title={a.title} onSelect={a.on} className={a.red ? "text-red-500" : undefined}>
+          {a.icon && <a.icon />} {a.label}
+        </Line>
+      )),
+    ]);
+
   const card = (
     <article aria-label={title} className="grid min-w-0 content-start gap-2">
       <div className="relative">
@@ -313,28 +357,23 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
           <video src={`/api/review/assets/${pv.assetId}/v/${pv.n}/play#t=1`} controls playsInline preload="metadata"
             className="aspect-[9/16] w-full rounded-lg bg-black object-contain" />
         ) : (
-          <div className="flex aspect-[9/16] items-center justify-center rounded-lg border border-zinc-500/20 bg-zinc-500/5 px-3 text-center text-xs text-zinc-500">
+          // no video of it yet: the picture's place opens its timeline
+          <Link to={timeline} aria-label={`Open timeline of ${title}`}
+            className="flex aspect-[9/16] items-center justify-center rounded-lg border border-zinc-500/20 bg-zinc-500/5 px-3 text-center text-xs text-zinc-500 hover:bg-zinc-500/10">
             {job ? "" : "No preview"}
-          </div>
+          </Link>
         )}
         {/* what runs on it, quietly on the picture it will change (the card's lines and buttons never move for it) */}
         {job && (
-          <div className="absolute inset-x-2 top-2 flex min-w-0 items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-[11px] text-white/90 backdrop-blur-sm">
+          <div className="pointer-events-none absolute inset-x-2 top-2 flex min-w-0 items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-[11px] text-white/90 backdrop-blur-sm">
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
             <span className="min-w-0 flex-1 truncate">{STEP_NAME[job.kind] ?? job.kind}{stepLine(job) ? ` · ${stepLine(job)}` : job.state === "queued" ? " · queued" : ""}</span>
           </div>
         )}
       </div>
       <div className="flex min-w-0 items-baseline gap-2">
-        {renaming ? (
-          <input autoFocus defaultValue={title} aria-label="Version name" onBlur={(x) => rename(x.currentTarget.value)}
-            onKeyDown={(x) => { if (x.key === "Enter") x.currentTarget.blur(); if (x.key === "Escape") setRenaming(false); }}
-            onFocus={(x) => x.currentTarget.select()}
-            className="h-6 min-w-0 flex-1 rounded border border-zinc-500/40 bg-transparent px-1.5 text-sm font-semibold" />
-        ) : (
-          <h3 className="truncate text-sm font-semibold" title={title === n ? n : `${title} (${n})`}>{title}</h3>
-        )}
-        {title !== n && !renaming && <span className="shrink-0 text-xs text-zinc-500">{n}</span>}
+        <h3 className="truncate text-sm font-semibold" title={title === n ? n : `${title} (${n})`}>{title}</h3>
+        {title !== n && <span className="shrink-0 text-xs text-zinc-500">{n}</span>}
         {seconds !== null && <span className="shrink-0 text-xs text-zinc-500">{seconds.toFixed(0)} s</span>}
         {d && d.qa.notes.length > 0 && (
           <span className="ml-auto shrink-0" title={d.qa.notes.join("\n")}><CircleAlert className="h-3.5 w-3.5 text-amber-500" /></span>
@@ -358,58 +397,42 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
           <span className="text-zinc-500">Not in Review</span>
         )}
       </div>
-      <div className="grid grid-cols-2 gap-1.5">
-        {pv ? (
-          <Link to={`/review/${pv.assetId}?v=${pv.n}`} className={cardButton}><Eye /> <span className="truncate">Open in Review</span></Link>
-        ) : (
-          <button type="button" disabled={!editable || !d || !!job} onClick={() => void run(async () => onEdit(await reviewDraft(e.id, n)))} className={cardButton}>
-            <Eye /> <span className="truncate">Make the preview</span>
-          </button>
-        )}
-        <Link to={`/editor/${e.id}/${n}`} className={cardButton}><Play /> <span className="truncate">Open timeline</span></Link>
-        {pv && (
-          <button type="button" disabled={!editable || !d || !!job} onClick={() => void run(async () => onEdit(await reviseDraft(e.id, n)))} className={cardButton}
-            title="Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved">
-            <MessageSquareText /> <span className="truncate">Revise from comments</span>
-          </button>
-        )}
-        {/* a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here */}
-        {d?.handCut && (
-          <button type="button" disabled={!editable || !!job} onClick={() => void run(async () => onEdit(await restoreCut(e.id, n)))} className={cardButton}
-            title="The cut made by hand, in place of this one made after it">
-            <RotateCcw /> <span className="truncate">Restore your cut</span>
-          </button>
-        )}
-        {editor && (
-          <button type="button" disabled={postHeld || !d || opening} onClick={openIn} className={cardButton}>
-            {opening ? <Loader2 className="animate-spin" /> : <MonitorPlay />} <span className="truncate">Open in {editor.name.replace(/^DaVinci /, "")}</span>
-          </button>
-        )}
-        {editor?.id === "resolve-studio" && (
-          <button type="button" disabled={!editable || !d || !!job} onClick={() => void takeBack()} className={cardButton}
-            title="The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version">
-            <Upload /> <span className="truncate">Take back from Resolve</span>
-          </button>
-        )}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button type="button" className={cardButton}><Download /> <span className="truncate">Download</span></button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            {pv && <DropdownMenuItem asChild><a href={`/api/review/assets/${pv.assetId}/v/${pv.n}/download`} download>Video (.mp4)</a></DropdownMenuItem>}
-            {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => (
-              <DropdownMenuItem key={f} disabled={postHeld} asChild={!postHeld}>
-                {postHeld ? <span>{EXPORT_LABEL[f]}</span> : (
-                  <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
-                )}
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuItem disabled={!editable || !d || !!job} onSelect={() => sentBack.current?.click()}
-              title="A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version">
-              <Upload className="h-3.5 w-3.5" /> Import a changed timeline…
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+      {/* each button on a line it fits: a name is never cut short */}
+      <div className="grid gap-1.5">
+        <Button asChild size="sm"><Link to={timeline}><Play /> Open timeline</Link></Button>
+        <div className="flex gap-1.5">
+          {pv ? (
+            <Link to={`/review/${pv.assetId}?v=${pv.n}`} className={cn(cardButton, "flex-1")}><Eye /> Open in Review</Link>
+          ) : (
+            <button type="button" disabled={!editable || !idle || nothing} onClick={() => void review()} className={cn(cardButton, "flex-1")}
+              title={nothing ? "Nothing on the timeline" : "Makes its video and files it in Review, to watch, comment on and share"}>
+              <Send /> Send to Review
+            </button>
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" aria-label="Download" title="Download" className={cn(cardButton, "w-8 shrink-0")}><Download /></button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {pv && <DropdownMenuItem asChild><a href={`/api/review/assets/${pv.assetId}/v/${pv.n}/download`} download>Video (.mp4)</a></DropdownMenuItem>}
+              {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => (
+                <DropdownMenuItem key={f} disabled={postHeld} asChild={!postHeld}>
+                  {postHeld ? <span>{EXPORT_LABEL[f]}</span> : (
+                    <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
+                  )}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {groups.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" aria-label="More" title="More" className={cn(cardButton, "w-8 shrink-0")}>{opening ? <Loader2 className="animate-spin" /> : <MoreHorizontal />}</button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">{menu(DropdownMenuItem, DropdownMenuSeparator)}</DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
         <input ref={sentBack} type="file" accept={TIMELINE_ACCEPT} hidden onChange={(x) => { sendFileBack(x.target.files?.[0]); x.target.value = ""; }} />
       </div>
       {!postHeld && d && editor && <ExportGapsNote gaps={d.exportGaps} editors={[editor.id]} />}
@@ -440,13 +463,9 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
     <ContextMenu>
       <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem disabled={!d} onSelect={() => void duplicate()}><Copy /> Duplicate</ContextMenuItem>
-        <ContextMenuItem onSelect={() => setRenaming(true)}><Pencil /> Rename</ContextMenuItem>
-        <ContextMenuItem onSelect={() => void remove()} className="text-red-500"><Trash2 /> Delete</ContextMenuItem>
+        <ContextMenuItem onSelect={() => navigate(timeline)}><Play /> Open timeline</ContextMenuItem>
         <ContextMenuSeparator />
-        <ContextMenuItem disabled={!d || !!job} onSelect={() => void run(async () => onEdit(await reviewDraft(e.id, n)))}>Make the preview again</ContextMenuItem>
-        {e.style?.animation && <ContextMenuItem disabled={!!job} onSelect={() => void run(async () => onEdit(await makeCardsAgain(e.id, n)))}>Make the cards again</ContextMenuItem>}
-        <ContextMenuItem onSelect={() => navigate(`/editor/${e.id}/${n}`)}>Open timeline</ContextMenuItem>
+        {menu(ContextMenuItem, ContextMenuSeparator)}
       </ContextMenuContent>
     </ContextMenu>
   );
@@ -459,14 +478,17 @@ const TABS = [
   { key: "activity", label: "Activity" },
 ] as const;
 type Tab = (typeof TABS)[number]["key"];
+/** The tabs an edit has: all four where the AI made it; a timeline cut by hand has no script, footage to line up or brief, only what ran on it. */
+export const tabsOf = (e: Pick<Edit, "byHand" | "jobs">) => (e.byHand ? TABS.filter((t) => t.key === "activity" && e.jobs.length > 0) : [...TABS]);
 
 /** The tabs under the cards: one edit's script, media, brief and activity (a project's: the edit picked above them). */
 function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id: string) => void }) {
   const edit = useEdit(id);
   const e = edit.data;
   const [params, setParams] = useSearchParams();
-  if (!e) return null;
-  const tab = (TABS.find((t) => t.key === params.get("tab"))?.key ?? "script") as Tab;
+  const tabs = e ? tabsOf(e) : [];
+  if (!e || !tabs.length) return null;
+  const tab: Tab = (tabs.find((t) => t.key === params.get("tab")) ?? tabs[0]!).key;
   return (
     <section className="min-w-0 rounded-xl border border-zinc-500/20">
       {edits && (
@@ -475,9 +497,9 @@ function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id
         </div>
       )}
       <nav className="flex gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 [scrollbar-width:none]">
-        {TABS.map((t) => (
+        {tabs.map((t) => (
           <button key={t.key} type="button" aria-pressed={tab === t.key}
-            onClick={() => setParams((cur) => { const n = new URLSearchParams(cur); if (t.key === "script") n.delete("tab"); else n.set("tab", t.key); return n; }, { replace: true })}
+            onClick={() => setParams((cur) => { const n = new URLSearchParams(cur); if (t === tabs[0]) n.delete("tab"); else n.set("tab", t.key); return n; }, { replace: true })}
             className={cn("relative shrink-0 px-3 py-2.5 text-sm", tab === t.key ? "text-foreground" : "text-zinc-500 hover:text-foreground")}>
             {t.label}
             {tab === t.key && <span className="absolute inset-x-2 bottom-0 h-0.5 rounded bg-violet-500" />}

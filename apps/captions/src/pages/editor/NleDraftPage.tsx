@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { Download, Eye, MoreHorizontal } from "lucide-react";
+import { ChevronRight, Download, Eye, MoreHorizontal } from "lucide-react";
 import type { Draft, Edit, Renders } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -200,7 +200,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
 
   return (
     <div className="flex h-dvh flex-col">
-      <AppBar tool="Editor" to={`/editor/${id}`} trail={title}>
+      {/* the edit's name is the way to its page (its versions, Review, downloads); Editor goes to the list */}
+      <AppBar tool="Editor" trail={e ? <><Link to={`/editor/${id}`} className="min-w-0 truncate text-zinc-500 hover:text-foreground">{e.name}</Link><ChevronRight className="mx-1.5 h-4 w-4 shrink-0 text-zinc-500" /><span className="truncate">{title}</span></> : title}>
         <a href={exportUrl(id, name, "otio")} download className="hidden items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-500/10 hover:text-foreground sm:inline-flex">
           <Download className="h-3.5 w-3.5" /> .otio
         </a>

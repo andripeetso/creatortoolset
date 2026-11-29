@@ -461,7 +461,9 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const { id, draft } = (await res.json()) as { id: string; draft: string };
     expect(draft).toBe("v1");
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
-    expect(e).toMatchObject({ name: "Tiny blank", sources: [], drafts: ["v1"], jobs: [], workspaceId: "maker" });
+    expect(e).toMatchObject({ name: "Tiny blank", sources: [], drafts: ["v1"], jobs: [], workspaceId: "maker", byHand: true });
+    // the list says its card opens the timeline: made by hand, and which version
+    expect((await json<EditSummary[]>(call("maker", "GET", "/api/editor"))).find((x) => x.id === id)).toMatchObject({ byHand: true, newest: "v1", versionCount: 1 });
     expect(readDraft(id, "v1")!.timeline).toMatchObject({ fps: 25, width: 1080, height: 1920, sources: {} });
     const clip = (c: string, user = "maker") => call(user, "GET", `/api/editor/${id}/clips/${c}`);
     expect((await clip("ver_b")).status).toBe(404); // another workspace's

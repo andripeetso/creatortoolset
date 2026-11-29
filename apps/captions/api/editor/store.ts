@@ -804,7 +804,9 @@ export function summaryOf(e: EditMeta): EditSummary {
     { kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
   const last = row ? { kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);
-  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}) };
+  // every run starts with analyze: a version with none was cut by hand on an empty timeline
+  const byHand = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id) && draftNames(e.id).length > 0;
+  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(byHand ? { byHand: true as const } : {}) };
 }
 
 /** Who made it, by name and picture, where the edit's workspace has a team: one person's own edits carry none. */

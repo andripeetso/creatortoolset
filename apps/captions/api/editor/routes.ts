@@ -171,7 +171,7 @@ async function listFor(user: SessionUser): Promise<EditSummary[]> {
   return (await seenBy(user)).map(({ e, projectId }) => {
     const names = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
     const still = newestStill(e.id, names);
-    return { ...summaryOf(e), ...(projectId ? { projectId } : {}), versionCount: names.length, ...(still ? { still } : {}), ...(waitsGo(e) ? { waits: "go" as const } : {}) };
+    return { ...summaryOf(e), ...(projectId ? { projectId } : {}), versionCount: names.length, ...(names.length ? { newest: names.at(-1)! } : {}), ...(still ? { still } : {}), ...(waitsGo(e) ? { waits: "go" as const } : {}) };
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 

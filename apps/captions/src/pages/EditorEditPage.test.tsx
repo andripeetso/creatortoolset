@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { EditJob } from "@contracts/editor";
 import { stepLine } from "./EditorEditPage";
+import { tabsOf } from "./editor/ProjectView";
 
 // The line beside a step on the edit page: the computer working on it, with bytes and time left, or why it waits.
 
@@ -25,5 +26,13 @@ describe("the edit page's step line", () => {
     for (const line of ["Waits for one of your computers. Open Creator Toolset on your Mac", "Update Creator Toolset on Mac Studio"]) {
       expect(stepLine(job({ state: "queued", line }))).toBe(line);
     }
+  });
+});
+
+describe("the edit page's tabs", () => {
+  it("an edit the AI made has all four; a timeline cut by hand has no Script, Media or Brief, and Activity once something ran on it", () => {
+    expect(tabsOf({ jobs: [] }).map((t) => t.key)).toEqual(["script", "media", "brief", "activity"]);
+    expect(tabsOf({ byHand: true, jobs: [] })).toEqual([]);
+    expect(tabsOf({ byHand: true, jobs: [job({ kind: "preview", state: "done" })] }).map((t) => t.key)).toEqual(["activity"]);
   });
 });

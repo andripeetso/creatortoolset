@@ -1,0 +1,64 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Draft, Edit, Timeline } from "@contracts/editor";
+
+// The edit's page: a version's card has one main button (Open timeline), then Review, Download and More, each named
+// in full; a timeline cut by hand has no tabs, and nothing on it means nothing to send to Review.
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const fake = vi.hoisted(() => ({ edit: null as unknown as Edit, draft: null as unknown as Draft }));
+vi.mock("@/lib/editor", async (orig) => ({ ...(await orig<typeof import("@/lib/editor")>()), getEdit: async () => fake.edit }));
+vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => true }));
+vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), editorsOnMac: async () => [] }));
+vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
+vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
+const { EditProjectPage } = await import("./ProjectView");
+
+const tracks = (clips: number): Timeline["tracks"] => ({
+  V1: { name: "Speaker", items: Array.from({ length: clips }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never) },
+  V2: { name: "B-roll", items: [] }, A1: { name: "Voice", items: [] }, A2: { name: "Music", items: [] }, A3: { name: "Sound effects", items: [] },
+});
+const edit = (more: Partial<Edit>): Edit => ({
+  id: "e1", name: "Tiny tumbles", createdBy: "tiny", createdAt: 0, updatedAt: 1, sources: [], last: null, workspaceId: "tiny", drafts: ["v1"], previews: {}, marks: {}, plans: [], lines: [],
+  jobs: [], notes: [], eyeline: {}, flagDefs: [], flags: {}, brief: "", script: "", versions: 1, targetS: 0, ...more,
+} as unknown as Edit);
+
+let root: Root | undefined;
+afterEach(() => {
+  act(() => root?.unmount());
+  document.body.innerHTML = "";
+});
+
+async function open(e: Edit, clips: number) {
+  fake.edit = e;
+  fake.draft = { timeline: { name: "v1", fps: 25, width: 1080, height: 1920, sources: {}, tracks: tracks(clips), markers: [] }, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null } as unknown as Draft;
+  vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/drafts/v1") ? new Response(JSON.stringify(fake.draft)) : new Response(null, { status: 404 })));
+  const host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  await act(async () => root!.render(<MemoryRouter initialEntries={["/editor/e1"]}><EditProjectPage id="e1" /></MemoryRouter>));
+  await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
+  const named = (text: string) => [...host.querySelectorAll<HTMLElement>("a,button")].filter((x) => x.textContent?.trim() === text);
+  return { host, named };
+}
+
+describe("the edit's page", () => {
+  it("an edit the AI made: Open timeline is the card's main button, Send to Review is named in full, and its four tabs stand", async () => {
+    const { host, named } = await open(edit({ plans: [{ name: "v1", title: "Short", lines: [] }] as never, jobs: [{ id: 1, kind: "analyze", variant: "", state: "done", attempts: 1, error: null }] }), 1);
+    expect(named("Open timeline").map((a) => a.getAttribute("href"))).toEqual(["/editor/e1/v1"]);
+    expect((named("Send to Review")[0] as HTMLButtonElement).disabled).toBe(false);
+    expect(host.querySelector('[aria-label="Download"]')).not.toBeNull();
+    expect(host.querySelector('[aria-label="More"]')).not.toBeNull();
+    expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Script", "Media", "Brief", "Activity"]);
+  });
+
+  it("a timeline cut by hand with nothing on it: no tabs, nothing to send to Review, and the picture's place opens the timeline", async () => {
+    const { host, named } = await open(edit({ byHand: true }), 0);
+    expect((named("Send to Review")[0] as HTMLButtonElement).disabled).toBe(true);
+    expect(host.querySelector("nav")).toBeNull();
+    expect(host.querySelector('[aria-label="Open timeline of v1"]')?.getAttribute("href")).toBe("/editor/e1/v1");
+  });
+});
