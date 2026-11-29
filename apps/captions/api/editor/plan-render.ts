@@ -2,7 +2,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isVertical } from "../../contracts/design";
 import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
-import type { Item, Timeline, TrackId } from "../../contracts/editor";
+import { isStillSource, type Item, type Timeline, type TrackId } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
@@ -303,20 +303,22 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         const seg = path.join(parts, `${String(list.length).padStart(4, "0")}.mov`);
         const at = secs(v.rec) + s.off;
         const from = v.in / src.fps + srcOff;
-        const picture = src.w ? ["-ss", from.toFixed(6), "-i", files[v.src]!] : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
+        const vStill = isStillSource(src);
+        const picture = src.w ? (vStill ? ["-i", files[v.src]!] : ["-ss", from.toFixed(6), "-i", files[v.src]!]) : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
         const sound = a ? ["-ss", (a.in / tl.sources[a.src]!.fps + srcOff).toFixed(6), "-i", files[a.src]!] : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
         const more = src.w
           ? [
-              ...(under ? ["-ss", (underFrom + srcOff).toFixed(6), "-i", files[prev!.src]!] : []),
-              ...(v.split ?? []).flatMap((p) => ["-ss", (p.in / tl.sources[p.src]!.fps + srcOff).toFixed(6), "-i", files[p.src]!]),
+              ...(under ? (isStillSource(under) ? ["-i", files[prev!.src]!] : ["-ss", (underFrom + srcOff).toFixed(6), "-i", files[prev!.src]!]) : []),
+              ...(v.split ?? []).flatMap((p) => (isStillSource(tl.sources[p.src]) ? ["-i", files[p.src]!] : ["-ss", (p.in / tl.sources[p.src]!.fps + srcOff).toFixed(6), "-i", files[p.src]!])),
             ]
           : [];
         const af = [...(a ? atempo(s.speed) : []), ...(a?.gainDb ? [`volume=${a.gainDb}dB`] : []), "aresample=48000", "aformat=channel_layouts=stereo", "apad"];
+        const stillPrep = vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
         await ffmpeg([
           ...picture,
           ...sound,
           ...more,
-          "-filter_complex", `[0:v]${src.w ? stretchFilter(tl, v, s, at, { grade, texts, font, ...(under ? { under } : {}) }) : "format=yuv420p"}[v]`,
+          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, s, at, { grade, texts, font, ...(under ? { under } : {}) })}` : "format=yuv420p"}[v]`,
           "-map", "[v]", "-map", "1:a:0",
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),

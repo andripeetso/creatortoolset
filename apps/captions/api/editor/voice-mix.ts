@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { EditVoice, Item, Timeline } from "../../contracts/editor";
+import { isLocalSource, type EditVoice, type Item, type Timeline } from "../../contracts/editor";
 import { sessionOf } from "../auth";
 import { enhanceFile, enhanceResult, usableEngines } from "../enhance";
 import { NeedsKey } from "../library/transcribe";
@@ -45,7 +45,7 @@ export const stemKey = (src: string) => createHash("sha1").update(src).digest("h
 export function voiceGroups(tl: Timeline): string[] {
   if (tl.tracks.A1.mute || tl.plan) return [];
   // the intro's sound (intro.ts) is someone else's video, not one of the person's recordings
-  const on = tl.tracks.A1.items.filter((i) => i.enabled !== false && i.link !== "intro" && !tl.sources[i.src]?.file).sort((a, b) => a.rec - b.rec);
+  const on = tl.tracks.A1.items.filter((i) => i.enabled !== false && i.link !== "intro" && !tl.sources[i.src]?.file && !isLocalSource(tl.sources[i.src])).sort((a, b) => a.rec - b.rec);
   return [...new Set(on.map((i) => i.src))];
 }
 

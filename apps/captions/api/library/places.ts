@@ -12,7 +12,7 @@ import { libraryChanged } from "./access";
 import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { keyGap, needsProxy, SPARSE_S, type Keyed } from "./media/proxy";
-import { mayLeave, uploadFor } from "./upload-gate";
+import { mayLeave, mayServe, uploadFor } from "./upload-gate";
 import type { ProbeSummary } from "./media/probe";
 import { mergeSamePath } from "./place-rows";
 import { readerOf } from "./reader";
@@ -442,13 +442,8 @@ export async function ensureLibraryProxies(
   const viewer = await readerOf(username, libraryId);
   if (!viewer) return null;
   const d = libraryDb();
-  const hasProxy = d.prepare(
-    `SELECT 1 FROM derivatives x WHERE x.version_id = ? AND x.kind = 'proxy' AND x.storage_key IS NOT NULL
-     UNION ALL
-     SELECT 1 FROM version_places p WHERE p.version_id = ? AND p.kind = 'proxy' AND p.state IN ('verified','found')
-     LIMIT 1`,
-  );
   const onServer = d.prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL");
+  const hasLocalProxy = d.prepare("SELECT 1 FROM version_places WHERE version_id = ? AND kind = 'proxy' AND state IN ('verified','found') LIMIT 1");
   const jobOf = d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'proxy'");
   const info = d.prepare(
     "SELECT v.probe, v.source_key, v.mac_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind IN ('video', 'audio') AND a.left_hidden_at IS NULL",
@@ -470,18 +465,22 @@ export async function ensureLibraryProxies(
   for (const v of await versionsOf(libraryId, viewer, "", ids)) {
     const r = info.get(v.id) as { probe: string | null; source_key: string; mac_path: string | null } | undefined;
     const p = r?.probe ? (JSON.parse(r.probe) as Keyed) : null;
-    if (hasProxy.get(v.id, v.id)) {
-      const proxyKey = (onServer.get(v.id) as { storage_key: string } | undefined)?.storage_key;
-      // as the play route picks (routes.ts mediaFile): a library that keeps its proxies in the cloud plays a light original itself,
-      // and an originals-only non-Mac server does not serve a proxy over a stored original
-      if (proxyKey) {
+    const proxyKey = (onServer.get(v.id) as { storage_key: string } | undefined)?.storage_key;
+    const servableProxy = !!proxyKey && (await mayServe({ id: libraryId, versionId: v.id }, "proxy")).ok;
+    const localProxy = !!hasLocalProxy.get(v.id);
+    if (servableProxy || localProxy) {
+      // as the play route picks (routes.ts mediaFile): only tell the editor to prefer the server's proxy over a
+      // local original when /play actually serves that proxy AND the original is heavy (4K / 10-bit / sparse
+      // keyframes). Playable local 1080p clips play straight from ctlocal:// on Mac while browsers still fall back to /play.
+      if (servableProxy && proxyKey) {
+        const heavy = !p || (p.vcodec === "mac" ? !p.width || !p.height || Math.min(p.width, p.height) > 1080 : needsProxy(p) || (p.keyGap !== undefined && p.keyGap > SPARSE_S));
         if (r?.mac_path) {
-          proxied.push(v.id);
+          if (heavy) proxied.push(v.id);
         } else {
           const rawProxy = p && proxiesInCloud(libraryId) && !needsProxy(p) ? undefined : proxyKey;
           const u = uploadFor({ id: libraryId, versionId: v.id });
           const originalsOnly = serverKind() !== "mac" && hostsOriginals(u) && !hostsProxies(u);
-          if (rawProxy && !(originalsOnly && r && rawProxy !== r.source_key && !r.source_key.startsWith("mac:"))) proxied.push(v.id);
+          if (rawProxy && heavy && !(originalsOnly && r && rawProxy !== r.source_key && !r.source_key.startsWith("mac:"))) proxied.push(v.id);
         }
       }
       continue;

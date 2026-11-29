@@ -42,7 +42,7 @@ const ask = async (user: string, versions: string[]) => {
 };
 
 const d = libraryDb();
-d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib', 't', 'Library', 'local', ?, 0)").run(JSON.stringify({ proxy: false, proxyQuality: "standard" }));
+d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib', 't', 'Library', 'local', ?, 0)").run(JSON.stringify({ upload: "proxies", proxy: false, proxyQuality: "standard" }));
 const mac = pairDevice("ana", "Studio").device.id;
 const HEVC_4K = { duration: 9, width: 3840, height: 2160, fps: 30, rotation: 90, format: "mov,mp4,m4a,3gp,3g2,mj2", vcodec: "hevc", pixFmt: "yuv420p10le", acodec: "aac" };
 const H264_720 = { duration: 9, width: 1280, height: 720, fps: 30, rotation: 0, format: "mov,mp4,m4a,3gp,3g2,mj2", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" };
@@ -180,7 +180,35 @@ describe("an opened edit's clips that play as they are", () => {
     try {
       expect((await ensureLibraryProxies("ana", "lib", ["hasproxy"], { check: true }))!.proxied).toEqual([]);
     } finally {
-      d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.upload') WHERE id = 'lib'").run();
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'proxies') WHERE id = 'lib'").run();
+    }
+  });
+
+  it("queues a local keepProxy job when a Mac clip has an unservable server proxy under originals + blurFaces (blur=no), and lets playable local 1080p clips play from disk", async () => {
+    const H264_1080 = { duration: 9, width: 1080, height: 1920, fps: 50, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac", keyGap: 0.6 };
+    const CAM_4K_422 = { duration: 9, width: 2160, height: 3840, fps: 50, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv422p10le", acodec: "pcm_s16be" };
+    add("filmed4k", CAM_4K_422, { mac: true, serverProxy: true });
+    add("blurred1080", H264_1080, { mac: true, serverProxy: true });
+    add("blurred4k", HEVC_4K, { mac: true, serverProxy: true });
+    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/filmed4k.mp4' WHERE id = 'filmed4k'").run();
+    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/blurred1080.mp4', blurred_of = 'orig-sha-1' WHERE id = 'blurred1080'").run();
+    d.prepare("UPDATE asset_versions SET mac_path = '/Volumes/Drive/blurred4k.mp4', blurred_of = 'orig-sha-2' WHERE id = 'blurred4k'").run();
+    d.prepare("UPDATE assets SET blur = 'no' WHERE id = 'a_filmed4k'").run();
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE id IN ('a_blurred1080', 'a_blurred4k')").run();
+    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'originals', '$.blurFaces', json('true')) WHERE id = 'lib'").run();
+    try {
+      // filmed4k: server refuses its leftover proxy under upload=originals + blur=no, so it must NOT report proxied and MUST queue a local proxy job
+      // blurred1080: servable server proxy exists, but original on Mac disk is already playable 1080p h264 yuv420p -> NOT forced into proxied
+      // blurred4k: servable server proxy exists AND original is heavy 4K -> reported in proxied
+      const res = await ensureLibraryProxies("ana", "lib", ["filmed4k", "blurred1080", "blurred4k"]);
+      expect(res).toEqual({ queued: ["filmed4k"], pending: ["filmed4k"], light: [], failed: [], proxied: ["blurred4k"] });
+
+      // Once the Mac caches the proxy locally (version_places kind='proxy'), filmed4k is no longer pending or re-queued
+      d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'filmed4k' AND kind = 'proxy'").run();
+      d.prepare("INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source) VALUES ('filmed4k', ?, 'proxy', '', '', 'verified', 'work-claim')").run(mac);
+      expect(await ensureLibraryProxies("ana", "lib", ["filmed4k"])).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
+    } finally {
+      d.prepare("UPDATE libraries SET settings = json_remove(json_set(settings, '$.upload', 'proxies'), '$.blurFaces') WHERE id = 'lib'").run();
     }
   });
 });

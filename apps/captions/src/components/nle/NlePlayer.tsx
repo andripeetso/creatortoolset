@@ -63,7 +63,11 @@ type Media = {
  *  the file is in its camera's log. Not said = the file as filmed (an original, today's proxies and blurred masters,
  *  which keep the log), so the source's camera conversion applies; a file already converted (a 709 proxy or render) must
  *  say false, or it is converted twice. */
-export type NleFile = { url: string; lead?: number; frame?: (n: number) => string; why?: string; preparing?: boolean; log?: boolean;
+export type NleFile = { url: string; lead?: number; frame?: (n: number) => string; still?: boolean; why?: string; preparing?: boolean; log?: boolean;
+  /** fast pre-generated JPEG thumbnail URL (e.g. /api/library/media/:ver/thumb) for Media Pool cards & V1 fallback */
+  thumb?: string;
+  /** fast pre-generated waveform JSON URL (e.g. /api/library/media/:ver/wave) for A1 waveforms without whole-file decode */
+  wave?: string;
   /** what it shows may be drawn into a design (Design on This Frame): a blurred copy, the person's own file, a design */
   grab?: true;
   /** a sound heard as a blend of two files of one recording, lined up sample for sample (a voice as recorded and its
@@ -107,7 +111,7 @@ export const SCOPE_H = 170;
 const MAX_VIDEOS = 6;
 /** elements per file: the one playing and the one waiting on the next clip's first frame */
 const PER_FILE = 2;
-const isImage = (url: string) => /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url);
+const isImage = (url: string) => /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp)(\?|$)/i.test(url);
 type Drawable = { el: CanvasImageSource | KeptPicture; w: number; h: number; /** a kept frame: its time, and whether it is the frame at the time asked */ us?: number; exact?: boolean };
 /** how far ahead of the playhead a playing picture from a frame source is decoded (frames.ts) */
 const PLAY_AHEAD_S = 1;
@@ -255,7 +259,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       if (!file?.url) return null;
       const u = file.url;
       // a file the frame source serves: no element for it, its frames kept on the stage (until it opens, its element plays)
-      const fs = bank && stage && !file.frame && !isImage(u) ? bank.sourceOf(u) : null;
+      const fs = bank && stage && !file.frame && !file.still && !isImage(u) ? bank.sourceOf(u) : null;
       if (fs) {
         let k = pool.current.get(`kept:${u}`);
         if (!k) pool.current.set(`kept:${u}`, (k = { el: new Image(), url: u, lead: 0, bad: false, used: tick, owner, frames: 0, vfc: false, aim: null, soughtAt: 0, rough: false, slow: false, kept: fs }));
@@ -264,7 +268,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
         return k;
       }
       let m: Media | undefined;
-      if (file.frame || isImage(u)) {
+      if (file.frame || file.still || isImage(u)) {
         m = pool.current.get(u);
         if (!m) pool.current.set(u, (m = make(u, file, new Image(), owner)));
       } else {

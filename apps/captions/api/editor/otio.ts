@@ -1,5 +1,5 @@
 import path from "node:path";
-import { TRACKS, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isStillSource, TRACKS, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import { type Cdl, cdlMeta } from "./grade";
 import { motion } from "./carry";
 import { dissolveFrames } from "./fcpxml";
@@ -94,7 +94,7 @@ function clip(tl: Timeline, i: Item, src: TimelineSource, file: string, video: b
         OTIO_SCHEMA: "ExternalReference.1",
         metadata: {},
         name: path.basename(file),
-        available_range: range(src.tc, src.dur, src.fps),
+        available_range: range(src.tc, isStillSource(src) ? Math.max(1, Math.round((i.len * src.fps) / tl.fps)) : src.dur, src.fps),
         available_image_bounds: null,
         target_url: file,
       },

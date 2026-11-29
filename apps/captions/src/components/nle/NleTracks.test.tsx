@@ -378,4 +378,38 @@ describe("the render bar", () => {
     expect(host.querySelector("[data-cached]")).toBeNull();
     act(() => root.unmount());
   });
+
+  it("drops files on the blank timeline canvas onto first unlocked track, while a locked lane blocks drops without falling through", async () => {
+    const onDrop = vi.fn();
+    const lockedTl = withKeys({
+      timeline: { fps: 25 },
+      sources: {},
+      tracks: { V1: { items: [], locked: true }, V2: { items: [] }, A1: { items: [] } },
+    } as unknown as NleTimeline);
+    const { host, root } = await mount({ tl: lockedTl, onDrop });
+    const dt = { types: ["Files"], files: [new File(["x"], "a.mp4", { type: "video/mp4" })] };
+
+    // Drop on locked V1 lane -> ignored and stopPropagation prevents fallback canvas drop
+    const v1 = host.querySelector('[data-lane="V1"]')!;
+    await act(async () => {
+      const ev = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "dataTransfer", { value: dt });
+      Object.defineProperty(ev, "clientX", { value: 300 });
+      v1.dispatchEvent(ev);
+    });
+    expect(onDrop).not.toHaveBeenCalled();
+
+    // Drop on blank timeline canvas area -> lands on first unlocked video track (V2)
+    const canvas = v1.parentElement!.parentElement!;
+    await act(async () => {
+      const ev = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "dataTransfer", { value: dt });
+      Object.defineProperty(ev, "clientX", { value: 300 });
+      canvas.dispatchEvent(ev);
+    });
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(onDrop).toHaveBeenCalledWith(dt, expect.objectContaining({ track: "V2" }));
+    act(() => root.unmount());
+  });
 });
+

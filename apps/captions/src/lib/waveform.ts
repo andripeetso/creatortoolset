@@ -8,6 +8,8 @@ export const PEAKS_PER_SECOND = 600;
 export interface Levels {
   peak: Float32Array;
   rms: Float32Array;
+  /** samples per second of peak/rms (defaults to PEAKS_PER_SECOND when omitted) */
+  perSecond?: number;
 }
 
 const cache = new Map<string, Promise<Levels>>();
@@ -36,6 +38,20 @@ export function levels(url: string, maxBytes?: number): Promise<Levels> {
   return cache.get(url) ?? kept(url, read(url, maxBytes, new AbortController()));
 }
 
+/** Pre-computed waveform JSON ({ perSecond, peaks }) from the library: ~1 KB, instant, no full-file decode. */
+export function waveLevels(url: string): Promise<Levels> {
+  return cache.get(url) ?? kept(url, (async () => {
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) throw new Error(`${res.status}`);
+    const data = (await res.json()) as { perSecond?: number; peaks?: number[] };
+    const perSecond = Number(data?.perSecond);
+    if (!(perSecond > 0) || !Array.isArray(data?.peaks) || !data.peaks.length) throw new Error("empty wave");
+    const peak = Float32Array.from(data.peaks, (v) => (Number.isFinite(v) && v > 0 ? v : 0));
+    const rms = Float32Array.from(peak, (v) => v * 0.7);
+    return { peak, rms, perSecond };
+  })());
+}
+
 // A video file's levels are read only while nothing plays: one file at a time, at low priority, stopped when playback
 // starts and read again after. Shared with levels() by URL, so a proxy URL from urlOf is simply what gets read.
 type Job = { url: string; maxBytes?: number; done: (l: Levels) => void; fail: (e: unknown) => void };
@@ -43,9 +59,15 @@ const queue: Job[] = [];
 let holds = 0;
 let reading: AbortController | null = null;
 const waiting: (() => void)[] = [];
+const holdListeners = new Set<() => void>();
 /** While something plays or the playhead is scrubbed: a promise for when it stops (null: nothing does). The timeline's
  *  pictures wait on it too (nle/thumbs.ts). */
 export const whenIdle = (): Promise<void> | null => (holds ? new Promise((r) => waiting.push(r)) : null);
+/** Subscribe to holdWaves() activation so background media decoders (thumbs.ts) can abort immediately when playback starts. */
+export function onHold(fn: () => void): () => void {
+  holdListeners.add(fn);
+  return () => void holdListeners.delete(fn);
+}
 const later = (f: () => void) => (typeof requestIdleCallback === "function" ? requestIdleCallback(f, { timeout: 2000 }) : setTimeout(f, 200));
 
 function pump() {
@@ -81,6 +103,7 @@ export function idleLevels(url: string, maxBytes?: number): Promise<Levels> {
 export function holdWaves(): () => void {
   holds++;
   reading?.abort();
+  for (const fn of holdListeners) fn();
   let once = false;
   return () => {
     if (once) return;
@@ -178,10 +201,11 @@ export const heightOf = (v: number, s: { top: number; range: number }) =>
 export function drawWave(g: CanvasRenderingContext2D, lv: Levels, from: number, to: number, w: number, h: number, colors: { peak: string; rms: string }) {
   const s = scaleOf(lv);
   const mid = h / 2;
-  const per = ((to - from) * PEAKS_PER_SECOND) / w;
+  const rate = lv.perSecond ?? PEAKS_PER_SECOND;
+  const per = ((to - from) * rate) / w;
   const col = (x: number) => {
-    const a = Math.max(0, Math.floor(from * PEAKS_PER_SECOND + x * per));
-    const b = Math.min(lv.peak.length, Math.max(a + 1, Math.floor(from * PEAKS_PER_SECOND + (x + 1) * per)));
+    const a = Math.max(0, Math.floor(from * rate + x * per));
+    const b = Math.min(lv.peak.length, Math.max(a + 1, Math.floor(from * rate + (x + 1) * per)));
     let p = 0;
     let q = 0;
     for (let k = a; k < b; k++) {

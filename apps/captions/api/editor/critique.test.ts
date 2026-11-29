@@ -271,7 +271,7 @@ describe("the look's parts", () => {
   it("the last look never moves a shot onto a picture the cut already shows", async () => {
     // a recording that is black all through: the last look moves its shot to the best moment of the arena
     const file = path.join(dir, "ver_dark.mp4");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:duration=1:size=320x180:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:duration=10:size=320x180:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
     db().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_dark', 'lib_a', 'video', 'Dark', 'mem-a', 0)");
     db().exec("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_dark', 'a_ver_dark', 1, 'libraries/lib_a/v/ver_dark/source', 1, 's_dark', 'ready', 'mem-a', 0)");
     await blobs.put("libraries/lib_a/v/ver_dark/source", file);
@@ -280,9 +280,15 @@ describe("the look's parts", () => {
     // the arena's busiest stretch (2-4 s) shows the gate again, the picture the cut opens on; the jump (4-6 s) is not shown yet
     const arena = src("ver_a", 10, [line(0, 3, "gate"), line(1, 5, "gate"), line(2, 2, "jump"), line(3, 1, "walk"), line(4, 1, "rest")]);
     const dark = src("ver_dark", 1, [{ a: 0, b: 1, motion: 0, action: 1, clear: false, ph: ph("dark") }]);
-    const plan: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_a", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full" }] };
+    const plan: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_a", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "dark opener" }] };
     expect(await lastLook(plan, { sources: [arena, dark] })).toBe(1);
     expect(plan.shots[1]!.src).toEqual({ source: "ver_a", inS: 4 });
+    expect(plan.shots[1]!.why).toBeUndefined();
+    // when every replacement try is also dark, lastLook keeps the original planned shot unchanged
+    const allDark = src("ver_dark", 10, [0, 2, 4, 6, 8].map((a) => ({ a, b: a + 2, motion: 0, action: 1, clear: false })));
+    const stuck: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "keep me" }] };
+    expect(await lastLook(stuck, { sources: [allDark] })).toBe(0);
+    expect(stuck.shots[0]!).toMatchObject({ src: { source: "ver_dark", inS: 0 }, why: "keep me" });
   }, 60_000);
 
   it("asks one judgement of the whole cut, with no notes or style when there are none", () => {

@@ -229,5 +229,5 @@ export async function mayServe(
   if (what === "original" && opts.toComputer && libraryDb().prepare("SELECT 1 FROM asset_versions WHERE id = ? AND origin = 'phone'").get(version.versionId) && !libraryDb().prepare("SELECT 1 FROM version_places WHERE version_id = ? AND kind = 'original' AND state = 'verified'").get(version.versionId)) {
     return { ok: true };
   }
-  return refuse(hostsProxies(upload) ? REFUSED_PROXIES : REFUSED_NONE);
+  return refuse(hostsProxies(upload) ? REFUSED_PROXIES : hostsOriginals(upload) ? REFUSED_NO_PROXY : REFUSED_NONE);
 }

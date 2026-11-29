@@ -391,4 +391,155 @@ describe("the public timeline page on the editor", () => {
       vi.useRealTimers();
     }
   });
+
+  it("drops local video and still image directly onto the editor with zero modal, skips proxy requests, shows Process & ingest, and intercepts .otio export", async () => {
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockImplementation((() => {
+      let n = 0;
+      return () => `blob:instant-${++n}`;
+    })());
+    const revokeUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    // Stub HTMLVideoElement and Image probing so probeLocalFile resolves immediately in happy-dom
+    const origCreate = document.createElement.bind(document);
+    const createElSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string, opts?: ElementCreationOptions) => {
+      const el = origCreate(tag, opts);
+      if (tag === "video") {
+        Object.defineProperty(el, "duration", { value: 6, configurable: true });
+        Object.defineProperty(el, "videoWidth", { value: 1920, configurable: true });
+        Object.defineProperty(el, "videoHeight", { value: 1080, configurable: true });
+        Object.defineProperty(el, "src", {
+          set() {
+            queueMicrotask(() => (el as HTMLVideoElement).onloadedmetadata?.(new Event("loadedmetadata")));
+          },
+          get() { return ""; },
+          configurable: true,
+        });
+      }
+      return el;
+    }) as typeof document.createElement);
+    const OrigImage = globalThis.Image;
+    class FakeImage {
+      naturalWidth = 1080;
+      naturalHeight = 1920;
+      onload: ((e: Event) => void) | null = null;
+      onerror: ((e: Event) => void) | null = null;
+      set src(_v: string) {
+        queueMicrotask(() => this.onload?.(new Event("load")));
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+
+    fake.libraries = [{ id: "lib_1", name: "Studio", settings: {} }];
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e-instant/v1"]}><NleDraftPage id="e-instant" name="v1" /></MemoryRouter>));
+      await flush();
+      await flush();
+      expect(fake.proxyCalls).toEqual([["e-instant", ["ver_a"], undefined]]);
+
+      // Drop a video + still image directly onto V1 lane
+      const v1 = host.querySelector('[data-lane="V1"]')!;
+      const fVid = new File(["vid"], "raw-take.mp4", { type: "video/mp4", lastModified: 100 });
+      const fImg = new File(["img"], "card.png", { type: "image/png", lastModified: 200 });
+      const dt = { types: ["Files"], files: [fVid, fImg], items: [] };
+      await act(async () => {
+        const ev = new Event("drop", { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, "dataTransfer", { value: dt });
+        Object.defineProperty(ev, "clientX", { value: 400 });
+        v1.dispatchEvent(ev);
+      });
+      await flush();
+      await flush();
+
+      // Zero blocking Add modal opened; both clips landed immediately on V1 (original + raw-take + card = 3 V1 clips),
+      // while A1 got only the video's voice (original + raw-take = 2 A1 clips, NO phantom voice for card.png!)
+      expect(document.body.textContent).not.toContain("Add 2 files");
+      expect(host.querySelectorAll('[data-clip][aria-label^="V1"]')).toHaveLength(3);
+      expect(host.querySelectorAll('[data-clip][aria-label^="A1"]')).toHaveLength(2);
+
+      // Local clips must NOT trigger server proxy requests
+      expect(fake.proxyCalls).toEqual([["e-instant", ["ver_a"], undefined]]);
+
+      // AppBar shows Process & ingest (2)
+      const ingestBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Process & ingest (2)"));
+      expect(ingestBtn).toBeTruthy();
+
+      // Clicking .otio intercepts the download and opens the guided funnel in export mode
+      const otioLink = [...host.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent?.includes(".otio"))!;
+      expect(otioLink).toBeTruthy();
+      await act(async () => otioLink.click());
+      await flush();
+      expect(document.body.textContent).toContain("Process & ingest to Media Library");
+      expect(document.body.textContent).toContain("Exporting .otio needs every clip on this timeline");
+      expect(document.body.textContent).toContain("raw-take");
+      expect(document.body.textContent).toContain("card");
+    } finally {
+      act(() => root.unmount());
+      vi.stubGlobal("Image", OrigImage);
+      createElSpy.mockRestore();
+      createUrlSpy.mockRestore();
+      revokeUrlSpy.mockRestore();
+    }
+  });
+
+  it("refreshes Mac places BEFORE clearing proxy preparing state so cached ctlocal:// proxy plays with zero Media Offline flash, and renders library thumb images in Media Pool", async () => {
+    fake.projectId = "ws_mac";
+    fake.libraries = [{ id: "lib_mac", name: "Studio" }];
+    fake.pending = ["ver_a"];
+    document.documentElement.dataset.macPlaces = "1";
+    let cachedReady = false;
+    let checkCalls = 0;
+    const post = vi.fn(async () => {
+      checkCalls++;
+      return {
+        versions: {
+          ver_a: cachedReady
+            ? { state: "here", path: "/f/ver_a.mp4", url: "ctlocal://media/orig", cached: "ctlocal://media/proxy_ver_a" }
+            : { state: "here", path: "/f/ver_a.mp4", url: "ctlocal://media/orig" },
+        },
+      };
+    });
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage: post } } };
+    const ctx = new Proxy({} as Record<string | symbol, unknown>, {
+      get: (t, k) => (k in t ? t[k] : () => {}),
+      set: (t, k, v) => ((t[k] = v), true),
+    });
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const sources: string[] = [];
+    const origSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src")!;
+    const spy = vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(function (this: HTMLMediaElement, v: string) {
+      sources.push(v);
+      origSrc.set?.call(this, v);
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e-mac/v1"]}><NleDraftPage id="e-mac" name="v1" /></MemoryRouter>));
+      await flush();
+      await flush();
+      expect(host.textContent).toContain("Making proxy…");
+      // Media Pool card renders the instant library thumbnail JPEG instead of waiting on video decode
+      expect(host.querySelector('img[src="/api/library/media/ver_a/thumb"]')).toBeTruthy();
+
+      // Local Mac proxy finishes: ProxyCache now has proxy_ver_a and server reports pending=[]
+      cachedReady = true;
+      fake.pending = [];
+      const callsBefore = checkCalls;
+      act(() => fake.onLibraryChange?.());
+      await flush();
+      await flush();
+      await act(() => new Promise((done) => setTimeout(done, 30)));
+
+      expect(checkCalls).toBeGreaterThan(callsBefore);
+      expect(host.textContent).not.toContain("Making proxy…");
+      expect(sources.some((s) => s === "ctlocal://media/proxy_ver_a")).toBe(true);
+      // Must NEVER have fallen back to the unplayable original ctlocal://media/orig
+      expect(sources.some((s) => s === "ctlocal://media/orig")).toBe(false);
+    } finally {
+      spy.mockRestore();
+      ctxSpy.mockRestore();
+      act(() => root.unmount());
+    }
+  });
 });
+

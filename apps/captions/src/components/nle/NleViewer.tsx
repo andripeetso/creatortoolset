@@ -25,7 +25,7 @@ const readPrefs = (): { zoom: Zoom; guides: boolean; scopes: boolean } => {
   }
 };
 
-export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd }: {
+export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd, onDropFiles }: {
   tl: NleTimeline;
   /** the playhead's clock */
   playhead: NleClock;
@@ -47,11 +47,14 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
   /** the frame can be dragged (a source's marked part onto the timeline) */
   onDragStart?: (e: DragEvent) => void;
   onDragEnd?: () => void;
+  /** OS files dropped onto the viewer: placed at the playhead */
+  onDropFiles?: (dt: DataTransfer) => void;
 }) {
   const W = tl.timeline.width || 1080;
   const H = tl.timeline.height || 1920;
   const fps = tl.timeline.fps;
   const [prefs, setPrefs] = useState(readPrefs);
+  const [dropping, setDropping] = useState(false);
   const keep = (p: Partial<typeof prefs>) => {
     const next = { ...prefs, ...p };
     setPrefs(next);
@@ -88,7 +91,25 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
   return (
     <div className="flex min-h-0 flex-1 select-none flex-col">
       {/* the pasteboard scrolls when the frame is drawn larger than it; its bars sit in its own edge, so nothing moves */}
-      <div ref={board} data-wheel="snap" className={cn("relative min-h-0 flex-1 bg-[#2a2a2e]", prefs.zoom === "fit" ? "overflow-hidden" : "overflow-scroll")}>
+      <div ref={board} data-wheel="snap" data-nle-dropzone
+        className={cn("relative min-h-0 flex-1 bg-[#2a2a2e]", prefs.zoom === "fit" ? "overflow-hidden" : "overflow-scroll", dropping && "ring-2 ring-inset ring-violet-400/70")}
+        onDragOver={(e) => {
+          if (!onDropFiles || !e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "copy";
+          if (!dropping) setDropping(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(e) => {
+          setDropping(false);
+          if (!onDropFiles || !e.dataTransfer.files.length) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onDropFiles(e.dataTransfer);
+        }}>
         <div className="flex min-h-full min-w-full items-center justify-center" style={{ padding: PAD, width: prefs.zoom === "fit" ? undefined : W * scale + 2 * PAD, height: prefs.zoom === "fit" ? undefined : H * scale + 2 * PAD }}>
           <div data-frame className="relative shrink-0 shadow-[0_0_0_1px_rgb(255_255_255/0.28),0_4px_24px_rgb(0_0_0/0.45)]"
             style={{ width: W * scale, height: H * scale }} onClick={onClick} onContextMenu={onMenu} draggable={!!onDragStart} onDragStart={onDragStart} onDragEnd={onDragEnd}>
@@ -105,6 +126,13 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
             )}
           </div>
         </div>
+        {dropping && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-violet-500/10">
+            <span className="rounded-md bg-zinc-900/90 px-3 py-1.5 text-xs font-medium text-zinc-100 shadow-lg ring-1 ring-violet-400/50">
+              Drop to add at playhead
+            </span>
+          </div>
+        )}
       </div>
       {prefs.scopes && scopes.strip}
       {below}

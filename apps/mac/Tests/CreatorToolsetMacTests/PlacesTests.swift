@@ -399,4 +399,43 @@ final class PlacesTests: XCTestCase {
         let named = await mac.clipPath(library: "lib1", asset: "a1", device: "dev1", places: places)
         XCTAssertEqual(named, "/Volumes/footage/b.mov")
     }
+
+    func testAnswerCheckOverlaysNewProxyCacheInsideKeptWindow() async throws {
+        let prevRelay = ProxyCache.relay
+        ProxyCache.relay = { _ in self.root.appendingPathComponent("relay", isDirectory: true) }
+        defer { ProxyCache.relay = prevRelay }
+
+        let orig = root.appendingPathComponent("clip.mp4")
+        try Data(repeating: 7, count: 2048).write(to: orig)
+        let site = FakeSite()
+        site.answer = { r in
+            if r.path == "/api/auth/check" { return (200, #"{"authed":true,"user":{"username":"tiny"}}"#) }
+            if r.path.hasPrefix("/api/library/lib1/places") {
+                return r.method == "GET" ? (200, #"{"versions":{"v_cache":{"tries":["\#(orig.path)"],"bytes":2048,"quick":"q"}}}"#) : (200, "{}")
+            }
+            return (200, "{}")
+        }
+        let mac = Site(base: site.url, cookies: [])
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "vol:A"), PlaceDisk(path: self.root.path, key: "vol:T")] })
+        let cacheDir = try XCTUnwrap(ProxyCache.folder(server: site.url, account: "tiny"))
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cachedFile = cacheDir.appendingPathComponent("v_cache.mp4")
+
+        // First check: original is here, no cached proxy yet
+        let first = await places.answerCheck(library: "lib1", versions: ["v_cache"], site: mac, device: "dev1", cache: true, granted: [root.path], roots: [])
+        let firstV = try XCTUnwrap((first["versions"] as? [String: Any])?["v_cache"] as? [String: Any])
+        XCTAssertEqual(firstV["state"] as? String, "here")
+        XCTAssertNil(firstV["cached"])
+
+        // Worker writes a local proxy into ProxyCache inside the 10 s kept window
+        try Data(repeating: 9, count: 512).write(to: cachedFile)
+        let getsBefore = site.requests.filter { $0.method == "GET" && $0.path.hasPrefix("/api/library/lib1/places") }.count
+        let second = await places.answerCheck(library: "lib1", versions: ["v_cache"], site: mac, device: "dev1", cache: true, granted: [root.path], roots: [])
+        let secondV = try XCTUnwrap((second["versions"] as? [String: Any])?["v_cache"] as? [String: Any])
+        XCTAssertEqual(secondV["state"] as? String, "here")
+        XCTAssertEqual(secondV["cached"] as? String, MediaFiles.url(path: cachedFile.path).absoluteString)
+        // Served from kept without hitting the server again
+        let getsAfter = site.requests.filter { $0.method == "GET" && $0.path.hasPrefix("/api/library/lib1/places") }.count
+        XCTAssertEqual(getsAfter, getsBefore)
+    }
 }

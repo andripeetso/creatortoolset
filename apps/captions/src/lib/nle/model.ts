@@ -163,14 +163,18 @@ export function find(tl: NleTimeline, key: string): { track: string; item: NleIt
 /** Source frames one timeline frame of the clip uses. */
 export const rateOf = (tl: NleTimeline, it: NleItem) => ((tl.sources[it.src]?.fps || tl.timeline.fps) / tl.timeline.fps) * (it.speed || 1);
 
+/** Source duration in source frames when finite and bounded; null for unknown durations and still images (`dur: 0` or `mediaKind: "image"`). */
+export const boundedDur = (s?: NleSource): number | null =>
+  typeof s?.dur === "number" && s.dur > 0 && s.mediaKind !== "image" ? s.dur : null;
+
 /** Timeline frames the clip can still be pulled out by at each end before its source runs out. */
 export function roomOf(tl: NleTimeline, it: NleItem): { before: number; after: number } {
   const r = rateOf(tl, it);
-  const dur = tl.sources[it.src]?.dur;
+  const dur = boundedDur(tl.sources[it.src]);
   return {
     before: Math.floor(it.in / r + 1e-6),
-    // a held clip shows one source frame however long it runs
-    after: typeof dur === "number" && !it.freeze ? Math.max(0, Math.floor((dur - it.in) / r + 1e-6) - it.len) : Infinity,
+    // a held clip or still image shows one source frame however long it runs
+    after: dur !== null && !it.freeze ? Math.max(0, Math.floor((dur - it.in) / r + 1e-6) - it.len) : Infinity,
   };
 }
 
@@ -460,8 +464,8 @@ export function setSpeed(tl: NleTimeline, keys: string[], speed: number): NleTim
   if (out === tl) return tl;
   for (const k of keys) {
     const i = find(out, k)?.item;
-    const dur = i && out.sources[i.src]?.dur;
-    if (i && typeof dur === "number") i.len = Math.max(1, Math.min(i.len, Math.floor((dur - i.in) / rateOf(out, i) + 1e-6)));
+    const dur = i ? boundedDur(out.sources[i.src]) : null;
+    if (i && dur !== null && !i.freeze) i.len = Math.max(1, Math.min(i.len, Math.floor((dur - i.in) / rateOf(out, i) + 1e-6)));
   }
   return fixTrans(out);
 }
@@ -475,10 +479,10 @@ export const setDuration = (tl: NleTimeline, keys: string[], len: number): NleTi
 
 /** The longest a clip can be from its in point before its source runs out, counting its speed (Infinity: length unknown). */
 export function longestOf(tl: NleTimeline, it: NleItem): number {
-  const dur = tl.sources[it.src]?.dur;
+  const dur = boundedDur(tl.sources[it.src]);
   if (it.freeze) return Infinity;
   // not roomOf: a clip already past its source's end (a speed raised in the Inspector) has no room, yet a length to keep
-  return typeof dur === "number" ? Math.floor((dur - it.in) / rateOf(tl, it) + 1e-6) : Infinity;
+  return dur !== null ? Math.floor((dur - it.in) / rateOf(tl, it) + 1e-6) : Infinity;
 }
 
 /**

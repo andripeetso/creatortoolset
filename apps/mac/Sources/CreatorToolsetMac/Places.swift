@@ -503,12 +503,30 @@ final class Places: @unchecked Sendable {
         }
         if offline { return alone(versions) }
         let server = site.base.absoluteString + "|" + (account ?? "")
+        let overlayCached = { (v: String, entry: [String: Any]) -> [String: Any] in
+            var next = entry
+            let path = cached(v)
+            if (next["state"] as? String) == "cached" {
+                if let path { next["url"] = MediaFiles.url(path: path).absoluteString }
+                else { return [:] }
+            } else if let path {
+                next["cached"] = MediaFiles.url(path: path).absoluteString
+            } else {
+                next.removeValue(forKey: "cached")
+            }
+            return next
+        }
         var out: [String: Any] = [:]
         var ask: [String] = []
+        var hits: [(String, [String: Any])] = []
         lock.withLock {
             for v in Set(versions) {
-                if let k = kept["\(server)|\(library)|\(v)"], Date().timeIntervalSince(k.at) < 10 { out[v] = k.check } else { ask.append(v) }
+                if let k = kept["\(server)|\(library)|\(v)"], Date().timeIntervalSince(k.at) < 10 { hits.append((v, k.check)) } else { ask.append(v) }
             }
+        }
+        for (v, entry) in hits {
+            let merged = overlayCached(v, entry)
+            if !merged.isEmpty { out[v] = merged } else { ask.append(v) }
         }
         guard !ask.isEmpty else { return ["versions": out] }
         let list: PlacesList?

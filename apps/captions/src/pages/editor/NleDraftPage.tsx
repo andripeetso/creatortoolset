@@ -1,8 +1,8 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { ChevronRight, Download, Eye, MoreHorizontal } from "lucide-react";
-import type { Draft, Edit, Renders } from "@contracts/editor";
+import { ChevronRight, Download, Eye, MoreHorizontal, Upload } from "lucide-react";
+import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
 import { NleEditor, type NleControl, type NleFile } from "@/components/nle/NleEditor";
@@ -21,6 +21,7 @@ import { listAssets, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { toNle } from "@/lib/nle/draft";
 import type { NleTimeline } from "@/lib/nle/model";
+import { localSourcesSummary } from "@/lib/nle/relink";
 import { usePageNote } from "@/lib/page-context";
 import { undoable } from "@/lib/undo";
 import { describeChanges } from "@contracts/edit-summary";
@@ -28,14 +29,16 @@ import { ChatFoot, RoundBar } from "./DraftChatBars";
 import { versionTitle } from "./ProjectView";
 import { TakePicker } from "./TakePicker";
 import { dropOf, useDraftFiles } from "./DraftFiles";
+import { LocalIngestFunnel, type IngestReason } from "./LocalIngestFunnel";
 import { fileLine } from "@/pages/library/ClipCards";
 
 /**
  * One version on the timeline (/editor/:id/:draft), in the editor (components/nle): it plays the clips from the Media
- * Library as they are edited, and Save (⌘S) keeps the whole timeline as this version with no AI (PUT …/timeline): it
- * stays the same version, its new render is filed in Review as that video's next version. Clips come from the media
- * bin in the Media Pool. What this server's renders don't draw is greyed (the draft's `renders`). While nothing is
- * unsaved the Viewer can show the render itself (Rendered): a planned edit opens on it, so its texts and effects show.
+ * Library (or staged locally right away from dropped/picked files) as they are edited, and Save (⌘S) keeps the whole
+ * timeline as this version with no AI (PUT …/timeline): it stays the same version, its new render is filed in Review as
+ * that video's next version once local clips are processed. Clips come from the media bin in the Media Pool or directly
+ * from local files. What this server's renders don't draw is greyed (the draft's `renders`). While nothing is unsaved
+ * the Viewer can show the render itself (Rendered): a planned edit opens on it, so its texts and effects show.
  */
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -56,6 +59,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const [saving, setSaving] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const control = useRef<NleControl | null>(null);
+  const [liveTl, setLiveTl] = useState<NleTimeline | null>(null);
+  const [funnel, setFunnel] = useState<{ open: boolean; reason: IngestReason; after?: () => void }>({ open: false, reason: "manual" });
   // the Review version that is exactly the saved timeline
   const [filed, setFiled] = useState<Draft["filed"]>(null);
   // what the server said of each library clip's proxy (none until it answers): on its way ("light": its original plays
@@ -66,10 +71,12 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const [versions, setVersions] = useState<string[]>([]);
   const hasEdit = !!e;
   const workspace = e?.projectId;
-  // the edit's Media Library and files from the computer (./DraftFiles.ts); its libraries are what the Mac app checks here
+  // the edit's Media Library and local/deferred-ingest files (./DraftFiles.ts); its libraries are what the Mac app checks here
   const files = useDraftFiles({ id, name, workspace, enabled: hasEdit, editable, control });
   const libraryIds = useMemo(() => (macPlaces() && files.libraries ? files.libraries.map((l) => l.id) : null), [files.libraries]);
-  const [here] = useHere(libraryIds, versions);
+  const [here, refreshHere] = useHere(libraryIds, versions);
+  const refreshHereRef = useRef(refreshHere);
+  refreshHereRef.current = refreshHere;
   const [retryRev, setRetryRev] = useState<Record<string, number>>({});
   const proxiesRef = useRef(proxies);
   proxiesRef.current = proxies;
@@ -85,7 +92,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     for (const v of versions) seq[v] = seqRef.current[v] = (seqRef.current[v] ?? 0) + 1;
     // someone who may only read the edit learns what is on its way, and queues nothing
     const ask = editable ? ensureEditProxies(id, versions, opts) : editProxies(id, name);
-    void ask.catch(() => null).then((r) => {
+    void ask.catch(() => null).then(async (r) => {
       if (scopeRef.current !== scope) return;
       const fresh = versions.filter((v) => seqRef.current[v] === seq[v]);
       if (!fresh.length) return;
@@ -93,9 +100,30 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       const now = { ...was };
       // no answer: as it was, and a clip never answered for is no longer taken for one whose proxy is on its way
       for (const v of fresh) now[v] = !r ? (was[v] ?? "none") : r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? (r.proxied?.includes(v) ? "proxied" : "none") : r.light?.includes(v) ? "light" : "making";
+      const done = fresh.filter((v) => (was[v] === "making" || was[v] === "light") && (now[v] === "none" || now[v] === "proxied"));
+      // On Mac, refresh ProxyCache state BEFORE clearing "making" so editorSource switches straight to the newly
+      // cached local proxy instead of flashing Media Offline against /play
+      if (done.length && macPlaces()) {
+        await refreshHereRef.current().catch(() => ({}));
+        if (scopeRef.current !== scope) return;
+        const stillFresh = fresh.filter((v) => seqRef.current[v] === seq[v]);
+        if (!stillFresh.length) return;
+        const latest = { ...proxiesRef.current };
+        for (const v of stillFresh) latest[v] = now[v];
+        proxiesRef.current = latest;
+        setProxies(latest);
+        const stillDone = done.filter((v) => seqRef.current[v] === seq[v]);
+        if (stillDone.length) {
+          setRetryRev((prev) => {
+            const next = { ...prev };
+            for (const v of stillDone) next[v] = (next[v] ?? 0) + 1;
+            return next;
+          });
+        }
+        return;
+      }
       proxiesRef.current = now;
       setProxies(now);
-      const done = fresh.filter((v) => (was[v] === "making" || was[v] === "light") && (now[v] === "none" || now[v] === "proxied"));
       if (done.length) {
         setRetryRev((prev) => {
           const next = { ...prev };
@@ -111,6 +139,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   useEffect(() => {
     let gone = false;
     setDraft(null);
+    setLiveTl(null);
+    setFunnel({ open: false, reason: "manual" });
     proxiesRef.current = {};
     setProxies({});
     setVersions([]);
@@ -126,7 +156,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
 
   useEffect(() => {
     if (!draft) return;
-    const versions = [...new Set(Object.entries(draft.timeline.sources).flatMap(([k, s]) => (s.file ? [] : [String(s.versionId ?? k)])))];
+    const versions = [...new Set(Object.entries(draft.timeline.sources).flatMap(([k, s]) => (s.file || isLocalSource(s) ? [] : [String(s.versionId ?? k)])))];
     seenSources.current = new Set(versions);
     setVersions(versions);
     ensureProxies(versions);
@@ -139,6 +169,18 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   });
 
   const initial = useMemo(() => (draft ? toNle(draft.timeline) : null), [draft]);
+  useEffect(() => {
+    if (!initial) return;
+    files.hydrate(initial);
+    setLiveTl(initial);
+  }, [initial, files.hydrate]);
+
+  const localSummary = useMemo(
+    () => (liveTl ? localSourcesSummary(liveTl) : { used: [], unused: [], all: [] }),
+    [liveTl],
+  );
+  const localCount = localSummary.all.length;
+
   const making = e?.jobs.find((j) => j.variant === name && (j.state === "queued" || j.state === "running"));
   // read again when a step of this version ends (its render filed)
   const doneKey = e ? e.jobs.filter((j) => j.variant === name && j.state === "done").length : 0;
@@ -149,27 +191,40 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     return () => void (gone = true);
   }, [id, name, doneKey]);
 
-  // a library clip plays from the server (its proxy, or the original), or from this computer where the Mac app has its
-  // file (lib/here.ts editorSource); a card made in the edit's own folder doesn't play here
+  // a local clip plays immediately from blob: or ctlocal://; a library clip plays from the server (its proxy, or the
+  // original), or from this computer where the Mac app has its file (lib/here.ts editorSource)
   const urlOf = useCallback((src: string, tl: NleTimeline): NleFile | null => {
     const s = tl.sources[src];
     if (!s || s.file) return null;
+    if (isLocalSource(s)) return files.urlForLocal(src, s);
     const ver = String(s.versionId ?? src);
+    const enc = encodeURIComponent(ver);
     const rev = retryRev[ver];
+    const still = s.mediaKind === "image" || s.dur === 0;
+    if (still) {
+      return { url: `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`, still: true };
+    }
     // until the server answers, a clip that won't play may be one whose proxy is on its way: drawn as that, never a
     // flash of Media Offline
     const st = proxies[ver];
     const wait = st === undefined || st === "making";
-    const url = editorSource(here?.[ver], wait || st === "proxied" || st === "failed", `/api/library/media/${encodeURIComponent(ver)}/play${rev ? `?r=${rev}` : ""}`);
-    return wait ? { url, preparing: true } : { url };
-  }, [proxies, retryRev, here]);
+    const url = editorSource(here?.[ver], wait || st === "proxied" || st === "failed", `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`);
+    const thumb = `/api/library/media/${enc}/thumb`;
+    const wave = `/api/library/media/${enc}/wave`;
+    return wait ? { url, thumb, wave, preparing: true } : { url, thumb, wave };
+  }, [proxies, retryRev, here, files.urlForLocal]);
+
   const save = async (tl: NleTimeline) => {
     setSaving(true);
     setRefused(null);
     try {
       edit.set(await saveTimeline(id, name, tl));
       setFiled(null); // its render is of the timeline before
-      toast.success(e?.previews[name] ? "Saved: its render goes to Review as the next version" : "Saved: rendering it");
+      if (hasLocalSources(tl)) {
+        toast.success("Draft saved locally — process clips when ready to render or share");
+      } else {
+        toast.success(e?.previews[name] ? "Saved: its render goes to Review as the next version" : "Saved: rendering it");
+      }
     } catch (x) {
       setRefused(message(x));
       throw x;
@@ -202,11 +257,41 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     undoable("version deleted", () => markVersion(id, name, { trashed: false }));
   });
 
+  const triggerOtioDownload = () => {
+    const a = document.createElement("a");
+    a.href = exportUrl(id, name, "otio");
+    a.download = "";
+    a.click();
+  };
+
   return (
     <div className="flex h-dvh flex-col">
       {/* the edit's name is the way to its page (its versions, Review, downloads); Editor goes to the list */}
       <AppBar tool="Editor" trail={e ? <><Link to={`/editor/${id}`} className="min-w-0 truncate text-zinc-500 hover:text-foreground">{e.name}</Link><ChevronRight className="mx-1.5 h-4 w-4 shrink-0 text-zinc-500" /><span className="truncate">{title}</span></> : title}>
-        <a href={exportUrl(id, name, "otio")} download className="hidden items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-500/10 hover:text-foreground sm:inline-flex">
+        {editable && localCount > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            className="h-7 gap-1.5 bg-amber-500 px-2.5 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+            onClick={() => setFunnel({ open: true, reason: "manual" })}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Process &amp; ingest ({localCount})</span>
+          </Button>
+        )}
+        <a
+          href={exportUrl(id, name, "otio")}
+          download
+          onClick={(ev) => {
+            if (localCount > 0) {
+              ev.preventDefault();
+              if (editable) setFunnel({ open: true, reason: "export", after: triggerOtioDownload });
+              else toast.error("Local clips must be processed into the Media Library before exporting.");
+            }
+          }}
+          className="hidden items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-500/10 hover:text-foreground sm:inline-flex"
+        >
           <Download className="h-3.5 w-3.5" /> .otio
         </a>
         {filed && (
@@ -229,17 +314,43 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         )}
       </AppBar>
       <div className="flex min-h-0 flex-1 flex-col">
-        {files.dialog}
+        <LocalIngestFunnel
+          open={funnel.open}
+          reason={funnel.reason}
+          editId={id}
+          timeline={control.current?.getTimeline() ?? liveTl}
+          library={files.library}
+          control={control}
+          getLocalEntry={files.getLocalEntry}
+          reattachFile={files.reattachFile}
+          removeLocal={files.removeLocal}
+          prepareIngest={files.prepareIngest}
+          queueIngest={files.queueIngest}
+          retryIngestKey={files.retryIngestKey}
+          onRelinkedVersions={(vers) => {
+            const fresh = vers.filter((v) => !seenSources.current.has(v));
+            if (!fresh.length) return;
+            for (const v of fresh) seenSources.current.add(v);
+            setVersions((had) => [...had, ...fresh]);
+            ensureProxies(fresh);
+          }}
+          onClose={() => setFunnel((f) => ({ ...f, open: false, after: undefined }))}
+          onComplete={() => {
+            const after = funnel.after;
+            if (after) after();
+          }}
+        />
         {initial && draft ? (
           <NleEditor initial={initial} resetKey={`${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
             bar={e ? <RoundBar e={e} name={name} /> : <span className="truncate text-[13px] font-medium text-zinc-200">{title}</span>}
             side={e?.lines.length ? (s) => <TakePicker key={name} s={s} e={e} name={name} title={title} /> : undefined}
             foot={e && editable ? (f) => <ChatFoot f={f} e={e} name={name} unsaved={unsaved} filed={filed} busy={saving || !!making} /> : undefined}
             onChange={(now, was) => {
+              setLiveTl(now);
               setUnsaved(now === was ? "" : describeChanges(was, now));
               if (now === was) return;
               const added = [...new Set(Object.entries(now.sources).flatMap(([k, s]) => {
-                if (s.file) return [];
+                if (s.file || isLocalSource(s)) return [];
                 const v = String(s.versionId ?? k);
                 return seenSources.current.has(v) ? [] : [v];
               }))];
@@ -270,6 +381,18 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                 </span>
               )
               : waiting.length ? <span className="text-zinc-400">{waiting.length === 1 ? "Making proxy…" : `Making ${waiting.length} proxies…`}</span>
+              : localCount > 0 && editable ? (
+                <span className="flex items-center gap-2 text-amber-300/90">
+                  {localCount === 1 ? "1 local clip" : `${localCount} local clips`}
+                  <button
+                    type="button"
+                    className="text-zinc-200 underline hover:text-white"
+                    onClick={() => setFunnel({ open: true, reason: "manual" })}
+                  >
+                    Process &amp; ingest
+                  </button>
+                </span>
+              )
               : null
             } />
         ) : (
@@ -280,9 +403,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   );
 }
 
-/** The Media Library's clips, searched: drag one onto a track, or click one to put it at the playhead (a video on V1, a
- *  sound on the first free sound track). `library`: the edit's, whatever workspace the window is in. A clip not ready yet
- *  is listed with its state and can't be laid until it is. */
+/** The Media Library's clips, searched: drag one onto a track, or click one to put it at the playhead (a video or still
+ *  image on V1, a sound on the first free sound track). `library`: the edit's, whatever workspace the window is in. A
+ *  clip not ready yet is listed with its state and can't be laid until it is. */
 function MediaBin({ library, onUse }: { library: LibrarySummary | null; onUse: (clip: string) => void }) {
   const pick = useContext(PickFiles);
   const [q, setQ] = useState("");
@@ -295,7 +418,7 @@ function MediaBin({ library, onUse }: { library: LibrarySummary | null; onUse: (
   useLibraryChanges(() => setRev((r) => r + 1));
   // useLibraryChanges skips this tab's own writes: refresh when an import from this tab lands too
   useEffect(() => onImported((importedLib) => { if (importedLib === lib) setRev((r) => r + 1); }), [lib]);
-  const query = { q: q.trim() || undefined, kind: ["video", "audio"] as ("video" | "audio")[] };
+  const query = { q: q.trim() || undefined, kind: ["video", "audio", "image"] as ("video" | "audio" | "image")[] };
   useEffect(() => {
     const gen = ++genRef.current;
     setLoadingMore(false);

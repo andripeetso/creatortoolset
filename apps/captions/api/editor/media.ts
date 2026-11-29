@@ -28,7 +28,25 @@ const EXT: Record<string, string> = {
   "audio/wav": ".wav",
   "audio/ogg": ".ogg",
   "audio/flac": ".flac",
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "image/avif": ".avif",
+  "image/tiff": ".tiff",
+  "image/bmp": ".bmp",
 };
+
+/** Resolves a card/edit-owned relative path inside editDir, refusing absolute paths or directory traversal. */
+export function safeEditFile(editId: string, file: string): string {
+  if (!file || path.isAbsolute(file)) throw new Error("Invalid clip file path");
+  const root = path.resolve(editDir(editId));
+  const resolved = path.resolve(root, file);
+  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) throw new Error("Invalid clip file path");
+  return resolved;
+}
 
 /** How long a download link in a bucket export works. */
 export const LINK_TTL_S = 86_400;
@@ -167,7 +185,7 @@ export async function mediaPaths(edit: EditMeta, keys: string[], sources?: Recor
   for (const k of keys) {
     const file = sources?.[k]?.file;
     if (!file) continue;
-    const at = path.join(editDir(edit.id), file);
+    const at = safeEditFile(edit.id, file);
     const name = `${k}${path.extname(file)}`;
     out.files[k] = zip ? `media/${name}` : at;
     if (zip && existsSync(at)) out.own.push({ name, file: at });

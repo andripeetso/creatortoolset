@@ -1,6 +1,6 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import { isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import { motion, retime } from "./carry";
 import { fitted } from "./framing";
 import { meanSpeed } from "./plan";
@@ -63,9 +63,14 @@ export function toFcpxml(tl: Timeline, files: Record<string, string>): string {
     const format = `r${2 + 2 * k}`;
     const asset = `r${3 + 2 * k}`;
     ids.set(key, { asset, format });
+    const still = isStillSource(s);
+    const maxLen = Math.max(1, ...tl.tracks.V1.items.filter((i) => i.src === key).map((i) => Math.round((i.len * s.fps) / tl.fps)));
+    const assetDur = still ? maxLen : s.dur;
     res.push(`    <format id="${format}" frameDuration="${time(1, s.fps)}" width="${s.w || tl.width}" height="${s.h || tl.height}"/>`);
     res.push(
-      `    <asset id="${asset}" name="${esc(s.name)}" start="${time(s.tc, s.fps)}" duration="${time(s.dur, s.fps)}" hasVideo="${s.w ? 1 : 0}" hasAudio="1" format="${format}" audioSources="1" audioChannels="2" audioRate="48000">`,
+      still
+        ? `    <asset id="${asset}" name="${esc(s.name)}" start="${time(s.tc, s.fps)}" duration="${time(assetDur, s.fps)}" hasVideo="${s.w ? 1 : 0}" format="${format}">`
+        : `    <asset id="${asset}" name="${esc(s.name)}" start="${time(s.tc, s.fps)}" duration="${time(assetDur, s.fps)}" hasVideo="${s.w ? 1 : 0}" hasAudio="1" format="${format}" audioSources="1" audioChannels="2" audioRate="48000">`,
       `      <media-rep kind="original-media" src="${esc(url(file))}"/>`,
       `    </asset>`,
     );
@@ -193,24 +198,26 @@ export function toFcp7Xml(tl: Timeline, files: Record<string, string>): string {
     const s = tl.sources[i.src];
     const file = files[i.src];
     if (!s || !file) throw new Error(`V1: no media for ${i.src}`);
+    const still = isStillSource(s);
+    const dur = still ? Math.max(1, Math.round((i.len * s.fps) / tl.fps)) : s.dur;
     const id = `file-${i.src}`;
     // the file in full the first time it is named, by id after that
     const fileXml = written.has(id)
       ? `<file id="${esc(id)}"/>`
       : (written.add(id),
-        `<file id="${esc(id)}"><name>${esc(s.name)}</name><pathurl>${esc(url(file))}</pathurl>${rate7(s.fps)}<duration>${s.dur}</duration>` +
+        `<file id="${esc(id)}"><name>${esc(s.name)}</name><pathurl>${esc(url(file))}</pathurl>${rate7(s.fps)}<duration>${dur}</duration>` +
           `<timecode>${rate7(s.fps)}<frame>${s.tc}</frame><displayformat>NDF</displayformat></timecode>` +
-          `<media>${s.w ? `<video><samplecharacteristics><width>${s.w}</width><height>${s.h}</height></samplecharacteristics></video>` : ""}<audio><channelcount>2</channelcount></audio></media></file>`);
+          `<media>${s.w ? `<video><samplecharacteristics><width>${s.w}</width><height>${s.h}</height></samplecharacteristics></video>` : ""}${still ? "" : "<audio><channelcount>2</channelcount></audio>"}</media></file>`);
     // the picture runs `speed` times as fast, so it spans that much more of the file; its sound plays as filmed
     const speed = kind === "video" ? meanSpeed(i, tl.fps) : 1;
     const out = i.in + Math.round((i.len * s.fps * speed) / tl.fps);
-    return `          <clipitem id="${kind}-${k + 1}"><name>${esc(s.name)}</name><duration>${s.dur}</duration>${rate7(s.fps)}` +
+    return `          <clipitem id="${kind}-${k + 1}"><name>${esc(s.name)}</name><duration>${dur}</duration>${rate7(s.fps)}` +
       `<start>${i.rec}</start><end>${i.rec + i.len}</end><in>${i.in}</in><out>${out}</out>${fileXml}` +
       `<sourcetrack><mediatype>${kind}</mediatype>${kind === "audio" ? "<trackindex>1</trackindex>" : ""}</sourcetrack>${kind === "video" ? filters7(tl, i, s, speed) : ""}</clipitem>`;
   };
   // the video items first, so each file's full entry is in the video track
   const video = items.map((i, k) => (tl.sources[i.src]?.w ? clip(i, k, "video") : null)).filter((l): l is string => !!l);
-  const audio = items.map((i, k) => clip(i, k, "audio"));
+  const audio = items.map((i, k) => (isStillSource(tl.sources[i.src]) ? null : clip(i, k, "audio"))).filter((l): l is string => !!l);
   const end = items.reduce((m, i) => Math.max(m, i.rec + i.len), 0);
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,

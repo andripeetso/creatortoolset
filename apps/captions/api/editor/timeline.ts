@@ -45,13 +45,24 @@ export function timecodeFrames(tc: string | undefined, fps: number): number {
   return frames - (base / 15) * (minutes - Math.floor(minutes / 10));
 }
 
-/** A library version as a timeline source, from its probe. */
-export function sourceOf(versionId: string, name: string, p: ProbeSummary): TimelineSource {
+/** A library version as a timeline source, from its probe (still images have dur: 0 and mediaKind: "image"). */
+export function sourceOf(versionId: string, name: string, p: ProbeSummary, kind?: string): TimelineSource {
+  const still = kind === "image" || (p.duration === 0 && p.width > 0 && p.height > 0 && !p.acodec);
   const fps = p.fps || 30;
   const turned = p.rotation === 90 || p.rotation === 270;
   // a recording whose only picture is its cover art is sound only: a cover is not a picture to show
   const [w, h] = p.cover ? [0, 0] : turned ? [p.height, p.width] : [p.width, p.height];
-  return { versionId, name, fps, tc: timecodeFrames(p.timecode, fps), ...(p.timecode?.includes(";") ? { drop: true } : {}), dur: Math.round(p.duration * fps), w, h };
+  return {
+    versionId,
+    name,
+    fps,
+    tc: timecodeFrames(p.timecode, fps),
+    ...(p.timecode?.includes(";") ? { drop: true } : {}),
+    dur: still ? 0 : Math.round(p.duration * fps),
+    w,
+    h,
+    ...(still ? { mediaKind: "image" as const } : {}),
+  };
 }
 
 /**

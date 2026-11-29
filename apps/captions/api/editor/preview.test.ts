@@ -434,6 +434,34 @@ describe("AI Editor preview", () => {
     for (let i = 1; i < pts.length; i++) expect(pts[i]! - pts[i - 1]!).toBe(3000);
     expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
   }, 60_000);
+
+  it("renders extensionless library still blobs (dur: 0, mediaKind: image) on V1 and V2 without -loop 1", async () => {
+    const stillPng = path.join(dir, "still-source.png");
+    const stillBlob = path.join(dir, "source");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=360x640:d=1", "-frames:v", "1", stillPng]);
+    execFileSync("cp", [stillPng, stillBlob]);
+    const t: Timeline = {
+      name: "Still v1",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_a: { versionId: "ver_a", name: "Take", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        ver_still: { versionId: "ver_still", name: "Slide", fps: 30, tc: 0, dur: 0, w: 360, h: 640, mediaKind: "image" },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [
+      { src: "ver_still", in: 0, len: 15, rec: 0 },
+      { src: "ver_a", in: 0, len: 15, rec: 15 },
+    ];
+    t.tracks.V2.items = [{ src: "ver_still", in: 0, len: 10, rec: 20 }];
+    const out = path.join(dir, "still-blob.mp4");
+    await renderPreview(t, { ver_a: fixture, ver_still: stillBlob }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
+    expect(await checkRender(out, { duration: previewSeconds(t), sound: false })).toEqual({ ok: true });
+  }, 60_000);
 });
 
 describe("saidWords", () => {

@@ -384,7 +384,7 @@ export async function frameJunk(file: string, t: number, size: { w: number; h: n
       const i = ((y0 + y) * W + x0 + x) * 3;
       const [r, gr, b] = [buf[i]!, buf[i + 1]!, buf[i + 2]!];
       const hi = Math.max(r, gr, b);
-      if (hi > 217 && (hi - Math.min(r, gr, b)) / hi < 31 / 255) bright++;
+      if (hi > 235 && (hi - Math.min(r, gr, b)) / hi < 31 / 255) bright++;
       const j = Math.floor(y / 4) * gw + Math.floor(x / 4);
       g[j] += (0.299 * r + 0.587 * gr + 0.114 * b) / 16;
       ch2[j] += Math.hypot(-0.1687 * r - 0.3313 * gr + 0.5 * b, 0.5 * r - 0.4187 * gr - 0.0813 * b) / 16;
@@ -392,8 +392,8 @@ export async function frameJunk(file: string, t: number, size: { w: number; h: n
   return junkOf(looks(g, gw, gh, ch2)) || (bright / (Math.min(ch, gh * 4) * Math.min(cw, gw * 4)) > UI_BRIGHT ? "ui" : "");
 }
 
-/** A window more than this share bright and colourless is an app window or a document, not a shot */
-const UI_BRIGHT = 0.2;
+/** A window more than this share near-pure-white and colourless is a light-mode app window or document, not a sunlit room */
+const UI_BRIGHT = 0.55;
 
 // ── contact sheets and the person's AI ──────────────────────────────────────────────────────────────────────────
 

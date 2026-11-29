@@ -74,4 +74,52 @@ describe("the Media Pool of a new timeline", () => {
     act(() => void pool.dispatchEvent(ev));
     expect(onFiles).toHaveBeenCalledWith(dt);
   });
+
+  it("shows unplaced local sources in Master with a Local badge, keeps Add files available, and supports Remove from pool", () => {
+    const withLocal = withKeys({
+      timeline: { fps: 30, name: "Local" },
+      sources: {
+        local_1: { versionId: "local_1", name: "Raw clip", path: "Raw clip.mov", fps: 30, dur: 150, w: 1920, h: 1080, local: true, mediaKind: "video" },
+      },
+      tracks: { V1: { items: [] }, A1: { items: [] } },
+    } as unknown as NleTimeline);
+    const onRemoveSource = vi.fn();
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    onTestFinished(() => {
+      void act(() => root.unmount());
+      host.remove();
+    });
+    act(() => {
+      root.render(
+        <NleMediaPool
+          tl={withLocal}
+          nameOf={(s) => String(withLocal.sources[s]?.name ?? s)}
+          here={() => ({ url: "blob:raw" })}
+          bin={<p>bin</p>}
+          onPick={() => {}}
+          onOpen={() => {}}
+          onDrag={() => {}}
+          onBinDrag={() => {}}
+          onFiles={() => {}}
+          onRemoveSource={onRemoveSource}
+        />,
+      );
+    });
+    // Switch to In this timeline bin -> Add files is still enabled and unplaced local source shows with Local badge
+    const inTimeline = [...host.querySelectorAll<HTMLButtonElement>('nav[aria-label="Bins"] button')].find((b) => b.textContent?.includes("In this timeline"))!;
+    act(() => inTimeline.click());
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Add files"]')).toBeTruthy();
+    expect(host.textContent).toContain("Raw clip");
+    expect(host.textContent).toContain("Local");
+
+    // Right-click unused local clip card -> Remove from pool triggers onRemoveSource("local_1")
+    const card = [...host.querySelectorAll<HTMLElement>('[role="button"]')].find((el) => el.textContent?.includes("Raw clip"))!;
+    act(() => void card.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    const removeItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === "Remove from pool")!;
+    expect(removeItem).toBeTruthy();
+    act(() => removeItem.click());
+    expect(onRemoveSource).toHaveBeenCalledWith("local_1");
+  });
 });
+

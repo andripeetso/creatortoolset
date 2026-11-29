@@ -181,6 +181,38 @@ describe.skipIf(rootReplaced)("AI Editor: edits shared in their workspace", () =
     for (const u of ["ana", "bo", "dee"]) expect((await play(u)).status).toBe(409);
     for (const u of ["cy", "eve"]) expect((await play(u)).status).toBe(404);
   });
+
+  it("redacts localPath on GET /drafts/:name for teammates while keeping it for the workspace owner", async () => {
+    const empty = await json<{ id: string }>(call("ana", "POST", "/api/editor/empty", { name: "Local privacy test", projectId: FIRST }));
+    const saved = await call("ana", "PUT", `/api/editor/${empty.id}/drafts/v1/timeline`, {
+      timeline: {
+        timeline: { name: "Local privacy test v1", fps: 30, width: 1920, height: 1080 },
+        sources: {
+          local_priv: { versionId: "local_priv", name: "Private take", path: "Private take.mov", fps: 30, dur: 90, w: 1920, h: 1080, local: true, localPath: "/Users/ana/Movies/Private take.mov", localSize: 4096, mediaKind: "video" },
+        },
+        tracks: {
+          V1: { items: [{ src: "local_priv", in: 0, len: 60, rec: 0 }] },
+          V2: { items: [] },
+          A1: { items: [] },
+          A2: { items: [] },
+          A3: { items: [] },
+        },
+      },
+    });
+    expect(saved.status).toBe(200);
+    const ownerRes = await call("ana", "GET", `/api/editor/${empty.id}/drafts/v1`);
+    expect(ownerRes.status).toBe(200);
+    const ownerDraft = await json<{ timeline: { sources: Record<string, { localPath?: string; local?: boolean }> } }>(ownerRes);
+    expect(ownerDraft.timeline.sources.local_priv?.localPath).toBe("/Users/ana/Movies/Private take.mov");
+
+    for (const teammate of ["bo", "dee"]) {
+      const res = await call(teammate, "GET", `/api/editor/${empty.id}/drafts/v1`);
+      expect(res.status).toBe(200);
+      const draft = await json<{ timeline: { sources: Record<string, { localPath?: string; local?: boolean }> } }>(res);
+      expect(draft.timeline.sources.local_priv?.local).toBe(true);
+      expect(draft.timeline.sources.local_priv?.localPath).toBeUndefined();
+    }
+  });
 });
 
 describe.skipIf(rootReplaced)("AI Editor: the defaults are each workspace's own", () => {

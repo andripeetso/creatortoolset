@@ -674,6 +674,16 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     }
     // the stills its computer cut: the actor's AI describes them here (decision 12: the computer reads the footage)
     if (job.kind === "describe") await describeFromStills(db, job.library_id, job.version_id!, job.actor, stills);
+    // a proxy the computer kept in its own cache (keepProxy): record its place row before libraryChanged so the
+    // editor's check sees it immediately without waiting for the worker's next claim poll
+    if (job.kind === "proxy" && !files.proxy && (r.keptProxy === true || (r.keptProxy === undefined && keepsProxy(versionUpload(job.version_id!))))) {
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source, confirmed_at, checked_at)
+         VALUES (?, ?, 'proxy', '', '', 'verified', 'work-claim', ?, ?)
+         ON CONFLICT (version_id, device, kind, folder_id) DO UPDATE SET state = 'verified', checked_at = excluded.checked_at`,
+      ).run(job.version_id!, deviceId, now, now);
+    }
     await recordDerived(job.version_id!, { files, ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
     if (files.thumb) wakePictures();
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);

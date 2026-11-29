@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
-import { DEFAULT_EYELINE, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
+import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
 import { AppBar } from "@/components/AppBar";
@@ -432,18 +432,20 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
   const idle = !!d && !job;
   // nothing lies on any track: there is no video to make for Review
   const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
+  const hasLocals = !!d && hasLocalSources(d.timeline);
+  const localWhy = "Open timeline to process local clips before rendering or exporting";
   const review = () => run(async () => onEdit(await reviewDraft(e.id, n)));
   const groups = [
     acts(
-      !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle, on: () => void run(async () => onEdit(await reviseDraft(e.id, n))),
-        title: "Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved" },
-      !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing, on: () => void review() },
+      !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle || hasLocals, on: () => void run(async () => onEdit(await reviseDraft(e.id, n))),
+        title: hasLocals ? localWhy : "Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved" },
+      !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing || hasLocals, on: () => void review(), title: hasLocals ? localWhy : undefined },
       // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here
       !!d?.handCut && editable && { label: "Restore your cut", icon: RotateCcw, off: !!job, on: () => void run(async () => onEdit(await restoreCut(e.id, n))), title: "The cut made by hand, in place of this one made after it" },
       !!e.style?.animation && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
     ),
     acts(
-      !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || !d || opening, on: openIn },
+      !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || hasLocals || !d || opening, on: openIn, title: hasLocals ? localWhy : undefined },
       editor?.id === "resolve-studio" && editable && { label: "Take back from Resolve", icon: Upload, off: !idle, on: () => void takeBack(), title: "The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version" },
       editable && { label: "Import a changed timeline…", icon: Upload, off: !idle, on: () => sentBack.current?.click(),
         title: "A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version" },
@@ -501,6 +503,8 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
             {STEP_NAME[failed.kind] ?? failed.kind}: {failed.error ?? "Failed"}
             {failed.state === "needs_key" && failed.error && /Settings →/.test(failed.error) && <Link to={settingFor(failed.error)} className="ml-1 underline">Open Settings</Link>}
           </span>
+        ) : hasLocals && !job ? (
+          <span className="truncate text-amber-500" title={localWhy}>Local clips — open timeline to process</span>
         ) : postHeld && !job ? (
           <span className="truncate text-amber-600">Post-processing did not finish</span>
         ) : pv ? (
@@ -519,24 +523,27 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
           {pv ? (
             <Link to={`/review/${pv.assetId}?v=${pv.n}`} className={cn(cardButton, "flex-1")}><Eye /> Open in Review</Link>
           ) : (
-            <button type="button" disabled={!editable || !idle || nothing} onClick={() => void review()} className={cn(cardButton, "flex-1")}
-              title={nothing ? "Nothing on the timeline" : "Makes its video and files it in Review, to watch, comment on and share"}>
+            <button type="button" disabled={!editable || !idle || nothing || hasLocals} onClick={() => void review()} className={cn(cardButton, "flex-1")}
+              title={hasLocals ? localWhy : nothing ? "Nothing on the timeline" : "Makes its video and files it in Review, to watch, comment on and share"}>
               <Send /> Send to Review
             </button>
           )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <button type="button" aria-label="Download" title="Download" className={cn(cardButton, "w-8 shrink-0")}><Download /></button>
+              <button type="button" aria-label="Download" title={hasLocals ? localWhy : "Download"} className={cn(cardButton, "w-8 shrink-0")}><Download /></button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {pv && <DropdownMenuItem asChild><a href={`/api/review/assets/${pv.assetId}/v/${pv.n}/download`} download>Video (.mp4)</a></DropdownMenuItem>}
-              {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => (
-                <DropdownMenuItem key={f} disabled={postHeld} asChild={!postHeld}>
-                  {postHeld ? <span>{EXPORT_LABEL[f]}</span> : (
-                    <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
-                  )}
-                </DropdownMenuItem>
-              ))}
+              {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => {
+                const blocked = postHeld || hasLocals;
+                return (
+                  <DropdownMenuItem key={f} disabled={blocked} asChild={!blocked} title={hasLocals ? localWhy : undefined}>
+                    {blocked ? <span>{EXPORT_LABEL[f]}</span> : (
+                      <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
+                    )}
+                  </DropdownMenuItem>
+                );
+              })}
             </DropdownMenuContent>
           </DropdownMenu>
           {groups.length > 0 && (

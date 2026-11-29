@@ -14,7 +14,7 @@ import { setTransition, TRANS_NAMES, transSpan } from "@/lib/nle/trans";
 import { MARKER_HEX } from "./NleMarkerDialog";
 import { dragging } from "@/lib/nle/drag";
 import { cn } from "@/lib/utils";
-import { drawWave, idleLevels, levels, type Levels } from "@/lib/waveform";
+import { drawWave, idleLevels, levels, waveLevels, type Levels } from "@/lib/waveform";
 import type { NleClock } from "@/lib/nle/audio";
 import { thumbAt } from "@/lib/nle/thumbs";
 import type { NleFile } from "./NlePlayer";
@@ -727,6 +727,23 @@ export const NleTracks = memo(function NleTracks({
         onPointerMove: moveTo, onPointerUp: up, onPointerCancel: up,
         // never the browser's menu in the timeline
         onContextMenu: (e) => e.preventDefault(),
+        onDragOver: (e) => {
+          if (!onDrop || !e.dataTransfer.types.includes("Files")) return;
+          const fallback = !tl.tracks.V1?.locked && tl.tracks.V1 ? "V1" : order.find((k) => !tl.tracks[k]?.locked);
+          if (!fallback) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "copy";
+        },
+        onDrop: (e) => {
+          hideGhost();
+          if (!onDrop || !e.dataTransfer.files.length) return;
+          const fallback = !tl.tracks.V1?.locked && tl.tracks.V1 ? "V1" : order.find((k) => !tl.tracks[k]?.locked);
+          if (!fallback) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onDrop(e.dataTransfer, { track: fallback, frame: dropFrame(e.clientX, 0) });
+        },
         onDragLeave: (e) => !inner.current?.contains(e.relatedTarget as Node | null) && hideGhost(),
         className: cn("flex min-h-full flex-col", cursor),
       }}>
@@ -796,15 +813,23 @@ export const NleTracks = memo(function NleTracks({
                 onMenu({ x: e.clientX, y: e.clientY, on: "gap" }, "");
               }}
               onDragOver={(e) => {
-                if (!onDrop || t.locked) return hideGhost();
+                if (!onDrop || t.locked) {
+                  if (t.locked) e.stopPropagation();
+                  return hideGhost();
+                }
                 e.preventDefault();
+                e.stopPropagation();
                 e.dataTransfer.dropEffect = "copy";
                 showGhost(e, id);
               }}
               onDrop={(e) => {
                 hideGhost();
-                if (!onDrop || t.locked) return;
+                if (!onDrop || t.locked) {
+                  if (t.locked) e.stopPropagation();
+                  return;
+                }
                 e.preventDefault();
+                e.stopPropagation();
                 const d = dragging.current;
                 onDrop(e.dataTransfer, { track: id, frame: dropFrame(e.clientX, d ? Math.max(1, Math.round((d.seconds ?? GHOST_SECONDS) * fps)) : 0) });
               }}>
@@ -829,7 +854,7 @@ export const NleTracks = memo(function NleTracks({
                     // a flash is drawn by the player itself, it never needs its file
                     offline={fileOf && it.fx !== "flash" && (!file || file.why) ? file?.why || "Media offline" : null}
                     path={String(tl.sources[it.src]?.path ?? "")} from={from} to={from + (it.len / fps) * (it.speed || 1)}
-                    url={fileOf ? file?.url || null : undefined} still={!!file?.frame} drawW={drawW} x0={x0} x1={x1} ctl={ctl}
+                    url={fileOf ? file?.url || null : undefined} thumb={file?.thumb} waveUrl={file?.wave} still={!!file?.frame || !!file?.still} drawW={drawW} x0={x0} x1={x1} ctl={ctl}
                     vol={v ? null : volLine(it, fps, sfps)} volTip={volTip && volTip.k === it._k ? dbText(volTip.db) : null}
                     color={it.color ? MARKER_HEX[it.color] : undefined}
                     own={it.processing ? Object.keys(it.processing).join(", ") : null} />
@@ -1018,7 +1043,7 @@ const ramp = (side: "left" | "right", px: number) => (
  * waveform, an offline clip dark red with its name (the why on hover). Plain values only, so it is drawn again only when
  * it changes.
  */
-const Clip = memo(function Clip({ k, track, video, left, width, height, name, length, on, dim, tool, locked, fadeIn, fadeOut, offline, path, from, to, url, still, drawW, x0, x1, ctl, vol, volTip, color, own }: {
+const Clip = memo(function Clip({ k, track, video, left, width, height, name, length, on, dim, tool, locked, fadeIn, fadeOut, offline, path, from, to, url, thumb, waveUrl, still, drawW, x0, x1, ctl, vol, volTip, color, own }: {
   k: string; track: string; video: boolean; left: number; width: number; height: number; name: string; length: string; on: boolean; dim: boolean;
   tool: Tool; locked: boolean;
   /** the fades, in px */
@@ -1026,7 +1051,7 @@ const Clip = memo(function Clip({ k, track, video, left, width, height, name, le
   /** why its file isn't here, or null when it is */
   offline: string | null;
   /** its source file's path and the seconds of it the clip plays; `url` undefined: the timeline shows no files */
-  path: string; from: number; to: number; url: string | null | undefined; still: boolean;
+  path: string; from: number; to: number; url: string | null | undefined; thumb?: string; waveUrl?: string; still: boolean;
   /** the clip's width its pictures or waveform are drawn at, and the part of it drawn (px): they stretch with a zoom */
   drawW: number; x0: number; x1: number;
   ctl: MutableRefObject<Ctl>;
@@ -1052,7 +1077,7 @@ const Clip = memo(function Clip({ k, track, video, left, width, height, name, le
         dim && "opacity-40", tool === "select" ? "cursor-grab" : tool === "trim" ? "cursor-ew-resize" : "")}
       style={{ left, width: w, ...(tint ? { borderColor: tint, backgroundColor: `${tint}59` } : {}) }} data-color={tint}>
       <div className="pointer-events-none absolute inset-x-0 top-0" style={{ bottom: bar, ...(offline ? OFFLINE_BG : {}) }}>
-        {!offline && url !== undefined && w > 8 && <ClipLook path={path} from={from} to={to} video={video} url={url} still={still} w={drawW} x0={x0} x1={x1} height={Math.max(1, body)} />}
+        {!offline && url !== undefined && w > 8 && <ClipLook path={path} from={from} to={to} video={video} url={url} thumb={thumb} waveUrl={waveUrl} still={still} w={drawW} x0={x0} x1={x1} height={Math.max(1, body)} />}
         {fadeIn > 0 && ramp("left", Math.min(fadeIn, w))}
         {fadeOut > 0 && ramp("right", Math.min(fadeOut, w))}
       </div>
@@ -1095,29 +1120,41 @@ const Clip = memo(function Clip({ k, track, video, left, width, height, name, le
 });
 
 
-const SOUND_FILE = /\.(wav|aif|aiff|m4a|mp3|flac|caf|aac)$/i;
+const SOUND_FILE = /\.(wav|aif|aiff|m4a|mp3|flac|caf|aac|ogg|opus)$/i;
 const WAVE = { peak: "rgb(209 250 229 / 0.45)", rms: "rgb(236 253 245 / 0.92)" };
 
 /**
- * A clip's body: a sound clip's waveform from its sound file, a video clip's pictures along it (a picture a tile), drawn
- * on one canvas for the part `x0`…`x1` of the clip as wide as `w` px. The canvas is placed in % of the clip, so a zoom
- * stretches it until the timeline draws it again for the new width.
+ * A clip's body: a sound clip's waveform from its sound file (or pre-computed library wave JSON), a video clip's
+ * pictures along it (a picture a tile, with its library thumb as an instant fill underneath), drawn on one canvas for
+ * the part `x0`…`x1` of the clip as wide as `w` px. The canvas is placed in % of the clip, so a zoom stretches it until
+ * the timeline draws it again for the new width.
  */
-const ClipLook = memo(function ClipLook({ path, from, to, video, url, still, w, x0, x1, height }: {
+const ClipLook = memo(function ClipLook({ path, from, to, video, url, thumb, waveUrl, still, w, x0, x1, height }: {
   /** the source's file; `from` and `to`: the seconds of it the clip plays */
-  path: string; from: number; to: number; video: boolean; url: string | null; still: boolean; w: number; x0: number; x1: number; height: number;
+  path: string; from: number; to: number; video: boolean; url: string | null; thumb?: string; waveUrl?: string; still: boolean; w: number; x0: number; x1: number; height: number;
 }) {
   const [wave, setWave] = useState<Levels | null>(null);
-  const sound = !video && !!url;
+  const [thumbErr, setThumbErr] = useState<string | null>(null);
+  const sound = !video && (!!url || !!waveUrl);
   useEffect(() => {
-    if (!sound || !url) return void setWave(null);
+    if (!sound) return void setWave(null);
     let gone = false;
-    // a video file's sound too, unless it is too big to read whole, and only while nothing plays (waveform.ts idleLevels)
-    (SOUND_FILE.test(path) ? levels(url) : idleLevels(url, VIDEO_SOUND_BYTES)).then((d) => !gone && setWave(d), () => {});
+    const decode = () => {
+      if (!url) return;
+      // a video file's sound too, unless it is too big to read whole, and only while nothing plays (waveform.ts idleLevels)
+      (SOUND_FILE.test(path) ? levels(url) : idleLevels(url, VIDEO_SOUND_BYTES)).then((d) => !gone && setWave(d), () => {});
+    };
+    if (waveUrl) {
+      waveLevels(waveUrl).then((d) => !gone && setWave(d), () => !gone && decode());
+    } else {
+      decode();
+    }
     return () => void (gone = true);
-  }, [sound, url, path]);
+  }, [sound, url, waveUrl, path]);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const pictures = video && !!url && !still && !/\.(png|jpe?g|webp|gif)$/i.test(path);
+  const isStill = still || /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp|tiff?)$/i.test(path);
+  const pictures = video && !!url && !isStill;
+  const showThumb = pictures && !!thumb && thumbErr !== thumb;
   const span = x1 - x0;
   const shows = span >= 1 && w > 0 && (pictures || !!wave);
   useEffect(() => {
@@ -1147,6 +1184,18 @@ const ClipLook = memo(function ClipLook({ path, from, to, video, url, still, w, 
     }
     return () => void (gone = true);
   }, [shows, pictures, wave, url, from, to, w, x0, x1, span, height]);
-  if (!shows) return null;
-  return <canvas ref={canvas} className="pointer-events-none absolute top-0 h-full" style={{ left: `${(x0 / w) * 100}%`, width: `${(span / w) * 100}%` }} />;
+  if (video && url && isStill) {
+    return (
+      <div className="pointer-events-none absolute inset-0 overflow-hidden bg-black/40">
+        <img src={url} alt="" draggable={false} className="size-full object-cover" />
+      </div>
+    );
+  }
+  if (!shows && !showThumb) return null;
+  return (
+    <>
+      {showThumb && <img src={thumb} alt="" draggable={false} onError={() => setThumbErr(thumb)} className="pointer-events-none absolute inset-0 size-full object-cover opacity-85" />}
+      {shows && <canvas ref={canvas} className="pointer-events-none absolute top-0 h-full" style={{ left: `${(x0 / w) * 100}%`, width: `${(span / w) * 100}%` }} />}
+    </>
+  );
 });

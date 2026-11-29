@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { IndexSource } from "../../contracts/edit-plan";
-import { nextBest, spare } from "./plan";
+import type { FootageIndex, IndexSource } from "../../contracts/edit-plan";
+import { nextBest, repairPlan, spare } from "./plan";
 
 // two clips of one morning: a shot replaced keeps its place in the story, it never jumps to another clip's best moment
-const clip = (id: string, action: number): IndexSource => ({
+const clip = (id: string, action: number, logged = true): IndexSource => ({
   id,
   title: id,
   dur: 30,
@@ -12,18 +12,43 @@ const clip = (id: string, action: number): IndexSource => ({
   h: 1080,
   speech: false,
   sound: true,
-  shots: [0, 5, 10, 15, 20, 25].map((a) => ({ a, b: a + 5, motion: 0.3, action, clear: true, desc: `${id} at ${a}` })),
+  shots: [0, 5, 10, 15, 20, 25].map((a) => ({ a, b: a + 5, motion: 0.3, ...(logged ? { action, clear: true } : {}), desc: `${id} at ${a}` })),
 });
-const index = { sources: [clip("pour", 1), clip("serve", 4)] } as never;
+const index = { sources: [clip("pour", 1), clip("serve", 4)] } as unknown as FootageIndex;
 
 describe("a replaced shot keeps the story's order", () => {
-  it("spare takes the free moment nearest the planned one in its own clip", () => {
+  it("spare takes the free moment nearest the planned one in its own clip (0 gap when logged, APART_S when unlogged)", () => {
     const used = new Map([["pour", [[10, 13]] as Array<[number, number]>]]);
-    expect(spare(index, used, 3, [], { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 13.5 });
+    expect(spare(index, used, 3, [], { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 13 });
+    const unlogged = { sources: [clip("pour", 1, false), clip("serve", 4, false)] } as unknown as FootageIndex;
+    expect(spare(unlogged, used, 3, [], { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 13.5 });
   });
 
-  it("nextBest prefers the planned clip near the planned moment over another clip's busier shot", () => {
+  it("spare skips flawed stretches in the same clip when clean footage is available", () => {
+    const pour = clip("pour", 1);
+    pour.shots[3]!.flaws = ["shaky"]; // 15-20 s is shaky; 13-16 overlaps it
+    const used = new Map([["pour", [[10, 13]] as Array<[number, number]>]]);
+    const picked = spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10 });
+    expect(picked).toMatchObject({ source: { id: "pour" }, inS: 7 });
+  });
+
+  it("nextBest and spare break distance ties forward and stay within [after, before]", () => {
     const used = new Map([["pour", [[10, 15]] as Array<[number, number]>]]);
-    expect(nextBest(index, used, [], 3, { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 5 });
+    // 5 and 15 are equidistant from 10: forward (15) wins
+    expect(nextBest(index, used, [], 3, { id: "pour", inS: 10 })).toMatchObject({ source: { id: "pour" }, inS: 15 });
+    // with an earlier shot at 8 and 10..15 taken, spare stays after 8 instead of jumping back to 5
+    const usedTwo = new Map([["pour", [[8, 10], [10, 14]] as Array<[number, number]>]]);
+    expect(spare(index, usedTwo, 3, [], { id: "pour", inS: 11, after: 8 })).toMatchObject({ source: { id: "pour" }, inS: 14 });
+  });
+
+  it("repairPlan keeps an unlogged clip in-source when its planned moment hits junk", () => {
+    const pour = clip("pour", 1, false);
+    pour.shots[2]!.junk = "dark"; // 10-15 s is dark; 15-20 s is clean
+    const idx = { sources: [pour, clip("serve", 4, false)] } as unknown as FootageIndex;
+    const { plan } = repairPlan(
+      { kind: "story", lead: "sources", shots: [{ src: "S1", in: 10, dur: 2 }] },
+      { index: idx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [] },
+    );
+    expect(plan.shots[0]!.src).toMatchObject({ source: "pour", inS: 15 });
   });
 });

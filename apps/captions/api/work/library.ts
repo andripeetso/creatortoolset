@@ -290,8 +290,14 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
     }, ctl.signal);
     ctl.signal.throwIfAborted();
     // Upload off: the proxy stays in this computer's cache (kept.json) and nothing of it is sent
+    let keptProxy: boolean | undefined;
     if (lib.keepProxy) {
-      if (made.files.proxy) keepProxy(lib.file.id, made.files.proxy);
+      if (made.files.proxy) {
+        keepProxy(lib.file.id, made.files.proxy);
+        keptProxy = true;
+      } else {
+        keptProxy = false;
+      }
       delete made.files.proxy;
     }
 
@@ -321,7 +327,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
     }
     still();
     const { files: _, ...rest } = made;
-    const result: LibraryResult = { v: WORK_V, outcome: { done: true }, files: sent, ...rest };
+    const result: LibraryResult = { v: WORK_V, outcome: { done: true }, files: sent, ...(keptProxy !== undefined ? { keptProxy } : {}), ...rest };
     closing = true;
     clearTimeout(timer);
     const res = await call(() => c.raw(`${base}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(result) }));

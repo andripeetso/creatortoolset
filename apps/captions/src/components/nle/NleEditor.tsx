@@ -42,6 +42,7 @@ import { canGrab, designFile, isDesign, placeText, renderScale } from "@/lib/nle
 import { drawFrame, grabDesign, grabFrame, makeText } from "@/lib/nle/text-design";
 import { CaptionsBody, CaptionsHead, CaptionsOver, captionsHref, downloadSrt, useCaptionClip } from "./NleCaptions";
 import { captionCards, captionsStale, fromOf, withoutCards } from "@/lib/nle/captions";
+import { removeUnusedSources } from "@/lib/nle/relink";
 import { useChatShown } from "@/lib/chat-mode";
 
 export type { NleFile };
@@ -72,8 +73,8 @@ export interface NleDrop {
   source?: Record<string, unknown>;
 }
 
-/** A drop with no picture: a sound file by its name, or a library clip the server read no picture in (its width is 0). */
-const soundOnly = (d: Pick<NleDrop, "path" | "w">) => SOUND.test(d.path) || d.w === 0;
+/** A drop with no picture: a sound file by its name, mediaKind, or a library clip the server read no picture in (its width is 0). */
+const soundOnly = (d: Pick<NleDrop, "path" | "w" | "source">) => d.source?.mediaKind === "audio" || SOUND.test(d.path) || d.w === 0;
 
 /** What the chat-mode foot (NleEditor `foot`) is told: the person's own edits since the timeline opened, and a save. */
 export interface NleFoot {
@@ -114,10 +115,20 @@ export interface NleSide {
 export interface NleControl {
   /** a clip from the bin laid at the playhead on V1 (or the In mark) */
   put: (d: NleDrop) => void;
-  /** a clip laid at a lane's drop point; returns the frame it ends at, where the next clip of the same drop starts */
-  dropAt: (d: NleDrop, at: { track: string; frame: number }) => number;
+  /** one or more clips laid sequentially at a lane's drop point as a single undo step; returns the frame the last clip ends at */
+  dropAt: (d: NleDrop | NleDrop[], at: { track: string; frame: number }) => number;
   /** a clip from the bin opened in the viewer as the source, to mark and lay */
   source: (d: NleDrop) => void;
+  /** stages sources directly into the timeline's Media Pool without laying clips on tracks */
+  addSources: (drops: NleDrop[]) => void;
+  /** applies a timeline transform as one undo step (e.g. updating local sources after ingest) */
+  transform: (fn: (tl: NleTimeline) => NleTimeline, label?: string) => void;
+  /** returns the latest live timeline synchronously */
+  getTimeline: () => NleTimeline;
+  /** opens the Media Pool and optionally reveals a source */
+  revealPool: (src?: string) => void;
+  /** saves the timeline via the editor's Save path */
+  save: () => Promise<boolean>;
 }
 
 // the designer is loaded when it is first opened, not with the editor
@@ -437,8 +448,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const { time, seek, now } = tln;
 
   // the source: one of the timeline's own when it plays the same file (so it plays from where that one is found here)
-  const sfpsOf = (d: NleDrop) => d.fps || Number(Object.values(tl.sources).find((x) => x.path === d.path)?.fps) || fps;
-  const srcKey = source ? Object.keys(tl.sources).find((k) => tl.sources[k].path === source.path) ?? null : null;
+  const sfpsOf = (d: NleDrop) => d.fps || Number((d.src ? tl.sources[d.src] : Object.values(tl.sources).find((x) => x.path === d.path))?.fps) || fps;
+  const srcKey = source ? (source.src && tl.sources[source.src] ? source.src : Object.keys(tl.sources).find((k) => tl.sources[k].path === source.path) ?? null) : null;
   const srcRec: NleSource | null = source && (srcKey ? tl.sources[srcKey] : { path: source.path, fps: source.fps, w: source.w, h: source.h });
   const sfps = source ? sfpsOf(source) : fps;
   const srcSecs = source ? source.seconds ?? (srcRec?.dur ? srcRec.dur / sfps : 5) : 0;
@@ -446,7 +457,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const srcPicture = !!source && !soundOnly(source);
   const srcJson = JSON.stringify([srcKey, srcRec, sfps, srcFrames, source?.sound, source?.path]);
   const srcTl = useMemo(() => source && srcRec
-    ? sourceTimeline(srcKey ?? "source", srcRec, { fps: sfps, frames: srcFrames, picture: srcPicture, sound: source.sound !== false && !STILL.test(source.path) })
+    ? sourceTimeline(srcKey ?? "source", srcRec, { fps: sfps, frames: srcFrames, picture: srcPicture, sound: source.sound !== false && !STILL.test(source.path) && srcRec.mediaKind !== "image" })
     : null, [srcJson]); // eslint-disable-line react-hooks/exhaustive-deps -- by what it plays
   const sm = (source && srcMarks[source.path]) || NO_MARKS;
   const srcT = useTransport((srcFrames - 1) / sfps, sfps, loop ? loopPart(sm, srcFrames, sfps) : null);
@@ -499,6 +510,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     const no = why(next);
     if (no) return void toast(no);
     setTried(null); // only once kept: a try the renders can't take stays on to drop
+    latest.current = { ...latest.current, hist: histChange(latest.current.hist, () => next, label) };
     setHist((h) => histChange(h, () => next, label));
   }, [readOnly, why, tryOn]);
   const live_ = useCallback((next: NleTimeline | null) => !readOnly && !tryOn && setLive(next), [readOnly, tryOn]);
@@ -590,32 +602,84 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const nameOfSrc = useCallback((src: string) => isDesign(shown.sources[src]) ? "Text" : String(shown.sources[src]?.path ?? shown.sources[src]?.name ?? src).split("/").pop()!.replace(/\.[^.]+$/, "").replace(/[_-]?%0\d+d/, ""), [shown]);
   const nameOf = useCallback((it: NleItem) => (typeof it.name === "string" && it.name) || (typeof it.line === "string" && it.line ? `${it.line} · ${nameOfSrc(it.src)}` : nameOfSrc(it.src)), [nameOfSrc]);
 
-  // a clip from the bin: its picture on a video track, its sound with it on a free sound track (F9 / F10: the one given),
-  // linked; on a sound track its sound alone; only its `from`–`to` part when it has one
-  const lay = (d: NleDrop, at: { track: string; frame: number; sound?: string }, how: PlaceMode = mode) => {
-    if (readOnly) return at.frame;
-    const known = { path: d.path, fps: d.fps, ...(d.seconds ? { dur: Math.round(d.seconds * (d.fps || fps)) } : {}), w: d.w, h: d.h };
-    const s = d.src ? { src: d.src, tl: tl.sources[d.src] ? tl : { ...tl, sources: { ...tl.sources, [d.src]: { ...known, ...d.source } } } } : addSource(tl, known);
-    let next = s.tl;
-    // a file picked on the computer comes with no length: 5 s, pulled out on the timeline
-    const item = clipOfPart(s.src, at.frame, fps, Number(next.sources[s.src].fps) || fps, d);
-    // a sound has no picture to lay on a video track: it goes to the first free sound track (model.ts dropPlan)
-    let track = at.track;
-    if (isVideo(track) && soundOnly(d)) ({ tl: next, id: track } = freeTrack(next, "A", at.frame, endOf(item)));
-    const clips: { track: string; item: NleItem }[] = [{ track, item }];
-    if (isVideo(track) && d.sound !== false) {
-      const a = at.sound && next.tracks[at.sound] ? { tl: next, id: at.sound } : freeTrack(next, "A", at.frame, endOf(item), track === "V1" ? 1 : 2);
-      next = a.tl;
-      const link = `l${Date.now().toString(36)}`;
-      item.link = link;
-      clips.push({ track: a.id, item: { ...item } });
+  // a clip (or batch of clips) from the bin: its picture on a video track, its sound with it on a free sound track
+  // (F9 / F10: the one given), linked; on a sound track its sound alone (stills/silent video route to a free video track);
+  // only its `from`–`to` part when it has one. Multi-file drops commit as a single undo step.
+  const lay = (drops: NleDrop | NleDrop[], at: { track: string; frame: number; sound?: string }, how: PlaceMode = mode) => {
+    const list = Array.isArray(drops) ? drops : [drops];
+    if (readOnly || !list.length) return at.frame;
+    let next = latest.current.hist.now;
+    let frame = at.frame;
+    const picked: string[] = [];
+    const cameras: { src: string; path: string }[] = [];
+    const stamp = Date.now().toString(36);
+    for (let idx = 0; idx < list.length; idx++) {
+      const d = list[idx]!;
+      const isStillDrop = d.source?.mediaKind === "image" || STILL.test(d.path);
+      const known = { path: d.path, fps: d.fps, ...(d.seconds && !isStillDrop ? { dur: Math.round(d.seconds * (d.fps || fps)) } : {}), w: d.w, h: d.h };
+      const s = d.src ? { src: d.src, tl: next.sources[d.src] ? next : { ...next, sources: { ...next.sources, [d.src]: { ...known, ...d.source } } } } : addSource(next, known);
+      next = s.tl;
+      // a file picked on the computer comes with no length: 5 s, pulled out on the timeline
+      const item = clipOfPart(s.src, frame, fps, Number(next.sources[s.src].fps) || fps, d);
+      // a sound has no picture to lay on a video track; a still or silent video has no sound to lay on an audio track
+      let track = at.track;
+      if (isVideo(track) && soundOnly(d)) ({ tl: next, id: track } = freeTrack(next, "A", frame, endOf(item)));
+      else if (!isVideo(track) && (isStillDrop || d.sound === false)) ({ tl: next, id: track } = freeTrack(next, "V", frame, endOf(item)));
+      const clips: { track: string; item: NleItem }[] = [{ track, item }];
+      if (isVideo(track) && d.sound !== false && !isStillDrop) {
+        const a = at.sound && next.tracks[at.sound] ? { tl: next, id: at.sound } : freeTrack(next, "A", frame, endOf(item), track === "V1" ? 1 : 2);
+        next = a.tl;
+        const link = list.length > 1 ? `l${stamp}_${idx}` : `l${stamp}`;
+        item.link = link;
+        clips.push({ track: a.id, item: { ...item } });
+      }
+      const made = place(next, clips, how);
+      next = made.tl;
+      if (made.keys[0]) picked.push(made.keys[0]);
+      if (isVideo(track)) cameras.push({ src: s.src, path: d.path });
+      const placed = next.tracks[track]?.items.find((i) => i._k === made.keys[0]);
+      frame = placed ? endOf(placed) : endOf(item);
     }
-    const made = place(next, clips, how);
-    commit(made.tl);
-    setSelected(made.keys.slice(0, 1));
-    if (isVideo(track)) lookCamera(s.src, d.path, made.tl);
-    const placed = made.tl.tracks[track]?.items.find((i) => i._k === made.keys[0]);
-    return placed ? endOf(placed) : endOf(item);
+    commit(next);
+    if (picked.length) setSelected(picked.slice(0, 1));
+    for (const c of cameras) lookCamera(c.src, c.path, next);
+    return frame;
+  };
+  const addSourcesToPool = (drops: NleDrop[]) => {
+    if (readOnly || !drops.length) return;
+    const cur = latest.current.hist.now;
+    let nextSources = cur.sources;
+    let changed = false;
+    for (const d of drops) {
+      if (!d.src || nextSources[d.src]) continue;
+      const isStillDrop = d.source?.mediaKind === "image" || STILL.test(d.path);
+      const known = { path: d.path, fps: d.fps, ...(d.seconds && !isStillDrop ? { dur: Math.round(d.seconds * (d.fps || fps)) } : {}), w: d.w, h: d.h };
+      if (!changed) nextSources = { ...cur.sources };
+      nextSources[d.src] = { ...known, ...d.source };
+      changed = true;
+    }
+    if (changed) commit({ ...cur, sources: nextSources }, "Add local files");
+  };
+  const transformTimeline = (fn: (t: NleTimeline) => NleTimeline, label?: string) => {
+    if (readOnly) return;
+    const cur = latest.current.hist.now;
+    const next = fn(cur);
+    if (next === cur) return;
+    commit(next, label);
+    // if the clip currently open in Source Viewer was replaced or removed, clear stale local key reference
+    if (source?.src && !next.sources[source.src]) {
+      const match = Object.keys(next.sources).find((k) => next.sources[k].path === source.path);
+      setSource(match ? { ...source, src: match } : null);
+      if (!match && view === "source") setView("timeline");
+    }
+  };
+  const removePoolSource = (src: string) => {
+    if (readOnly) return;
+    transformTimeline((t) => removeUnusedSources(t, [src]), "Remove from pool");
+  };
+  const revealPoolSource = (src?: string) => {
+    panelKeys.current?.("media", true);
+    if (src) setReveal({ src, n: Date.now() });
   };
   // the camera curve its file names, read in the background onto its source: never in the way of laying the clip, and a
   // failed read records nothing
@@ -641,7 +705,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const noteOf = (d: NleDrop): Dragged => {
     const p = marked(d);
     const to = p.to ?? p.seconds;
-    return { name: d.name, seconds: to !== undefined ? to - (p.from ?? 0) : null, picture: !soundOnly(d), sound: d.sound !== false && !STILL.test(d.path) };
+    return { name: d.name, seconds: to !== undefined ? to - (p.from ?? 0) : null, picture: !soundOnly(d), sound: d.sound !== false && !STILL.test(d.path) && d.source?.mediaKind !== "image" };
   };
   const note = (d: NleDrop | null) => void (dragging.current = d && noteOf(d));
   const openSource = (d: NleDrop) => {
@@ -657,10 +721,22 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     setView("source");
   };
   const dropOfSrc = (src: string): NleDrop | null => {
-    const s = tl.sources[src];
+    const cur = latest.current.hist.now;
+    const s = cur.sources[src];
     const path = s?.path ?? (typeof s?.name === "string" ? s.name : undefined);
     if (!path) return null;
-    return { path, src, name: nameOfSrc(src), fps: s.fps, w: s.w, h: s.h, ...(s.dur ? { seconds: s.dur / (s.fps || fps) } : {}) };
+    const isStill = s.mediaKind === "image" || STILL.test(path);
+    return {
+      path,
+      src,
+      name: nameOfSrc(src),
+      fps: s.fps,
+      w: s.w,
+      h: s.h,
+      ...(isStill ? { sound: false } : {}),
+      ...(s.dur ? { seconds: s.dur / (s.fps || fps) } : {}),
+      ...(s.mediaKind ? { source: { mediaKind: s.mediaKind } } : {}),
+    };
   };
   // F9 / F10: the source's marked part at the In mark or the playhead, on V1 and A1 or the picked clips' tracks
   const edit = (how: PlaceMode) => {
@@ -668,11 +744,6 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     const t = editTracks(tl, sel);
     const track = srcPicture ? t.picture : t.sound;
     if (tl.tracks[track]) lay(marked(source), { track, frame: marks[0] ?? Math.round(now() * fps), sound: t.sound }, how);
-  };
-  if (control) control.current = {
-    put: (d) => lay(marked(d), { track: "V1", frame: marks[0] ?? Math.round(now() * fps) }),
-    dropAt: (d, at) => lay(marked(d), at),
-    source: openSource,
   };
 
   // the Captions lane: Caption Studio's clip (components/nle/NleCaptions.tsx), made from the saved cut's render
@@ -788,19 +859,40 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const keepTry = () => tryOn && commit(tryOn.tl, tryOn.label);
   const save = async (): Promise<boolean> => {
     if (refused()) return false;
-    if (!dirty) return true;
+    const cur = latest.current.hist.now;
+    if (cur === latest.current.saved) return true;
     if (saving || readOnly) return false;
-    if (Object.values(tl.sources).some((s) => isDesign(s) && !s.path)) return (toast("A text is still being drawn", { description: "Save again in a moment, or delete it" }), false);
-    const now = tl;
+    if (Object.values(cur.sources).some((s) => isDesign(s) && !s.path)) return (toast("A text is still being drawn", { description: "Save again in a moment, or delete it" }), false);
     try {
-      await onSave(toSaved(now));
-      setSaved(now);
+      await onSave(toSaved(cur));
+      latest.current = { ...latest.current, saved: cur };
+      setSaved(cur);
       void markSaved(opened.current.key);
       return true;
     } catch {
       // not saved: the page says why, and the timeline stays as it is to save again
       return false;
     }
+  };
+  const defaultDropTrack = useCallback(() => {
+    const cur = latest.current.hist.now;
+    if (cur.tracks.V1 && !cur.tracks.V1.locked) return "V1";
+    const video = Object.keys(cur.tracks).find((k) => isVideo(k) && !cur.tracks[k]?.locked);
+    if (video) return video;
+    return Object.keys(cur.tracks).find((k) => !cur.tracks[k]?.locked) ?? null;
+  }, []);
+  if (control) control.current = {
+    put: (d) => {
+      const track = defaultDropTrack();
+      if (track) lay(marked(d), { track, frame: marks[0] ?? Math.round(now() * fps) });
+    },
+    dropAt: (d, at) => lay(Array.isArray(d) ? d.map(marked) : marked(d), at),
+    source: openSource,
+    addSources: addSourcesToPool,
+    transform: transformTimeline,
+    getTimeline: () => latest.current.hist.now,
+    revealPool: revealPoolSource,
+    save,
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- on a change of the timeline only
   useEffect(() => onChange?.(tl, saved), [tl, saved]);
@@ -917,8 +1009,47 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     void readDrop?.(dt).then((d) => { if (d && dragging.current === n) dragging.current = noteOf(d); }, () => {});
   };
 
+  const [windowDrop, setWindowDrop] = useState(false);
+  useEffect(() => {
+    const clear = () => setWindowDrop(false);
+    // capture phase ensures windowDrop clears even when child drop zones call stopPropagation()
+    window.addEventListener("drop", clear, true);
+    window.addEventListener("dragend", clear, true);
+    return () => {
+      window.removeEventListener("drop", clear, true);
+      window.removeEventListener("dragend", clear, true);
+    };
+  }, []);
+  const dropAtPlayhead = useCallback((dt: DataTransfer) => {
+    if (readOnly || !onFiles || !dt.files.length) return;
+    const track = defaultDropTrack();
+    if (!track) return;
+    onFiles(dt, { track, frame: marks[0] ?? Math.round(now() * fps) });
+  }, [readOnly, onFiles, defaultDropTrack, marks, now, fps]);
+
   return (
     <NleGate.Provider value={gateCtx}>
+      <div className={cn("relative flex min-h-0 flex-1 flex-col", windowDrop && "ring-2 ring-inset ring-violet-400/70")}
+        onDragOverCapture={(e) => {
+          if ((e.target as HTMLElement | null)?.closest?.("[data-nle-dropzone]")) {
+            if (windowDrop) setWindowDrop(false);
+          }
+        }}
+        onDragOver={(e) => {
+          if (readOnly || !onFiles || !e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          if (!windowDrop) setWindowDrop(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setWindowDrop(false);
+        }}
+        onDrop={(e) => {
+          setWindowDrop(false);
+          if (readOnly || !onFiles || !e.dataTransfer.files.length) return;
+          e.preventDefault();
+          dropAtPlayhead(e.dataTransfer);
+        }}>
       <NleLayout panelKeys={panelKeys}
         chat={besideChat ? { bar, foot: foot?.({ changes: hist.past.length, dirty, save }) } : null}
         side={besideChat && side ? side({ tl, picked: sel, playhead: Math.round(tln.time * fps), commit: (next, label) => commit(next, label), source: openSource,
@@ -946,7 +1077,10 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
           </>
         }
         media={
-          <NleMediaPool tl={tl} nameOf={nameOfSrc} here={urlFor} bin={bin} reveal={reveal} onRelink={onRelink} onNewText={readOnly ? undefined : () => run("newText")} onFiles={readOnly ? undefined : onFiles}
+          <NleMediaPool tl={tl} nameOf={nameOfSrc} here={urlFor} bin={bin} reveal={reveal} onRelink={onRelink}
+            onNewText={readOnly ? undefined : () => run("newText")}
+            onFiles={readOnly ? undefined : onFiles}
+            onRemoveSource={readOnly ? undefined : removePoolSource}
             onPick={(src) => setSelected(Object.values(tl.tracks).flatMap((t) => t.items.filter((i) => i.src === src).map((i) => i._k!)))}
             onOpen={(src) => { const d = dropOfSrc(src); if (d) openSource(d); }}
             onDrag={(src) => note(src ? dropOfSrc(src) : null)} onBinDrag={binDrag} />
@@ -973,6 +1107,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
             <NleViewer tl={inSource ? srcTl! : viewed} playhead={T.clock} rate={T.rate} urlOf={inSource ? srcUrl : urlFor}
               nameOf={inSource ? () => source!.name : nameOfSrc} onClick={() => T.play(!T.playing)}
               onMenu={(e) => { e.preventDefault(); viewerBox.current = e.currentTarget; setMenu({ x: e.clientX, y: e.clientY, on: "viewer" }); }}
+              onDropFiles={!readOnly && onFiles ? dropAtPlayhead : undefined}
               loop={loop ? (inSource ? loopPart(sm, srcFrames, sfps) : lengthOf(shown) ? loopPart(marks, lengthOf(shown), fps) : null) : null}
               onDragStart={inSource ? (e) => { e.dataTransfer.setData(VIEWER_MIME, "1"); e.dataTransfer.effectAllowed = "copy"; note(source); } : undefined}
               onDragEnd={() => note(null)}
@@ -1013,7 +1148,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
           ) : null} />}
         timeline={(full) => (
           // a click in the timeline puts the viewer back on it
-          <div className="flex min-h-0 min-w-0 flex-1" onPointerDownCapture={() => view === "source" && show("timeline")}>
+          <div data-nle-dropzone className="flex min-h-0 min-w-0 flex-1" onPointerDownCapture={() => view === "source" && show("timeline")}>
           <Timeline compact={!full} tl={shown} time={time} clock={tln.clock} selected={shown === tl ? sel : selected.filter((k) => find(shown, k))} tool={tool} snap={snap} linkedSelection={linkSel} marks={marks} onSeek={seek} onSelect={clickPick} gap={gap} onGap={setGap}
             trans={transPick} onTrans={pickTransAt} onMarker={setMarkerEdit} cached={cachedNow}
             onLive={live_} onCommit={commit} nameOf={nameOf} zoomKeys={zoomKeys} fileOf={urlFor}
@@ -1064,6 +1199,14 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
           {full && <NleMeter clock={tln.clock} />}
           </div>
         )} />
+      {windowDrop && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-50 flex justify-center">
+          <span className="rounded-md bg-zinc-900/95 px-3 py-1.5 text-xs font-medium text-zinc-100 shadow-lg ring-1 ring-violet-400/50">
+            Drop files to add to timeline
+          </span>
+        </div>
+      )}
+      </div>
 
       {sound && "normalize" in sound && <NormalizeDialog tl={tl} keys={sound.normalize} onCommit={commit} onClose={() => setSound(null)} />}
       {sound && "duck" in sound && <LowerUnderVoiceDialog tl={tl} track={sound.duck} onCommit={commit} onClose={() => setSound(null)} />}

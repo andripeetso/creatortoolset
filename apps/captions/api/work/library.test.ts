@@ -672,3 +672,21 @@ describe("a photo goes only to a computer that reads its card picture with no se
     }
   });
 });
+
+describe("keepProxy completion immediately records version_places before libraryChanged", () => {
+  it("records a verified proxy place when keptProxy is true and skips it when keptProxy is false", async () => {
+    const { applyLibraryResult } = await import("./library-package");
+    const addVer = (id: string) => {
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_none', 'video', ?, ?, 'tiny', 0)").run(`a_${id}`, id, id);
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, ?, 500, ?, 'ready', 'tiny', 0)").run(id, `a_${id}`, `mac:${id}`, `sha_${id}`);
+      const row = d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, held_by, claim_id) VALUES ('lib_none', ?, 'proxy', 'running', 'tiny', ?, 'c1') RETURNING id").get(id, mac.device.id) as { id: number };
+      return row.id;
+    };
+    const j1 = addVer("v_kept_yes");
+    const j2 = addVer("v_kept_no");
+    expect(await applyLibraryResult(j1, mac.device.id, { v: WORK_V, outcome: { done: true }, files: [], keptProxy: true }, "c1")).toBe("done");
+    expect(await applyLibraryResult(j2, mac.device.id, { v: WORK_V, outcome: { done: true }, files: [], keptProxy: false }, "c1")).toBe("done");
+    expect(d.prepare("SELECT state, source FROM version_places WHERE version_id = 'v_kept_yes' AND device = ? AND kind = 'proxy'").get(mac.device.id)).toEqual({ state: "verified", source: "work-claim" });
+    expect(d.prepare("SELECT 1 FROM version_places WHERE version_id = 'v_kept_no' AND device = ? AND kind = 'proxy'").get(mac.device.id)).toBeUndefined();
+  });
+});

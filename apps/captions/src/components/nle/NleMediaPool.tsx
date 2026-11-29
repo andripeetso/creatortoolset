@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import { AlertTriangle, ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Film, Folder, LayoutGrid, List, Music, PanelLeft, Plus, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Film, Folder, Image as ImageIcon, LayoutGrid, List, Music, PanelLeft, Plus, Search, X } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { PointMenu, WHY } from "@/components/ui/point-menu";
 import { isVideo, timecode, type NleTimeline } from "@/lib/nle/model";
@@ -33,24 +33,63 @@ export interface PoolRow {
   video: boolean;
   /** every use is a designed flash, which the viewer draws: it never needs its file */
   flash: boolean;
+  /** dropped/picked locally and not yet ingested into the Media Library */
+  local?: boolean;
+  /** still image source */
+  still?: boolean;
 }
 
 export type SortKey = "name" | "dur" | "res" | "fps" | "uses";
 export interface Sort { key: SortKey; up: boolean }
 
-/** The sources the timeline's clips play, each with how often it is used. */
+/** The sources the timeline's clips play (plus any staged local sources waiting in the pool), each with how often it is used. */
 export function poolRows(tl: NleTimeline, nameOf: (src: string) => string): PoolRow[] {
   const by = new Map<string, PoolRow>();
   for (const [id, t] of Object.entries(tl.tracks)) for (const i of t.items) {
     let r = by.get(i.src);
     if (!r) {
       const s = tl.sources[i.src] ?? {};
-      r = { src: i.src, name: nameOf(i.src), path: s.path, frames: s.dur, fps: s.fps || tl.timeline.fps, w: s.w, h: s.h, uses: 0, video: false, flash: true };
+      const path = typeof s.path === "string" ? s.path : undefined;
+      const still = s.mediaKind === "image" || (!!path && STILL.test(path));
+      r = {
+        src: i.src,
+        name: nameOf(i.src),
+        path,
+        frames: s.dur,
+        fps: s.fps || tl.timeline.fps,
+        w: s.w,
+        h: s.h,
+        uses: 0,
+        video: false,
+        flash: true,
+        local: !!s.local || i.src.startsWith("local_"),
+        still,
+      };
       by.set(i.src, r);
     }
     r.uses++;
     r.video ||= isVideo(id);
     r.flash &&= i.fx === "flash";
+  }
+  for (const [key, s] of Object.entries(tl.sources)) {
+    if (by.has(key) || (!s.local && !key.startsWith("local_"))) continue;
+    const path = typeof s.path === "string" ? s.path : typeof s.name === "string" ? s.name : key;
+    const still = s.mediaKind === "image" || STILL.test(path);
+    const isAudio = s.mediaKind === "audio" || SOUND.test(path) || s.w === 0;
+    by.set(key, {
+      src: key,
+      name: nameOf(key),
+      path,
+      frames: s.dur,
+      fps: s.fps || tl.timeline.fps,
+      w: s.w,
+      h: s.h,
+      uses: 0,
+      video: !isAudio,
+      flash: false,
+      local: true,
+      still,
+    });
   }
   return [...by.values()];
 }
@@ -74,8 +113,8 @@ export function sortRows(rows: PoolRow[], { key, up }: Sort): PoolRow[] {
 }
 
 const COLUMNS: [SortKey, string][] = [["name", "Clip Name"], ["dur", "Duration"], ["res", "Resolution"], ["fps", "Frame rate"], ["uses", "Uses"]];
-export const STILL = /\.(png|jpe?g|webp|gif)$/i;
-export const SOUND = /\.(wav|aif|aiff|m4a|mp3|flac|caf|aac)$/i;
+export const STILL = /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp|tiff?)$/i;
+export const SOUND = /\.(wav|aif|aiff|m4a|mp3|flac|caf|aac|ogg|opus)$/i;
 
 type Bin = "master" | "timeline" | "library";
 interface Prefs { view: "thumb" | "list"; size: number; sort: Sort; bins: boolean; master: boolean }
@@ -89,7 +128,7 @@ const loadPrefs = (): Prefs => {
   }
 };
 
-export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, onDrag, onBinDrag, onRelink, onNewText, onFiles }: {
+export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, onDrag, onBinDrag, onRelink, onNewText, onFiles, onRemoveSource }: {
   tl: NleTimeline;
   nameOf: (src: string) => string;
   /** a source's file here (null: not here) */
@@ -110,8 +149,10 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
   onRelink?: () => void;
   /** New Text, in its menu */
   onNewText?: () => void;
-  /** files from the computer: dropped on the pool, or picked with Add files (its own button in the Library bin) */
+  /** files from the computer: dropped on the pool, or picked with Add files */
   onFiles?: (files: DataTransfer | File[]) => void;
+  /** removes an unreferenced local source from the pool */
+  onRemoveSource?: (src: string) => void;
 }) {
   const gate = useContext(NleGate);
   const [prefs, setPrefs] = useState(loadPrefs);
@@ -177,6 +218,7 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
     onKeyDown: (e: KeyboardEvent) => { if (e.key === "Enter") { setPicked(r.src); onOpen(r.src); } },
     onContextMenu: (e: MouseEvent) => { e.preventDefault(); setPicked(r.src); setMenu({ x: e.clientX, y: e.clientY, src: r.src }); },
   });
+  const [dropping, setDropping] = useState(false);
   const pool = showBin !== "library";
   useEffect(() => {
     if (!reveal) return;
@@ -188,6 +230,8 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
     requestAnimationFrame(() => [...document.querySelectorAll<HTMLElement>("[data-pool-src]")].find((el) => el.dataset.poolSrc === reveal.src)?.scrollIntoView?.({ block: "nearest" }));
   }, [reveal]);
 
+  const menuRow = menu?.src ? all.find((r) => r.src === menu.src) : undefined;
+
   return (
     <Panel title="Media Pool" className="flex-1 select-none [&_input]:select-text"
       bar={
@@ -197,7 +241,7 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
           </button>
           {/* the open bin's name, when the bin list doesn't already show it lit */}
           <span className="min-w-0 flex-1 truncate pl-1 text-zinc-300">{!prefs.bins || (!prefs.master && showBin !== "master") ? title : ""}</span>
-          {showBin === "library" && onFiles && (
+          {onFiles && (
             <button type="button" className={tool} title="Add files" aria-label="Add files" onClick={() => picker.current?.click()}>
               <Plus className="size-3.5" />
             </button>
@@ -239,11 +283,28 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
           </nav>
         )}
         {/* a right-click off the clips: the pool's own menu */}
-        {/* a file from the computer dropped on the pool goes to the library (the page adds it; no lane to lay it on) */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col"
+        {/* a file from the computer dropped on the pool is staged immediately for editing */}
+        <div data-nle-dropzone className={cn("flex min-h-0 min-w-0 flex-1 flex-col", dropping && "ring-2 ring-inset ring-violet-400/70")}
           onContextMenu={(e) => { if (e.defaultPrevented || !onNewText || !pool) return; e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, src: "" }); }}
-          onDragOver={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; } }}
-          onDrop={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.stopPropagation(); onFiles(e.dataTransfer); } }}>
+          onDragOver={(e) => {
+            if (onFiles && e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.dataTransfer.dropEffect = "copy";
+              if (!dropping) setDropping(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+          }}
+          onDrop={(e) => {
+            setDropping(false);
+            if (onFiles && e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              e.stopPropagation();
+              onFiles(e.dataTransfer);
+            }
+          }}>
           <input ref={picker} type="file" multiple hidden aria-hidden tabIndex={-1}
             onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; if (files.length) onFiles?.(files); }} />
           {pool && find !== null && (
@@ -294,13 +355,14 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
                       picked === r.src && (offline(r) ? "bg-red-900/80" : "bg-zinc-700/70 text-zinc-50"))}>
                       <td className="max-w-[180px] truncate px-1.5">
                         <span className="inline-flex min-w-0 items-center gap-1.5">
-                          {offline(r) ? <AlertTriangle className="size-3 shrink-0 text-red-400" /> : r.video ? <Film className="size-3 shrink-0 text-zinc-500" /> : <Music className="size-3 shrink-0 text-zinc-500" />}
+                          {offline(r) ? <AlertTriangle className="size-3 shrink-0 text-red-400" /> : r.still ? <ImageIcon className="size-3 shrink-0 text-zinc-500" /> : r.video ? <Film className="size-3 shrink-0 text-zinc-500" /> : <Music className="size-3 shrink-0 text-zinc-500" />}
                           <span className="truncate">{r.name}</span>
+                          {r.local && <span className="shrink-0 rounded bg-amber-500/20 px-1 text-[9px] font-medium text-amber-300">Local</span>}
                         </span>
                       </td>
                       <td className="px-1.5 font-mono tabular-nums">{r.frames ? timecode(r.frames, r.fps) : ""}</td>
                       <td className="px-1.5 tabular-nums">{r.w && r.h ? `${r.w}×${r.h}` : ""}</td>
-                      <td className="px-1.5 tabular-nums">{r.video ? r.fps : ""}</td>
+                      <td className="px-1.5 tabular-nums">{r.video && !r.still ? r.fps : ""}</td>
                       <td className="px-1.5 tabular-nums">{r.uses}</td>
                     </tr>
                   ))}
@@ -315,7 +377,10 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
         <PointMenu at={(menu ?? viewMenu)!} onClose={() => { setMenu(null); setViewMenu(null); }} className="w-52">
             {menu ? (
               <>
-                {menu.src && <DropdownMenuItem onSelect={() => onPick(menu.src)}>Select on timeline</DropdownMenuItem>}
+                {menu.src && menuRow && menuRow.uses > 0 && <DropdownMenuItem onSelect={() => onPick(menu.src)}>Select on timeline</DropdownMenuItem>}
+                {menu.src && menuRow?.local && menuRow.uses === 0 && onRemoveSource && (
+                  <DropdownMenuItem onSelect={() => onRemoveSource(menu.src)}>Remove from pool</DropdownMenuItem>
+                )}
                 {menu.src && onRelink && <DropdownMenuItem onSelect={() => onRelink()}>Relink…</DropdownMenuItem>}
                 {onNewText && <DropdownMenuItem disabled={!!gate.v2} title={gate.v2 ?? undefined} className={WHY} onSelect={() => onNewText()}>New Text</DropdownMenuItem>}
               </>
@@ -383,11 +448,14 @@ function Folders({ view, size, bins, onOpen }: { view: Prefs["view"]; size: numb
 function Card({ row, file, offline, picked }: { row: PoolRow; file: NleFile | null; offline: boolean; picked: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const sound = !row.video || SOUND.test(row.path ?? "");
-  const still = STILL.test(row.path ?? "");
+  const still = !!row.still || !!file?.still || STILL.test(row.path ?? "");
   const url = file?.url ?? null;
+  const thumb = !offline && !sound && !still ? (file?.thumb ?? null) : null;
+  const [thumbErr, setThumbErr] = useState<string | null>(null);
+  const useThumb = !!thumb && thumbErr !== thumb;
   const lead = file?.lead ?? 0;
   useEffect(() => {
-    if (!url || sound || still) return;
+    if (!url || sound || still || useThumb) return;
     let gone = false;
     const sec = Math.floor(lead + (row.frames ? Math.min(1, row.frames / row.fps / 2) : 0));
     void thumbAt(url, sec, 180).then((b) => {
@@ -398,7 +466,7 @@ function Card({ row, file, offline, picked }: { row: PoolRow; file: NleFile | nu
       c.getContext("2d")?.drawImage(b, 0, 0);
     });
     return () => void (gone = true);
-  }, [url, lead, sound, still, row.frames, row.fps]);
+  }, [url, lead, sound, still, useThumb, row.frames, row.fps]);
   return (
     <span className={cn("relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-[3px] border",
       offline ? "border-red-900 bg-[#3b0b0b]" : sound ? "border-emerald-900/70 bg-emerald-950" : "border-black/60 bg-black",
@@ -412,12 +480,21 @@ function Card({ row, file, offline, picked }: { row: PoolRow; file: NleFile | nu
         <Music className="size-5 text-emerald-400/80" />
       ) : still && url ? (
         <img src={url} alt="" draggable={false} className="size-full object-contain" />
+      ) : useThumb ? (
+        <img src={thumb} alt="" draggable={false} onError={() => setThumbErr(thumb)} className="size-full object-contain" />
       ) : url ? (
         <canvas ref={canvas} className="size-full object-contain" />
       ) : (
         <Film className="size-5 text-zinc-600" />
       )}
-      {!offline && !sound && <Film className="absolute bottom-0.5 left-1 size-3 text-white/70 drop-shadow" />}
+      {!offline && !sound && (still
+        ? <ImageIcon className="absolute bottom-0.5 left-1 size-3 text-white/70 drop-shadow" />
+        : <Film className="absolute bottom-0.5 left-1 size-3 text-white/70 drop-shadow" />)}
+      {row.local && (
+        <span className="pointer-events-none absolute top-0.5 right-0.5 rounded bg-black/75 px-1 py-px text-[9px] font-medium text-amber-300 ring-1 ring-amber-400/40">
+          Local
+        </span>
+      )}
     </span>
   );
 }

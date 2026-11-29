@@ -98,6 +98,20 @@ describe("junk never becomes a shot", () => {
     expect(plan.shots[0]!.src).toMatchObject({ source: "world" });
     expect(notes.join(" ")).toMatch(/map, a menu, a loading screen or a dark stretch/);
   });
+
+  it("keeps a sunlit room with a bright white wall while still rejecting a white document page", async () => {
+    const still = (file: string, fill: (x: number, y: number) => number) => {
+      const buf = Buffer.alloc(W * H * 5);
+      for (let i = 0; i < 5; i++) for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) buf[i * W * H + y * W + x] = Math.max(0, Math.min(255, Math.round(fill(x, y))));
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", `${W}x${H}`, "-r", "25", "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", file], { input: buf });
+    };
+    // ~30% bright white sunlit wall + textured room below: must not be rejected as UI
+    still(at("sunlit.mp4"), (x, y) => (y < 44 ? 232 : land(x, y) + ((x + y) % 5) * 18));
+    // dense dark text lines on a pure white page (~75% pure white): rejected as UI
+    still(at("doc.mp4"), (x, y) => (y % 6 === 2 && x > 20 && x < W - 20 ? 30 : 250));
+    expect(await frameJunk(at("sunlit.mp4"), 0.1, { w: W, h: H }, null)).toBe("");
+    expect(await frameJunk(at("doc.mp4"), 0.1, { w: W, h: H }, null)).toBe("ui");
+  });
 });
 
 describe("the crop follows the action, off the HUD", () => {

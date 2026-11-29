@@ -1590,6 +1590,7 @@ export function mediaFile(versionId: string, kind: string): { key?: string; type
   if (kind === "thumb") return { key: derived("thumb"), type: "image/jpeg" };
   if (kind === "proxy") return { key: derived("proxy"), type: "video/mp4", what: "proxy" };
   if (kind === "sprite") return { key: derived("sprite"), type: "image/jpeg" };
+  if (kind === "wave") return { key: derived("wave"), type: "application/json" };
   // the original is on a Mac (indexed there, or uploaded to a library that keeps only proxies): it plays from its proxy
   // when it has one, and a download says where the original is
   if (v.mac_path && kind === "source") return { type: original, onMac: macPlace(v.mac_path, v.mac_device) };
@@ -1716,7 +1717,7 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
     if (copy) return copy;
   }
   // a picture or strip asked for by its version (query.ts toCard `v`): a new one gets a new address, so this copy is kept for good
-  const kept = (kind === "thumb" || kind === "sprite") && c.req.query("v") ? "private, max-age=31536000, immutable" : undefined;
+  const kept = (kind === "thumb" || kind === "sprite") && c.req.query("v") ? "private, max-age=31536000, immutable" : kind === "wave" ? "private, max-age=300" : undefined;
   return serveBlob(c, file.key, file.type, kind === "source" ? downloadName(versionId) : undefined, kept);
 }
 

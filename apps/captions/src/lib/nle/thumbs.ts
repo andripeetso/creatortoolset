@@ -5,7 +5,7 @@
 // the timeline plays or is scrubbed none is open and none is made (waveform.ts whenIdle): the viewer's own <video>
 // reads the same files then.
 
-import { whenIdle } from "@/lib/waveform";
+import { onHold, whenIdle } from "@/lib/waveform";
 
 const HEIGHT = 44;
 const kept = new Map<string, Promise<ImageBitmap | null>>();
@@ -13,7 +13,7 @@ let open: { url: string; el: HTMLVideoElement } | null = null;
 type Job = { url: string; sec: number; height: number; done: (b: ImageBitmap | null) => void };
 const jobs: Job[] = [];
 let running = false;
-// files that didn't load in this run: their other pictures give up at once instead of waiting 8 s each
+// files that didn't load in this run: their other pictures give up at once instead of waiting on each tile
 const dead = new Set<string>();
 
 const shut = () => {
@@ -22,33 +22,41 @@ const shut = () => {
   open = null;
 };
 
-const ready = (el: HTMLVideoElement, ev: "loadeddata" | "seeked") =>
-  new Promise<boolean>((res) => {
-    const done = (ok: boolean) => {
+const ready = (el: HTMLVideoElement, ev: "loadeddata" | "seeked", ms: number) =>
+  new Promise<"ok" | "fail" | "held">((res) => {
+    if (ev === "loadeddata" && el.readyState >= 2) return res("ok");
+    if (whenIdle()) return res("held");
+    const done = (r: "ok" | "fail" | "held") => {
       el.removeEventListener(ev, yes);
       el.removeEventListener("error", no);
       clearTimeout(timer);
-      res(ok);
+      offHold();
+      res(r);
     };
-    const yes = () => done(true);
-    const no = () => done(false);
-    const timer = setTimeout(no, 8000);
+    const yes = () => done("ok");
+    const no = () => done("fail");
+    const offHold = onHold(() => done("held"));
+    const timer = setTimeout(no, ms);
     el.addEventListener(ev, yes);
     el.addEventListener("error", no);
   });
 
-async function draw({ url, sec, height }: Job): Promise<ImageBitmap | null> {
-  if (dead.has(url)) return null;
+async function draw({ url, sec, height }: Job): Promise<{ img: ImageBitmap | null; held?: true }> {
+  if (dead.has(url)) return { img: null };
   if (open?.url !== url) {
     shut();
     open = { url, el: Object.assign(document.createElement("video"), { muted: true, playsInline: true, preload: "auto", src: url }) };
-    if (!(await ready(open.el, "loadeddata"))) return (dead.add(url), shut(), null);
+    const r = await ready(open.el, "loadeddata", 5000);
+    if (r === "held") return (shut(), { img: null, held: true });
+    if (r !== "ok") return (dead.add(url), shut(), { img: null });
   }
   const el = open.el;
-  if (el.error) return null;
+  if (el.error) return { img: null };
   el.currentTime = Math.min(sec, Math.max(0, (el.duration || sec) - 0.05));
-  if (!(await ready(el, "seeked")) || !el.videoWidth) return null;
-  return createImageBitmap(el, { resizeHeight: height, resizeQuality: height > HEIGHT ? "medium" : "low" }).catch(() => null);
+  const r = await ready(el, "seeked", 3000);
+  if (r === "held") return (shut(), { img: null, held: true });
+  if (r !== "ok" || !el.videoWidth) return { img: null };
+  return { img: await createImageBitmap(el, { resizeHeight: height, resizeQuality: height > HEIGHT ? "medium" : "low" }).catch(() => null) };
 }
 
 async function pump() {
@@ -62,7 +70,12 @@ async function pump() {
     }
     // the open file's pictures first: a file opens once per run, not again for every clip that cuts back to it
     const [job] = jobs.splice(Math.max(0, jobs.findIndex((j) => j.url === open?.url)), 1);
-    job.done(await draw(job).catch(() => null));
+    const res = await draw(job).catch(() => ({ img: null }));
+    if ("held" in res && res.held) {
+      jobs.unshift(job);
+      continue;
+    }
+    job.done(res.img);
   }
   shut();
   dead.clear();   // a file that comes online later gets its pictures on the next run

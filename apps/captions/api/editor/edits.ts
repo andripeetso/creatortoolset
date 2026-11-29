@@ -1,4 +1,4 @@
-import { TRACKS, type Item, type Timeline, type TrackId } from "../../contracts/editor";
+import { isStillSource, TRACKS, type Item, type Timeline, type TrackId } from "../../contracts/editor";
 import { editedSpan, playPlan, splitView, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import type { PathKey } from "./framing";
@@ -74,7 +74,7 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
       ins: Math.round((i.in / sfps) * 1000) / 1000,
       // a voice has no room of its own: it runs for as long as its shot does
       before: track === "A1" ? 0 : recFrames(i.in, sfps, tl.fps),
-      after: track === "A1" || !s ? 0 : Math.max(0, recFrames(s.dur - i.in, sfps, tl.fps) - i.len),
+      after: track === "A1" || !s ? 0 : isStillSource(s) ? Math.round(tl.fps * 3600) : Math.max(0, recFrames(s.dur - i.in, sfps, tl.fps) - i.len),
       ...(off(track, i) ? { off: true } : {}),
       ...(window ? { window } : {}),
     };
@@ -162,7 +162,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     // counted from the draft's own item, as its voice is below: the two stay on the same source frame
     const srcAt = (k: number) => orig.in + toSrc(start + k - orig.rec, orig.src);
     const src = tl.sources[orig.src];
-    if (srcAt(0) < 0 || (src && srcAt(len) > src.dur)) throw new EditRefused(`${e?.label ?? p.label}: no more footage there`);
+    if (srcAt(0) < 0 || (src && !isStillSource(src) && srcAt(len) > src.dur)) throw new EditRefused(`${e?.label ?? p.label}: no more footage there`);
     const [bodyA, bodyB] = [p.rec + Math.max(0, -head), end(p) - Math.max(0, -tail)];
     // a frame it gained takes the voice of the edge it was pulled from
     const silent = (k: number) => !voice || muted(Math.min(bodyB - 1, Math.max(bodyA, start + k)));
@@ -238,7 +238,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       const gone = skips.find(([x, y]) => o.rec >= x && o.rec < y); // its start was under frames taken out
       const first = o.in + (gone ? toSrc(Math.min(gone[1], end(o)) - o.rec, o.src) : 0);
       const src = tl.sources[o.src];
-      const len = Math.min(b - a, src ? recFrames(src.dur - first, sfps(o.src), tl.fps) : b - a);
+      const len = Math.min(b - a, src && !isStillSource(src) ? recFrames(src.dur - first, sfps(o.src), tl.fps) : b - a);
       if (len > 0) tracks[t].items.push({ ...o, in: first, rec: a, len });
     }
   }

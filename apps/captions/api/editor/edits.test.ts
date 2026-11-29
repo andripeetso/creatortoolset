@@ -286,4 +286,25 @@ describe("timeline edits made into a cut", () => {
     v2Only.tracks.V2.items = [{ src: "R", in: 0, len: 60, rec: 0 }];
     expect(at(make(v2Only, { key: "V2:0", move: 10, tail: -20 }), "V2")).toEqual([[10, 40, 0]]);
   });
+
+  it("allows extending still images (dur: 0, mediaKind: image) on V1 and V2 without clamping to zero", () => {
+    const t: Timeline = {
+      name: "stills",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        IMG: { versionId: "IMG", name: "Card", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, mediaKind: "image" },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "IMG", in: 0, len: 60, rec: 0 }];
+    t.tracks.V2.items = [{ src: "IMG", in: 0, len: 30, rec: 15 }];
+    const view = draftView(t);
+    expect(view.tracks.find((tr) => tr.id === "V1")!.items[0]!.after).toBeGreaterThan(0);
+    const next = make(t, { key: "V1:0", tail: 30 }, { key: "V2:15", tail: 10 });
+    expect(at(next, "V1")).toEqual([[0, 90, 0]]);
+    expect(at(next, "V2")).toEqual([[15, 40, 0]]);
+  });
 });

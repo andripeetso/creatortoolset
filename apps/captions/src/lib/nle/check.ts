@@ -121,7 +121,7 @@ export function handCheck(tl: NleTimeline, renders: Renders, base?: NleTimeline)
         continue;
       }
       const on = it.enabled !== false && tr.enabled !== false && !tr.hidden && !tr.mute;
-      if (on && num(src.dur) && !it.freeze) {
+      if (on && num(src.dur) && src.dur > 0 && src.mediaKind !== "image" && !it.freeze) {
         const over = it.in + Math.ceil((it.len * (it.speed ?? 1) * (num(src.fps) ? src.fps : fps)) / fps - 1e-6) - src.dur;
         if (over > 0) bad.push(`${where}: runs ${over} source frames past the end of the file`);
       }

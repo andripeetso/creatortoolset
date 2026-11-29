@@ -204,6 +204,8 @@ export interface LibraryResult {
   fingerprint?: string;
   /** the transcribe job's rows */
   transcript?: LibraryTranscript;
+  /** this computer kept the proxy in its own cache (keepProxy) instead of uploading it */
+  keptProxy?: boolean;
 }
 
 /**

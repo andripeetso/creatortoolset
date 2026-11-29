@@ -676,12 +676,14 @@ export function picturesAt(s: IndexSource, inS: number, span: number): string[] 
 
 const shownAlready = (phs: string[], shown: string[]) => phs.some((p) => shown.some((q) => samePicture(p, q)));
 
+const inWindow = (x: number, w: { after?: number; before?: number }) => x >= (w.after ?? -Infinity) - 1e-6 && x <= (w.before ?? Infinity) + 1e-6;
+
 /**
  * The next best stretch not in the cut, for `span` seconds: one whose picture is not shown yet, nearest the planned
- * moment `want` in its own source (so the story keeps its order), else with the most action, then clear, then long
- * enough on its own. Only sources with shot descriptions.
+ * moment `want` in its own source (keeping `[after, before]` order and preferring forward on ties), else with the most
+ * action, then clear, then long enough on its own. Only sources with shot descriptions.
  */
-export function nextBest(index: FootageIndex, used: Map<string, Array<[number, number]>>, shown: string[], span: number, want: { id: string; inS: number }): { source: IndexSource; inS: number } | undefined {
+export function nextBest(index: FootageIndex, used: Map<string, Array<[number, number]>>, shown: string[], span: number, want: { id: string; inS: number; after?: number; before?: number }): { source: IndexSource; inS: number } | undefined {
   let best: { source: IndexSource; inS: number; key: number[] } | undefined;
   const ahead = (p: number[], q: number[]) => { const k = p.findIndex((v, j) => v !== q[j]); return k >= 0 && p[k]! > q[k]!; };
   for (const s of index.sources) {
@@ -689,7 +691,17 @@ export function nextBest(index: FootageIndex, used: Map<string, Array<[number, n
     for (const x of s.shots) {
       if (x.a + span > s.dur + 1e-6 || !clearOf(used.get(s.id) ?? [], x.a, span, 0) || junkAt(s, x.a, span) || shownAlready(picturesAt(s, x.a, span), shown)) continue;
       const own = s.id === want.id;
-      const key = [flawless(x), own ? 1 : 0, own ? -Math.abs(x.a - want.inS) : 0, x.action ?? 0, x.clear ? 1 : 0, x.b - x.a >= span ? 1 : 0, x.quality ?? 1];
+      const key = [
+        flawless(x),
+        own ? 1 : 0,
+        own && inWindow(x.a, want) ? 1 : 0,
+        own ? -Math.abs(x.a - want.inS) : 0,
+        own && x.a >= want.inS - 1e-6 ? 1 : 0,
+        x.action ?? 0,
+        x.clear ? 1 : 0,
+        x.b - x.a >= span ? 1 : 0,
+        x.quality ?? 1,
+      ];
       if (!best || ahead(key, best.key)) best = { source: s, inS: x.a, key };
     }
   }
@@ -705,26 +717,39 @@ export const byAction = (s: IndexSource): IndexShot[] =>
   [...s.shots].sort((p, q) => flawless(q) - flawless(p) || (q.action ?? 0) - (p.action ?? 0) || Number(!!q.clear) - Number(!!p.clear) || (q.quality ?? 1) - (p.quality ?? 1));
 
 /**
- * A moment not in the edit yet, `span` long, never junk or a picture the cut shows already (`shown`): the free one
- * nearest `near` in its own source (the planned moment, so the story keeps its order), else the best free one of the
- * least used source.
+ * A moment not in the edit yet, `span` long, never junk or a picture the cut shows already (`shown`): the clean free
+ * one nearest `near` in its own source (well-taken first, keeping `[after, before]` order and preferring forward on
+ * ties), else the best free one of the least used source.
  */
-export function spare(index: FootageIndex, used: Map<string, Array<[number, number]>>, span: number, shown: string[], near?: { id: string; inS: number }): { source: IndexSource; inS: number } | undefined {
+export function spare(index: FootageIndex, used: Map<string, Array<[number, number]>>, span: number, shown: string[], near?: { id: string; inS: number; after?: number; before?: number }): { source: IndexSource; inS: number } | undefined {
   const own = near && index.sources.find((s) => s.id === near.id);
   if (own && pictured(own)) {
     const taken = used.get(own.id) ?? [];
-    const ats = [near.inS, ...own.shots.map((x) => x.a)].flatMap((w) => freeIn(taken, span, w, own.dur) ?? []);
-    const at = [...new Set(ats)].sort((x, y) => Math.abs(x - near.inS) - Math.abs(y - near.inS)).find((x) => !junkAt(own, x, span) && !shownAlready(picturesAt(own, x, span), shown));
+    const apart = logged(own) ? 0 : APART_S;
+    const ats = [near.inS, ...taken.flatMap(([a, b]) => [b + apart, a - apart - span]), ...own.shots.map((x) => x.a), 0, own.dur - span];
+    const at = [...new Set(ats)]
+      .filter((x) => x >= -1e-9 && x + span <= own.dur + 1e-6 && clearOf(taken, x, span, apart) && !junkAt(own, x, span) && !shownAlready(picturesAt(own, x, span), shown))
+      .sort(
+        (x, y) =>
+          Number(flawedAt(own, x, span)) - Number(flawedAt(own, y, span)) ||
+          Number(!inWindow(x, near)) - Number(!inWindow(y, near)) ||
+          Math.abs(x - near.inS) - Math.abs(y - near.inS) ||
+          Number(x < near.inS - 1e-6) - Number(y < near.inS - 1e-6),
+      )[0];
     if (at !== undefined) return { source: own, inS: at };
   }
   const pics = index.sources.filter(pictured).sort((a, b) => (used.get(a.id)?.length ?? 0) - (used.get(b.id)?.length ?? 0));
   for (const s of pics)
     for (const x of logged(s) ? byAction(s) : shotPool(s, poolSize(index))) {
-      const at = freeIn(used.get(s.id) ?? [], span, x.a, s.dur);
+      const at = freeIn(used.get(s.id) ?? [], span, x.a, s.dur, logged(s) ? 0 : APART_S);
       if (at !== undefined && !junkAt(s, at, span) && !shownAlready(picturesAt(s, at, span), shown)) return { source: s, inS: at };
     }
   return undefined;
 }
+
+/** The stretch inS..inS+span overlaps a shot measured as badly taken (blurry, too dark, shaky). */
+const flawedAt = (s: IndexSource, inS: number, span: number) =>
+  s.shots.some((x) => !!x.flaws?.length && Math.min(inS + span, x.b) - Math.max(inS, x.a) >= Math.max(0.2 * span, 1e-3));
 
 /** The stretch inS..inS+span of a source shows junk: an index shot it overlaps by a fifth of its length or more is
  * junk (`isJunk`: measured, or the AI saw it on the sheet). */
@@ -980,9 +1005,12 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         free = undefined;
         junked++;
       }
+      const after = out.reduce((t, p) => ("source" in p.src && p.src.source === source.id ? Math.max(t, p.src.inS) : t), -Infinity);
+      const before = shots.slice(k + 1, n).reduce((t, p) => (p.kept && "source" in p.kept.src && p.kept.src.source === source.id ? Math.min(t, p.kept.src.inS) : t), Infinity);
+      const near = { id: source.id, inS, after, before };
       if (logged(source) && (free === undefined || shownAlready(picturesAt(source, free, span), shown))) {
         // a picture the cut shows already, junk, or no room left in this source: the next best stretch not shown yet
-        const other = nextBest(c.index, used, shown, span, { id: source.id, inS });
+        const other = nextBest(c.index, used, shown, span, near);
         if (!other) {
           gone++;
           continue;
@@ -991,8 +1019,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         if (source.sound === false) sound = "off";
         if (!junk) repeats++;
       } else if (free === undefined) {
-        // the source has no stretch this long left unshown (or only junk): a moment from the least used one
-        const other = spare(c.index, used, span, shown);
+        // the source has no stretch this long left unshown (or only junk): nearest clean moment in this source, else least used
+        const other = spare(c.index, used, span, shown, near);
         if (!other) {
           gone++;
           continue;
@@ -1416,26 +1444,47 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
   let moved = 0;
   // a moment the last version showed (a shot a revise keeps) was looked at then: it stays
   const shown = (s: PlanShot) => before.some((b) => "source" in b.src && "source" in s.src && b.src.source === s.src.source && b.src.inS === s.src.inS);
-  for (const s of plan.shots) {
+  for (let idx = 0; idx < plan.shots.length; idx++) {
+    const s = plan.shots[idx]!;
     if (!("source" in s.src) || signal?.aborted || shown(s)) continue;
     const n = span(s);
-    const planned = { id: s.src.source, inS: s.src.inS };
-    for (let k = 0; k < LOOKS; k++) {
-      const src = s.src as { source: string; inS: number };
-      const at = byId.get(src.source);
-      if (!at?.w) break;
-      const shape = cropShape(s, plan.w, plan.h);
-      // a file this server can't read keeps its picture, as an unreadable frame does (frameJunk)
-      const f = await file(src.source).catch(() => "");
-      if (!f || !(await frameJunk(f, src.inS + n / 2, at, shape, s.focus ?? (shape ? { x: 0.5, y: 0.5 } : undefined), signal))) break;
+    const orig = { src: { ...s.src }, frame: s.frame, focus: s.focus, sound: s.sound };
+    const at0 = byId.get(orig.src.source);
+    if (!at0?.w) continue;
+    // a file this server can't read keeps its picture, as an unreadable frame does (frameJunk)
+    const f0 = await file(orig.src.source).catch(() => "");
+    const shape0 = cropShape(s, plan.w, plan.h);
+    if (!f0 || !(await frameJunk(f0, orig.src.inS + n / 2, at0, shape0, s.focus ?? (shape0 ? { x: 0.5, y: 0.5 } : undefined), signal))) continue;
+    const after = plan.shots.slice(0, idx).reduce((t, p) => ("source" in p.src && p.src.source === orig.src.source ? Math.max(t, p.src.inS) : t), -Infinity);
+    const beforeIn = plan.shots.slice(idx + 1).reduce((t, p) => ("source" in p.src && p.src.source === orig.src.source ? Math.min(t, p.src.inS) : t), Infinity);
+    const planned = { id: orig.src.source, inS: orig.src.inS, after, before: beforeIn };
+    let clean = false;
+    for (let k = 0; k < LOOKS && !signal?.aborted; k++) {
       const other = spare(index, used, n, pictures, planned);
       if (!other) break;
       used.set(other.source.id, [...(used.get(other.source.id) ?? []), [other.inS, other.inS + n]]);
-      pictures.push(...picturesAt(other.source, other.inS, n));
       s.src = { source: other.source.id, inS: r3(other.inS) };
-      if (other.source.sound === false) s.sound = "off";
+      if (orig.frame === undefined) delete s.frame;
+      else s.frame = orig.frame;
+      s.sound = other.source.sound === false ? "off" : orig.sound;
       placeShots([s], index, plan.w, plan.h);
-      if (k === 0) moved++;
+      const shape = cropShape(s, plan.w, plan.h);
+      const f = await file(other.source.id).catch(() => "");
+      if (!f || !(await frameJunk(f, s.src.inS + n / 2, other.source, shape, s.focus ?? (shape ? { x: 0.5, y: 0.5 } : undefined), signal))) {
+        pictures.push(...picturesAt(other.source, other.inS, n));
+        delete s.why;
+        moved++;
+        clean = true;
+        break;
+      }
+    }
+    if (!clean) {
+      s.src = orig.src;
+      if (orig.frame === undefined) delete s.frame;
+      else s.frame = orig.frame;
+      if (orig.focus === undefined) delete s.focus;
+      else s.focus = orig.focus;
+      s.sound = orig.sound;
     }
   }
   return moved;

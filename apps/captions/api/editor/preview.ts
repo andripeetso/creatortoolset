@@ -4,13 +4,13 @@ import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
-import type { Item, Renders, Timeline } from "../../contracts/editor";
+import { isLocalSource, isStillSource, type Item, type Renders, type Timeline } from "../../contracts/editor";
 import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary } from "../review";
 import { fileStems, stemsFor } from "./voice-mix";
 import { wordsOf } from "../library/transcribe";
 import { draftView } from "./edits";
 import { blobs, fileBlur, isBlurred, libraryDb, playOf, SOUND_ONLY_SQL } from "../library/db";
-import { readable } from "./media";
+import { readable, safeEditFile } from "./media";
 import { libraryRole } from "../library/access";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
 import { probe } from "../library/media/probe";
@@ -241,30 +241,42 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         const over = p.cut && (p.cut.zoom ?? 1) < 1 ? p.cut : undefined;
         const c = over ? undefined : p.cut;
         // a cutaway's picture: its own clip from its in point, at its own zoom and tilt, ungraded
+        const cStill = !!c && isStillSource(tl.sources[c.src]);
+        const vStill = isStillSource(vs);
+        const overStill = !!over && isStillSource(tl.sources[over.src]);
         const pic = c
-          ? { file: files[c.src]!, at: c.in / tl.sources[c.src]!.fps + (p.at - c.rec) / tl.fps, filter: `setpts=PTS-STARTPTS,${shotFilter(tl, c)}` }
+          ? {
+            file: files[c.src]!,
+            still: cStill,
+            at: cStill ? 0 : c.in / tl.sources[c.src]!.fps + (p.at - c.rec) / tl.fps,
+            filter: `${cStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : "setpts=PTS-STARTPTS"},${shotFilter(tl, c)}`,
+          }
           : vs.w > 0 ? {
             file: files[v.src]!,
-            // a freeze holds the shot's first frame: that one frame, repeated (tpad+fps already produces clean CFR frames)
-            at: v.in / vs.fps + (v.freeze ? 0 : off),
+            still: vStill,
+            // a freeze or still holds its single frame, repeated (tpad+fps already produces clean CFR frames)
+            at: vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off),
             filter: [
-              ...(v.freeze ? ["trim=end_frame=1", "tpad=stop=-1:stop_mode=clone"] : ["setpts=PTS-STARTPTS"]),
+              ...(v.freeze || vStill ? ["trim=end_frame=1", "tpad=stop=-1:stop_mode=clone"] : ["setpts=PTS-STARTPTS"]),
               shotFilter(tl, v, grade, undefined, off),
               ...fadeFilter(v, p.at - v.rec, p.frames, tl.fps),
             ].join(","),
           } : null;
         const voiceAf = a ? [...(a.gainDb ? [`volume=${a.gainDb}dB`] : []), ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true)] : [];
+        const inputArgs = (file: string, atSec: number, still: boolean) =>
+          still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file];
         // a take with no picture (a voice recording) under no cutaway: black, as a gap in the picture is
-        const picture = pic ? ["-ss", pic.at.toFixed(6), "-i", pic.file] : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
+        const picture = pic ? inputArgs(pic.file, pic.at, pic.still) : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
         // reset PTS and lock CFR + 90 kHz timescale on every segment so VFR/OBS sources join cleanly under concat -c:v copy
         const vf = pic ? pic.filter : "format=yuv420p";
+        const overPrep = overStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : "setpts=PTS-STARTPTS";
         const args = [
           ...picture,
           ...voice,
           ...(over
             ? [
-              "-ss", (over.in / tl.sources[over.src]!.fps + (p.at - over.rec) / tl.fps).toFixed(6), "-i", files[over.src]!,
-              "-filter_complex", `[0:v]${vf}[b];[2:v]setpts=PTS-STARTPTS,${shotFilter(tl, over, undefined, undefined, 0, true)}[o];[b][o]overlay=0:0,format=yuv420p[v]`,
+              ...inputArgs(files[over.src]!, overStill ? 0 : over.in / tl.sources[over.src]!.fps + (p.at - over.rec) / tl.fps, overStill),
+              "-filter_complex", `[0:v]${vf}[b];[2:v]${overPrep},${shotFilter(tl, over, undefined, undefined, 0, true)}[o];[b][o]overlay=0:0,format=yuv420p[v]`,
               "-map", "[v]", "-map", "1:a:0",
             ]
             : ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf]),
@@ -323,9 +335,11 @@ export async function localFiles(tl: Timeline, editId?: string, proxies = false)
   );
   const out: Record<string, string> = {};
   for (const id of Object.keys(tl.sources)) {
-    const own = tl.sources[id]!.file;
+    const s = tl.sources[id]!;
+    if (isLocalSource(s)) throw new Error("Process and ingest local clips to Media Library before rendering");
+    const own = s.file;
     if (own) {
-      if (editId) out[id] = path.join(editDir(editId), own);
+      if (editId) out[id] = safeEditFile(editId, own);
       continue;
     }
     // on a computer: the file the worker resolved; post takes only an original already on it (WorkFile.original)
@@ -382,6 +396,7 @@ export function editLeaves(editId: string, variant: string): { ok: true; mark: C
   let pictures = 0;
   let asFilmed = false;
   for (const id of ids) {
+    if (isLocalSource(tl?.[id])) continue;
     const own = tl?.[id]?.file;
     // a sound has no picture: an own file by its name (a voice take the editor made), a Library one by what was read in it
     const row = own ? null : (soundOf.get(id) as { sound: number } | undefined);

@@ -722,5 +722,145 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const checked = await json<{ proxied: string[] }>(call("maker", "GET", `/api/editor/${id}/proxies?draft=v1`));
     expect(checked.proxied).toContain("ver_ro4k");
   });
+
+  it("draft-local sources save without queueing post, block export/review with 409, prevent smuggling, and resume post once relinked", async () => {
+    const db = libraryDb();
+    db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a1'").run(
+      JSON.stringify({ duration: 10, width: 1920, height: 1080, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" }),
+    );
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Instant local edit" }));
+
+    const localTimeline = {
+      timeline: { name: "Instant local edit v1", fps: 30, width: 1920, height: 1080 },
+      sources: {
+        local_abc: {
+          versionId: "local_abc",
+          name: "Raw take",
+          path: "Raw take.mov",
+          fps: 30,
+          tc: 0,
+          dur: 300,
+          w: 1920,
+          h: 1080,
+          local: true,
+          localPath: "/Users/maker/Desktop/Raw take.mov",
+          localSize: 4096,
+          mediaKind: "video" as const,
+        },
+        local_still: {
+          versionId: "local_still",
+          name: "Title card",
+          path: "Title card.png",
+          fps: 30,
+          tc: 0,
+          dur: 0,
+          w: 1920,
+          h: 1080,
+          local: true,
+          localSize: 1024,
+          mediaKind: "image" as const,
+        },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: {
+          name: "Speaker",
+          items: [
+            { src: "local_abc", in: 0, len: 90, rec: 0 },
+            { src: "local_still", in: 0, len: 150, rec: 90 },
+          ],
+        },
+      },
+      markers: [],
+    };
+
+    // 1. Saving draft with local sources succeeds, omits local_* from edit.sources, and queues no post job
+    const savedLocal = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: localTimeline });
+    expect(savedLocal.status).toBe(200);
+    const editAfterLocal = await json<Edit>(savedLocal);
+    expect(editAfterLocal.sources).toEqual([]);
+    expect(editAfterLocal.jobs.filter((j) => j.kind === "post")).toEqual([]);
+    const persisted = readDraft(id, "v1")!;
+    expect(persisted.timeline.sources.local_abc).toMatchObject({ local: true, localPath: "/Users/maker/Desktop/Raw take.mov", mediaKind: "video" });
+    expect(persisted.timeline.sources.local_still).toMatchObject({ local: true, dur: 0, mediaKind: "image" });
+
+    // 2. Export, Review, Cut, Voice, version-scoped Jobs, and Sent-back refuse unprocessed local clips with 409 local_unprocessed
+    const exp = await call("maker", "GET", `/api/editor/${id}/drafts/v1/export?format=otio`);
+    expect(exp.status).toBe(409);
+    expect(await json(exp)).toMatchObject({ code: "local_unprocessed" });
+    const rev = await call("maker", "POST", `/api/editor/${id}/drafts/v1/review`);
+    expect(rev.status).toBe(409);
+    expect(await json(rev)).toMatchObject({ code: "local_unprocessed" });
+    const voice = await call("maker", "POST", `/api/editor/${id}/drafts/v1/voice`, { voice: "clean" });
+    expect(voice.status).toBe(409);
+    expect(await json(voice)).toMatchObject({ code: "local_unprocessed" });
+    const cut = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, { edits: [] });
+    expect(cut.status).toBe(409);
+    expect(await json(cut)).toMatchObject({ code: "local_unprocessed" });
+    const jobPost = await call("maker", "POST", `/api/editor/${id}/jobs`, { kind: "preview", variant: "v1" });
+    expect(jobPost.status).toBe(409);
+    expect(await json(jobPost)).toMatchObject({ code: "local_unprocessed" });
+    const back = await call("maker", "POST", `/api/editor/${id}/drafts/v1/sent-back`, { name: "x.otio", text: "{}" });
+    expect(back.status).toBe(409);
+    expect(await json(back)).toMatchObject({ code: "local_unprocessed" });
+
+    // 2b. Owner sees localPath on GET /drafts/v1; another account gets 404 (teammate redaction is covered in shared-edits.test.ts)
+    const ownerDraft = await json<{ timeline: { sources: Record<string, { localPath?: string }> } }>(
+      await call("maker", "GET", `/api/editor/${id}/drafts/v1`),
+    );
+    expect(ownerDraft.timeline.sources.local_abc?.localPath).toBe("/Users/maker/Desktop/Raw take.mov");
+    expect((await call("other", "GET", `/api/editor/${id}/drafts/v1`)).status).toBe(404);
+
+    // 3. Smuggling guards: dropping local: true on an unknown key is 400, and client-supplied s.file is rejected/stripped
+    const smuggled = structuredClone(localTimeline);
+    delete (smuggled.sources.local_abc as { local?: boolean }).local;
+    const badSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: smuggled });
+    expect(badSave.status).toBe(400);
+
+    const fileSmuggle = structuredClone(localTimeline);
+    (fileSmuggle.sources.local_abc as unknown as { file?: string }).file = "../../etc/passwd";
+    const strippedSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: fileSmuggle });
+    expect(strippedSave.status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.sources.local_abc?.file).toBeUndefined();
+
+    // 4. Relink local clips to real library versions (including a still image asset) -> saves, queues post, unblocks export
+    db.exec(`
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at)
+        VALUES ('ast_img1', 'lib_a', 'image', 'Title card', 'ver_img1', 'maker', 0, NULL);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe)
+        VALUES ('ver_img1', 'ast_img1', 1, 'kimg1', 1024, 'ximg1', 'ready', 'maker', 0, '{"duration":0,"width":1920,"height":1080,"fps":0,"rotation":0,"format":"png"}');
+    `);
+    const imgClip = await call("maker", "GET", `/api/editor/${id}/clips/ver_img1`);
+    expect(imgClip.status).toBe(200);
+    expect(await json(imgClip)).toMatchObject({
+      source: { versionId: "ver_img1", dur: 0, w: 1920, h: 1080, mediaKind: "image" },
+      sound: false,
+    });
+
+    const relinked = {
+      ...localTimeline,
+      sources: {
+        ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 30, tc: 0, dur: 300, w: 1920, h: 1080, mediaKind: "video" as const },
+        ver_img1: { versionId: "ver_img1", name: "Title card", fps: 30, tc: 0, dur: 0, w: 1920, h: 1080, mediaKind: "image" as const },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: {
+          name: "Speaker",
+          items: [
+            { src: "ver_a1", in: 0, len: 90, rec: 0 },
+            { src: "ver_img1", in: 0, len: 150, rec: 90 },
+          ],
+        },
+      },
+    };
+    const savedRelinked = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: relinked });
+    expect(savedRelinked.status).toBe(200);
+    const editAfterRelink = await json<Edit>(savedRelinked);
+    expect(editAfterRelink.sources.sort()).toEqual(["ver_a1", "ver_img1"]);
+    expect(editAfterRelink.jobs.some((j) => j.kind === "post" && j.variant === "v1")).toBe(true);
+    await stopAll(id);
+  });
 });
+
 

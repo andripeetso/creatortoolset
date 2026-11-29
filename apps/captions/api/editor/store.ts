@@ -404,10 +404,10 @@ export async function editSources(username: string, versionIds: string[]): Promi
   return ws;
 }
 
-/** Every library clip the edit uses: its footage, its song, its intro and each draft's B-roll (a timeline's sources but the edit's own files). */
+/** Every library clip the edit uses: its footage, its song, its intro and each draft's B-roll (a timeline's sources except edit-own cards and uningested local clips). */
 export function clipsOf(e: EditMeta): string[] {
   const out = new Set([...e.sources, ...(e.song ? [e.song] : []), ...(e.intro ? [e.intro.source, ...(e.intro.reaction ? [e.intro.reaction] : [])] : [])]);
-  for (const n of draftNames(e.id)) for (const [id, s] of Object.entries(readDraft(e.id, n)?.timeline.sources ?? {})) if (!s.file) out.add(id);
+  for (const n of draftNames(e.id)) for (const [id, s] of Object.entries(readDraft(e.id, n)?.timeline.sources ?? {})) if (!s.file && !s.local) out.add(id);
   return [...out];
 }
 

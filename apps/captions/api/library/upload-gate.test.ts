@@ -35,7 +35,7 @@ writeFileSync(
 const { sessionCookieFor } = await import("../auth");
 const { libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
-const { hasMembers, mayReceive, mayServe, REFUSED_NONE, REFUSED_PROXIES, REFUSED_PROOF } = await import("./upload-gate");
+const { hasMembers, mayReceive, mayServe, REFUSED_NONE, REFUSED_NO_PROXY, REFUSED_PROXIES, REFUSED_PROOF } = await import("./upload-gate");
 const { mediaFile, serveGate } = await import("./routes");
 const { acceptLibraryFile } = await import("../work/library-package");
 const { pairDevice, setDeviceWork } = await import("../lib/devices");
@@ -544,7 +544,8 @@ describe("A11: nothing streams an original under none (decision 5, R2)", () => {
     expect((await serve("lib_p", "vs_p", "proxy")).ok).toBe(true);
     expect((await serve("lib_all", "vs_all", "original")).ok).toBe(true);
     expect((await serve("lib_orig", "vs_orig", "original")).ok).toBe(true);
-    expect((await serve("lib_orig", "vs_orig", "proxy")).ok).toBe(false);
+    expect(await serve("lib_orig", "vs_orig", "proxy")).toMatchObject({ ok: false, status: 409, body: { code: "upload_refused", message: REFUSED_NO_PROXY } });
+    expect((await serveGate("vs_none", "wave", { key: "wave-key" })).ok).toBe(true);
     // a final in a none library is served: the Finals setting (all when unset)
     addVersion("vs_fin", "lib_none");
     d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_fin', 'a_vs_fin', 0, 'local')").run();

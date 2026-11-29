@@ -440,7 +440,26 @@ export interface TimelineSource {
   h: number;
   /** a clip that is the edit's own file and not footage from the library (a card): its path inside the edit's folder */
   file?: string;
+  /** true while edited straight from this computer before being ingested into the Media Library */
+  local?: boolean;
+  /** absolute path on this Mac while `local` is true (removed once ingested into the Media Library) */
+  localPath?: string;
+  /** byte length while `local` is true */
+  localSize?: number;
+  /** media kind for local clips and library stills */
+  mediaKind?: "video" | "audio" | "image";
 }
+
+/** True when a timeline source is a local file edited in place before Media Library ingest. */
+export const isLocalSource = (s: Pick<TimelineSource, "local"> | Record<string, unknown> | undefined): boolean => !!s?.local;
+
+/** True when any source on the timeline is still local and not yet ingested into the Media Library. */
+export const hasLocalSources = (tl: { sources?: Record<string, Pick<TimelineSource, "local"> | Record<string, unknown>> } | null | undefined): boolean =>
+  !!tl?.sources && Object.values(tl.sources).some((s) => isLocalSource(s));
+
+/** True when a timeline source is a still image with unbounded duration (stored as `mediaKind: "image"` or `dur: 0`). */
+export const isStillSource = (s: { dur?: number; mediaKind?: string } | Record<string, unknown> | null | undefined): boolean =>
+  !!s && (s.mediaKind === "image" || s.dur === 0);
 
 /** A draft: one version's cut, the single model every export and check reads. */
 export interface Timeline {
