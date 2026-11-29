@@ -29,11 +29,14 @@ const fake = vi.hoisted(() => ({
   topics: new Map<string, () => void>(),
   saved: [] as Array<[string, string, NleTimeline]>,
   draft: null as unknown as Draft,
-  proxyCalls: [] as Array<[string, string[] | undefined, { check?: boolean } | undefined]>,
+  projectId: undefined as string | undefined,
+  proxyCalls: [] as Array<[string, string[] | undefined, { check?: boolean; retry?: boolean } | undefined]>,
+  proxyHandler: null as ((editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => Promise<{ pending: string[]; light?: string[]; failed?: string[]; proxied?: string[] }>) | null,
   pending: [] as string[],
   light: [] as string[],
   failed: [] as string[],
   onLibraryChange: null as (() => void) | null,
+  libraryCalls: [] as Array<string | undefined>,
   libraries: [] as Array<{ id: string; name: string }>,
   assets: [] as Array<{ id: string; libraryId: string; kind: string; title: string; versionId: string; state: string }>,
 }));
@@ -41,11 +44,12 @@ const SOUND = ["gain_db", "fade_in", "fade_out", "enabled", "mute"];
 const renders = { edj_version: 1, tracks: { V1: ["zoom", "tilt", "fade_in", "fade_out", "enabled"], V2: ["zoom", "tilt", "enabled", "hidden"], A1: SOUND, A2: SOUND, A3: SOUND } };
 vi.mock("@/lib/editor", async (orig) => ({
   ...(await orig<typeof import("@/lib/editor")>()),
-  getEdit: async () => ({ id: "e1", name: "Rolls", jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }) as unknown as Edit,
+  getEdit: async (id: string) => ({ id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }) as unknown as Edit,
   getDraft: async () => fake.draft,
   saveTimeline: async (id: string, name: string, tl: NleTimeline) => (fake.saved.push([id, name, tl]), { id: "e1", name: "Rolls", jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }),
-  ensureEditProxies: async (editId: string, versions?: string[], opts?: { check?: boolean }) => {
+  ensureEditProxies: async (editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => {
     fake.proxyCalls.push([editId, versions, opts]);
+    if (fake.proxyHandler) return fake.proxyHandler(editId, versions, opts);
     const list = versions ? fake.pending.filter((v) => versions.includes(v)) : [...fake.pending];
     return { queued: opts?.check ? [] : list, pending: list, light: fake.light, failed: fake.failed };
   },
@@ -64,7 +68,7 @@ vi.mock("@/lib/sync", async (orig) => ({
 }));
 vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => true }));
 vi.mock("@/lib/library", () => ({
-  listLibraries: async () => fake.libraries,
+  listLibraries: async (workspace?: string) => (fake.libraryCalls.push(workspace), fake.libraries),
   listAssets: async () => ({ items: fake.assets }),
   useLibraryChanges: (cb: () => void) => {
     fake.onLibraryChange = cb;
@@ -85,13 +89,18 @@ beforeEach(() => {
   fake.replies.length = 0;
   fake.saved.length = 0;
   fake.proxyCalls.length = 0;
+  fake.proxyHandler = null;
+  fake.projectId = undefined;
   fake.pending = [];
   fake.light = [];
   fake.failed = [];
   fake.onLibraryChange = null;
+  fake.libraryCalls.length = 0;
   fake.libraries = [];
   fake.assets = [];
   fake.draft = { timeline, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null, renders };
+  delete document.documentElement.dataset.macPlaces;
+  delete (window as unknown as { webkit?: object }).webkit;
   window.history.pushState({}, "", "/editor/e1/v1");
   // the clips' files and thumbnails: none here
   vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
@@ -191,7 +200,67 @@ describe("the public timeline page on the editor", () => {
     expect(host.textContent).toContain("Could not make proxy");
     const retry = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Retry")!;
     await act(async () => retry.click());
-    expect(fake.proxyCalls.at(-1)).toEqual(["e1", ["ver_a"], undefined]);
+    expect(fake.proxyCalls.at(-1)).toEqual(["e1", ["ver_a"], { retry: true }]);
+    act(() => root.unmount());
+  });
+
+  it("passes e.projectId to listLibraries for Mac places and keeps a failed-proxy clip off ctlocal:// originals", async () => {
+    fake.projectId = "ws_2";
+    fake.libraries = [{ id: "lib_ws2", name: "WS2" }];
+    fake.failed = ["ver_a"];
+    document.documentElement.dataset.macPlaces = "1";
+    const post = vi.fn(async () => ({ versions: { ver_a: { state: "here", path: "/f/ver_a.mkv", url: "ctlocal://media/ver_a" } } }));
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage: post } } };
+    const ctx = new Proxy({} as Record<string | symbol, unknown>, {
+      get: (t, k) => (k in t ? t[k] : () => {}),
+      set: (t, k, v) => ((t[k] = v), true),
+    });
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const sources: string[] = [];
+    const origSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src")!;
+    const spy = vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(function (this: HTMLMediaElement, v: string) {
+      sources.push(v);
+      origSrc.set?.call(this, v);
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e2/v1"]}><NleDraftPage id="e2" name="v1" /></MemoryRouter>));
+    await flush();
+    await flush();
+    await act(() => new Promise((done) => setTimeout(done, 50)));
+    expect(fake.libraryCalls).toEqual(["ws_2"]);
+    expect(post).toHaveBeenCalled();
+    expect(sources.some((s) => s.includes("/api/library/media/ver_a/play"))).toBe(true);
+    expect(sources.some((s) => s.startsWith("ctlocal://"))).toBe(false);
+    spy.mockRestore();
+    ctxSpy.mockRestore();
+    act(() => root.unmount());
+  });
+
+  it("ignores out-of-order ensureProxies responses so stale replies never clobber newer state", async () => {
+    let call = 0;
+    let resolveStale!: (r: { pending: string[]; failed?: string[]; proxied?: string[] }) => void;
+    fake.proxyHandler = async () => {
+      call++;
+      if (call === 1) return { pending: ["ver_a"] };
+      if (call === 2) return new Promise((r) => { resolveStale = r; });
+      return { pending: [], proxied: ["ver_a"] };
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+    await flush();
+    expect(host.textContent).toContain("Making proxy…");
+    // fire stale check (call #2, held) then newer check (call #3, resolves proxied)
+    act(() => fake.onLibraryChange?.());
+    act(() => fake.onLibraryChange?.());
+    await flush();
+    expect(host.textContent).not.toContain("Making proxy…");
+    // late stale reply arrives with failed/pending -> must be ignored
+    await act(async () => resolveStale({ pending: [], failed: ["ver_a"] }));
+    await flush();
+    expect(host.textContent).not.toContain("Could not make proxy");
+    expect(host.textContent).not.toContain("Making proxy…");
     act(() => root.unmount());
   });
 
@@ -211,7 +280,7 @@ describe("the public timeline page on the editor", () => {
     await act(() => new Promise((done) => setTimeout(done, 250)));
     await flush();
 
-    const clipBtn = host.querySelector<HTMLButtonElement>('button[title="Extra 4K"]')!;
+    const clipBtn = host.querySelector<HTMLButtonElement>('[title="Extra 4K"]')!;
     expect(clipBtn).toBeTruthy();
     // dragging starts readDrop preview without inserting -> must NOT queue a proxy
     const bag = new Map<string, string>();

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { addRefused } from "@/lib/library";
 import { addImports, useImportQueue } from "@/lib/import-queue";
@@ -25,11 +25,11 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
   const importQ = useImportQuestion({ serverHere: !!watch?.allowed, onError });
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
-  // setting says so (Library settings and Settings → Media Library, UploadSelect). A ref: an add's own answer can change it
-  const upload = useRef(library ? uploadSent(library.settings) : "none");
-  upload.current = library ? uploadSent(library.settings) : "none";
+  // setting says so (Library settings and Settings → Media Library, UploadSelect). Read at each add: an earlier answer
+  // can change the setting for the files that follow
+  const sent = () => (library?.settings ? uploadSent(library.settings) : "none");
   const macRemote = !!thisMacBridge() && !watch?.allowed;
-  const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
+  const onMacNow = () => macRemote && !hostsOriginals(sent()) && !hostsProxies(sent());
 
   // a big upload says first what preparing it takes; the sheet asks how the files come in and what they get. Resolves to
   // the import queue's keys of the files added (none when the add was refused, cancelled or had no files)
@@ -43,7 +43,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     const look = await importQ.prepare(all, paths);
     // picked or dropped in the Mac app on its own server: they are added where they are (lib/library.ts uploadFile)
     // indexed on this Mac: nothing uploads either
-    const here = onMac || (look.paths ? look.paths.size === all.length : false);
+    const here = onMacNow() || (look.paths ? look.paths.size === all.length : false);
     // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
     // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
     const outside = await importQ.outside(look, all);
@@ -66,7 +66,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
   const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { start: Processing }): number[] => {
     if (!libId) return [];
-    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac, hostsOriginals: hostsOriginals(upload.current) });
+    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac: onMacNow(), hostsOriginals: hostsOriginals(sent()) });
     addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
     const items = useImportQueue.getState().items;
     return files.flatMap((f) => items.filter((u) => u.file === f).slice(-1).map((u) => u.key));
