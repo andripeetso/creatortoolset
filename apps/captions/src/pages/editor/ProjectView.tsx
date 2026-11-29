@@ -92,8 +92,10 @@ export function ProjectPage({ folder }: { folder: string }) {
 
 /** One edit inside a project folder: gets the same side-by-side layout as /editor/<id> when it has a single version. */
 function SingleEditMain({ id }: { id: string }) {
-  const p = useEdit(id).data;
-  return <EditsMain ids={[id]} beside={!!p && versionsOf(p).length === 1 && !p.passes?.waiting && !p.jobs.some((j) => j.sheet)} />;
+  const edit = useEdit(id);
+  const p = edit.data;
+  if (!p && edit.error) return <p className="px-4 py-4 text-sm text-red-400">{edit.error}</p>;
+  return <EditsMain ids={[id]} beside={canStandBeside(p)} />;
 }
 
 /** /editor/<id>: one edit, the same page. */
@@ -122,7 +124,7 @@ export function EditProjectPage({ id }: { id: string }) {
       </AppBar>
       {!p && edit.error ? <p className="px-4 py-4 text-sm text-red-400">{edit.error}</p> : (
         // one version, and nothing that asks for the page's width (a look sheet, a pass that waits): the tabs stand beside it
-        <EditsMain ids={[id]} beside={!!p && versionsOf(p).length === 1 && !p.passes?.waiting && !p.jobs.some((j) => j.sheet)} />
+        <EditsMain ids={[id]} beside={canStandBeside(p)} />
       )}
     </div>
   );
@@ -150,7 +152,7 @@ function EditsMain({ ids, projectName, several = false, empty, beside = false }:
           </div>
         </section>
       ) : (
-        ids.map((id) => <EditVersions key={id} id={id} named={false} beside={beside} editor={editor} />)
+        ids.map((id) => <EditVersions key={id} id={id} beside={beside} editor={editor} />)
       )}
       {shown && (
         <EditTabs key={shown} id={shown} edits={named ? ids : undefined} projectName={named ? projectName : undefined} showCost={named}
@@ -162,6 +164,8 @@ function EditsMain({ ids, projectName, several = false, empty, beside = false }:
 
 /** The version names shown as cards, newest first (a higher number was made later); a deleted one is hidden. */
 const versionsOf = (e: Edit) => e.drafts.filter((n) => !e.marks?.[n]?.trashedAt).reverse();
+/** One version and no wide banner (waiting pass or look sheet): tabs can sit beside the single card. */
+const canStandBeside = (p: Edit | null | undefined) => !!p && versionsOf(p).length === 1 && !p.passes?.waiting && !p.jobs.some((j) => j.sheet);
 /** What a version is called: the name the person gave it, else what the AI called it, else its own name. */
 export const versionTitle = (e: Edit, n: string) => e.marks?.[n]?.label || e.plans.find((p) => p.name === n)?.title || n;
 
@@ -211,7 +215,37 @@ function useEditorHere(): MacEditor | null {
   return (want && editors.find((x) => `${x.id} ${x.name}`.toLowerCase().includes(want))) || editors[0] || null;
 }
 
-function EditVersions({ id, named, beside, editor }: { id: string; named: boolean; beside: boolean; editor: MacEditor | null }) {
+/** Whole-edit notices: running non-version steps, a waiting pass, and pending look sheets. */
+function EditNotices({ e, loose, editable, act, label }: {
+  e: Edit;
+  loose: EditJob[];
+  editable: boolean;
+  act: (p: Promise<Edit>) => Promise<void>;
+  label?: string;
+}) {
+  const tag = label && <Link to={`/editor/${e.id}`} title={e.name} className="shrink-0 font-medium text-foreground hover:underline">{label}</Link>;
+  return (
+    <>
+      {loose.map((j) => (
+        <p key={j.id} className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          {tag}
+          <span className="min-w-0 truncate">{STEP_NAME[j.kind] ?? j.kind}{stepLine(j) ? ` · ${stepLine(j)}` : j.state === "queued" ? " · queued" : ""}</span>
+          {editable && <button type="button" onClick={() => void act(stopEdit(e.id))} className="shrink-0 rounded px-1.5 hover:bg-zinc-500/15">Stop</button>}
+        </p>
+      ))}
+      {e.passes?.waiting && e.passes.next && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-500/20 px-3 py-2 text-sm">
+          <span className="mr-auto">{tag && <>{tag} · </>}Next pass: {e.passes.next === "broll" ? "B-roll" : "cards"}</span>
+          {editable && <Button size="sm" onClick={() => void act(carryOn(e.id))}>Carry on</Button>}
+        </div>
+      )}
+      {e.jobs.filter((j) => j.sheet).map((j) => <LookSheet key={j.id} e={e} job={j} editable={editable} act={act} />)}
+    </>
+  );
+}
+
+function EditVersions({ id, beside, editor }: { id: string; beside: boolean; editor: MacEditor | null }) {
   const editable = canChange(useMe(), "editor");
   const edit = useEdit(id);
   const e = edit.data;
@@ -225,30 +259,10 @@ function EditVersions({ id, named, beside, editor }: { id: string; named: boolea
   const loose = e.jobs.filter((j) => busyJob(j) && (!j.variant || !versions.includes(j.variant)));
   return (
     <section aria-label={e.name} className="grid min-w-0 gap-3">
-      {named && (
-        <h2 className="flex items-baseline gap-2 text-sm font-medium">
-          <Link to={`/editor/${e.id}`} className="truncate hover:underline">{e.name}</Link>
-          <span className="text-xs font-normal text-zinc-500">{new Date(e.updatedAt).toLocaleDateString()}</span>
-          {e.maker && <Maker maker={e.maker} className="text-xs font-normal text-zinc-500" />}
-        </h2>
-      )}
       {error && <p className="text-sm text-red-400">{error}</p>}
-      {loose.map((j) => (
-        <p key={j.id} className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-          <span className="min-w-0 truncate">{STEP_NAME[j.kind] ?? j.kind}{stepLine(j) ? ` · ${stepLine(j)}` : j.state === "queued" ? " · queued" : ""}</span>
-          {editable && <button type="button" onClick={() => void act(stopEdit(id))} className="shrink-0 rounded px-1.5 hover:bg-zinc-500/15">Stop</button>}
-        </p>
-      ))}
-      {e.passes?.waiting && e.passes.next && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-500/20 px-3 py-2 text-sm">
-          <span className="mr-auto">Next pass: {e.passes.next === "broll" ? "B-roll" : "cards"}</span>
-          {editable && <Button size="sm" onClick={() => void act(carryOn(id))}>Carry on</Button>}
-        </div>
-      )}
-      {e.jobs.filter((j) => j.sheet).map((j) => <LookSheet key={j.id} e={e} job={j} editable={editable} act={act} />)}
+      <EditNotices e={e} loose={loose} editable={editable} act={act} />
       {versions.length === 0 ? (
-        !loose.length && !named && <div className="rounded-xl border border-dashed border-zinc-500/30 p-8 text-center text-sm text-zinc-500">No versions</div>
+        !loose.length && <div className="rounded-xl border border-dashed border-zinc-500/30 p-8 text-center text-sm text-zinc-500">No versions</div>
       ) : (
         <div className={cn("grid gap-4", beside ? "max-w-xs grid-cols-1 lg:max-w-none" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4")}>
           {versions.map((n) => (
@@ -272,33 +286,18 @@ function ProjectEditBanners({ id, projectName, editable, onError }: { id: string
   const act = (p: Promise<Edit>) => p.then((x) => { edit.set(x); onError(null); }, (x) => onError(message(x)));
   const versions = versionsOf(e);
   const loose = e.jobs.filter((j) => busyJob(j) && (!j.variant || !versions.includes(j.variant)));
-  const sheets = e.jobs.filter((j) => j.sheet);
-  const waits = !!(e.passes?.waiting && e.passes.next);
-  if (!loose.length && !waits && !sheets.length && versions.length > 0) return null;
+  const hasNotice = loose.length > 0 || !!(e.passes?.waiting && e.passes.next) || e.jobs.some((j) => j.sheet);
+  if (!hasNotice && versions.length > 0) return null;
   const label = shortEditName(e.name, projectName);
   return (
     <div className="grid gap-2">
-      {loose.map((j) => (
-        <p key={j.id} className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-          <Link to={`/editor/${e.id}`} title={e.name} className="shrink-0 font-medium text-foreground hover:underline">{label}</Link>
-          <span className="min-w-0 truncate">{STEP_NAME[j.kind] ?? j.kind}{stepLine(j) ? ` · ${stepLine(j)}` : j.state === "queued" ? " · queued" : ""}</span>
-          {editable && <button type="button" onClick={() => void act(stopEdit(id))} className="shrink-0 rounded px-1.5 hover:bg-zinc-500/15">Stop</button>}
-        </p>
-      ))}
+      <EditNotices e={e} loose={loose} editable={editable} act={act} label={label} />
       {!loose.length && versions.length === 0 && (
         <p className="flex items-center gap-2 text-xs text-zinc-500">
           <Link to={`/editor/${e.id}`} title={e.name} className="font-medium text-foreground hover:underline">{label}</Link>
           <span>No versions</span>
         </p>
       )}
-      {waits && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-500/20 px-3 py-2 text-sm">
-          <span className="mr-auto"><Link to={`/editor/${e.id}`} title={e.name} className="font-medium hover:underline">{label}</Link> · Next pass: {e.passes!.next === "broll" ? "B-roll" : "cards"}</span>
-          {editable && <Button size="sm" onClick={() => void act(carryOn(id))}>Carry on</Button>}
-        </div>
-      )}
-      {sheets.map((j) => <LookSheet key={j.id} e={e} job={j} editable={editable} act={act} />)}
     </div>
   );
 }
@@ -315,7 +314,11 @@ function ProjectEditCards({ id, projectName, editor, editable, onError }: {
   const e = edit.data;
   const drafts = useDrafts(e);
   const states = useReviewStates(e);
-  if (!e) return <div aria-hidden="true" className="aspect-[9/16] min-w-0 rounded-lg border border-zinc-500/15 bg-zinc-500/5" />;
+  if (!e) {
+    return edit.error
+      ? <p className="rounded-lg border border-red-500/30 p-3 text-sm text-red-400">{edit.error}</p>
+      : <div aria-hidden="true" className="aspect-[9/16] min-w-0 rounded-lg border border-zinc-500/15 bg-zinc-500/5" />;
+  }
   const act = (p: Promise<Edit>) => p.then((x) => { edit.set(x); onError(null); }, (x) => onError(message(x)));
   const versions = versionsOf(e);
   const label = shortEditName(e.name, projectName);

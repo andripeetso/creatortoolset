@@ -14,7 +14,7 @@ import { defer, enqueueJob, type JobRow, parkJob } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
 import { runEnded } from "../editor/ended";
 import { coreSteps } from "../editor/engine";
-import { editLeaves, fileInReview, previewFile } from "../editor/preview";
+import { editLeaves, fileInReview } from "../editor/preview";
 import { editDir, readDraft, readEdit, readStep, saveDraft, saveStep, type DraftFile } from "../editor/store";
 import { doneForDevice, failForDevice } from "../editor/worker";
 import { CACHE_EXTS, keptPath, readKept, splitJob } from "./package";
@@ -55,25 +55,32 @@ function allowed(jobId: number, rel: string): { editId: string; cap: number } | 
 
 const incoming = (editId: string, jobId: number) => path.join(editDir(editId), ".incoming", String(jobId));
 
+export type UploadCheck = { ok: true } | { ok: false; status: 400 | 409; error: string };
+const BAD_UPLOAD: UploadCheck = { ok: false, status: 400, error: "Not a file this step may send" };
+
 /**
- * Streams one result file into editor/<editId>/.incoming/<jobId>/ when `rel` is allowed; false when it is not. `offset`
- * appends a part to what came so far (a proxy in front caps one request's size), only when exactly that much came.
+ * Streams one result file into editor/<editId>/.incoming/<jobId>/ when `rel` is allowed; returns the HTTP status and
+ * reason when it is not. `offset` appends a part to what came so far (a proxy in front caps one request's size), only
+ * when exactly that much came.
  */
-export async function acceptUpload(jobId: number, deviceId: string, rel: string, body: Readable, offset = 0): Promise<boolean> {
+export async function acceptUpload(jobId: number, deviceId: string, rel: string, body: Readable, offset = 0): Promise<UploadCheck> {
   const job = heldBy(jobId, deviceId);
-  if (!job) return false;
+  if (!job) return BAD_UPLOAD;
   const ok = allowed(jobId, rel);
-  if (!ok) return false;
+  if (!ok) return BAD_UPLOAD;
   // no media of a step whose sources include a file marked Blur faces with no blurred render yet (editor/preview.ts
   // editLeaves), read by the job's own version, never by the file's name (a preview's sheets are previews/<v>.sheets/<n>.jpg)
   const { variant } = splitJob(job);
-  if (rel.startsWith(`editor/${ok.editId}/`) && !editLeaves(ok.editId, variant).ok) return false;
+  if (rel.startsWith(`editor/${ok.editId}/`)) {
+    const left = editLeaves(ok.editId, variant);
+    if (!left.ok) return { ok: false, status: 409, error: left.body.message };
+  }
   // a version's step sends only its own version's preview files (previews/<v>.mp4, .wave.json, .sheets/<n>.jpg)
   const preview = `editor/${ok.editId}/previews/`;
-  if (variant && rel.startsWith(preview) && !rel.slice(preview.length).startsWith(`${variant}.`)) return false;
+  if (variant && rel.startsWith(preview) && !rel.slice(preview.length).startsWith(`${variant}.`)) return BAD_UPLOAD;
   const out = path.join(incoming(ok.editId, jobId), rel);
   await mkdir(path.dirname(out), { recursive: true });
-  if (offset && (await stat(out).catch(() => null))?.size !== offset) return false;
+  if (offset && (await stat(out).catch(() => null))?.size !== offset) return BAD_UPLOAD;
   let n = offset;
   const cap = new Transform({
     transform(chunk: Buffer, _enc, done) {
@@ -85,9 +92,9 @@ export async function acceptUpload(jobId: number, deviceId: string, rel: string,
     await pipeline(body, cap, createWriteStream(out, { flags: offset ? "a" : "w" }));
   } catch {
     await rm(out, { force: true });
-    return false;
+    return BAD_UPLOAD;
   }
-  return true;
+  return { ok: true };
 }
 
 const parse = (text: string | undefined): unknown => {
@@ -145,6 +152,7 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   const inc = incoming(editId, jobId);
 
   // 1. uploads into place
+  const landed = new Set<string>();
   for (const rel of r.uploads) {
     if (!allowed(jobId, rel)) continue;
     const from = path.join(inc, rel);
@@ -152,11 +160,12 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
     if (!(await stat(from).catch(() => null))) continue;
     await mkdir(path.dirname(to), { recursive: true });
     await rename(from, to);
+    landed.add(rel);
   }
 
   // an older Mac app reports a preview done even when the server refused its file: check right after uploads land,
   // before step 4's fileInReview moves previews/<variant>.mp4 into Review and before downstream steps are queued
-  if ("done" in r.outcome && job.kind === "preview" && !(await stat(previewFile(editId, variant)).catch(() => null))) {
+  if ("done" in r.outcome && job.kind === "preview" && !landed.has(`editor/${editId}/previews/${variant}.mp4`)) {
     const left = editLeaves(editId, variant);
     failForDevice(deviceId, jobId, left.ok ? "The preview did not reach the server" : left.body.message);
     await rm(inc, { recursive: true, force: true });

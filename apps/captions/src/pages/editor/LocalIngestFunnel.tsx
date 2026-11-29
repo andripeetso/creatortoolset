@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MutableRefObject } from "react";
 import { Link } from "react-router";
 import { AlertCircle, Check, CheckCircle2, Film, Image as ImageIcon, Loader2, Music, Paperclip, RefreshCw, Trash2 } from "lucide-react";
 import { LIBRARY_WORDS, type LibrarySummary } from "@contracts/library";
@@ -27,7 +27,6 @@ export interface LocalIngestFunnelProps {
   control: MutableRefObject<NleControl | null>;
   getLocalEntry: (key: string) => LocalEntry | undefined;
   reattachFile: (key: string, file: File) => Promise<LocalEntry | null>;
-  removeLocal?: (key: string) => void;
   prepareIngest: (entries: LocalEntry[]) => Promise<PreparedIngest>;
   queueIngest: (entries: LocalEntry[], prepared: PreparedIngest, choice: ImportChoice) => Promise<Map<string, number> | null>;
   retryIngestKey: (queueKey: number) => void;
@@ -38,6 +37,7 @@ export interface LocalIngestFunnelProps {
 
 type Step = 1 | 2 | 3;
 type RowStage = "queued" | "updating" | "done" | "failed" | "cancelled";
+type FinalizingState = "idle" | "saving" | "done" | "error";
 
 interface ProcessRow {
   localKey: string;
@@ -117,9 +117,10 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
 
   // Step 3 execution state
   const [rows, setRows] = useState<ProcessRow[]>([]);
-  const [finalizing, setFinalizing] = useState<"idle" | "saving" | "done" | "error">("idle");
+  const [finalizing, setFinalizing] = useState<FinalizingState>("idle");
   const finalizedRef = useRef(false);
   const aliveRef = useRef(true);
+  const cancelledKeysRef = useRef<Set<string>>(new Set());
   const attachKeyRef = useRef<string | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
   const queueItems = useImportQueue((s) => s.items);
@@ -141,8 +142,8 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
     return selectedInfos.map((info) => ({ info, entry: getLocalEntry(info.key) }));
   }, [selectedInfos, getLocalEntry, attachRev]);
 
-  const missingSelected = selectedEntries.filter(({ entry }) => !entry?.file);
-  const uncheckedUsed = summary.used.filter((info) => !selected.has(info.key));
+  const missingCount = selectedEntries.filter(({ entry }) => !entry?.file).length;
+  const uncheckedUsedCount = summary.used.filter((info) => !selected.has(info.key)).length;
   const totalBytes = selectedInfos.reduce((sum, info) => sum + info.size, 0);
   const onlyPruneUnused = selectedInfos.length === 0 && summary.used.length === 0 && summary.unused.length > 0 && pruneUnused;
   const mustSave = reason === "export";
@@ -153,6 +154,18 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
       const next = new Set(prev);
       if (checked) next.add(key);
       else next.delete(key);
+      return next;
+    });
+  };
+
+  const toggleUnusedAll = () => {
+    const allChecked = summary.unused.every((u) => selected.has(u.key));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const u of summary.unused) {
+        if (allChecked) next.delete(u.key);
+        else next.add(u.key);
+      }
       return next;
     });
   };
@@ -256,7 +269,8 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   }, [step, rows]);
 
   const finishRowWithVersion = async (localKey: string, versionId: string) => {
-    const alive = () => aliveRef.current;
+    const alive = () => aliveRef.current && !cancelledKeysRef.current.has(localKey);
+    if (!alive()) return;
     patchRow(localKey, { stage: "updating", versionId });
     try {
       const dropped = await dropOf(editId, versionId);
@@ -276,7 +290,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   };
 
   const trackRow = async (localKey: string, queueKey: number, libId: string) => {
-    const alive = () => aliveRef.current;
+    const alive = () => aliveRef.current && !cancelledKeysRef.current.has(localKey);
     const versionId = await readyVersion(libId, queueKey, alive);
     if (!alive()) return;
     if (!versionId) {
@@ -288,7 +302,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
     await finishRowWithVersion(localKey, versionId);
   };
 
-  const startProcessing = async (e: React.FormEvent) => {
+  const startProcessing = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting || !prepared || !library || prepared.refusedReason) return;
     setSubmitting(true);
@@ -314,6 +328,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
         if (queueKey === undefined) return [];
         return [{ localKey: entry.key, name: entry.name, size: entry.size, queueKey, stage: "queued" as const }];
       });
+      cancelledKeysRef.current.clear();
       finalizedRef.current = false;
       setFinalizing("idle");
       setRows(initialRows);
@@ -329,6 +344,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
 
   const handleRetryRow = (row: ProcessRow) => {
     if (!library) return;
+    cancelledKeysRef.current.delete(row.localKey);
     // If upload & ingest already produced a versionId, only retry metadata lookup & timeline update
     if (row.versionId) {
       void finishRowWithVersion(row.localKey, row.versionId);
@@ -340,9 +356,11 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   };
 
   const handleCancelActive = () => {
-    const active = rows.filter((r) => r.stage === "queued").map((r) => r.queueKey);
-    if (active.length) cancelImports(active);
-    setRows((prev) => prev.map((r) => (r.stage === "queued" ? { ...r, stage: "cancelled" } : r)));
+    const activeRows = rows.filter((r) => r.stage === "queued" || r.stage === "updating");
+    for (const r of activeRows) cancelledKeysRef.current.add(r.localKey);
+    const activeQueueKeys = activeRows.filter((r) => r.stage === "queued").map((r) => r.queueKey);
+    if (activeQueueKeys.length) cancelImports(activeQueueKeys);
+    setRows((prev) => prev.map((r) => (r.stage === "queued" || r.stage === "updating" ? { ...r, stage: "cancelled" } : r)));
   };
 
   const handleRetrySave = async () => {
@@ -362,55 +380,6 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   };
 
   const anyRunning = step === 3 && (rows.some((r) => r.stage === "queued" || r.stage === "updating") || finalizing === "saving");
-  const doneCount = rows.filter((r) => r.stage === "done").length;
-
-  const renderFileRow = (info: LocalUsage) => {
-    const entry = getLocalEntry(info.key);
-    const checked = selected.has(info.key);
-    const missingFile = !entry?.file;
-    const needsProxy = !!entry?.file && !entry.playable;
-    const sizeText = formatBytes(info.size);
-    const usageLine = info.uses > 0
-      ? `${info.uses} ${info.uses === 1 ? "cut" : "cuts"} on ${info.tracks.join(", ")}${sizeText ? ` · ${sizeText}` : ""}`
-      : `Not placed on timeline${sizeText ? ` · ${sizeText}` : ""}`;
-
-    return (
-      <div
-        key={info.key}
-        className={`flex items-center gap-2.5 rounded-md border px-2.5 py-2 text-xs ${
-          checked ? "border-zinc-700 bg-zinc-900/60" : "border-zinc-800/80 bg-zinc-950/40 opacity-75"
-        }`}
-      >
-        <Checkbox
-          id={`ingest-file-${info.key}`}
-          checked={checked}
-          onCheckedChange={(v) => toggleKey(info.key, v === true)}
-          aria-label={`Select ${info.name}`}
-        />
-        {kindIcon(info.mediaKind)}
-        <label htmlFor={`ingest-file-${info.key}`} className="flex min-w-0 flex-1 cursor-pointer flex-col">
-          <span className="truncate font-medium text-zinc-100">{info.name}</span>
-          <span className="truncate text-[11px] text-zinc-400">{usageLine}</span>
-        </label>
-        {needsProxy && (
-          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-            Needs proxy
-          </span>
-        )}
-        {missingFile && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-6 shrink-0 gap-1 px-2 text-[11px] border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
-            onClick={() => openAttachPicker(info.key)}
-          >
-            <Paperclip className="h-3 w-3" /> Attach file
-          </Button>
-        )}
-      </div>
-    );
-  };
 
   return (
     <Dialog open onOpenChange={(o) => !o && !anyRunning && !submitting && onClose()}>
@@ -461,330 +430,563 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
           </div>
 
           {step === 1 && (
-            <div className="flex flex-col gap-3">
-              {reason === "export" && (
-                <div role="status" className="rounded-md border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs text-violet-200">
-                  Exporting .otio needs every clip on this timeline to be in the Media Library first.
-                </div>
-              )}
-
-              <div className="flex max-h-72 flex-col gap-3 overflow-y-auto pr-1">
-                {summary.used.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between text-xs font-medium text-zinc-400">
-                      <span>Used in this timeline ({summary.used.length})</span>
-                    </div>
-                    <div className="flex flex-col gap-1.5">{summary.used.map(renderFileRow)}</div>
-                  </div>
-                )}
-
-                {summary.unused.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between text-xs font-medium text-zinc-400">
-                      <span>Unused dropped files ({summary.unused.length})</span>
-                      <button
-                        type="button"
-                        className="text-[11px] text-zinc-400 underline hover:text-zinc-200"
-                        onClick={() => {
-                          const allChecked = summary.unused.every((u) => selected.has(u.key));
-                          setSelected((prev) => {
-                            const next = new Set(prev);
-                            for (const u of summary.unused) {
-                              if (allChecked) next.delete(u.key);
-                              else next.add(u.key);
-                            }
-                            return next;
-                          });
-                        }}
-                      >
-                        {summary.unused.every((u) => selected.has(u.key)) ? "Deselect unused" : "Select unused"}
-                      </button>
-                    </div>
-                    <div className="flex flex-col gap-1.5">{summary.unused.map(renderFileRow)}</div>
-                    <div className="flex items-center gap-2 pt-1 text-xs text-zinc-400">
-                      <Checkbox
-                        id="ingest-prune-unused"
-                        checked={pruneUnused}
-                        onCheckedChange={(v) => setPruneUnused(v === true)}
-                      />
-                      <label htmlFor="ingest-prune-unused" className="cursor-pointer">
-                        Remove unselected unused files from pool after processing
-                      </label>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {missingSelected.length > 0 && (
-                <div role="alert" className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>
-                    Attach {missingSelected.length === 1 ? "the missing file" : `${missingSelected.length} missing files`} above to continue.
-                  </span>
-                </div>
-              )}
-
-              {reason === "export" && uncheckedUsed.length > 0 && (
-                <div className="text-xs text-amber-300">
-                  Select all {summary.used.length} clips used in this timeline to complete .otio export.
-                </div>
-              )}
-
-              {pruneSaveFailed && (
-                <div role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-                  Could not save timeline. Try again.
-                </div>
-              )}
-
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-xs text-zinc-400">
-                  {selectedInfos.length} selected{totalBytes ? ` · ${formatBytes(totalBytes)}` : ""}
-                </span>
-                <div className="flex gap-2">
-                  <Button type="button" variant="outline" disabled={preparing} onClick={onClose}>
-                    Cancel
-                  </Button>
-                  <Button
-                    type="button"
-                    disabled={
-                      preparing ||
-                      (reason === "export" && uncheckedUsed.length > 0) ||
-                      (!onlyPruneUnused && (selectedInfos.length === 0 || missingSelected.length > 0))
-                    }
-                    onClick={() => void goStep2()}
-                  >
-                    {preparing ? (
-                      <>
-                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> Checking…
-                      </>
-                    ) : onlyPruneUnused ? (
-                      <>
-                        <Trash2 className="mr-1.5 h-3.5 w-3.5" /> Remove unused
-                      </>
-                    ) : (
-                      "Continue"
-                    )}
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <SelectFilesStep
+              reason={reason}
+              used={summary.used}
+              unused={summary.unused}
+              selected={selected}
+              selectedCount={selectedInfos.length}
+              totalBytes={totalBytes}
+              missingCount={missingCount}
+              uncheckedUsedCount={uncheckedUsedCount}
+              pruneUnused={pruneUnused}
+              onlyPruneUnused={onlyPruneUnused}
+              preparing={preparing}
+              pruneSaveFailed={pruneSaveFailed}
+              getLocalEntry={getLocalEntry}
+              onToggleKey={toggleKey}
+              onToggleUnusedAll={toggleUnusedAll}
+              onPruneUnusedChange={setPruneUnused}
+              onAttach={openAttachPicker}
+              onCancel={onClose}
+              onContinue={() => void goStep2()}
+            />
           )}
 
           {step === 2 && prepared && (
-            <form onSubmit={(e) => void startProcessing(e)} className="flex flex-col gap-4">
-              {prepared.refusedReason ? (
-                <div role="alert" className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-300">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{prepared.refusedReason}</span>
-                </div>
-              ) : (
-                <div className="rounded-md border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs text-zinc-300">
-                  Destination Media Library: <span className="font-medium text-zinc-100">{library?.name}</span>{" "}
-                  <span className="text-zinc-500">
-                    ({selectedInfos.length} {selectedInfos.length === 1 ? "file" : "files"}
-                    {totalBytes ? ` · ${formatBytes(totalBytes)}` : ""})
-                  </span>
-                </div>
-              )}
-
-              <div className="flex flex-col gap-2.5">
-                <div className="text-xs font-medium text-zinc-400">Processing</div>
-                <div role="group" aria-label="Processing" className="flex flex-col gap-3">
-                  {prepared.blurOffered && (
-                    <div className="flex items-start gap-2.5 text-sm">
-                      <Checkbox id="funnel-blur" checked={blur} onCheckedChange={(v) => setBlur(v === true)} className="mt-0.5" />
-                      <span className="flex flex-col gap-0.5">
-                        <label htmlFor="funnel-blur" className="font-medium">
-                          {LIBRARY_WORDS.blurFaces.label}
-                        </label>
-                        <span className="text-xs text-zinc-500">{LIBRARY_WORDS.blurFaces.tip}</span>
-                        <Link to="/settings/blur-faces" className="w-fit text-xs text-violet-500 hover:underline">
-                          Face Blur settings
-                        </Link>
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-start gap-2.5 text-sm">
-                    <Checkbox id="funnel-proxy" checked={proxy} onCheckedChange={(v) => setProxy(v === true)} className="mt-0.5" />
-                    <span className="flex flex-col gap-0.5">
-                      <label htmlFor="funnel-proxy" className="font-medium">
-                        {LIBRARY_WORDS.generateProxies.label}
-                      </label>
-                      <span className="text-xs text-zinc-500">{LIBRARY_WORDS.generateProxies.tip}</span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {prepared.outside.count > 0 && (
-                <div className="flex flex-col gap-2.5">
-                  <div className="flex flex-col gap-0.5">
-                    <div className="text-xs font-medium text-zinc-400">Location</div>
-                    {prepared.outside.count < selectedInfos.length && (
-                      <div className="text-xs text-zinc-500">
-                        {prepared.outside.count.toLocaleString()} of {selectedInfos.length.toLocaleString()} files are outside Folder access.
-                      </div>
-                    )}
-                  </div>
-                  <RadioGroup value={where} onValueChange={(v) => setWhere(v as "copy" | "here")} aria-label="Location" className="gap-3">
-                    <div className="flex items-start gap-2.5 text-sm">
-                      <RadioGroupItem id="funnel-where-copy" value="copy" className="mt-0.5" />
-                      <span className="flex flex-col gap-0.5">
-                        <label htmlFor="funnel-where-copy" className="font-medium">
-                          Copy to Media Library
-                        </label>
-                        <span className="text-xs text-zinc-500">Copied once into the Media folder.</span>
-                      </span>
-                    </div>
-                    <div className="flex items-start gap-2.5 text-sm">
-                      <RadioGroupItem id="funnel-where-here" value="here" className="mt-0.5" />
-                      <span className="flex flex-col gap-0.5">
-                        <label htmlFor="funnel-where-here" className="font-medium">
-                          Use where they are
-                        </label>
-                        <span className="text-xs text-zinc-500">Their folders are added to Folder access.</span>
-                      </span>
-                    </div>
-                  </RadioGroup>
-                </div>
-              )}
-
-              <div className="flex flex-col gap-2 border-t border-zinc-800 pt-3">
-                <div className="flex items-start gap-2.5 text-sm">
-                  <Checkbox
-                    id="funnel-save-after"
-                    checked={willSave}
-                    disabled={mustSave}
-                    onCheckedChange={(v) => !mustSave && setSaveAfter(v === true)}
-                    className="mt-0.5"
-                  />
-                  <span className="flex flex-col gap-0.5">
-                    <label htmlFor="funnel-save-after" className="font-medium">
-                      Save timeline and render preview
-                    </label>
-                    <span className="text-xs text-zinc-500">
-                      {mustSave
-                        ? "Required before exporting .otio so the server has the updated timeline."
-                        : "Saves the updated timeline and queues a preview render once all clips finish."}
-                    </span>
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex justify-between gap-2 pt-1">
-                <Button type="button" variant="ghost" disabled={submitting} onClick={() => setStep(1)}>
-                  Back
-                </Button>
-                <div className="flex gap-2">
-                  <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" disabled={submitting || !!prepared.refusedReason}>
-                    {submitting ? (
-                      <>
-                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> Starting…
-                      </>
-                    ) : (
-                      "Start processing"
-                    )}
-                  </Button>
-                </div>
-              </div>
-            </form>
+            <SetupOptionsStep
+              prepared={prepared}
+              libraryName={library?.name}
+              selectedCount={selectedInfos.length}
+              totalBytes={totalBytes}
+              blur={blur}
+              proxy={proxy}
+              where={where}
+              willSave={willSave}
+              mustSave={mustSave}
+              submitting={submitting}
+              onBlurChange={setBlur}
+              onProxyChange={setProxy}
+              onWhereChange={setWhere}
+              onSaveAfterChange={(v) => !mustSave && setSaveAfter(v)}
+              onBack={() => setStep(1)}
+              onCancel={onClose}
+              onSubmit={(e) => void startProcessing(e)}
+            />
           )}
 
           {step === 3 && (
-            <div className="flex flex-col gap-3">
-              <div className="flex max-h-72 flex-col gap-2 overflow-y-auto pr-1">
-                {rows.map((row) => {
-                  const q = queueItems.find((u) => u.key === row.queueKey);
-                  const { label, pct } = queueStatusLabel(row, q);
-                  return (
-                    <div key={row.localKey} className="flex flex-col gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium text-zinc-100">{row.name}</span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {row.stage === "done" ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400">
-                              <CheckCircle2 className="h-3.5 w-3.5" /> {label}
-                            </span>
-                          ) : row.stage === "failed" || row.stage === "cancelled" ? (
-                            <>
-                              <span className="text-red-400">{label}</span>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="h-6 gap-1 px-2 text-[11px]"
-                                onClick={() => handleRetryRow(row)}
-                              >
-                                <RefreshCw className="h-3 w-3" /> Retry
-                              </Button>
-                            </>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-zinc-400">
-                              <Loader2 className="h-3 w-3 animate-spin" /> {label}
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                      {pct !== null && (
-                        <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-800">
-                          <div
-                            className={`h-full transition-all ${row.stage === "done" ? "bg-emerald-500" : "bg-violet-500"}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {finalizing === "saving" && (
-                <div className="flex items-center gap-2 text-xs text-zinc-300">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Saving timeline…
-                </div>
-              )}
-
-              {finalizing === "error" && (
-                <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-                  <span className="truncate">Could not save timeline. Try again.</span>
-                  <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => void handleRetrySave()}>
-                    Retry
-                  </Button>
-                </div>
-              )}
-
-              {finalizing === "done" && (
-                <div role="status" className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>
-                    Processed {doneCount} {doneCount === 1 ? "clip" : "clips"} into {library?.name} and updated this timeline.
-                  </span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-xs text-zinc-400">
-                  {doneCount} of {rows.length} ready
-                </span>
-                <div className="flex gap-2">
-                  {anyRunning ? (
-                    <Button type="button" variant="outline" onClick={handleCancelActive}>
-                      Cancel
-                    </Button>
-                  ) : (
-                    <Button type="button" onClick={onClose}>
-                      {finalizing === "done" ? "Done" : "Close"}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </div>
+            <ProcessStep
+              rows={rows}
+              queueItems={queueItems}
+              libraryName={library?.name}
+              finalizing={finalizing}
+              anyRunning={anyRunning}
+              onRetryRow={handleRetryRow}
+              onRetrySave={() => void handleRetrySave()}
+              onCancel={handleCancelActive}
+              onClose={onClose}
+            />
           )}
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function SelectFileRow({
+  info,
+  entry,
+  checked,
+  onToggle,
+  onAttach,
+}: {
+  info: LocalUsage;
+  entry: LocalEntry | undefined;
+  checked: boolean;
+  onToggle: (checked: boolean) => void;
+  onAttach: () => void;
+}) {
+  const missingFile = !entry?.file;
+  const needsProxy = !!entry?.file && !entry.playable;
+  const sizeText = formatBytes(info.size);
+  const usageLine = info.uses > 0
+    ? `${info.uses} ${info.uses === 1 ? "cut" : "cuts"} on ${info.tracks.join(", ")}${sizeText ? ` · ${sizeText}` : ""}`
+    : `Not placed on timeline${sizeText ? ` · ${sizeText}` : ""}`;
+
+  return (
+    <div
+      className={`flex items-center gap-2.5 rounded-md border px-2.5 py-2 text-xs ${
+        checked ? "border-zinc-700 bg-zinc-900/60" : "border-zinc-800/80 bg-zinc-950/40 opacity-75"
+      }`}
+    >
+      <Checkbox
+        id={`ingest-file-${info.key}`}
+        checked={checked}
+        onCheckedChange={(v) => onToggle(v === true)}
+        aria-label={`Select ${info.name}`}
+      />
+      {kindIcon(info.mediaKind)}
+      <label htmlFor={`ingest-file-${info.key}`} className="flex min-w-0 flex-1 cursor-pointer flex-col">
+        <span className="truncate font-medium text-zinc-100">{info.name}</span>
+        <span className="truncate text-[11px] text-zinc-400">{usageLine}</span>
+      </label>
+      {needsProxy && (
+        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+          Needs proxy
+        </span>
+      )}
+      {missingFile && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-6 shrink-0 gap-1 border-amber-500/40 px-2 text-[11px] text-amber-300 hover:bg-amber-500/10"
+          onClick={onAttach}
+        >
+          <Paperclip className="h-3 w-3" /> Attach file
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function SelectFilesStep({
+  reason,
+  used,
+  unused,
+  selected,
+  selectedCount,
+  totalBytes,
+  missingCount,
+  uncheckedUsedCount,
+  pruneUnused,
+  onlyPruneUnused,
+  preparing,
+  pruneSaveFailed,
+  getLocalEntry,
+  onToggleKey,
+  onToggleUnusedAll,
+  onPruneUnusedChange,
+  onAttach,
+  onCancel,
+  onContinue,
+}: {
+  reason: IngestReason;
+  used: LocalUsage[];
+  unused: LocalUsage[];
+  selected: Set<string>;
+  selectedCount: number;
+  totalBytes: number;
+  missingCount: number;
+  uncheckedUsedCount: number;
+  pruneUnused: boolean;
+  onlyPruneUnused: boolean;
+  preparing: boolean;
+  pruneSaveFailed: boolean;
+  getLocalEntry: (key: string) => LocalEntry | undefined;
+  onToggleKey: (key: string, checked: boolean) => void;
+  onToggleUnusedAll: () => void;
+  onPruneUnusedChange: (checked: boolean) => void;
+  onAttach: (key: string) => void;
+  onCancel: () => void;
+  onContinue: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      {reason === "export" && (
+        <div role="status" className="rounded-md border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs text-violet-200">
+          Exporting .otio needs every clip on this timeline to be in the Media Library first.
+        </div>
+      )}
+
+      <div className="flex max-h-72 flex-col gap-3 overflow-y-auto pr-1">
+        {used.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs font-medium text-zinc-400">
+              <span>Used in this timeline ({used.length})</span>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {used.map((info) => (
+                <SelectFileRow
+                  key={info.key}
+                  info={info}
+                  entry={getLocalEntry(info.key)}
+                  checked={selected.has(info.key)}
+                  onToggle={(checked) => onToggleKey(info.key, checked)}
+                  onAttach={() => onAttach(info.key)}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {unused.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs font-medium text-zinc-400">
+              <span>Unused dropped files ({unused.length})</span>
+              <button
+                type="button"
+                className="text-[11px] text-zinc-400 underline hover:text-zinc-200"
+                onClick={onToggleUnusedAll}
+              >
+                {unused.every((u) => selected.has(u.key)) ? "Deselect unused" : "Select unused"}
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {unused.map((info) => (
+                <SelectFileRow
+                  key={info.key}
+                  info={info}
+                  entry={getLocalEntry(info.key)}
+                  checked={selected.has(info.key)}
+                  onToggle={(checked) => onToggleKey(info.key, checked)}
+                  onAttach={() => onAttach(info.key)}
+                />
+              ))}
+            </div>
+            <div className="flex items-center gap-2 pt-1 text-xs text-zinc-400">
+              <Checkbox
+                id="ingest-prune-unused"
+                checked={pruneUnused}
+                onCheckedChange={(v) => onPruneUnusedChange(v === true)}
+              />
+              <label htmlFor="ingest-prune-unused" className="cursor-pointer">
+                Remove unselected unused files from pool after processing
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {missingCount > 0 && (
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>
+            Attach {missingCount === 1 ? "the missing file" : `${missingCount} missing files`} above to continue.
+          </span>
+        </div>
+      )}
+
+      {reason === "export" && uncheckedUsedCount > 0 && (
+        <div className="text-xs text-amber-300">
+          Select all {used.length} clips used in this timeline to complete .otio export.
+        </div>
+      )}
+
+      {pruneSaveFailed && (
+        <div role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+          Could not save timeline. Try again.
+        </div>
+      )}
+
+      <div className="flex items-center justify-between pt-1">
+        <span className="text-xs text-zinc-400">
+          {selectedCount} selected{totalBytes ? ` · ${formatBytes(totalBytes)}` : ""}
+        </span>
+        <div className="flex gap-2">
+          <Button type="button" variant="outline" disabled={preparing} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            disabled={
+              preparing ||
+              (reason === "export" && uncheckedUsedCount > 0) ||
+              (!onlyPruneUnused && (selectedCount === 0 || missingCount > 0))
+            }
+            onClick={onContinue}
+          >
+            {preparing ? (
+              <>
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> Checking…
+              </>
+            ) : onlyPruneUnused ? (
+              <>
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" /> Remove unused
+              </>
+            ) : (
+              "Continue"
+            )}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SetupOptionsStep({
+  prepared,
+  libraryName,
+  selectedCount,
+  totalBytes,
+  blur,
+  proxy,
+  where,
+  willSave,
+  mustSave,
+  submitting,
+  onBlurChange,
+  onProxyChange,
+  onWhereChange,
+  onSaveAfterChange,
+  onBack,
+  onCancel,
+  onSubmit,
+}: {
+  prepared: PreparedIngest;
+  libraryName: string | undefined;
+  selectedCount: number;
+  totalBytes: number;
+  blur: boolean;
+  proxy: boolean;
+  where: "copy" | "here";
+  willSave: boolean;
+  mustSave: boolean;
+  submitting: boolean;
+  onBlurChange: (checked: boolean) => void;
+  onProxyChange: (checked: boolean) => void;
+  onWhereChange: (where: "copy" | "here") => void;
+  onSaveAfterChange: (checked: boolean) => void;
+  onBack: () => void;
+  onCancel: () => void;
+  onSubmit: (e: FormEvent) => void;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="flex flex-col gap-4">
+      {prepared.refusedReason ? (
+        <div role="alert" className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-300">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{prepared.refusedReason}</span>
+        </div>
+      ) : (
+        <div className="rounded-md border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs text-zinc-300">
+          Destination Media Library: <span className="font-medium text-zinc-100">{libraryName}</span>{" "}
+          <span className="text-zinc-500">
+            ({selectedCount} {selectedCount === 1 ? "file" : "files"}
+            {totalBytes ? ` · ${formatBytes(totalBytes)}` : ""})
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-2.5">
+        <div className="text-xs font-medium text-zinc-400">Processing</div>
+        <div role="group" aria-label="Processing" className="flex flex-col gap-3">
+          {prepared.blurOffered && (
+            <div className="flex items-start gap-2.5 text-sm">
+              <Checkbox id="funnel-blur" checked={blur} onCheckedChange={(v) => onBlurChange(v === true)} className="mt-0.5" />
+              <span className="flex flex-col gap-0.5">
+                <label htmlFor="funnel-blur" className="font-medium">
+                  {LIBRARY_WORDS.blurFaces.label}
+                </label>
+                <span className="text-xs text-zinc-500">{LIBRARY_WORDS.blurFaces.tip}</span>
+                <Link to="/settings/blur-faces" className="w-fit text-xs text-violet-500 hover:underline">
+                  Face Blur settings
+                </Link>
+              </span>
+            </div>
+          )}
+          <div className="flex items-start gap-2.5 text-sm">
+            <Checkbox id="funnel-proxy" checked={proxy} onCheckedChange={(v) => onProxyChange(v === true)} className="mt-0.5" />
+            <span className="flex flex-col gap-0.5">
+              <label htmlFor="funnel-proxy" className="font-medium">
+                {LIBRARY_WORDS.generateProxies.label}
+              </label>
+              <span className="text-xs text-zinc-500">{LIBRARY_WORDS.generateProxies.tip}</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {prepared.outside.count > 0 && (
+        <div className="flex flex-col gap-2.5">
+          <div className="flex flex-col gap-0.5">
+            <div className="text-xs font-medium text-zinc-400">Location</div>
+            {prepared.outside.count < selectedCount && (
+              <div className="text-xs text-zinc-500">
+                {prepared.outside.count.toLocaleString()} of {selectedCount.toLocaleString()} files are outside Folder access.
+              </div>
+            )}
+          </div>
+          <RadioGroup value={where} onValueChange={(v) => onWhereChange(v as "copy" | "here")} aria-label="Location" className="gap-3">
+            <div className="flex items-start gap-2.5 text-sm">
+              <RadioGroupItem id="funnel-where-copy" value="copy" className="mt-0.5" />
+              <span className="flex flex-col gap-0.5">
+                <label htmlFor="funnel-where-copy" className="font-medium">
+                  Copy to Media Library
+                </label>
+                <span className="text-xs text-zinc-500">Copied once into the Media folder.</span>
+              </span>
+            </div>
+            <div className="flex items-start gap-2.5 text-sm">
+              <RadioGroupItem id="funnel-where-here" value="here" className="mt-0.5" />
+              <span className="flex flex-col gap-0.5">
+                <label htmlFor="funnel-where-here" className="font-medium">
+                  Use where they are
+                </label>
+                <span className="text-xs text-zinc-500">Their folders are added to Folder access.</span>
+              </span>
+            </div>
+          </RadioGroup>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-2 border-t border-zinc-800 pt-3">
+        <div className="flex items-start gap-2.5 text-sm">
+          <Checkbox
+            id="funnel-save-after"
+            checked={willSave}
+            disabled={mustSave}
+            onCheckedChange={(v) => onSaveAfterChange(v === true)}
+            className="mt-0.5"
+          />
+          <span className="flex flex-col gap-0.5">
+            <label htmlFor="funnel-save-after" className="font-medium">
+              Save timeline and render preview
+            </label>
+            <span className="text-xs text-zinc-500">
+              {mustSave
+                ? "Required before exporting .otio so the server has the updated timeline."
+                : "Saves the updated timeline and queues a preview render once all clips finish."}
+            </span>
+          </span>
+        </div>
+      </div>
+
+      <div className="flex justify-between gap-2 pt-1">
+        <Button type="button" variant="ghost" disabled={submitting} onClick={onBack}>
+          Back
+        </Button>
+        <div className="flex gap-2">
+          <Button type="button" variant="outline" disabled={submitting} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={submitting || !!prepared.refusedReason}>
+            {submitting ? (
+              <>
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> Starting…
+              </>
+            ) : (
+              "Start processing"
+            )}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function ProcessStep({
+  rows,
+  queueItems,
+  libraryName,
+  finalizing,
+  anyRunning,
+  onRetryRow,
+  onRetrySave,
+  onCancel,
+  onClose,
+}: {
+  rows: ProcessRow[];
+  queueItems: QueueItem[];
+  libraryName: string | undefined;
+  finalizing: FinalizingState;
+  anyRunning: boolean;
+  onRetryRow: (row: ProcessRow) => void;
+  onRetrySave: () => void;
+  onCancel: () => void;
+  onClose: () => void;
+}) {
+  const doneCount = rows.filter((r) => r.stage === "done").length;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex max-h-72 flex-col gap-2 overflow-y-auto pr-1">
+        {rows.map((row) => {
+          const q = queueItems.find((u) => u.key === row.queueKey);
+          const { label, pct } = queueStatusLabel(row, q);
+          return (
+            <div key={row.localKey} className="flex flex-col gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium text-zinc-100">{row.name}</span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {row.stage === "done" ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> {label}
+                    </span>
+                  ) : row.stage === "failed" || row.stage === "cancelled" ? (
+                    <>
+                      <span className="text-red-400">{label}</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 gap-1 px-2 text-[11px]"
+                        onClick={() => onRetryRow(row)}
+                      >
+                        <RefreshCw className="h-3 w-3" /> Retry
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-zinc-400">
+                      <Loader2 className="h-3 w-3 animate-spin" /> {label}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {pct !== null && (
+                <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className={`h-full transition-all ${row.stage === "done" ? "bg-emerald-500" : "bg-violet-500"}`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {finalizing === "saving" && (
+        <div className="flex items-center gap-2 text-xs text-zinc-300">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Saving timeline…
+        </div>
+      )}
+
+      {finalizing === "error" && (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+          <span className="truncate">Could not save timeline. Try again.</span>
+          <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={onRetrySave}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {finalizing === "done" && (
+        <div role="status" className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>
+            Processed {doneCount} {doneCount === 1 ? "clip" : "clips"} into {libraryName} and updated this timeline.
+          </span>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between pt-1">
+        <span className="text-xs text-zinc-400">
+          {doneCount} of {rows.length} ready
+        </span>
+        <div className="flex gap-2">
+          {anyRunning ? (
+            <Button type="button" variant="outline" onClick={onCancel}>
+              Cancel
+            </Button>
+          ) : (
+            <Button type="button" onClick={onClose}>
+              {finalizing === "done" ? "Done" : "Close"}
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

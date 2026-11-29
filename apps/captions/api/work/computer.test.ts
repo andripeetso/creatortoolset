@@ -107,6 +107,52 @@ describe("the computer worker", () => {
     expect((calls.find((c) => c.at === "fail 11")?.body as { error: string }).error).toMatch(/413/);
   });
 
+  it("uploads files in parts with offset and surfaces 409 blur refusals on any step", async () => {
+    STEPS.preview = async ({ edit, variant }) => {
+      const d = editDir(edit.id);
+      await mkdir(path.join(d, "previews"), { recursive: true });
+      await writeFile(path.join(d, "previews", `${variant}.mp4`), "abcdefghij");
+    };
+    const parts: { offset: string | null; len: string | null; body: string }[] = [];
+    const chunked = {
+      ...o,
+      partBytes: 4,
+      fetch: async (u: string, i?: RequestInit) => {
+        if (i?.method === "PUT" && u.includes("/file?")) {
+          const url = new URL(u);
+          const buf = Buffer.from(await new Response(i.body).arrayBuffer());
+          parts.push({ offset: url.searchParams.get("offset"), len: new Headers(i.headers).get("content-length"), body: buf.toString() });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return fake.request(u, i);
+      },
+    };
+    expect(await runJob(pkg("preview"), chunked)).toBe("done");
+    expect(parts).toEqual([
+      { offset: null, len: "4", body: "abcd" },
+      { offset: "4", len: "4", body: "efgh" },
+      { offset: "8", len: "2", body: "ij" },
+    ]);
+
+    // a 409 conflict (pending face blur) fails non-preview steps too and surfaces the server's message
+    calls = [];
+    STEPS.draft = async ({ edit }) => {
+      const d = editDir(edit.id);
+      await mkdir(path.join(d, "generated"), { recursive: true });
+      await writeFile(path.join(d, "generated", "clip.mp4"), "gen");
+    };
+    const reject409 = {
+      ...o,
+      fetch: (u: string, i?: RequestInit) =>
+        i?.method === "PUT" && u.includes("/file?")
+          ? Promise.resolve(new Response(JSON.stringify({ error: "Waiting for blur on Take 1" }), { status: 409, headers: { "content-type": "application/json" } }))
+          : Promise.resolve(fake.request(u, i)),
+    };
+    expect(await runJob(pkg("draft"), reject409)).toBe("failed");
+    expect(calls.find((c) => c.at === "done 11")).toBeUndefined();
+    expect((calls.find((c) => c.at === "fail 11")?.body as { error: string }).error).toBe("Waiting for blur on Take 1");
+  });
+
   it("a beat answered ok: false stops the step and sends nothing", async () => {
     let aborted = false;
     // the lease is lost while the step runs

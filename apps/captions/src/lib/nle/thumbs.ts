@@ -52,10 +52,14 @@ async function draw({ url, sec, height }: Job): Promise<{ img: ImageBitmap | nul
   }
   const el = open.el;
   if (el.error) return { img: null };
-  el.currentTime = Math.min(sec, Math.max(0, (el.duration || sec) - 0.05));
-  const r = await ready(el, "seeked", 3000);
-  if (r === "held") return (shut(), { img: null, held: true });
-  if (r !== "ok" || !el.videoWidth) return { img: null };
+  const target = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(sec, Math.max(0, el.duration - 0.05)) : sec;
+  if (Math.abs(el.currentTime - target) > 0.001 || el.seeking) {
+    el.currentTime = target;
+    const r = await ready(el, "seeked", 3000);
+    if (r === "held") return (shut(), { img: null, held: true });
+    if (r !== "ok") return { img: null };
+  }
+  if (!el.videoWidth) return { img: null };
   return { img: await createImageBitmap(el, { resizeHeight: height, resizeQuality: height > HEIGHT ? "medium" : "low" }).catch(() => null) };
 }
 

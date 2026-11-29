@@ -171,11 +171,6 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     return updated;
   }, []);
 
-  const removeLocal = useCallback((key: string) => {
-    registryRef.current?.remove(key);
-    setRegistryRev((r) => r + 1);
-  }, []);
-
   /** Instant local staging: drop or pick any supported video, audio, or image and edit immediately. */
   const onFiles = (src: DataTransfer | File[], at?: { track: string; frame: number }) => {
     if (!editable) return;
@@ -314,7 +309,6 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     urlForLocal,
     getLocalEntry,
     reattachFile,
-    removeLocal,
     onFiles,
     prepareIngest,
     queueIngest,

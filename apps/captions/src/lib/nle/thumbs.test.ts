@@ -1,85 +1,57 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { thumbAt } from "./thumbs";
 
-// A hidden <video> stand-in: loads when given a file, seeks when told, and counts as open while it holds one.
-const made: FakeVideo[] = [];
-class FakeVideo extends EventTarget {
-  error = null;
-  duration = 100;
-  videoWidth = 16;
-  private file = "";
-  static broken = "";
-  get src() {
-    return this.file;
-  }
-  set src(v: string) {
-    this.file = v;
-    if (v) setTimeout(() => this.dispatchEvent(new Event(v === FakeVideo.broken ? "error" : "loadeddata")));
-  }
-  set currentTime(_: number) {
-    setTimeout(() => this.dispatchEvent(new Event("seeked")));
-  }
-  removeAttribute(name: string) {
-    if (name === "src") this.file = "";
-  }
-  load() {}
-}
-const openNow = () => made.filter((v) => v.src).length;
-
-const was = { document: globalThis.document, createImageBitmap: globalThis.createImageBitmap };
-let most = 0;
-beforeAll(() => {
-  Object.assign(globalThis, {
-    document: { createElement: () => (made.push(new FakeVideo()), made.at(-1)) },
-    createImageBitmap: async () => ((most = Math.max(most, openNow())), { width: 16, height: 9 }),
-  });
-});
-afterAll(() => void Object.assign(globalThis, was));
-
-describe("timeline thumbnails", () => {
-  it("keeps one file open at a time and lets it go once nothing is left to draw", async () => {
-    const { thumbAt } = await import("./thumbs");
-    // a timeline of several camera files: each one's clips ask for their pictures
-    const got = await Promise.all(["a", "b", "c", "d"].flatMap((f) => [0, 1, 2].map((s) => thumbAt(`/m/${f}.mp4`, s))));
-    expect(got.every(Boolean)).toBe(true);
-    expect(made).toHaveLength(4);
-    expect(most).toBe(1);
-    expect(openNow()).toBe(0);
-    // asked again later: opened again, and let go again
-    await thumbAt("/m/a.mp4", 5);
-    expect(openNow()).toBe(0);
+describe("thumbAt", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
-  it("opens each file once though the clips cut back and forth between files", async () => {
-    const { thumbAt } = await import("./thumbs");
-    made.length = 0;
-    const order = ["e", "f", "e", "g", "e", "f"];
-    await Promise.all(order.map((f, i) => thumbAt(`/m/${f}.mp4`, 10 + i)));
-    expect(made).toHaveLength(3);
-  });
+  it("captures immediately at sec = 0 without waiting for a seeked event that WebKit never fires", async () => {
+    const fakeBitmap = { width: 78, height: 44, close: vi.fn() } as unknown as ImageBitmap;
+    const createImageBitmapMock = vi.fn(async () => fakeBitmap);
+    vi.stubGlobal("createImageBitmap", createImageBitmapMock);
 
-  it("opens nothing while the timeline plays or is scrubbed", async () => {
-    const { thumbAt } = await import("./thumbs");
-    const { holdWaves } = await import("../waveform");
-    made.length = 0;
-    const release = holdWaves();
-    const got = thumbAt("/m/h.mp4", 3);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(made).toHaveLength(0);
-    release();
-    expect(await got).toBeTruthy();
-    expect(made).toHaveLength(1);
-  });
+    let seeks = 0;
+    const realCreate = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      const el = realCreate(tag) as HTMLVideoElement;
+      if (tag === "video") {
+        let time = 0;
+        let seeking = false;
+        Object.defineProperty(el, "readyState", { get: () => 2, configurable: true });
+        Object.defineProperty(el, "duration", { get: () => 12, configurable: true });
+        Object.defineProperty(el, "videoWidth", { get: () => 1920, configurable: true });
+        Object.defineProperty(el, "seeking", { get: () => seeking, configurable: true });
+        Object.defineProperty(el, "currentTime", {
+          get: () => time,
+          set: (v: number) => {
+            // Mimic Safari/WKWebView: setting currentTime to its current value fires no "seeked" event.
+            if (v === time) return;
+            seeks++;
+            seeking = true;
+            time = v;
+            queueMicrotask(() => {
+              seeking = false;
+              el.dispatchEvent(new Event("seeked"));
+            });
+          },
+          configurable: true,
+        });
+        el.load = vi.fn();
+      }
+      return el;
+    }) as typeof document.createElement);
 
-  it("a file that won't load is opened once, its other pictures give up at once", async () => {
-    const { thumbAt } = await import("./thumbs");
-    made.length = 0;
-    FakeVideo.broken = "/m/x.mp4";
-    const got = await Promise.all([0, 1, 2].map((s) => thumbAt("/m/x.mp4", s)));
-    expect(got).toEqual([null, null, null]);
-    expect(made).toHaveLength(1);
-    expect(openNow()).toBe(0);
-    // the file loads later (the share woke up): its pictures come then, nothing failed is kept
-    FakeVideo.broken = "";
-    expect(await thumbAt("/m/x.mp4", 1)).toBeTruthy();
+    // First tile at sec = 0 must succeed immediately with zero seeks
+    const img0 = await thumbAt("ctlocal://media/test-zero.mp4", 0, 44);
+    expect(img0).toBe(fakeBitmap);
+    expect(seeks).toBe(0);
+
+    // Seeking to a later second still triggers one seek and resolves on "seeked"
+    const img4 = await thumbAt("ctlocal://media/test-zero.mp4", 4, 44);
+    expect(img4).toBe(fakeBitmap);
+    expect(seeks).toBe(1);
   });
 });

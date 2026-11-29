@@ -58,6 +58,7 @@ export type WorkTable =
   | "descriptions"
   | "transcripts"
   | "stretches"
+  | "timelines"
   | "derivatives"
   | "edit_jobs";
 

@@ -10,8 +10,15 @@ import type { Draft, Edit, Timeline } from "@contracts/editor";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const fake = vi.hoisted(() => ({ edits: {} as Record<string, Edit>, project: { name: "Folder", ids: [] as string[] }, draft: null as unknown as Draft }));
-vi.mock("@/lib/editor", async (orig) => ({ ...(await orig<typeof import("@/lib/editor")>()), getEdit: async (id: string) => fake.edits[id]! }));
+const fake = vi.hoisted(() => ({ edits: {} as Record<string, Edit | Error>, project: { name: "Folder", ids: [] as string[] }, draft: null as unknown as Draft }));
+vi.mock("@/lib/editor", async (orig) => ({
+  ...(await orig<typeof import("@/lib/editor")>()),
+  getEdit: async (id: string) => {
+    const v = fake.edits[id];
+    if (v instanceof Error) throw v;
+    return v!;
+  },
+}));
 vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => true }));
 vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), editorsOnMac: async () => [] }));
 vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
@@ -110,5 +117,22 @@ describe("the edit's page", () => {
     expect(cards.map((el) => el.getAttribute("aria-label"))).toEqual(["Long cut", "Mid cut", "Short cut"]);
     expect([...grids[0]!.querySelectorAll("a[href^='/editor/']")].filter((a) => !a.getAttribute("href")!.endsWith("/v1")).map((a) => a.textContent)).toEqual(["1:30", "45 s", "30 s"]);
     expect(shortEditName("Cafeteria", "Cafe")).toBe("Cafeteria");
+  });
+
+  it("shows load errors in single-edit and multi-edit project folders instead of blank placeholders", async () => {
+    fake.edits = { broken1: new Error("Could not load edit") };
+    fake.project = { name: "Broken", ids: ["broken1"] };
+    const single = await mount(<ProjectPage folder="f2" />, "/editor/p/f2", 1);
+    expect(single.host.textContent).toContain("Could not load edit");
+
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    fake.edits = {
+      ok1: edit({ id: "ok1", name: "Broken – Good", plans: [{ name: "v1", title: "Good cut", lines: [] }] as never }),
+      broken2: new Error("Edit not found"),
+    };
+    fake.project = { name: "Broken", ids: ["ok1", "broken2"] };
+    const multi = await mount(<ProjectPage folder="f3" />, "/editor/p/f3", 1);
+    expect(multi.host.textContent).toContain("Edit not found");
   });
 });

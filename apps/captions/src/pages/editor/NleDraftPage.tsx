@@ -323,7 +323,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           control={control}
           getLocalEntry={files.getLocalEntry}
           reattachFile={files.reattachFile}
-          removeLocal={files.removeLocal}
           prepareIngest={files.prepareIngest}
           queueIngest={files.queueIngest}
           retryIngestKey={files.retryIngestKey}

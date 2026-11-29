@@ -133,7 +133,6 @@ describe("LocalIngestFunnel", () => {
       entries.set(key, next);
       return next;
     });
-    const removeLocal = vi.fn((key: string) => void entries.delete(key));
     const prepareIngest = vi.fn(async (): Promise<PreparedIngest> => ({
       look: { from: "mac", paths: new Map([[fVideo, "/Desktop/Interview.mkv"]]) },
       outside: { files: [fVideo], rows: ["/Media"], readGiven: true, count: 1 },
@@ -183,7 +182,6 @@ describe("LocalIngestFunnel", () => {
             control={control}
             getLocalEntry={(k) => entries.get(k)}
             reattachFile={reattachFile}
-            removeLocal={removeLocal}
             prepareIngest={prepareIngest}
             queueIngest={queueIngest}
             retryIngestKey={() => {}}
@@ -273,7 +271,6 @@ describe("LocalIngestFunnel", () => {
     expect(Object.keys(finalTl.sources).sort()).toEqual(["ver_img1", "ver_v1"]);
     expect(finalTl.tracks.V1.items.map((i) => i.src)).toEqual(["ver_v1", "ver_img1"]);
     expect(finalTl.tracks.A1.items.map((i) => i.src)).toEqual(["ver_v1"]);
-    expect(removeLocal).not.toHaveBeenCalled();
     expect(onRelinkedVersions).toHaveBeenCalledWith(["ver_v1"]);
     expect(onRelinkedVersions).toHaveBeenCalledWith(["ver_img1"]);
     expect(save).toHaveBeenCalledTimes(1);
@@ -625,6 +622,104 @@ describe("LocalIngestFunnel", () => {
 
     expect(document.body.textContent).toContain("Needs a Media Library before processing files.");
     expect(buttonByText("Start processing")!.disabled).toBe(true);
+
+    act(() => root.unmount());
+  });
+
+  it("stops relinking and auto-saving when Cancel is clicked after upload enters Media Library processing, and allows Retry", async () => {
+    const tl = withKeys({
+      timeline: { name: "Cancel v1", fps: 30, width: 1920, height: 1080 },
+      sources: {
+        local_v1: { versionId: "local_v1", name: "Clip A", path: "Clip A.mp4", fps: 30, tc: 0, dur: 150, w: 1920, h: 1080, local: true, localSize: 1000, mediaKind: "video" },
+      },
+      tracks: { V1: { items: [{ src: "local_v1", in: 0, len: 90, rec: 0 }] }, A1: { items: [] } },
+      markers: [],
+    } as unknown as NleTimeline);
+    const { control, save, getCurrent } = makeControl(tl);
+    const fVideo = new File(["video"], "Clip A.mp4", { type: "video/mp4" });
+    const entry: LocalEntry = { key: "local_v1", fingerprint: "fp1", file: fVideo, name: "Clip A", fileName: "Clip A.mp4", size: 1000, mediaKind: "video", playable: true, seconds: 5, fps: 30, w: 1920, h: 1080, sound: true };
+
+    // Asset starts processing in the library (no versionId yet)
+    mocks.assets.set("ast_cancel", { id: "ast_cancel", versionId: "", state: "processing" });
+    mocks.clipSources.set("ver_cancel", {
+      source: { versionId: "ver_cancel", name: "Clip A", fps: 30, tc: 0, dur: 150, w: 1920, h: 1080, mediaKind: "video" },
+      sound: true,
+    });
+    const onComplete = vi.fn();
+
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <LocalIngestFunnel
+            open
+            reason="export"
+            editId="e1"
+            timeline={tl}
+            library={{ ...library, settings: { ...library.settings, blurFaces: false, proxy: false } }}
+            control={control}
+            getLocalEntry={() => entry}
+            reattachFile={async () => entry}
+            prepareIngest={async () => ({
+              look: { from: "browser" },
+              outside: { files: [], rows: [], readGiven: false, count: 0 },
+              start: { blur: false, proxy: false },
+              libraryStart: { blur: false, proxy: false },
+              blurOffered: false,
+              refusedReason: null,
+            })}
+            queueIngest={async () => {
+              useImportQueue.setState({
+                items: [{ key: 91, libraryId: "lib_1", mac: false, file: fVideo, sent: 1000, status: "added", inPlace: false, assetId: "ast_cancel" }],
+              });
+              return new Map([["local_v1", 91]]);
+            }}
+            retryIngestKey={() => {}}
+            onRelinkedVersions={() => {}}
+            onClose={() => {}}
+            onComplete={onComplete}
+          />
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    await act(async () => buttonByText("Continue")!.click());
+    await flush();
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => buttonByText("Start processing")!.click());
+      await flush();
+
+      // Clip is already "added" and polling Media Library; user clicks Cancel
+      expect(document.body.textContent).toContain("Processing in Media Library…");
+      await act(async () => buttonByText("Cancel")!.click());
+      await flush();
+      expect(document.body.textContent).toContain("Cancelled");
+
+      // Media Library finishes processing after Cancel — timeline must NOT be relinked or saved
+      mocks.assets.set("ast_cancel", { id: "ast_cancel", versionId: "ver_cancel", state: "ready" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flush();
+
+      expect(getCurrent().tracks.V1.items[0]!.src).toBe("local_v1");
+      expect(save).not.toHaveBeenCalled();
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("Cancelled");
+
+      // Clicking Retry resumes and finishes relinking, saving, and completing export
+      await act(async () => buttonByText("Retry")!.click());
+      await flush();
+      expect(getCurrent().tracks.V1.items[0]!.src).toBe("ver_cancel");
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
 
     act(() => root.unmount());
   });

@@ -60,6 +60,7 @@ export interface WorkerOptions {
   lowDiskMs?: number;
   aliveMs?: number;
   slots?: number;
+  partBytes?: number;
 }
 
 /** The longest a claim may take: the server holds one CLAIM_POLL.holdMs (25 s, work/routes.ts) when nothing waits. */
@@ -402,7 +403,7 @@ export async function stopForExit(ms = 10_000): Promise<void> {
   await processesGone(Math.max(0, end - Date.now()));
 }
 
-const ORDER: WorkTable[] = ["libraries", "assets", "asset_versions", "asset_tags", "descriptions", "transcripts", "stretches", "derivatives", "edit_jobs"];
+const ORDER: WorkTable[] = ["libraries", "assets", "asset_versions", "asset_tags", "descriptions", "transcripts", "stretches", "timelines", "derivatives", "edit_jobs"];
 
 /** Replaces the local library rows with the package's, in one transaction, on the same schema (columns this app lacks are left out). */
 export function seedRows(pkg: Pick<WorkPackage, "rows">): void {
@@ -638,6 +639,7 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
       if (p.startsWith(`editor/${pkg.job.editId}/`)) delete changed.put[p.slice(`editor/${pkg.job.editId}/`.length)];
     }
     const uploads: string[] = [];
+    const part = o.partBytes ?? PART;
     const mustUpload = (rel: string) => pkg.job.kind === "preview" && rel === `editor/${pkg.job.editId}/previews/${pkg.job.variant}.mp4`;
     for (const rel of listed) {
       const file = path.join(env.dataDir, rel);
@@ -646,7 +648,7 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
       let res: Response;
       let at = 0;
       do {
-        const len = Math.min(PART, size - at);
+        const len = Math.min(part, size - at);
         res = await c.raw(`work/${id}/file?path=${encodeURIComponent(rel)}${at ? `&offset=${at}` : ""}`, {
           method: "PUT",
           headers: { "content-type": "application/octet-stream", "content-length": String(len) },
@@ -656,9 +658,9 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
         } as RequestInit);
         at += len;
       } while (res.ok && at < size);
-      // the server files what it accepted and skips the rest (api/work/result.ts), except a size/server error or the preview itself must fail the step
+      // the server files what it accepted and skips the rest (api/work/result.ts), except a conflict/size/server error or the preview itself must fail the step
       if (res.ok) uploads.push(rel);
-      else if ("done" in outcome && (res.status === 413 || res.status >= 500 || mustUpload(rel))) {
+      else if ("done" in outcome && (res.status === 409 || res.status === 413 || res.status >= 500 || mustUpload(rel))) {
         const why = res.status === 409 ? ((await res.json().catch(() => null)) as { error?: string } | null)?.error : undefined;
         throw new Error(res.status === 413 ? `The server rejected ${path.basename(rel)} as too large (413)` : why || `Could not send ${path.basename(rel)} to the server (${res.status})`);
       } else console.warn(`[work] step ${id}: the server refused ${rel} (${res.status})`);

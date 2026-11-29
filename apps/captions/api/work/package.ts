@@ -37,7 +37,7 @@ export function splitJob(job: Pick<JobRow, "version_id">): { editId: string; var
 }
 
 /** The editor caches kept per library version (analyze.ts, eyeline.ts, index.ts). */
-export const CACHE_EXTS = ["energy.f32", "eyeline.json", "index.json"] as const;
+export const CACHE_EXTS = ["energy.f32", "eyeline.json", "index.json", "beats.json"] as const;
 const cacheDir = () => path.join(env.dataDir, "editor", "cache");
 
 /** The library versions a step may read: the edit's sources and song, and for a version's step its draft's footage (B-roll). */
@@ -117,6 +117,7 @@ export async function buildPackage(job: JobRow, device: { id: string; owner: str
           ["descriptions", "version_id", ids],
           ["transcripts", "version_id", ids],
           ["stretches", "version_id", ids],
+          ["timelines", "version_id", ids],
           ["derivatives", "version_id", ids],
         ] as [WorkTable, string, string[]][]
       ).map(([t, col, list]) => [t, rowsOf(`SELECT * FROM ${t} WHERE ${col} IN (?*)`, list)]),

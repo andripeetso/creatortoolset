@@ -7,7 +7,6 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { parseMachine, type Device } from "../../contracts/providers";
 import { WORK_MIN, type MadeProxy, type WorkClaim, type WorkResult } from "../../contracts/work";
-import { editLeaves } from "../editor/preview";
 import { beatForDevice, claimForComputer, failForDevice } from "../editor/worker";
 import { spending } from "../editor/store";
 import { deviceForToken, deviceOf, noteMachine, setDeviceWork, touchDevice } from "../lib/devices";
@@ -20,7 +19,7 @@ import { claimExtras, offlineFor } from "./offline";
 import { claimLibraryForComputer, libWorkApp } from "./library-package";
 import { claimPictures, picturesWorkApp } from "./pictures";
 import { claimTask, taskWorkApp } from "./tasks";
-import { buildPackage, ownFile, splitJob } from "./package";
+import { buildPackage, ownFile } from "./package";
 import { noteProgress, parseBeat } from "./place";
 import { acceptUpload, applyResult } from "./result";
 import { serveAi, serveCall } from "./serve";
@@ -269,11 +268,8 @@ workApp.put("/:id/file", async (c) => {
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "Send the file." }, 400);
   const rel = c.req.query("path") ?? "";
-  const ok = await acceptUpload(id, d.id, rel, Readable.fromWeb(body as never), Number(c.req.query("offset") ?? 0) || 0);
-  if (ok) return c.json({ ok });
-  const { editId, variant } = splitJob(job);
-  const left = rel.startsWith(`editor/${editId}/`) ? editLeaves(editId, variant) : null;
-  return left && !left.ok ? c.json({ error: left.body.message }, 409) : c.json({ error: "Not a file this step may send" }, 400);
+  const got = await acceptUpload(id, d.id, rel, Readable.fromWeb(body as never), Number(c.req.query("offset") ?? 0) || 0);
+  return got.ok ? c.json({ ok: true }) : c.json({ error: got.error }, got.status);
 });
 
 workApp.post("/:id/done", async (c) => {
