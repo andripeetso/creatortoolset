@@ -33,9 +33,11 @@ const colourName = (c: string) => (c ? c[0]!.toUpperCase() + c.slice(1).toLowerC
 
 /** The draft as Review's timeline. `words`: each source's transcript, for the words lane and each shot's label. */
 export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {}): TimelineView {
+  const off = (track: TrackId, i: Item) => i.enabled === false || !!tl.tracks[track].mute || (track === "V2" && !!tl.tracks.V2.hidden);
   const said: TimelineView["words"] = [];
   const line = new Map<number, string>(); // a shot's first words, by its frame
   for (const a of tl.tracks.A1.items) {
+    if (off("A1", a)) continue;
     const sfps = tl.sources[a.src]?.fps || tl.fps;
     const s0 = a.in / sfps;
     const mine = (words[a.src] ?? []).filter((w) => w.e > s0 && w.s < s0 + a.len / tl.fps);
@@ -73,13 +75,14 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
       // a voice has no room of its own: it runs for as long as its shot does
       before: track === "A1" ? 0 : recFrames(i.in, sfps, tl.fps),
       after: track === "A1" || !s ? 0 : Math.max(0, recFrames(s.dur - i.in, sfps, tl.fps) - i.len),
+      ...(off(track, i) ? { off: true } : {}),
       ...(window ? { window } : {}),
     };
   };
   return {
     name: tl.name,
     fps: tl.fps,
-    duration: Math.max(0, ...TRACKS.flatMap((t) => tl.tracks[t].items.map(end))),
+    duration: Math.max(0, ...TRACKS.flatMap((t) => tl.tracks[t].items.filter((i) => !off(t, i)).map(end))),
     width: tl.width,
     height: tl.height,
     tracks: TRACKS.filter((t) => t === "V1" || t === "A1" || tl.tracks[t].items.length).map((t) => ({
@@ -146,12 +149,13 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const tracks = Object.fromEntries(TRACKS.map((t) => [t, { ...tl.tracks[t], items: [] as Item[] }])) as Timeline["tracks"];
 
   // the speaker and his voice: each shot as its edit leaves it, cut where its voice goes silent or comes back
+  const voiceOf = (v: Item) => (v.link ? tl.tracks.A1.items.find((a) => a.link === v.link && a.rec === v.rec && a.len === v.len) : undefined);
   let links = 0;
   for (const p of cut.tracks.find((t) => t.id === "V1")?.items ?? []) {
     const e = editOf.get(p.key);
     if (e?.remove) continue;
     const orig = tl.tracks.V1.items.find((i) => i.rec <= p.rec && p.rec < end(i))!;
-    const voice = orig.link ? tl.tracks.A1.items.find((a) => a.link === orig.link) : undefined;
+    const voice = voiceOf(orig);
     const [head, tail] = [e?.head ?? 0, e?.tail ?? 0];
     const start = p.rec - head; // its first frame in the filed cut's frames (before the shot when it was made longer)
     const len = p.len + head + tail;
@@ -188,7 +192,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       k0 = k;
     }
   }
-  if (!tracks.V1.items.length) throw new EditRefused("Nothing would be left of the cut");
+  if (tl.tracks.V1.items.length && !tracks.V1.items.length) throw new EditRefused("Nothing would be left of the cut");
 
   // B-roll and the other sound, in the filed cut's frames: the ones left alone first, an edited one over what it lands on
   const laid = Object.fromEntries(TRACKS.map((t) => [t, [] as Item[]])) as Record<TrackId, Item[]>;
@@ -208,9 +212,12 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     for (let n = 0; q.copyOf && n < 50; n++) q = items.find((i) => i.key === q.copyOf) ?? { ...q, copyOf: undefined };
     return tl.tracks[q.track as TrackId]?.items.find((i) => i.rec <= q.rec && q.rec < end(i));
   };
-  // a sound put on A1 by hand, no shot's voice: carried as the other sound is, never left out with the voices made above
-  const voices = new Set(tl.tracks.V1.items.map((i) => i.link).filter(Boolean));
-  const loose = (p: TimelineItem) => !voices.has(origin(p)?.link);
+  // a sound put on A1 by hand, or an L/J cut slid or trimmed apart from its shot: carried as the other sound is
+  const bound = new Set(tl.tracks.V1.items.map(voiceOf).filter((a): a is Item => !!a));
+  const loose = (p: TimelineItem) => {
+    const o = origin(p);
+    return !o || !bound.has(o);
+  };
   const overlays = items.filter((p) => p.track !== "V1" && (p.track !== "A1" || loose(p)) && !editOf.get(p.key)?.remove);
   for (const edited of [false, true]) {
     for (const p of overlays) {
@@ -235,6 +242,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       if (len > 0) tracks[t].items.push({ ...o, in: first, rec: a, len });
     }
   }
+  if (!TRACKS.some((t) => tracks[t].items.length)) throw new EditRefused("Nothing would be left of the cut");
   for (const t of TRACKS) tracks[t].items.sort((x, y) => x.rec - y.rec);
   const used = new Set(TRACKS.flatMap((t) => tracks[t].items.map((i) => i.src)));
   return {

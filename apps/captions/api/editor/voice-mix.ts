@@ -13,7 +13,7 @@ import { Waiting } from "./analyze";
 import { asksMusic, cutEnd, laySound } from "./bed";
 import type { StepContext } from "./engine";
 import { localFiles } from "./preview";
-import { editDir, readDraft, readEdit, readStep, saveDraft, saveStep, type EditMeta } from "./store";
+import { AI_NOTE, editDir, plainWhy, readDraft, readEdit, readStep, saveDraft, saveStep, type EditMeta } from "./store";
 
 /**
  * The sound step (one version, on the server, after post-processing): the cut's music bed and sound effects (bed.ts), then
@@ -124,7 +124,10 @@ async function enhanced(edit: EditMeta, actor: string, tl: Timeline, groups: str
       else if ((r.status === "queued" || r.status === "running") && wanted) {
         if (Date.now() - (r.createdAt ?? 0) < VOICE_WAIT_MS) waiting++;
         else notes.push(`${VOICE_NOTE}${fxName(fx)} has not finished ${tl.sources[src]!.name} after hours, so it plays as recorded (the Audio Enhancer goes on with it)`);
-      } else if (wanted && r.status === "error") notes.push(`${VOICE_NOTE}${fxName(fx)} could not enhance ${tl.sources[src]!.name}${r.error ? ` (${r.error})` : ""}, so it plays as recorded: pick the voice again to try again`);
+      } else if (wanted && r.status === "error") {
+        const why = plainWhy(r.error);
+        notes.push(`${VOICE_NOTE}${fxName(fx)} could not enhance ${tl.sources[src]!.name}${why ? ` (${why})` : ""}, so it plays as recorded: pick the voice again to try again`);
+      }
     }
   }
   if (waiting) throw new Waiting(20, `Enhancing the voice: ${waiting} recording${waiting === 1 ? "" : "s"} left`);
@@ -240,7 +243,8 @@ async function stems(edit: EditMeta, variant: string, tl: Timeline, plan: StemsI
   if (t && same && (t.state === "queued" || t.state === "running")) throw new Waiting(20, taskWaitLine(t) ?? t.line ?? "Making the voice parts");
   if (t && same && t.state === "failed") {
     dropTask(STEMS_TASK, ref);
-    return [`${VOICE_NOTE}its parts for Review's voice controls could not be made (${t.error ?? "unknown error"}), so it plays as rendered`];
+    const why = plainWhy(t.error);
+    return [`${VOICE_NOTE}its parts for Review's voice controls could not be made${why ? ` (${why})` : ""}, so it plays as rendered`];
   }
   if (t) dropTask(STEMS_TASK, ref);
   const got = await startTask<StemsInput, null>(STEMS_TASK, ref, actor, edit.workspaceId, plan);
@@ -262,7 +266,8 @@ export async function soundStep({ edit, job, variant, signal }: StepContext): Pr
   let d = readDraft(edit.id, variant);
   if (!d) throw new Error(`Draft ${variant} first`);
   const laid = laySound(edit, d);
-  if (laid !== d) await saveDraft(edit.id, variant, (d = { ...d, ...laid }));
+  const ai = `${AI_NOTE} (sound)`;
+  if (laid !== d) await saveDraft(edit.id, variant, (d = { ...d, ...laid, notes: [...laid.notes.filter((n) => n !== ai), ai] }));
   const tl = d.timeline;
   const groups = voiceGroups(tl);
   const { made, notes } = groups.length ? await enhanced(edit, job.actor!, tl, groups) : { made: {}, notes: [] };

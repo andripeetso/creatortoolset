@@ -170,10 +170,25 @@ describe.skipIf(!ffmpegHere)("makeProxy: never bigger than its source, at every 
 
 describe("how far apart a video's keyframes are", () => {
   const pk = (t: number, key = false) => ({ pts_time: String(t), flags: key ? "K__" : "___" });
-  it("the longest wait between two, in whatever order the packets come, and the wait after the last one", () => {
+  it("the longest wait between two, in whatever order the packets come, and the waits before the first and after the last", () => {
     expect(gapOf([pk(0, true), pk(1, true), pk(0.5), pk(4, true), pk(1.5), pk(4.5)])).toBe(3);
     expect(gapOf([pk(0, true), pk(2.5), pk(5)])).toBe(5); // one keyframe: every frame read after it waits on it
+    expect(gapOf([pk(0), pk(3.5, true), pk(4.5)])).toBe(3.5); // leading gap before the first keyframe
+    expect(gapOf([pk(0), pk(3), pk(7.5)])).toBe(7.5); // no keyframes in window: span of packets
+    expect(gapOf([{ pts_time: "N/A", dts_time: "0", flags: "K__" }, { dts_time: "4.2", flags: "___" }])).toBe(4.2); // falls back to dts_time
+    expect(gapOf([{ pts_time: "", dts_time: "1", flags: "K__" }, { pts_time: "", dts_time: "5", flags: "___" }])).toBe(4);
     expect(gapOf([])).toBe(0);
+    // large packet counts do not overflow the call stack
+    const many = Array.from({ length: 150_000 }, (_, i) => ({ pts_time: String(i * 0.01), flags: i % 500 === 0 ? "K__" : "___" }));
+    expect(gapOf(many)).toBeCloseTo(5, 2);
+  });
+
+  it("treats Matroska audio-only files as unplayable", async () => {
+    const { isUnplayable } = await import("./proxy");
+    const base = { duration: 10, width: 0, height: 0, fps: 0, rotation: 0, vcodec: "", pixFmt: "", acodec: "opus" };
+    expect(isUnplayable({ ...base, format: "matroska" })).toBe(true);
+    expect(isUnplayable({ ...base, format: "matroska,webm" })).toBe(true);
+    expect(isUnplayable({ ...base, format: "mp3", acodec: "mp3" })).toBe(false);
   });
 
   it.skipIf(!ffmpegHere)("read from a file's first seconds", async () => {

@@ -721,9 +721,11 @@ export function markedPart(m: Marks | undefined, fps: number, seconds?: number):
 export function clipOfPart(src: string, rec: number, fps: number, sfps: number, p: { seconds?: number; from?: number; to?: number }): NleItem {
   const from = Math.max(0, p.from ?? 0);
   const to = p.to ?? p.seconds ?? from + 5;
-  const start = Math.round(from * sfps);
+  const dur = p.seconds === undefined ? undefined : Math.round(p.seconds * sfps);
+  const need = Math.ceil(sfps / fps - 1e-6);
+  const start = dur !== undefined && dur >= need ? Math.min(Math.round(from * sfps), dur - need) : Math.round(from * sfps);
   // never past the file's last frame: at another frame rate the length can round up over it, and Save refuses that (check.ts)
-  const fits = p.seconds === undefined ? Infinity : Math.floor(((Math.round(p.seconds * sfps) - start) * fps) / sfps + 1e-9);
+  const fits = dur === undefined ? Infinity : Math.floor(((dur - start) * fps) / sfps + 1e-9);
   return { src, rec, in: start, len: Math.max(1, Math.min(Math.round((to - from) * fps), fits)) };
 }
 

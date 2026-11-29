@@ -27,7 +27,7 @@ import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
 import { renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
-import { type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
+import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
 import { refuse, type Received } from "../library/upload-gate";
 import { jobFiles } from "./reach";
@@ -438,9 +438,10 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   const followed = await followPicked(d.timeline, files, signal, () => sayFor(job, "Setting up the subject tracker, the first time only (about 4 GB)")).catch((e: Error) => e);
   if (signal.aborted) return;
   const others = d.notes.filter((n) => !n.startsWith(HELD_NOTE));
-  const held = followed instanceof Error ? `${HELD_NOTE} (${followed.message})` : followed === "held" ? HELD_NOTE : null;
+  const why = followed instanceof Error ? (plainWhy(followed.message) ?? "Could not follow the picked subject") : null;
+  const held = why ? `${HELD_NOTE} (${why})` : followed === "held" ? HELD_NOTE : null;
   if (held && !d.notes.includes(held)) await saveDraft(edit.id, variant, (d = { ...d, notes: [...others, held] }));
-  else if (followed && !held) await saveDraft(edit.id, variant, (d = { ...d, timeline: followed as Timeline, notes: others }));
+  else if (followed && !held) await saveDraft(edit.id, variant, (d = { ...d, timeline: followed as Timeline, notes: [...others, `${AI_NOTE} (framing)`] }));
   await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade);
   // a voice the person picked plays as the sound step mixed it (voice-mix.ts; mix.m4a comes to a computer with the package)
   const stems = await stemsFor(edit, variant, d.timeline);

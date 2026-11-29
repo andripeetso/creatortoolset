@@ -106,7 +106,7 @@ describe("a planned shot's filter graph, per effect", () => {
     expect(graph([{ type: "reverse" }])).toMatch(/^trim=duration=1\.0333,reverse,setpts=\(PTS-STARTPTS\)\/1,/);
     // a stutter at 0.5 s of a 0.1 s slice played 3 times: 3 frames looped twice; the freeze after it counts those 6 in
     const g = graph([{ type: "freeze", at: 0.8, dur: 0.2 }, { type: "stutter", at: 0.5, dur: 0.1, amount: 3 }]);
-    expect(g).toContain("loop=loop=2:size=3:start=15,loop=loop=6:size=1:start=30,setpts=N*1/30/TB");
+    expect(g).toContain("loop=loop=2:size=3:start=15,loop=loop=6:size=1:start=30,setpts=round(N*1/30/TB)");
     // a later stretch counts from its own place; a loop outside it is not drawn there
     expect(graph([{ type: "freeze", at: 0.2, dur: 0.2 }], {}, 0.4)).not.toContain("loop=");
     const zb = graph([{ type: "zoomblur", at: 0, dur: 0.25, amount: 1 }]);
@@ -227,6 +227,27 @@ describe("a planned edit drawn", () => {
     expect(diff(frame(fr, 6), frame(fr, 14))).toBeLessThan(diff(frame(plain, 6), frame(plain, 14)) / 2);
     expect(diff(frame(await run("zoomblur", [{ type: "zoomblur", at: 0, dur: 0.5, amount: 1 }]), 2), frame(plain, 2))).toBeGreaterThan(2);
   }, 120_000);
+
+  it("keeps exact frame count and duration for stutter/freeze at 29.97 fps", async () => {
+    const ntsc = path.join(dir, "ntsc.mp4");
+    ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", ntsc);
+    const t: Timeline = {
+      name: "NTSC v1",
+      fps: 29.97,
+      width: 320,
+      height: 180,
+      sources: { ntsc: { versionId: "ntsc", name: "NTSC", fps: 29.97, tc: 0, dur: 120, w: 320, h: 180 } },
+      tracks: emptyTracks(),
+      markers: [],
+      plan: { kind: "hard edit" },
+    };
+    t.tracks.V1.items = [{ src: "ntsc", in: 0, len: 60, rec: 0, fx: [{ type: "stutter", at: 0.4, dur: 0.1, amount: 3 }, { type: "freeze", at: 1.1, dur: 0.3 }] }];
+    const out = path.join(dir, "ntsc-fx.mp4");
+    await renderPlanPreview(t, { ntsc }, out);
+    expect(Number(probe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
+    const dur = Number(probe(out, "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0"));
+    expect(Math.abs(dur - (60 * 1001) / 30000)).toBeLessThan(0.02);
+  }, 120_000);
 });
 
 describe("the sound effects on A3 are heard in the preview", () => {
@@ -274,5 +295,15 @@ describe("the sound effects on A3 are heard in the preview", () => {
       expect(level(out, 0.05, 0.9)).toBeLessThan(0.002);
       expect(level(out, 1.05, 1.45)).toBeGreaterThan(0.02);
     }
+  }, 120_000);
+
+  it("skips a soundless A2 clip and muted A3 in renderPlanPreview without crashing or loudnorming silence", async () => {
+    const t = timeline(true);
+    // soundless video file placed on A2, and A3 muted: nothing is heard, loudnorm must be skipped
+    t.tracks.A2.items = [{ src: "game", in: 0, len: 90, rec: 0 }];
+    t.tracks.A3.mute = true;
+    const out = path.join(sdir, "silent-plan.mp4");
+    await renderPlanPreview(t, { game, beep }, out);
+    expect(level(out, 0.05, 2.5)).toBeLessThan(0.002);
   }, 120_000);
 });

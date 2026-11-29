@@ -394,6 +394,51 @@ describe("P2: proxies and the proxy proof", () => {
     d.prepare("DELETE FROM jobs WHERE id = ?").run(job); // the R-A2 test counts the proxy jobs of none
   });
 
+  it("allows a larger proxy for unplayable (.ogg, .mkv) or sparse-keyframe originals, while still refusing one for playable .mp4 or wrong sha256", async () => {
+    const { device } = pairDevice("tinyacrobatics", "Tiny Mac Large");
+    setDeviceWork(device.id, proving.work);
+    const big = Buffer.alloc(700, 2);
+    const bigHash = createHash("sha256").update(big).digest("hex");
+    const addVer = (id: string, kind: "video" | "audio", opts: { macPath?: string; mime?: string; probe?: object }) => {
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES (?, 'lib_p', ?, ?, 'tinyacrobatics', 0)").run(`a_${id}`, kind, id);
+      d.prepare(
+        "INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, mac_path, probe, created_by, created_at, state) VALUES (?, ?, 1, ?, 500, ?, ?, ?, ?, 'tinyacrobatics', 0, 'ready')",
+      ).run(id, `a_${id}`, `mac:${id}`, `mac:${id}`, opts.mime ?? null, opts.macPath ?? null, opts.probe ? JSON.stringify(opts.probe) : null);
+    };
+    const run = async (ver: string, jobKind: "send" | "proxy", declared = bigHash) => {
+      const j = Number(d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, held_by) VALUES ('lib_p', ?, ?, 'running', 'tinyacrobatics', ?) RETURNING id").get(ver, jobKind, device.id)!.id);
+      try {
+        return await acceptLibraryFile(j, device.id, "proxy", Readable.from([big]), undefined, declared);
+      } finally {
+        d.prepare("DELETE FROM jobs WHERE id = ?").run(j);
+      }
+    };
+    // unprobed .ogg during send -> allowed
+    addVer("v_ogg", "audio", { macPath: "/Users/tiny/voice.ogg", mime: "audio/ogg" });
+    expect(await run("v_ogg", "send")).toBe(true);
+    // wrong sha256 still refused even for .ogg
+    expect(await run("v_ogg", "send", hex("wrong"))).toMatchObject({ ok: false, status: 409, body: { message: REFUSED_PROOF } });
+    // probed unplayable .mkv -> allowed
+    addVer("v_mkv", "video", {
+      macPath: "/Users/tiny/clip.mkv",
+      probe: { duration: 5, width: 1280, height: 720, fps: 30, rotation: 0, format: "matroska", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" },
+    });
+    expect(await run("v_mkv", "proxy")).toBe(true);
+    // sparse-keyframe .mp4 -> allowed
+    addVer("v_sparse", "video", {
+      macPath: "/Users/tiny/screen.mp4",
+      probe: { duration: 5, width: 1280, height: 720, fps: 30, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac", keyGap: 6 },
+    });
+    expect(await run("v_sparse", "proxy")).toBe(true);
+    // normal browser-playable .mp4 -> still refused when >= original
+    addVer("v_mp4", "video", {
+      macPath: "/Users/tiny/normal.mp4",
+      mime: "video/mp4",
+      probe: { duration: 5, width: 1280, height: 720, fps: 30, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac", keyGap: 1 },
+    });
+    expect(await run("v_mp4", "proxy")).toMatchObject({ ok: false, status: 409, body: { message: REFUSED_PROOF } });
+  });
+
   it("R-A2 replaced: the team-proxy queue is gone, so a library under none never gets a proxy job from a computer's report", async () => {
     const report = await import("./report");
     expect(report).not.toHaveProperty("teamProxies");

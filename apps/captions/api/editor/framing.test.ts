@@ -126,6 +126,20 @@ describe("reframing: a crop window that follows the subject", () => {
     // one of the two missed for a moment: the window stays over both, never a cut to the one still seen
     const blink = speakerTargets(frames.map((f) => ({ ...f, faces: f.t === 0.1 ? [{ ...right, x: 0.52 }] : [{ ...left, x: 0.4 }, { ...right, x: 0.52 }] })), turns, { 1: [1], 2: [2] }, 0.32);
     expect(blink.map((o) => [o.c, !!o.jump])).toEqual(near.map((o) => [o.c, !!o.jump]));
+    // the listener drops out while the active speaker stays visible: still holds the two-shot within 1 s
+    const listenerDrop = speakerTargets(frames.map((f) => ({ ...f, faces: f.t === 0.1 ? [{ ...left, x: 0.4 }] : [{ ...left, x: 0.4 }, { ...right, x: 0.52 }] })), turns, { 1: [1], 2: [2] }, 0.32);
+    expect(listenerDrop.map((o) => [o.c, !!o.jump])).toEqual(near.map((o) => [o.c, !!o.jump]));
+    // both remain visible and walk apart past 0.85 * win: cuts to the speaker immediately
+    const apart = speakerTargets(
+      [
+        { t: 0, faces: [{ ...left, x: 0.4 }, { ...right, x: 0.52 }] },
+        { t: 0.1, faces: [{ ...left, x: 0.15 }, { ...right, x: 0.7 }] },
+      ],
+      turns,
+      { 1: [1], 2: [2] },
+      0.32,
+    );
+    expect(apart).toEqual([{ t: 0, c: 0.51 }, { t: 0.1, c: 0.2, jump: true }]);
   });
 
   it("does not cut to a turn too short to hold (a 'yes' from the one listening)", () => {

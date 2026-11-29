@@ -18,7 +18,7 @@ import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, tilePictures } from "../animation-styles";
 import type { StepContext } from "../engine";
 import { previewSize } from "../preview";
-import { ownerOf, readDraft, readStep, saveDraft } from "../store";
+import { AI_NOTE, ownerOf, plainWhy, readDraft, readStep, saveDraft } from "../store";
 import { sourceOf } from "../timeline";
 import { cardWindow, placeCards, type CardClip } from "./place";
 import { scriptThrew } from "./device";
@@ -69,7 +69,7 @@ export const withdraw = (db: DatabaseSync, vid: string) => void db.prepare("DELE
 /** A Mac of the account that draws cards (it said so when it last asked for work) and is on. */
 const macOn = (actor: string) => listDevices((d) => d.owner === actor && !!d.kinds?.includes(CARDS_DRAW_KIND) && isOnline(d.id)).length > 0;
 
-const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").trim().slice(0, 200);
+const reason = (e: unknown) => plainWhy(e instanceof Error ? e.message : String(e))?.replace(/\s+/g, " ").trim().slice(0, 200) ?? "the cards could not be made";
 /** Why a draw ended without `done`, in words for the person: the Mac's own sentence, or what the queue recorded. */
 const drawFailure = (error: string | null | undefined) =>
   !error ? "the draw failed" : error === "Stopped" ? "the draw was stopped" : /^(device went quiet|lease expired)$/.test(error) ? "the Mac went offline while drawing" : error;
@@ -295,7 +295,8 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     const laid = placeCards(draft.timeline, clips);
     left.push(...laid.notes);
     // a new cut the AI made: looked at again before Review (critique.ts), an earlier look's verdict gone with the old cut
-    await saveDraft(editId, variant, { timeline: laid.timeline, notes: draft.notes, due: 1 });
+    const ai = `${AI_NOTE} (cards)`;
+    await saveDraft(editId, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], due: 1 });
   }
   if (left.join("\n") !== (st.left ?? []).join("\n")) await saveCards(editId, variant, { ...st, left });
 }

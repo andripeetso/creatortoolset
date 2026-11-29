@@ -77,7 +77,7 @@ const body = async (c: C): Promise<Record<string, unknown>> => {
 };
 
 /** A request an AI makes (one of its tools' own calls, or one with an AI key), not the person at their own screen. */
-const viaTool = (c: C) => !!innerCall.getStore() || !!c.req.header("authorization");
+const viaTool = (c: C) => !!innerCall.getStore() || (!!c.req.header("authorization") && !c.get("clientSession"));
 
 /**
  * The edit, when the caller sees it, with who they are to it; null (answer 404) otherwise. `use`: they change it, run
@@ -229,7 +229,8 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
   let placed = 0;
   for (const { id, src, sound } of ready) {
     if (!(src.w > 0 || sound)) continue;
-    const len = Math.max(1, Math.floor((src.dur * fps) / src.fps));
+    const len = Math.floor((src.dur * fps) / src.fps);
+    if (len < 1) continue;
     timeline.sources[id] = src;
     placed++;
     const link = `c${placed}`;
@@ -267,8 +268,9 @@ editorApp.post("/empty", async (c) => {
         : c.json({ error: "These clips have no video or sound", code: "invalid" }, 400);
   }
   const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
-  const e = sources.length
-    ? await createEdit(user.username, { ...name, sources }, viaTool(c), projectId)
+  const placedSources = built ? Object.keys(built.timeline.sources) : [];
+  const e = placedSources.length
+    ? await createEdit(user.username, { ...name, sources: placedSources }, viaTool(c), projectId)
     : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
   if (!e) return notFound(c);
   if (built) {
@@ -508,30 +510,32 @@ editorApp.post("/:id/pass", async (c) => {
  * `proxied` (the play route gives its proxy) and, from a check, `failed`.
  */
 async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
-  const r = await load(c);
+  const r = await load(c, !checkOnly);
   if (!r) return notFound(c);
+  const canQueue = !checkOnly && mayChange(c.get("user"), "media");
   let ids: string[];
   if (Array.isArray(b.versions)) {
     ids = [...new Set(b.versions.filter(isId))];
     if (ids.length > PLACES_MAX) return c.json({ error: `At most ${PLACES_MAX} versions`, code: "invalid" }, 400);
   } else {
-    const set = new Set<string>(r.e.sources);
+    const set = new Set<string>();
     const drafts = typeof b.draft === "string" ? [b.draft] : draftNames(r.e.id);
     for (const n of drafts) {
       const tl = readDraft(r.e.id, n)?.timeline;
       if (!tl) continue;
       for (const [k, s] of Object.entries(tl.sources)) if (!s.file) set.add(String(s.versionId ?? k));
     }
+    for (const s of r.e.sources) set.add(s);
     ids = [...set].filter(isId).slice(0, PLACES_MAX);
   }
   const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[], proxied: [] as string[] };
   if (!ids.length) return c.json(out);
   const rows = libraryDb()
     .prepare(
-      `SELECT v.id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.id IN (SELECT value FROM json_each(?))`,
+      `SELECT v.id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id
+       WHERE l.workspace_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.id IN (SELECT value FROM json_each(?))`,
     )
-    .all(JSON.stringify(ids)) as { id: string; library_id: string }[];
+    .all(r.e.workspaceId, JSON.stringify(ids)) as { id: string; library_id: string }[];
   const byLib = new Map<string, string[]>();
   for (const row of rows) {
     const list = byLib.get(row.library_id) ?? [];
@@ -539,7 +543,7 @@ async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
     byLib.set(row.library_id, list);
   }
   for (const [libId, libIds] of byLib) {
-    const res = await ensureLibraryProxies(r.user, libId, libIds, { check: checkOnly, prioritize: true, edit: true });
+    const res = await ensureLibraryProxies(r.user, libId, libIds, { check: !canQueue, retry: canQueue && b.retry === true, prioritize: true, edit: true });
     if (res) for (const k of ["queued", "pending", "light", "failed", "proxied"] as const) out[k].push(...res[k]);
   }
   return c.json(out);
@@ -677,7 +681,10 @@ editorApp.post("/:id/feedback", async (c) => {
   if (!busy) queueVersion(r.e, r.user);
   // the next version is made from the script or the shot list, never from a timeline: the planned versions the person
   // cut by hand since their last run are named, so whoever sent the note can say that cut is replaced (and kept: /restore)
-  const planned = new Set(readStep(r.e.id, "plan")?.plans.map((p) => p.name));
+  const planned = new Set([
+    ...(readStep(r.e.id, "plan")?.plans.map((p) => p.name) ?? []),
+    ...Array.from({ length: r.e.versions }, (_, i) => `v${i + 1}`),
+  ]);
   const byHand = draftNames(r.e.id).filter((n) => planned.has(n) && cutByHand(readDraft(r.e.id, n)));
   return c.json({ ...viewFor(r, readEdit(r.e.id)!), queued: !busy, ...(byHand.length ? { byHand } : {}) });
 });
@@ -886,7 +893,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     base = filed.timeline;
     on = ` on version ${at.n}`;
   }
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
   // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
   if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
   const edits = cleanEdits(b.edits);
@@ -908,8 +915,8 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
 
 /** A cut kept as the draft (the one it replaces kept as a revision), with a note of what changed, so a later chat turn knows. */
 async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<ReturnType<typeof readDraft>>, timeline: Timeline, what: string) {
-  // an AI key's cut (a chat's editor_cut) is not the person's own
-  const by = c.req.header("authorization") && !c.req.header("cookie") ? AI_NOTE : HAND_NOTE;
+  // an AI tool or key's cut (a chat's editor_cut) is not the person's own; a paired device's session is
+  const by = viaTool(c) ? AI_NOTE : HAND_NOTE;
   // the earlier cuts stay with it, the last five in all, so the chat knows every change, not only the newest
   const isCut = (n: string) => n.startsWith(HAND_NOTE) || n.startsWith(AI_NOTE);
   let older = d.notes.filter(isCut).length - 4;
@@ -931,7 +938,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const nle = b.timeline as NleTimeline | undefined;
   if (!nle || typeof nle !== "object" || typeof nle.tracks !== "object" || typeof nle.sources !== "object" || typeof nle.timeline !== "object") return bad("timeline is the editor's whole timeline");
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
   const added = Object.keys(nle.sources).filter((k) => !d.timeline.sources[k]);
   if (added.length && (await editSources(r.user, added)) !== r.e.workspaceId) return bad("A clip on the timeline isn't in this edit's workspace's Media Library");
   const db = libraryDb();
@@ -963,7 +970,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
   const rev = handCut(r.e.id, name, d);
   if (rev === null || !(await restoreRevision(r.e.id, name, rev))) return notFound(c);
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
@@ -1103,7 +1110,7 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
   const file = typeof b.file === "string" && b.file.trim() ? b.file.trim().slice(0, 200) : "timeline";
   if (typeof b.text !== "string" || !b.text.trim()) return bad("text is the timeline file's contents");
   if (b.text.length > MAX_TIMELINE_BYTES) return bad("That timeline file is too big");
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
   const asker = c.req.query("device");
   const m = await mediaPaths(r.e, Object.keys(d.timeline.sources), d.timeline.sources, false, asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
   const files = { ...m.files, ...postFiles(r.e.id, name) };

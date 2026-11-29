@@ -9,7 +9,7 @@ import { env } from "../lib/env";
 import { sha256File } from "../lib/uploads";
 import { fingerprint } from "../library/fingerprint";
 import { looksLikeSong, probe, type ProbeSummary } from "../library/media/probe";
-import { isUnplayable, makeProxy, wantsProxy } from "../library/media/proxy";
+import { farApart, isUnplayable, makeProxy, wantsProxy, type Keyed } from "../library/media/proxy";
 import { makeSprite } from "../library/media/sprite";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
@@ -98,7 +98,7 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
     const quick = await quickPrint(src);
     return { files: {}, probe: (await probe(src)) as unknown as Record<string, unknown>, ...(quick ? { quick } : {}) };
   }
-  const p = lib.probe as unknown as ProbeSummary | undefined;
+  const p = lib.probe as unknown as Keyed | undefined;
   if (!p) throw new Error("The file is not probed yet");
   if (kind === "thumb") return { files: { thumb: (await makeThumb(src, out("thumb.jpg"), p.duration, !!p.cover, p.turn), out("thumb.jpg")) } };
   // as a Mac's stills: cut upright from the file as it is, the clip's own turn added by the server (describe.ts)
@@ -106,7 +106,10 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
   // no proxy when it is no smaller than the original: the server then keeps the original as its light copy
   // one kept on this computer leaves the disk its free-space floor (cache.ts roomFor), else none is made and the original plays
   if (kind === "proxy" && lib.keepProxy && !roomFor(proxyBytes(sizeOf(src) ?? 0, p.duration, lib.proxy?.quality))) return { files: {} };
-  if (kind === "proxy") return { files: (await makeProxy(src, out("proxy.mp4"), !!p.cover || !p.vcodec, lib.proxy?.quality, p.duration, isUnplayable(p))) ? { proxy: out("proxy.mp4") } : {} };
+  if (kind === "proxy") {
+    const far = farApart(p);
+    return { files: (await makeProxy(src, out("proxy.mp4"), !!p.cover || !p.vcodec, lib.proxy?.quality, far ? 0 : p.duration, far || isUnplayable(p))) ? { proxy: out("proxy.mp4") } : {} };
+  }
   if (kind === "wave") return { files: { wave: (await makeWave(src, out("wave.json"), !!p.acodec), out("wave.json")) } };
   if (kind === "sprite") return { files: { sprite: (await makeSprite(src, out("sprite.jpg"), p.duration, p.turn), out("sprite.jpg")) } };
   if (kind === "fingerprint") return { files: {}, fingerprint: JSON.stringify(await fingerprint(src)) };
@@ -149,7 +152,7 @@ export async function scratchRoom(): Promise<boolean> {
 }
 
 /** What a library job reads: video, sound and pictures, by extension. */
-const MEDIA = /\.(mp4|mov|m4v|mxf|mts|m2ts|avi|mkv|webm|3gp|mpg|mpeg|wav|mp3|m4a|aac|aif|aiff|flac|ogg|opus|jpe?g|png|heic|heif|tiff?|webp)$/i;
+const MEDIA = /\.(mp4|mov|m4v|mxf|mts|m2ts|avi|mkv|webm|3gp|mpg|mpeg|wav|mp3|m4a|aac|aif|aiff|caf|flac|ogg|opus|jpe?g|png|heic|heif|tiff?|webp)$/i;
 
 const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 

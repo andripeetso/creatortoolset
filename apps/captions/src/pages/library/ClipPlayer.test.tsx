@@ -493,6 +493,24 @@ describe("on This Mac (kind === 'mac')", () => {
     await act(async () => { resolvePost(Response.json({ queued: ["v1"] })); });
     expect(host.textContent).toContain("Making a proxy");
   });
+
+  it("failing audio playback on This Mac also queues a local proxy", async () => {
+    useAuth.setState({ kind: "mac" });
+    delete document.documentElement.dataset.macPlaces;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, method: init?.method, body: init?.body ? String(init.body) : undefined });
+        return Response.json({ queued: ["v1"] });
+      }),
+    );
+    await act(async () => r.render(<ClipPlayer asset={{ ...card, kind: "audio" }} detail={{ state: "ready", jobs: [] } as unknown as AssetDetail} media={createRef()} startAt={0} actions={slot} />));
+    await act(async () => void host.querySelector("audio")!.dispatchEvent(new Event("error")));
+    await act(async () => {});
+    expect(calls).toEqual([{ url: "/api/library/lib/proxies", method: "POST", body: JSON.stringify({ versions: ["v1"] }) }]);
+    expect(host.textContent).toContain("Making a proxy");
+  });
 });
 
 describe("the clip's keys", () => {

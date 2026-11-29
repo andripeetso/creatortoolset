@@ -626,5 +626,94 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     `);
     expect(await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_hidden"] }))).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
   });
+
+  it("POST /:id/feedback reports byHand when plan.json is absent; draftStep keeps a version with a restorable handCut", async () => {
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Hand first" }));
+    await saveDraft(id, "v1", { timeline: cutOf(), notes: ["Cut by hand on the timeline: the whole timeline saved"] });
+    const fb = await json<{ byHand?: string[]; queued: boolean }>(call("maker", "POST", `/api/editor/${id}/feedback`, { text: "Tighter opening" }));
+    expect(fb.byHand).toEqual(["v1"]);
+    // while a whole-edit job is queued, /restore is refused with 409 instead of racing the run
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`)).status).toBe(409);
+    await stopAll(id);
+
+    // draftStep preserves a version whose current draft is AI-made but has a restorable handCut revision
+    const { draftStep } = await import("./timeline");
+    const { draftNames, readEdit } = await import("./store");
+    await saveStep(id, "plan", { lines: [], plans: [{ name: "v1", title: "A", lines: [] }], notes: [] });
+    await saveDraft(id, "v3", { timeline: cutOf(), notes: ["Cut by hand on the timeline: the whole timeline saved"] });
+    await saveDraft(id, "v3", { timeline: cutOf(), notes: ["Cut by the AI (B-roll)"], due: 1 });
+    await draftStep({ edit: readEdit(id)!, job: { actor: "maker" } as never, variant: "", signal: new AbortController().signal });
+    expect(draftNames(id)).toContain("v3");
+    await stopAll(id);
+  });
+
+  it("saveCutDraft attributes a paired device's bearer session as Cut by hand, not Cut by the AI", async () => {
+    const id = await made();
+    await saveDraft(id, "v1", { timeline: cutOf(), notes: [] });
+    const { issueSession } = await import("../lib/clients");
+    const { token } = issueSession({ subject: "maker", scopes: ["read", "write"], client: { label: "iPhone", deviceType: "mobile" } });
+    const res = await app.request(`/api/editor/${id}/drafts/v1/cut`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ edits: [{ key: "V1:0", label: "First line", head: -5 }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(readDraft(id, "v1")!.notes.at(-1)).toMatch(/^Cut by hand on the timeline:/);
+    await stopAll(id);
+  });
+
+  it("POST /empty omits skipped stills and sub-1-frame clips from edit.sources", async () => {
+    const db = libraryDb();
+    db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a1'").run(
+      JSON.stringify({ duration: 3, width: 1080, height: 1920, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" }),
+    );
+    // 0.01 s at 60 fps -> dur=1 at 60 fps -> floor(1 * 30 / 60) = 0 frames at 30 fps timeline
+    db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a2'").run(
+      JSON.stringify({ duration: 0.01, width: 1080, height: 1920, fps: 60, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p" }),
+    );
+    const res = await call("maker", "POST", "/api/editor/empty", { name: "Skip tiny", sources: ["ver_a1", "ver_a2"] });
+    expect(res.status).toBe(201);
+    const made = await json<{ id: string; placed: number; skipped: number }>(res);
+    expect(made).toMatchObject({ placed: 1, skipped: 1 });
+    expect((await json<Edit>(call("maker", "GET", `/api/editor/${made.id}`))).sources).toEqual(["ver_a1"]);
+  });
+
+  it("POST/GET /:id/proxies enforces workspace scope, read-only media guard, and draft-first selection", async () => {
+    const db = libraryDb();
+    db.exec(`
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES
+        ('ast_ro4k', 'lib_a', 'video', 'RO 4K', 'ver_ro4k', 'maker', 0, NULL),
+        ('ast_b4k', 'lib_b', 'video', 'Other WS 4K', 'ver_b4k', 'other', 0, NULL);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_ro4k', 'ast_ro4k', 1, 'kro4k', 1000, 'xro4k', 'ready', 'maker', 0, '{"duration":5,"width":3840,"height":2160,"fps":30,"rotation":0,"format":"mov,mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}'),
+        ('ver_b4k', 'ast_b4k', 1, 'kb4k', 1000, 'xb4k', 'ready', 'other', 0, '{"duration":5,"width":3840,"height":2160,"fps":30,"rotation":0,"format":"mov,mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}');
+    `);
+    const { id } = await json<{ id: string }>(create("maker", ["ver_ro4k"]));
+    // cross-workspace version id passed in body is filtered out
+    expect(await json(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_b4k"] }))).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
+    // read-only media user gets status check without queueing
+    findUser("maker")!.read = ["media"];
+    try {
+      const ro = await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_ro4k"] }));
+      expect(ro.queued).toEqual([]);
+      expect(db.prepare("SELECT 1 FROM jobs WHERE version_id = 'ver_ro4k' AND kind = 'proxy'").get()).toBeUndefined();
+    } finally {
+      findUser("maker")!.read = [];
+    }
+    // GET ?draft=v1 collects the open draft's clips before edit.sources so >PLACES_MAX edit.sources cannot crowd them out
+    const { readEdit, saveEdit } = await import("./store");
+    const e = readEdit(id)!;
+    await saveEdit({ ...e, sources: Array.from({ length: 205 }, (_, i) => `ver_pad_${i}`) });
+    await saveDraft(id, "v1", {
+      timeline: {
+        name: "Hook v1", fps: 30, width: 1080, height: 1920, tracks: emptyTracks(), markers: [],
+        sources: { ver_ro4k: { versionId: "ver_ro4k", name: "RO 4K", fps: 30, tc: 0, dur: 150, w: 3840, h: 2160 } },
+      },
+      notes: [],
+    });
+    db.prepare("INSERT OR IGNORE INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_ro4k', 'proxy', 'p/ver_ro4k.mp4', 100)").run();
+    const checked = await json<{ proxied: string[] }>(call("maker", "GET", `/api/editor/${id}/proxies?draft=v1`));
+    expect(checked.proxied).toContain("ver_ro4k");
+  });
 });
 

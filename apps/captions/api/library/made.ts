@@ -76,7 +76,7 @@ const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: str
         AND NOT EXISTS (SELECT 1 FROM collection_items fi JOIN collections fc ON fc.id = fi.collection_id WHERE fi.asset_id = a.id AND fc.blur = 'no'))))`,
     open: `${BLUR_SQL} = 'yes'`,
   },
-  proxy: { job: "proxy", of: "a.kind = 'video'", have: derived("proxy") },
+  proxy: { job: "proxy", of: "a.kind IN ('video', 'audio')", have: derived("proxy") },
   // a video indexed on a Mac: its probe has no sound codec (on-mac.ts), and it gets a transcript all the same
   transcribe: {
     job: "transcribe",

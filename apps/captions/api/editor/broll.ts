@@ -10,7 +10,7 @@ import { enqueueJob } from "../library/jobs";
 import { Waiting } from "./analyze";
 import { gazeWanted, onScreen, readGaze, stretches, subtract } from "./lookaway";
 import { brollMinFrames } from "./qa";
-import { ownerOf, readDraft, saveDraft, seesClip, sourcesWorkspace, type EditMeta } from "./store";
+import { AI_NOTE, ownerOf, plainWhy, readDraft, saveDraft, seesClip, sourcesWorkspace, type EditMeta } from "./store";
 import { afterIntro, introAgain } from "./intro";
 import { noPicture, sourceOf } from "./timeline";
 import type { StepContext } from "./worker";
@@ -388,7 +388,10 @@ export function lookAways(edit: Pick<EditMeta, "id" | "workspaceId">, actor: str
     if (out && on && now - lookAsked.get(vid)! < LOOK_MS) throw new Waiting(LOOK_WAKE_S, LOOK_LINE);
     if (row) {
       db.prepare("DELETE FROM edit_jobs WHERE version_id = ? AND kind = ?").run(vid, LOOKAWAY_KIND);
-      if (row.state !== "done") notes.push(`${BROLL_NOTE}where the eyes leave the lens was not found (${row.error ?? (on ? "the Mac took over 10 minutes" : "the Mac went offline")})`);
+      if (row.state !== "done") {
+        const why = row.error ? (plainWhy(row.error) ?? "the Mac could not measure it") : on ? "the Mac took over 10 minutes" : "the Mac went offline";
+        notes.push(`${BROLL_NOTE}where the eyes leave the lens was not found (${why})`);
+      }
     }
     lookAsked.delete(vid);
   }
@@ -434,5 +437,6 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   const notes = [...look.notes, ...placed.notes];
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);
   // a new cut the AI made: looked at again before Review (critique.ts), an earlier look's verdict gone with the old cut
-  await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE)), ...notes], due: 1 });
+  const ai = `${AI_NOTE} (B-roll)`;
+  await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai), ...notes, ai], due: 1 });
 }

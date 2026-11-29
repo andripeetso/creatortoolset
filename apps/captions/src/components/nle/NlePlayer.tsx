@@ -76,7 +76,10 @@ const LIBRARY_PLAY = /^\/api\/library\/media\/[^/?#]+\/play(?:[?#]|$)/;
 /** The line for a clip that didn't load: a Mac file asks the Mac app (409 disk_away, 403 not allowed); a library `/play`
  *  URL does a 1-byte range request so 409 reasons and codec failures surface instead of a generic error. */
 export async function whyNot(url: string): Promise<string | undefined> {
-  if (url.startsWith("ctlocal://media/")) return pathLine(await localFileState(url));
+  if (url.startsWith("ctlocal://media/")) {
+    const st = await localFileState(url);
+    return st?.state === "here" ? "This format needs a proxy to play here" : pathLine(st);
+  }
   if (!LIBRARY_PLAY.test(url)) return undefined;
   try {
     const r = await fetch(url, { headers: { Range: "bytes=0-0" } });

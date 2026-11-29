@@ -131,12 +131,56 @@ describe("an opened edit's clips that play as they are", () => {
       // asked again: on its way, and the phone clip is not read a second time
       expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
       expect(keyGap).toHaveBeenCalledTimes(2);
-      // its job failed: a check says so, and the next ask queues it again
+      // its job failed: both check and normal open report failed without auto-requeueing; explicit retry requeues it
       d.prepare("UPDATE jobs SET state = 'failed' WHERE version_id = 'screen' AND kind = 'proxy'").run();
       expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, check: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [] });
-      expect((await ensureLibraryProxies("ana", "lib", both, { edit: true }))!.queued).toEqual(["screen"]);
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, retry: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
+      // retry on a failed job that still cannot be queued (dense keyframes <= SPARSE_S) keeps it in failed
+      d.prepare("INSERT OR REPLACE INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib', 'phone', 'proxy', 'failed', 'ana')").run();
+      expect(await ensureLibraryProxies("ana", "lib", ["phone"], { edit: true, retry: true })).toEqual({ queued: [], pending: [], light: [], failed: ["phone"], proxied: [] });
+      d.prepare("DELETE FROM jobs WHERE version_id = 'phone' AND kind = 'proxy'").run();
+
+      // non-local storage library (e.g. S3): keyGap is never measured even with edit: true on Mac server
+      d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_s3', 't', 'Cloud', 's3', ?, 0)").run(JSON.stringify({ proxy: false, proxyQuality: "standard" }));
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_s3v', 'lib_s3', 'video', 's3v', 's3v', 'ana', 0)").run();
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('s3v', 'a_s3v', 1, 'libraries/lib_s3/v/s3v/source', 100, 'sha-s3', ?, 'ready', 'ana', 0)").run(JSON.stringify(H264_720));
+      vi.mocked(keyGap).mockClear();
+      expect(await ensureLibraryProxies("ana", "lib_s3", ["s3v"], { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
+      expect(keyGap).not.toHaveBeenCalled();
     } finally {
       delete process.env.CT_SERVER;
+    }
+  });
+
+  it("handles unplayable audio clips, older versions, originalsOnly proxied visibility, and made.ts audio proxy counts", async () => {
+    const OGG = { duration: 5, width: 0, height: 0, fps: 0, rotation: 0, format: "ogg", vcodec: "", pixFmt: "", acodec: "opus" };
+    const MP3 = { duration: 5, width: 0, height: 0, fps: 0, rotation: 0, format: "mp3", vcodec: "", pixFmt: "", acodec: "mp3" };
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_ogg', 'lib', 'audio', 'voice.ogg', 'ogg1', 'ana', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ogg1', 'a_ogg', 1, 'libraries/lib/v/ogg1/source', 100, 'sha-ogg', ?, 'ready', 'ana', 0)").run(JSON.stringify(OGG));
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_mp3', 'lib', 'audio', 'song.mp3', 'mp31', 'ana', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('mp31', 'a_mp3', 1, 'libraries/lib/v/mp31/source', 100, 'sha-mp3', ?, 'ready', 'ana', 0)").run(JSON.stringify(MP3));
+    // non-current version on a video asset
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('old_v1', 'a_hd720', 0, 'libraries/lib/v/old_v1/source', 100, 'sha-old', ?, 'ready', 'ana', 0)").run(JSON.stringify(HEVC_4K));
+
+    // made.ts counts unplayable audio (.ogg) as missing proxy, not playable audio (.mp3)
+    const { libraryMade } = await import("./made");
+    const before = (await libraryMade("lib", "ana")).find((m) => m.kind === "proxy")!;
+    expect(before.missing).toBeGreaterThanOrEqual(1);
+
+    const res = await ensureLibraryProxies("ana", "lib", ["ogg1", "mp31", "old_v1"]);
+    expect(res!.queued.slice().sort()).toEqual(["ogg1", "old_v1"]);
+
+    // after queueing ogg1, made.ts reflects it as queued and missing dropped by 1 (mp31 never counted as missing)
+    const after = (await libraryMade("lib", "ana")).find((m) => m.kind === "proxy")!;
+    expect(after.missing).toBe(before.missing - 1);
+
+    // originalsOnly non-Mac server does not report proxied for a stored original's proxy
+    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'originals') WHERE id = 'lib'").run();
+    try {
+      expect((await ensureLibraryProxies("ana", "lib", ["hasproxy"], { check: true }))!.proxied).toEqual([]);
+    } finally {
+      d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.upload') WHERE id = 'lib'").run();
     }
   });
 });

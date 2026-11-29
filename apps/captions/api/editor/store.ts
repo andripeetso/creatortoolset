@@ -767,7 +767,7 @@ interface JobDbRow {
 // error's name, an encoder's and SQLite's own words.
 // shortcut: told by its looks; give the steps an error type for their own lines when one of those is taken for this
 const PRINTED =
-  /\n|(^|[\s'"(:=])(\/|[A-Za-z]:\\)[\w.-]+[/\\]|\bE(NOENT|ACCES|PERM|EXIST|NOSPC|PIPE|CONN\w+|TIMEDOUT|MFILE|BUSY|ISDIR|NOTDIR|IO)\b|\b[A-Z][A-Za-z]*(Error|Exception)\b|SQLITE_|\[[^\]]* @ 0x|^\[|Unexpected (token|end|identifier)|Cannot read propert|is not (a function|iterable|defined|valid JSON)|constraint failed|database is locked|fetch failed|exited( with)?( code)? \d|Invalid (data|argument)|Conversion failed|Error (opening|while|initializing)/;
+  /\n|(^|[\s'"(:=])(\/|[A-Za-z]:\\)[\w.-]+[/\\]|\bE(NOENT|ACCES|PERM|EXIST|NOSPC|PIPE|CONN\w+|TIMEDOUT|MFILE|BUSY|ISDIR|NOTDIR|IO)\b|\b[A-Z][A-Za-z]*(Error|Exception)\b|SQLITE_|\[[^\]]* @ 0x|^\[|Unexpected (token|end|identifier)|Cannot read propert|is not (a function|iterable|defined|valid JSON)|constraint failed|database is locked|fetch failed|exited( with)?( code)? \d|Invalid (data|argument)|Conversion failed|Error (opening|while|initializing)|Unknown encoder|No such filter|does not contain any stream|Could not write header|Too many packets buffered|Broken pipe|moov atom not found/;
 
 /**
  * Why a step failed, as a person may read it: the line the step wrote for them, or null for what a program printed

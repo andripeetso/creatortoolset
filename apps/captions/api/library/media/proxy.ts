@@ -9,8 +9,8 @@ const PLAYABLE_AUDIO = ["aac", "mp3", "opus", "vorbis"];
 
 /** True when the browser cannot play this probed file directly without a proxy. */
 export function isUnplayable(p: ProbeSummary): boolean {
-  // never an Ogg file (.ogg, .opus): Safari and the apps play it only from macOS 15.4 and iOS 18.4
-  if (p.cover || !p.vcodec) return !PLAYABLE_AUDIO.includes(p.acodec) || p.format === "ogg";
+  // never an Ogg file (.ogg, .opus) or Matroska audio-only file: Safari and the apps don't play them directly
+  if (p.cover || !p.vcodec) return !PLAYABLE_AUDIO.includes(p.acodec) || p.format === "ogg" || p.format.includes("matroska");
   return !browserPlayable(p);
 }
 
@@ -45,17 +45,40 @@ export type Keyed = ProbeSummary & { /** seconds: the longest wait between two k
 /** Its keyframes are too far apart to scrub: its proxy is kept whatever its size, and made at the quality's own rate. */
 export const farApart = (p: Keyed): boolean => (p.keyGap ?? 0) > SPARSE_S;
 
-/** The longest wait between two keyframes among `packets` (ffprobe's, in any order), the wait after the last one too. */
-export function gapOf(packets: { pts_time?: string; flags?: string }[]): number {
-  const at = packets.map((x) => Number(x.pts_time)).filter(Number.isFinite);
-  const keys = packets.filter((x) => x.flags?.includes("K")).map((x) => Number(x.pts_time)).filter(Number.isFinite).sort((a, b) => a - b);
-  if (!keys.length) return 0;
-  return Math.max(Math.max(...at) - keys[keys.length - 1]!, ...keys.slice(1).map((k, i) => k - keys[i]!));
+const packetTime = (x: { pts_time?: string; dts_time?: string }): number => {
+  const pts = x.pts_time !== undefined && x.pts_time !== "" ? Number(x.pts_time) : NaN;
+  if (Number.isFinite(pts)) return pts;
+  return x.dts_time !== undefined && x.dts_time !== "" ? Number(x.dts_time) : NaN;
+};
+
+/** The longest wait between two keyframes among `packets` (ffprobe's, in any order), the waits before the first and after the last too. */
+export function gapOf(packets: { pts_time?: string; dts_time?: string; flags?: string }[]): number {
+  let min = Infinity;
+  let max = -Infinity;
+  const keys: number[] = [];
+  for (const x of packets) {
+    const t = packetTime(x);
+    if (!Number.isFinite(t)) continue;
+    if (t < min) min = t;
+    if (t > max) max = t;
+    if (x.flags?.includes("K")) keys.push(t);
+  }
+  if (min === Infinity) return 0;
+  if (!keys.length) return max - min;
+  keys.sort((a, b) => a - b);
+  let best = Math.max(keys[0]! - min, max - keys[keys.length - 1]!);
+  for (let i = 1; i < keys.length; i++) {
+    const d = keys[i]! - keys[i - 1]!;
+    if (d > best) best = d;
+  }
+  return best;
 }
 
 /** The longest wait between two keyframes in the first seconds of a video file. Only packet headers are read, no frame is decoded. */
 export async function keyGap(file: string): Promise<number> {
-  const json = (await ffprobe(file, ["-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-read_intervals", `%+${GAP_READ_S}`])) as { packets?: { pts_time?: string; flags?: string }[] };
+  const json = (await ffprobe(file, ["-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time,flags", "-read_intervals", `%+${GAP_READ_S}`], 8000)) as {
+    packets?: { pts_time?: string; dts_time?: string; flags?: string }[];
+  };
   return gapOf(json.packets ?? []);
 }
 

@@ -138,7 +138,7 @@ export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, 
     const [num, den] = frameDuration(tl.fps);
     // fps after it: ffmpeg 7.1's setpts leaves each frame with no length, and its constant-rate output then drops about
     // one frame in six of a chain that ends on one (the shot came out short)
-    out.push(`setpts=N*${num}/${den}/TB`, `fps=${den}/${num}`);
+    out.push(`setpts=round(N*${num}/${den}/TB)`, `fps=${den}/${num}`);
   }
 
   // the frame's scale over time (punch, zoom) and a margin to shake in, drawn by one scale and a crop
@@ -246,7 +246,7 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
     inputs.push("-ss", (it.in / tl.sources[it.src]!.fps).toFixed(6), "-i", files[it.src]!);
     const fades = fadeFilter(it, 0, it.len, tl.fps, true).map((f) => `${f},`).join("");
     chains.push(
-      `[${first + k}:a]atrim=0:${(it.len / tl.fps).toFixed(6)},asetpts=PTS-STARTPTS,${it.gainDb ? `volume=${it.gainDb}dB,` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
+      `[${first + k}:a]asetpts=PTS-STARTPTS,atrim=0:${(it.len / tl.fps).toFixed(6)},${it.gainDb ? `volume=${it.gainDb}dB,` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
     );
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
@@ -287,9 +287,11 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     let total = 0;
     const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
     const silent = await soundless(tl, files);
-    const voices = tl.tracks.A1.items.filter((x) => !silent.has(x.src));
+    const voices = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => x.enabled !== false && !silent.has(x.src));
+    let heard = false;
     for (const [j, v] of shots.entries()) {
       const a = voices.find((x) => v.link && x.link === v.link);
+      heard ||= !!a;
       const src = tl.sources[v.src]!;
       // an inset plays over the shot before it, from where that shot ends (pulled back when its source ends sooner)
       const prev = v.frame === "inset" ? shots[j - 1] : undefined;
@@ -331,21 +333,22 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     if (!list.length) throw new Error("The plan has no shots");
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    const song = tl.tracks.A2.items[0];
+    const rawSong = tl.tracks.A2.items[0];
+    const song = !tl.tracks.A2.mute && rawSong && rawSong.enabled !== false && !silent.has(rawSong.src) ? rawSong : undefined;
     const songSrc = song && tl.sources[song.src];
-    // nothing heard at all (every shot's sound off, no song): silence stays silence, as levelling it divides by zero
-    const norm = songSrc || voices.length || tl.tracks.A3.items.length ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
-    const songMix = songSrc
-      ? `[0:a]aresample=48000[x];[1:a]atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS,${song.gainDb ? `volume=${song.gainDb}dB,` : ""}aresample=48000,aformat=channel_layouts=stereo,afade=t=out:st=${Math.max(0, total - 0.6).toFixed(3)}:d=0.6[s];[x][s]amix=inputs=2:duration=first:normalize=0`
+    const songMix = song && songSrc
+      ? `[0:a]aresample=48000[x];[1:a]asetpts=PTS-STARTPTS,atrim=0:${total.toFixed(6)},${song.gainDb ? `volume=${song.gainDb}dB,` : ""}aresample=48000,aformat=channel_layouts=stereo,afade=t=out:st=${Math.max(0, total - 0.6).toFixed(3)}:d=0.6[s];[x][s]amix=inputs=2:duration=first:normalize=0`
       : null;
     // the sound effects (A3) mix under the bed, after the song (sfxMix)
     const sfx = sfxMix(tl, files, songSrc ? 2 : 1, songMix ? "[m]" : "[0:a]", ["A3"], (it) => !silent.has(it.src));
+    // nothing heard at all (every shot's sound off, no song, no sfx): silence stays silence, as levelling it divides by zero
+    const norm = songSrc || heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     const mix = sfx
       ? `${songMix ? `${songMix}[m];` : ""}${sfx.filter};[sfxm]${norm}[a]`
       : songMix ? `${songMix},${norm}[a]` : `[0:a]${norm}[a]`;
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
-      ...(songSrc ? ["-ss", (song.in / songSrc.fps).toFixed(6), "-i", files[song.src]!] : []),
+      ...(song && songSrc ? ["-ss", (song.in / songSrc.fps).toFixed(6), "-i", files[song.src]!] : []),
       ...(sfx?.inputs ?? []),
       "-filter_complex", mix,
       "-map", "0:v", "-map", "[a]",

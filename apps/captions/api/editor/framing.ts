@@ -201,7 +201,9 @@ export function speakerTargets(
     else {
       const f = fr.faces.find((x) => mine.has(x.id));
       // a face missed for a moment is held where it was (alone, or framed with another), not swapped for another one
-      missed = !f && !!was && was.split("+").some((id) => mine.has(Number(id))) && fr.t - last.t <= 1;
+      const prev = was ? was.split("+").map(Number) : [];
+      const pairDrop = prev.length > 1 && prev.some((id) => !fr.faces.some((x) => x.id === id));
+      missed = (!f || pairDrop) && !!was && prev.some((id) => mine.has(id)) && fr.t - last.t <= 1;
       const g = f ?? [...fr.faces].sort((a, b) => b.w - a.w)[0]!;
       pick = missed ? { key: was!, c: last.c } : { key: String(g.id), c: g.x + g.w / 2 };
     }

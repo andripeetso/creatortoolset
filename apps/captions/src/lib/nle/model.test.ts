@@ -6,6 +6,7 @@ import {
   closeGap, extract, lift, rateStretch, slide, type NleItem, addMarker, framesOfTimecode, freezeFrame, longestOf, setDuration, processingOf, setClipProcessing, setTimelineProcessing, markerAt, markersCsv, removeMarker, setMarker,
 } from "./model";
 import { valueAt } from "./keyframes";
+import { handCheck } from "./check";
 
 // A reel: two talking shots on V1 with their voice on A1 (linked), a B-roll clip on V2 and a song on A2.
 const reel = (): NleTimeline =>
@@ -347,6 +348,15 @@ describe("source viewer: marks, the marked part, laying it, looping", () => {
     expect(clipOfPart("b", 0, 30, 60, { seconds: 101 / 60 })).toMatchObject({ len: 50 });
     // a marked part ending inside the file still rounds to the nearest frame
     expect(clipOfPart("b", 0, 25, 30, { seconds: 10, from: 1, to: 3.44 })).toMatchObject({ in: 30, len: 61 });
+    // In at the final source frame of a 60 fps clip (dur 180) on a 24 fps timeline: clamps `in` back so 1 timeline frame fits
+    const end = clipOfPart("b", 0, 24, 60, { seconds: 3, from: 179 / 60, to: 3 });
+    expect(end).toEqual({ src: "b", rec: 0, in: 177, len: 1 });
+    const tl: NleTimeline = {
+      timeline: { fps: 24, width: 1080, height: 1920 },
+      sources: { b: { fps: 60, dur: 180 } },
+      tracks: { V1: { items: [end] } },
+    };
+    expect(handCheck(tl, { edj_version: 1, tracks: { V1: [] } })).toEqual([]);
   });
 
   it("F9 inserts the marked part at the playhead and pushes what is after; F10 overwrites", () => {

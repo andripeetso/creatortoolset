@@ -69,6 +69,12 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         URL(string: "\(scheme)://\(projectID)/\(file)")!
     }
 
+    /// Whether the gate's answer for `path` may be kept in `passed`: never a network disk, and never an unknown path
+    /// under `/Volumes/` (a cold-start or freshly mounted share not yet in the disk list fails closed).
+    static func mayCache(_ path: String, disks: [PlaceDisk]) -> Bool {
+        Places.disk(of: path, in: disks).map { !$0.network } ?? !path.hasPrefix("/Volumes/")
+    }
+
     /// The bytes a `Range` header asks for, clamped to the file. Nil when the header is not one range this server
     /// answers: malformed, several ranges, or starting past the end. Also nil for an empty file.
     static func byteRange(header: String?, size: Int64) -> ClosedRange<Int64>? {
@@ -79,15 +85,22 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         guard parts.count == 2 else { return nil }
         let start: Int64, end: Int64
         if let first = Int64(parts[0]) {
+            guard first >= 0, first < size else { return nil }
             start = first
-            end = Int64(parts[1]).map { min($0, size - 1) } ?? min(size - 1, first + openRangeCap - 1)
-        } else if let suffix = Int64(parts[1]), suffix > 0 {
+            if parts[1].isEmpty {
+                end = first + min(size - 1 - first, openRangeCap - 1)
+            } else if let last = Int64(parts[1]) {
+                end = min(last, size - 1)
+            } else {
+                return nil
+            }
+        } else if parts[0].isEmpty, let suffix = Int64(parts[1]), suffix > 0 {
             start = max(0, size - suffix)
             end = size - 1
         } else {
             return nil
         }
-        guard start >= 0, start < size, start <= end else { return nil }
+        guard start <= end else { return nil }
         return start...end
     }
 
@@ -105,7 +118,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             DispatchQueue.global(qos: .userInitiated).async {
                 if self.stream(URL(fileURLWithPath: hit.real), type: hit.type, url, range: range, task: task, only: hit) { return }
                 // not that file any more: forgotten, and the request starts again at the gate (if WebKit still wants it)
-                self.passedLock.withLock { self.passed[key] = nil }
+                self.passedLock.withLock { if self.passed[key]?.at == hit.at { self.passed[key] = nil } }
                 DispatchQueue.main.async { if self.live[ObjectIdentifier(task)] != nil { self.webView(webView, start: task) } }
             }
             return
@@ -213,8 +226,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 }
                 return
             case .file(let real, let type):
-                let network = Places.disk(of: real, in: Places.shared.diskList())?.network == true
-                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: network ? nil : key)
+                let cacheable = Self.mayCache(real, disks: Places.shared.diskList())
+                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: cacheable ? key : nil)
                 return
             }
         }
@@ -240,7 +253,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         }
         defer { try? handle.close() }
         if let only, only.dev != info.st_dev || only.ino != info.st_ino { return false }
-        if let keep {
+        if let keep, gateKept > 0 {
             let now = CFAbsoluteTimeGetCurrent()
             passedLock.withLock {
                 passed = passed.filter { now - $0.value.at < gateKept }

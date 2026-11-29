@@ -86,15 +86,54 @@ const SONG_TITLE = /\bofficial (music )?video\b|\bofficial audio\b|\blyric video
 /** A song, by its file's tags or its name: music, so it gets no transcript, description or duplicate check (worker.ts). */
 export const looksLikeSong = (title: string, p: ProbeSummary) => !!p.song || SONG_TITLE.test(title);
 
+/** Reads an EBML file's DocType ("matroska" or "webm") from its header; null when it is neither. */
+export async function ebmlDocType(file: string): Promise<"matroska" | "webm" | null> {
+  const f = await open(file, "r").catch(() => null);
+  if (!f) return null;
+  const buf = Buffer.alloc(128);
+  const { bytesRead } = await f.read(buf, 0, buf.length, 0).finally(() => f.close());
+  const b = buf.subarray(0, bytesRead);
+  if (b.length < 12 || b[0] !== 0x1a || b[1] !== 0x45 || b[2] !== 0xdf || b[3] !== 0xa3) return null;
+  const vint = (at: number, keepMask = false): [number, number] | null => {
+    if (at >= b.length || !b[at]) return null;
+    let w = 1;
+    for (let m = 0x80; !(b[at]! & m) && w <= 8; m >>= 1) w++;
+    if (w > 8 || at + w > b.length) return null;
+    let v = keepMask ? b[at]! : b[at]! & (0xff >> w);
+    for (let i = 1; i < w; i++) v = v * 256 + b[at + i]!;
+    return [v, at + w];
+  };
+  const hdr = vint(4);
+  if (!hdr) return null;
+  const end = Math.min(b.length, hdr[1] + hdr[0]);
+  for (let i = hdr[1]; i < end; ) {
+    const id = vint(i, true);
+    const sz = id && vint(id[1]);
+    if (!id || !sz || sz[1] + sz[0] > end) break;
+    if (id[0] === 0x4282) {
+      const doc = b.subarray(sz[1], sz[1] + sz[0]).toString("ascii").replace(/\0+$/, "");
+      return doc === "matroska" || doc === "webm" ? doc : null;
+    }
+    i = sz[1] + sz[0];
+  }
+  return null;
+}
+
 /** Probes a file with ffprobe, and where it was filmed. Rejects when ffprobe fails or the file is not media. */
 export async function probe(file: string): Promise<ProbeSummary> {
   // stream groups (a HEIC's tile grid) need ffprobe 7.1; an older one on PATH refuses the option and is asked without it
   const json = await ffprobe(file, ["-show_format", "-show_streams", "-show_stream_groups"]).catch(() => ffprobe(file, ["-show_format", "-show_streams"]));
   const p = parseProbe(json);
+  if (p.format === "matroska,webm") {
+    const doc = await ebmlDocType(file);
+    if (doc) p.format = doc;
+  }
   // a recording that was never finished (the recorder crashed) carries no length, and a video with none is read as a
   // still picture: its length is its picture's packets at its rate, counted in one pass over the file
-  if (!p.duration && p.fps && !p.cover && p.format.includes("matroska")) {
-    const n = await ffprobe(file, ["-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets"]).then((j) => Number(j.streams?.[0]?.nb_read_packets), () => 0);
+  if (!p.duration && p.fps && !p.cover && (p.format.includes("matroska") || p.format.includes("webm"))) {
+    const v = json.streams?.find((s) => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
+    const sel = typeof v?.index === "number" ? String(v.index) : "v:0";
+    const n = await ffprobe(file, ["-select_streams", sel, "-count_packets", "-show_entries", "stream=nb_read_packets"]).then((j) => Number(j.streams?.[0]?.nb_read_packets), () => 0);
     p.duration = Math.round((n / p.fps) * 1000) / 1000 || 0;
   }
   const exif = await photoExif(file);
@@ -120,15 +159,23 @@ export const hasSound = (file: string): Promise<boolean> =>
     () => true,
   );
 
-export function ffprobe(file: string, args: string[]): Promise<{ format?: Json; streams?: Json[]; stream_groups?: Json[] }> {
+export function ffprobe(file: string, args: string[], timeoutMs = 30_000): Promise<{ format?: Json; streams?: Json[]; stream_groups?: Json[] }> {
   return new Promise((resolve, reject) => {
     const p = spawnKillable("ffprobe", ["-v", "error", ...args, "-of", "json", file]);
     let out = "";
     let err = "";
+    let timedOut = false;
+    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; p.kill("SIGKILL"); }, timeoutMs) : undefined;
+    timer?.unref();
     p.stdout.on("data", (d) => (out += d.toString()));
     p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-    p.on("error", reject);
+    p.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
     p.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error(`ffprobe timed out after ${timeoutMs}ms`));
       if (code !== 0) return reject(new Error(err.trim() || `ffprobe exited ${code}`));
       try {
         resolve(JSON.parse(out));

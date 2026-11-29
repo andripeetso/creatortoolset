@@ -65,6 +65,13 @@ describe("why a step failed, as a person reads it", () => {
       "ffmpeg exited 234",
       "Error opening output files: Invalid argument",
       "TypeError: fetch failed",
+      "Unknown encoder 'libx265'",
+      "No such filter: 'scale2ref'",
+      "Output file #0 does not contain any stream",
+      "Could not write header for output file #0",
+      "Too many packets buffered for output stream 0:1.",
+      "Broken pipe",
+      "moov atom not found",
     ])
       expect(plainWhy(printed)).toBeNull();
     expect(plainWhy(null)).toBeNull();

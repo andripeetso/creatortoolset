@@ -54,7 +54,27 @@ describe("probe", () => {
     expect(needsProxy({ ...p, vcodec: "av1" })).toBe(true);
     // WebM holds Opus or Vorbis alone: VP9 with AAC is a Matroska file (a downloaded .mkv), which Safari and the apps don't play
     expect(browserPlayable({ ...p, format: "matroska,webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
+    expect(browserPlayable({ ...p, format: "matroska", vcodec: "vp9", acodec: "opus" })).toBe(false);
+    expect(browserPlayable({ ...p, format: "matroska", vcodec: "vp9", acodec: "" })).toBe(false);
+    expect(browserPlayable({ ...p, format: "webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
     expect(needsProxy({ ...p, format: "matroska,webm", vcodec: "vp9" })).toBe(true);
+  });
+
+  it("distinguishes real .mkv from .webm via EBML DocType even when both hold VP9/VP8", async () => {
+    const codec = /libvpx-vp9/.test(encoders) ? "libvpx-vp9" : /libvpx\b/.test(encoders) ? "libvpx" : null;
+    if (!codec) return;
+    const mkv = path.join(dir, "silent-vp.mkv");
+    const webm = path.join(dir, "silent-vp.webm");
+    ff(["-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=15", "-c:v", codec, "-pix_fmt", "yuv420p", mkv]);
+    ff(["-f", "lavfi", "-i", "testsrc=duration=0.5:size=160x120:rate=15", "-c:v", codec, "-pix_fmt", "yuv420p", webm]);
+    const pm = await probe(mkv);
+    const pw = await probe(webm);
+    expect(pm.format).toBe("matroska");
+    expect(browserPlayable(pm)).toBe(false);
+    expect(needsProxy(pm)).toBe(true);
+    expect(pw.format).toBe("webm");
+    expect(browserPlayable(pw)).toBe(true);
+    expect(needsProxy(pw)).toBe(false);
   });
 
   it("a recording that was never finished gets its length from its frames", async () => {

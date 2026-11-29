@@ -53,6 +53,7 @@ export interface ProxyProof {
   got?: string;
   bytes?: number;
   original?: number;
+  allowLarger?: boolean;
 }
 
 /**
@@ -201,7 +202,7 @@ export function mayReceive(
   const p = opts.proof ?? {};
   if (p.sha256 !== undefined && !HEX.test(p.sha256)) return refuse(REFUSED_PROOF);
   if (p.got !== undefined && p.sha256 !== undefined && p.got !== p.sha256) return refuse(REFUSED_PROOF);
-  if (p.bytes !== undefined && proxyTooBig(p.bytes, p.original)) return refuse(REFUSED_PROOF);
+  if (p.bytes !== undefined && !p.allowLarger && proxyTooBig(p.bytes, p.original)) return refuse(REFUSED_PROOF);
   return { ok: true };
 }
 

@@ -182,7 +182,7 @@ export function ClipPlayer({
   const hasDetail = !!detail;
   const hasProxyJob = !!detail?.jobs?.some((j) => j.kind === "proxy" && (j.state === "queued" || j.state === "running" || j.state === "done" || j.state === "failed"));
   useEffect(() => {
-    if (!isMac || phase !== "failed" || a.kind !== "video" || !hasDetail || hasProxyJob) return;
+    if (!isMac || phase !== "failed" || (a.kind !== "video" && a.kind !== "audio") || !hasDetail || hasProxyJob) return;
     if (requestedProxy.current.has(a.versionId)) return;
     requestedProxy.current.add(a.versionId);
     const ver = a.versionId;

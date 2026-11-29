@@ -129,16 +129,16 @@ describe.skipIf(rootReplaced)("AI Editor: to-do, go, jobs", () => {
     d.prepare("UPDATE edit_jobs SET state = 'done' WHERE id = ?").run(job);
   });
 
-  it("a failed step shows until marked read; a stopped one never", async () => {
+  it("a failed step shows until marked read; a stopped one never; raw program errors are redacted", async () => {
     const d = libraryDb();
-    for (const [kind, error] of [["sound", "No voice"], ["post", "Stopped"]]) {
+    for (const [kind, error] of [["sound", "No voice"], ["post", "Stopped"], ["preview", "Unknown encoder 'libx265'"]]) {
       enqueueJob(d, "maker", `${id}:v1`, kind, "maker", true, "edit_jobs");
       d.prepare("UPDATE edit_jobs SET state = 'failed', error = ?, done_at = ? WHERE version_id = ? AND kind = ?").run(error, Date.now(), `${id}:v1`, kind);
     }
     const failed = (await todo()).failed;
-    expect(failed.map((j) => `${j.kind} ${j.error}`)).toEqual(["sound No voice"]);
+    expect(failed.map((j) => [j.kind, j.error])).toEqual([["preview", undefined], ["sound", "No voice"]]);
     expect((await call("maker", "POST", "/api/editor/todo/read", { keys: "x" })).status).toBe(400);
-    expect((await call("maker", "POST", "/api/editor/todo/read", { keys: [failed[0]!.key] })).status).toBe(200);
+    expect((await call("maker", "POST", "/api/editor/todo/read", { keys: failed.map((j) => j.key) })).status).toBe(200);
     expect((await todo()).failed).toEqual([]);
     // read marks are each person's own
     expect((await json<Todo>(call("other", "GET", "/api/editor/todo"))).failed).toEqual([]);

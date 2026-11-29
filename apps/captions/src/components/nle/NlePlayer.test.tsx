@@ -58,9 +58,11 @@ describe("a shot whose file doesn't play here", () => {
     act(() => root.unmount());
   });
 
-  it("a Mac file that failed to load asks the app why: 409 disk_away names the drive", async () => {
+  it("a Mac file that failed to load asks the app why: 409 disk_away names the drive, 206 means it needs a proxy", async () => {
     vi.stubGlobal("fetch", async () => ({ status: 409, json: async () => ({ state: "disk_away", disk: "Tiny Drive" }) }));
     expect(await whyNot("ctlocal://media/L2E")).toBe("Tiny Drive isn't connected");
+    vi.stubGlobal("fetch", async () => ({ status: 206, body: { cancel: () => {} } }));
+    expect(await whyNot("ctlocal://media/L2E")).toBe("This format needs a proxy to play here");
     expect(await whyNot("/other/clip.mp4")).toBeUndefined();
   });
 

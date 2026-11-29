@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { AuthVars } from "../auth";
+import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { LibrarySource, LibraryViewer } from "../../contracts/library-source";
 import { derivedMove, joinRoot, PLACES_MAX, rootKey, type GoneVersion, type PathMove, type PlaceMove, type PlaceOn, type PlacesAnswer, type PlacesReportAnswer, type RootLabel, type VersionPlaces } from "../../contracts/places";
 import type { Device } from "../../contracts/providers";
@@ -11,7 +12,7 @@ import { libraryChanged } from "./access";
 import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { keyGap, needsProxy, SPARSE_S, type Keyed } from "./media/proxy";
-import { mayLeave } from "./upload-gate";
+import { mayLeave, uploadFor } from "./upload-gate";
 import type { ProbeSummary } from "./media/probe";
 import { mergeSamePath } from "./place-rows";
 import { readerOf } from "./reader";
@@ -407,10 +408,25 @@ placesApp.get("/:id/places/moves", async (c) => {
   return c.json({ moves });
 });
 
+const KEY_GAP_MAX = 8;
+let keyGapActive = 0;
+const keyGapWait: (() => void)[] = [];
+async function withKeyGapSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (keyGapActive >= KEY_GAP_MAX) await new Promise<void>((r) => keyGapWait.push(r));
+  else keyGapActive++;
+  try {
+    return await fn();
+  } finally {
+    const next = keyGapWait.shift();
+    if (next) next();
+    else keyGapActive--;
+  }
+}
+
 /**
  * Checks/queues proxies for `ids` in `libraryId` visible to `username` (readerOf + canSee + not left-hidden).
- * `pending`: a proxy is on its way; `light`: those of them whose original plays meanwhile; `failed` (a check only): its
- * proxy could not be made; `proxied`: the play route gives its proxy, not its original. `edit`: the editor asks, so a video that plays as it is gets one too when its keyframes are
+ * `pending`: a proxy is on its way; `light`: those of them whose original plays meanwhile; `failed`: its
+ * proxy could not be made (reported without requeuing unless `retry` is set); `proxied`: the play route gives its proxy, not its original. `edit`: the editor asks, so a video that plays as it is gets one too when its keyframes are
  * far apart (media/proxy.ts SPARSE_S), measured here once and kept in its summary. Null when the caller cannot read the
  * library.
  * shortcut: far-apart keyframes are measured on the Mac app's own server only, where the file is on this disk and the
@@ -421,7 +437,7 @@ export async function ensureLibraryProxies(
   username: string,
   libraryId: string,
   ids: string[],
-  opts: { check?: boolean; prioritize?: boolean; edit?: boolean } = {},
+  opts: { check?: boolean; retry?: boolean; prioritize?: boolean; edit?: boolean } = {},
 ): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[]; proxied: string[] } | null> {
   const viewer = await readerOf(username, libraryId);
   if (!viewer) return null;
@@ -432,30 +448,42 @@ export async function ensureLibraryProxies(
      SELECT 1 FROM version_places p WHERE p.version_id = ? AND p.kind = 'proxy' AND p.state IN ('verified','found')
      LIMIT 1`,
   );
-  const onServer = d.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL");
+  const onServer = d.prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL");
   const jobOf = d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'proxy'");
   const info = d.prepare(
-    "SELECT v.probe, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind = 'video' AND a.current_version_id = v.id AND a.left_hidden_at IS NULL",
+    "SELECT v.probe, v.source_key, v.mac_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind IN ('video', 'audio') AND a.left_hidden_at IS NULL",
   );
   const queued: string[] = [];
   const pending: string[] = [];
   const light: string[] = [];
   const failed: string[] = [];
   const proxied: string[] = [];
-  const maybe: { id: string; key: string; p: Keyed }[] = [];
+  const maybe: { id: string; key: string; p: Keyed; isFailed: boolean }[] = [];
   const queue = (id: string) => {
     enqueueJob(d, libraryId, id, "proxy", username, true);
     if (opts.prioritize) prepareFirst(id);
     queued.push(id);
     pending.push(id);
   };
-  const measures = !!opts.edit && serverKind() === "mac" && !proxiesInCloud(libraryId);
+  const local = (d.prepare("SELECT storage_kind FROM libraries WHERE id = ?").get(libraryId) as { storage_kind: string } | undefined)?.storage_kind === "local";
+  const measures = !!opts.edit && serverKind() === "mac" && local && !proxiesInCloud(libraryId);
   for (const v of await versionsOf(libraryId, viewer, "", ids)) {
-    const r = info.get(v.id) as { probe: string | null; source_key: string } | undefined;
+    const r = info.get(v.id) as { probe: string | null; source_key: string; mac_path: string | null } | undefined;
     const p = r?.probe ? (JSON.parse(r.probe) as Keyed) : null;
     if (hasProxy.get(v.id, v.id)) {
-      // as the play route picks (routes.ts mediaFile): a library that keeps its proxies in the cloud plays a light original itself
-      if (onServer.get(v.id) && !(p && proxiesInCloud(libraryId) && !needsProxy(p))) proxied.push(v.id);
+      const proxyKey = (onServer.get(v.id) as { storage_key: string } | undefined)?.storage_key;
+      // as the play route picks (routes.ts mediaFile): a library that keeps its proxies in the cloud plays a light original itself,
+      // and an originals-only non-Mac server does not serve a proxy over a stored original
+      if (proxyKey) {
+        if (r?.mac_path) {
+          proxied.push(v.id);
+        } else {
+          const rawProxy = p && proxiesInCloud(libraryId) && !needsProxy(p) ? undefined : proxyKey;
+          const u = uploadFor({ id: libraryId, versionId: v.id });
+          const originalsOnly = serverKind() !== "mac" && hostsOriginals(u) && !hostsProxies(u);
+          if (rawProxy && !(originalsOnly && r && rawProxy !== r.source_key && !r.source_key.startsWith("mac:"))) proxied.push(v.id);
+        }
+      }
       continue;
     }
     const state = (jobOf.get(v.id) as { state: string } | undefined)?.state;
@@ -466,30 +494,57 @@ export async function ensureLibraryProxies(
       if (plays) light.push(v.id);
       continue;
     }
-    if (opts.check) {
-      if (state === "failed") failed.push(v.id);
+    if (state === "failed" && !opts.retry) {
+      failed.push(v.id);
       continue;
     }
-    if (!r || !p?.width || !p.height) continue;
+    if (opts.check) continue;
+    const isFailed = state === "failed";
+    const stillFailed = () => {
+      if (isFailed) failed.push(v.id);
+    };
+    if (!r || !p) {
+      stillFailed();
+      continue;
+    }
     // never of an original waiting for its blur: its proxy is made from its blurred copy (docs/media-library-proxies-prd.md §1)
-    if (!mayLeave(libraryId, { versionId: v.id }).ok) continue;
-    // a file indexed on a Mac carries no codec (on-mac.ts): its size alone says it is heavy
-    if (p.vcodec === "mac" ? Math.min(p.width, p.height) > 1080 : needsProxy(p)) queue(v.id);
-    else if (measures && plays && p.vcodec && !p.cover) maybe.push({ id: v.id, key: r.source_key, p });
+    if (!mayLeave(libraryId, { versionId: v.id }).ok) {
+      stillFailed();
+      continue;
+    }
+    if (p.vcodec && !p.cover) {
+      if (!p.width || !p.height) {
+        stillFailed();
+        continue;
+      }
+      // a file indexed on a Mac carries no codec (on-mac.ts): its size alone says it is heavy
+      if (p.vcodec === "mac" ? Math.min(p.width, p.height) > 1080 : needsProxy(p)) queue(v.id);
+      else if (measures && plays) maybe.push({ id: v.id, key: r.source_key, p, isFailed });
+      else stillFailed();
+    } else if ((p.acodec || p.format) && needsProxy(p)) {
+      queue(v.id);
+    } else {
+      stillFailed();
+    }
   }
-  // after the heavy ones are queued, eight files at a time: each read takes 0.05 to 0.08 s
-  for (let i = 0; i < maybe.length; i += 8)
-    await Promise.all(
-      maybe.slice(i, i + 8).map(async (m) => {
-        // a file that can't be read now (its disk is away) is measured at the next ask
-        const gap = m.p.keyGap ?? (await blobs.localCopy(m.key).then(keyGap).catch(() => undefined));
-        if (gap === undefined) return;
-        if (m.p.keyGap === undefined) d.prepare("UPDATE asset_versions SET probe = json_set(probe, '$.keyGap', ?) WHERE id = ?").run(gap, m.id);
-        if (gap <= SPARSE_S) return;
-        queue(m.id);
-        light.push(m.id);
-      }),
-    );
+  // after the heavy ones are queued, up to KEY_GAP_MAX header reads globally across concurrent requests
+  await Promise.all(
+    maybe.map(async (m) => {
+      // a file that can't be read now (its disk is away) is measured at the next ask
+      const gap = m.p.keyGap ?? (await withKeyGapSlot(() => blobs.localCopy(m.key).then(keyGap)).catch(() => undefined));
+      if (gap === undefined) {
+        if (m.isFailed) failed.push(m.id);
+        return;
+      }
+      if (m.p.keyGap === undefined) d.prepare("UPDATE asset_versions SET probe = json_set(probe, '$.keyGap', ?) WHERE id = ?").run(gap, m.id);
+      if (gap <= SPARSE_S) {
+        if (m.isFailed) failed.push(m.id);
+        return;
+      }
+      queue(m.id);
+      light.push(m.id);
+    }),
+  );
   if (queued.length) libraryChanged(libraryId);
   return { queued, pending, light, failed, proxied };
 }

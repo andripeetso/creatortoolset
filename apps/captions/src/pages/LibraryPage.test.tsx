@@ -214,12 +214,14 @@ beforeEach(() => {
   server.retried = [];
   server.madeWait = null;
   localStorage.clear();
+  vi.stubGlobal("fetch", () => Promise.resolve(new Response("{}", { status: 404, headers: { "content-type": "application/json" } })));
 });
 afterEach(() => {
   act(() => root?.unmount());
   document.body.innerHTML = "";
   root = null;
   resetImportQueue(); // the queue is the app's: it outlives the page, so each test starts with none
+  vi.unstubAllGlobals();
 });
 
 /** The address the page is at, for the tests to read. */
@@ -240,6 +242,10 @@ const pressAdd = async () => {
 
 /** Renders the page and waits for its first effects (the library load) to settle. */
 async function mount(at = "/library"): Promise<HTMLElement> {
+  if (root) {
+    act(() => root?.unmount());
+    root = null;
+  }
   const host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);

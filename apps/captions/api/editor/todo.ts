@@ -7,7 +7,7 @@ import { writeJsonAtomic } from "../library/media/run";
 import { readMeta, waitingFor } from "../review";
 import { readCards } from "./cards/state";
 import { nextPass } from "./passes";
-import { readStep, type EditMeta } from "./store";
+import { plainWhy, readStep, type EditMeta } from "./store";
 
 /**
  * The AI Editor's to-do (GET /api/editor/todo, the phone's list and its icon's number): Review videos waiting for the
@@ -118,7 +118,10 @@ export async function todoFor(user: string, edits: EditMeta[], read: Set<string>
       else if (held.has(r.id)) jobs.push({ ...base, kind: nextPass(e, target)!, status: "waiting", hold: true });
       else if (r.state === "queued" || r.state === "running") jobs.push({ ...base, status: r.state });
       // a step the person stopped is not a failure that waits on them
-      else if ((r.state === "failed" && r.error !== "Stopped") || r.state === "needs_key") jobs.push({ ...base, status: "error", ...(r.error ? { error: r.error } : {}) });
+      else if ((r.state === "failed" && r.error !== "Stopped") || r.state === "needs_key") {
+        const why = plainWhy(r.error);
+        jobs.push({ ...base, status: "error", ...(why ? { error: why } : {}) });
+      }
     }
   }
   const recent = now - FAILED_DAYS * 24 * 3600_000;

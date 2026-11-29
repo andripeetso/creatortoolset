@@ -64,8 +64,21 @@ final class ProjectTests: XCTestCase {
         XCTAssertNil(ProjectScheme.byteRange(header: "bytes=0-1,5-6", size: 1000))
         XCTAssertNil(ProjectScheme.byteRange(header: "bytes=-0", size: 1000))
         XCTAssertNil(ProjectScheme.byteRange(header: "bytes=abc", size: 1000))
+        XCTAssertNil(ProjectScheme.byteRange(header: "bytes=0-abc", size: 1000))
+        XCTAssertNil(ProjectScheme.byteRange(header: "bytes=abc-100", size: 1000))
+        XCTAssertNil(ProjectScheme.byteRange(header: "bytes=9223372036854775800-", size: 1000))
+        XCTAssertEqual(ProjectScheme.byteRange(header: "bytes=9223372036854775800-", size: Int64.max), 9223372036854775800...(Int64.max - 1))
         XCTAssertNil(ProjectScheme.byteRange(header: "items=0-1", size: 1000))
         XCTAssertNil(ProjectScheme.byteRange(header: "bytes=0-1", size: 0))
+    }
+
+    func testMayCacheFailsClosedForUnknownVolumes() {
+        let localDisk = PlaceDisk(path: "/Volumes/SSD", key: "disk:ssd", network: false)
+        let nasDisk = PlaceDisk(path: "/Volumes/NAS", key: "smb://nas/share", network: true)
+        XCTAssertTrue(ProjectScheme.mayCache("/Users/me/Movies/a.mov", disks: []))
+        XCTAssertFalse(ProjectScheme.mayCache("/Volumes/FreshShare/a.mov", disks: []))
+        XCTAssertTrue(ProjectScheme.mayCache("/Volumes/SSD/a.mov", disks: [localDisk, nasDisk]))
+        XCTAssertFalse(ProjectScheme.mayCache("/Volumes/NAS/a.mov", disks: [localDisk, nasDisk]))
     }
 
     func testIDValidationAndPathRejection() throws {

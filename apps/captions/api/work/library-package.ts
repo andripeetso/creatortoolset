@@ -40,6 +40,7 @@ import { claimJob, defer, enqueueJob, extendLease, finishJob, NOT_TRASHED, parkJ
 import { lookHeldOn, lookReach, type PlaceRow } from "../library/mac-look";
 import { wakePictures } from "../library/pictures";
 import type { ProbeSummary } from "../library/media/probe";
+import { farApart, isUnplayable, type Keyed } from "../library/media/proxy";
 import { sortAfter } from "../library/roll";
 import { serveBlob } from "../library/routes";
 import { askVersionIn, fileTranscript, hearSound, keySound, NeedsKey } from "../library/transcribe";
@@ -135,6 +136,7 @@ export interface LibRow extends FileRow {
   quick: string | null;
   from_path: string | null;
   from_device: string | null;
+  mime?: string | null;
   proxy_bytes: number | null;
   created_by?: string | null;
 }
@@ -142,7 +144,7 @@ export interface LibRow extends FileRow {
 export function rowOf(versionId: string | null): LibRow | undefined {
   return libraryDb()
     .prepare(
-      `SELECT v.id, v.source_key, v.source_path, v.mac_path, v.mac_device, v.from_path, v.from_device, v.probe, v.bytes, v.sha256, v.quick, v.created_by,
+      `SELECT v.id, v.source_key, v.source_path, v.mac_path, v.mac_device, v.from_path, v.from_device, v.mime, v.probe, v.bytes, v.sha256, v.quick, v.created_by,
          a.library_id, a.id AS asset_id, a.title, a.kind, d.storage_key AS proxy, d.bytes AS proxy_bytes
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id
        LEFT JOIN derivatives d ON d.version_id = v.id AND d.kind = 'proxy' WHERE v.id = ?`,
@@ -563,6 +565,22 @@ function capped(cap: number): Transform {
   });
 }
 
+const UNPLAYABLE_EXT = /\.(mkv|mxf|avi|ogg|opus|aiff?|caf|flac|wav)$/i;
+const UNPLAYABLE_MIME = new Set(["video/x-matroska", "application/mxf", "video/x-msvideo", "audio/ogg", "audio/aiff", "audio/x-caf", "audio/flac", "audio/wav"]);
+function mayBeLargerProxy(r: LibRow | undefined): boolean {
+  if (!r) return false;
+  if (r.probe) {
+    try {
+      const p = JSON.parse(r.probe) as Keyed;
+      if (p.vcodec !== "mac" && (p.format || p.vcodec || p.acodec)) return isUnplayable(p) || farApart(p);
+    } catch {
+      // fall through to filename/mime check
+    }
+  }
+  const name = r.mac_path || r.from_path || r.source_path || r.title || "";
+  return UNPLAYABLE_EXT.test(name) || (!!r.mime && UNPLAYABLE_MIME.has(r.mime));
+}
+
 /**
  * A file a held job sends, streamed to its incoming folder under its cap; false when it may not send it, "gone" when the
  * job is not held, the gate's refusal (upload-gate.ts) when the library does not take it. `declared`: the SHA-256 a
@@ -606,13 +624,14 @@ export async function acceptLibraryFile(
     await rm(out, { force: true });
     return false;
   }
+  const allowLarger = name === "proxy" && mayBeLargerProxy(r);
   if (kind === "proxy") {
-    const after = mayReceive("proxy", into, "computer", { sender, proof: { ...(declared ? { sha256: declared } : {}), got: hash.digest("hex"), bytes, original: r?.bytes } });
+    const after = mayReceive("proxy", into, "computer", { sender, proof: { ...(declared ? { sha256: declared } : {}), got: hash.digest("hex"), bytes, original: r?.bytes, allowLarger } });
     if (!after.ok) {
       await rm(out, { force: true }); // not the proxy it said: nothing of it is kept
       return after;
     }
-  } else if (name === "proxy" && proxyTooBig(bytes, r?.bytes)) {
+  } else if (name === "proxy" && !allowLarger && proxyTooBig(bytes, r?.bytes)) {
     // a proxy of a file the server holds (a phone's, under none too) is a derivative, but no smaller than its original is not kept
     await rm(out, { force: true });
     return refuse(REFUSED_PROOF);

@@ -39,7 +39,7 @@ import { blursFaces } from "./library/db";
 import { mayLeave, workspaceLibrary } from "./library/upload-gate";
 import { blobs, libraryDb, serverBucket, serverStore } from "./library/db";
 import { enqueueJob } from "./library/jobs";
-import { probe as probeSummary } from "./library/media/probe";
+import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
 import { indexAsset } from "./library/query";
 import { deleteAssets } from "./library/trash";
 import { emitEvent } from "./lib/events";
@@ -419,8 +419,8 @@ interface Probe {
   acodec: string;
 }
 
-function probe(file: string): Promise<Probe | null> {
-  return new Promise((resolve) => {
+async function probe(file: string): Promise<Probe | null> {
+  const parsed = await new Promise<Probe | null>((resolve) => {
     const p = spawn("ffprobe", [
       "-v", "error",
       "-show_entries",
@@ -431,7 +431,10 @@ function probe(file: string): Promise<Probe | null> {
     let out = "";
     const kill = setTimeout(() => p.kill("SIGKILL"), 30_000);
     p.stdout.on("data", (d) => (out += d.toString()));
-    p.on("error", () => resolve(null));
+    p.on("error", () => {
+      clearTimeout(kill);
+      resolve(null);
+    });
     p.on("close", () => {
       clearTimeout(kill);
       try {
@@ -441,6 +444,11 @@ function probe(file: string): Promise<Probe | null> {
       }
     });
   });
+  if (parsed?.format === "matroska,webm") {
+    const doc = await ebmlDocType(file);
+    if (doc) parsed.format = doc;
+  }
+  return parsed;
 }
 
 const rate = (r: unknown) => {

@@ -23,7 +23,7 @@ const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta, setApproval } = await import("../review");
 const { emptyTracks } = await import("./timeline");
-const { clipsOf, createEdit, readDraft, readEdit, readFiled, readStep, saveDraft, saveEdit } = await import("./store");
+const { AI_NOTE, clipsOf, createEdit, cutByHand, HAND_NOTE, handCut, readDraft, readEdit, readFiled, readStep, saveDraft, saveEdit } = await import("./store");
 const { applyEdits } = await import("./edits");
 const { piecesOf, previewSeconds, previewSize, previewStep, renderPreview, shotFilter } = await import("./preview");
 const { checkRender } = await import("../library/media/probe");
@@ -296,7 +296,23 @@ describe("AI Editor preview", () => {
     expect(readDraft(made.id, "v1")!.notes).toEqual([`${subject.HELD_NOTE} (CUDA out of memory)`]);
     const filed = readStep(made.id, "review")!.v1!;
     expect((await readMeta(filed.assetId))!.versions[0]!.draft).toMatchObject({ edit: made.id, name: "v1" });
-  }, 60_000);
+
+    // raw program output (tracebacks, paths) is sanitized before entering draft.notes
+    vi.mocked(subject.followPicked).mockRejectedValueOnce(new Error("Traceback (most recent call last):\n  File \"/opt/sam2.py\", line 1\nRuntimeError: boom"));
+    await previewStep({ edit: readEdit(made.id)!, job: { id: 0, actor: "mem-a" } as never, variant: "v1", signal: new AbortController().signal });
+    expect(readDraft(made.id, "v1")!.notes).toEqual([`${subject.HELD_NOTE} (Could not follow the picked subject)`]);
+
+    // when followPicked modifies a hand-cut draft's timeline, AI_NOTE (framing) supersedes HAND_NOTE so the hand cut stays restorable
+    await saveDraft(made.id, "v1", { timeline: t, notes: [HAND_NOTE] });
+    const tracked = structuredClone(t);
+    tracked.tracks.V1.items[0]!.path = [{ t: 0, x: 0.6 }];
+    vi.mocked(subject.followPicked).mockResolvedValueOnce(tracked);
+    await previewStep({ edit: readEdit(made.id)!, job: { id: 0, actor: "mem-a" } as never, variant: "v1", signal: new AbortController().signal });
+    const after = readDraft(made.id, "v1")!;
+    expect(after.notes).toContain(`${AI_NOTE} (framing)`);
+    expect(cutByHand(after)).toBe(false);
+    expect(handCut(made.id, "v1", after)).not.toBeNull();
+  }, 120_000);
 
   it("a teammate's version is filed in the Review of the edit's workspace, marked with who asked for it", async () => {
     const made = (await createEdit("mem-a", { name: "Team hook", sources: ["ver_a"] }))!;
@@ -365,7 +381,7 @@ describe("AI Editor preview", () => {
   }, 60_000);
 
   it("reads a clip that is on a computer as its proxy when one is here, and names the clip when none is", async () => {
-    const { readable } = await import("./media");
+    const { measurable, readable } = await import("./media");
     const d = libraryDb();
     d.exec(`
       INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_m', 'lib_a', 'video', 'Away', 'mem-a', 0);
@@ -373,6 +389,14 @@ describe("AI Editor preview", () => {
         VALUES ('ver_m', 'ast_m', 1, 'mac:ver_m', 1, 'sha-m', 'ready', 'mem-a', 0, '/Volumes/Footage/Away.mp4');
     `);
     await expect(readable("ver_m", "mac:ver_m")).rejects.toThrow("/Volumes/Footage/Away.mp4 is on a computer and was not uploaded");
+    // stale proxy row pointing to a missing blob falls through cleanly in both readable and measurable
+    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_m', 'proxy', 'libraries/lib_a/v/ver_m/missing-proxy.mp4', 1)").run();
+    await expect(readable("ver_m", "mac:ver_m")).rejects.toThrow("/Volumes/Footage/Away.mp4 is on a computer and was not uploaded");
+    await expect(measurable("ver_m", "mac:ver_m")).rejects.toThrow("/Volumes/Footage/Away.mp4 is on a computer and was not uploaded");
+    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_a', 'proxy', 'libraries/lib_a/v/ver_a/missing-proxy.mp4', 1)").run();
+    expect(await measurable("ver_a", "libraries/lib_a/v/ver_a/source")).toMatch(/source$/);
+    d.prepare("DELETE FROM derivatives WHERE version_id IN ('ver_m', 'ver_a') AND kind = 'proxy'").run();
+
     const copy = path.join(dir, "copy-m.mp4");
     execFileSync("cp", [blue, copy]);
     await blobs.put("libraries/lib_a/v/ver_m/proxy.mp4", copy);

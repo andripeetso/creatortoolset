@@ -42,6 +42,25 @@ describe("a draft on Review's timeline", () => {
     expect(v.words).toEqual([{ t: "Hello", rs: 0, re: 10 }, { t: "there", rs: 10, re: 25 }, { t: "later", rs: 33, re: 42 }]);
     expect(v.markers[0]).toEqual({ frame: 0, name: "L1", color: "Blue" });
   });
+
+  it("marks muted, hidden and disabled items off, skips off A1 words, and ends with the last played item", () => {
+    const t = three();
+    t.sources.M = { versionId: "M", name: "Music", fps: 30, tc: 0, dur: 900, w: 0, h: 0 };
+    t.tracks.A2.mute = true;
+    t.tracks.A2.items = [{ src: "M", in: 0, len: 180, rec: 0 }];
+    t.tracks.V2.hidden = true;
+    t.tracks.A1.items[0]!.enabled = false;
+    const v = draftView(t, { A: [{ w: "Hello", s: 100 / 60, e: 2 }, { w: "later", s: 200 / 60 + 0.1, e: 200 / 60 + 0.4 }] });
+    // muted A2 runs to frame 180, but played duration ends with V1 at 90
+    expect(v.duration).toBe(90);
+    expect(v.tracks.find((x) => x.id === "A2")!.items[0]!.off).toBe(true);
+    expect(v.tracks.find((x) => x.id === "V2")!.items[0]!.off).toBe(true);
+    expect(v.tracks.find((x) => x.id === "A1")!.items[0]!.off).toBe(true);
+    expect(v.tracks.find((x) => x.id === "A1")!.items[1]!.off).toBeUndefined();
+    // disabled A1:0 does not emit words or label V1:0
+    expect(v.words).toEqual([{ t: "later", rs: 33, re: 42 }]);
+    expect(v.tracks.find((x) => x.id === "V1")!.items[0]!.label).toBe("Take A");
+  });
 });
 
 describe("timeline edits made into a cut", () => {
@@ -235,5 +254,36 @@ describe("timeline edits made into a cut", () => {
     expect(refused(edit({ key: "V1:0", label: "Hook", grade: { exposure: 1 } as never }))).toContain("a colour change");
     expect(refused(edit({ key: "V1:0", label: "Hook", head: 60 }))).toBe("Hook: no more footage there");
     expect(refused(...["V1:0", "V1:30", "V1:60"].map((key) => edit({ key, remove: true })))).toBe("Nothing would be left of the cut");
+  });
+
+  it("preserves L/J cuts on A1 as overlays without overwriting them or computing negative source in", () => {
+    const before = three();
+    // shot 1's linked voice slid 15 frames late with in: 0 (previously computed negative in and overwrote rec/len)
+    before.tracks.A1.items[1] = { src: "A", in: 0, len: 15, rec: 45, link: "c1" };
+    const t = make(before, { key: "V1:0", tail: -10 });
+    expect(at(t, "V1")).toEqual([[0, 20, 100], [20, 30, 200], [50, 30, 300]]);
+    // the L-cut survives at rec 35 (moved up 10 frames with the ripple) with its original in: 0 and len: 15
+    expect(at(t, "A1")).toEqual([[0, 20, 100], [35, 15, 0], [50, 30, 300]]);
+    expect(t.tracks.A1.items.every((a) => a.in >= 0)).toBe(true);
+  });
+
+  it("allows edits on sound-only and V2-only timelines while still refusing removing the last clip", () => {
+    const soundOnly: Timeline = {
+      name: "sound",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: { M: { versionId: "M", name: "Music", fps: 30, tc: 0, dur: 300, w: 0, h: 0 } },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    soundOnly.tracks.A2.items = [{ src: "M", in: 0, len: 60, rec: 0 }];
+    const trimmed = make(soundOnly, { key: "A2:0", tail: -15 });
+    expect(trimmed.tracks.A2.items).toEqual([{ src: "M", in: 0, len: 45, rec: 0 }]);
+    expect(() => make(soundOnly, { key: "A2:0", remove: true })).toThrow(EditRefused);
+
+    const v2Only: Timeline = { ...soundOnly, sources: { R: { versionId: "R", name: "Roll", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 } }, tracks: emptyTracks() };
+    v2Only.tracks.V2.items = [{ src: "R", in: 0, len: 60, rec: 0 }];
+    expect(at(make(v2Only, { key: "V2:0", move: 10, tail: -20 }), "V2")).toEqual([[10, 40, 0]]);
   });
 });
