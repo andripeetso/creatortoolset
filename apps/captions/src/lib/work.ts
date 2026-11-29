@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Clapperboard, NotebookPen, type LucideIcon } from "lucide-react";
 import { canUse, useMe } from "@/lib/auth";
-import { listEdits } from "@/lib/editor";
+import { listEdits, openOf } from "@/lib/editor";
 import { useSessionSummaries } from "@/lib/workshop-summary";
 import { useWorkspace } from "@/lib/workspace";
 import { webPlugins } from "@/plugins.gen";
@@ -18,6 +18,8 @@ export interface WorkItem {
   title: string;
   /** Its page. */
   to: string;
+  /** Where a pick of it opens, when that is inside its page (a timeline cut by hand: that timeline). */
+  open?: string;
   /** When it was last worked on. */
   at: number;
   /** Something is running in it now. */
@@ -57,7 +59,7 @@ export function useRecentWork(): WorkItem[] | null {
     const own = webPlugins.flatMap((p) => p.work ?? []).filter((w) => !w.gate || canUse(me, w.gate));
     const loads = own.map((w) => w.list(project).then((rows) => rows.map((r): WorkItem => ({ key: `${w.kind}:${r.id}`, kind: w.kind, icon: w.icon, title: r.title, to: r.to, at: r.at, ...(r.busy ? { busy: true } : {}) }))));
     if (canUse(me, "editor") && !webPlugins.some((p) => p.replaces?.editor))
-      loads.push(listEdits(project).then((rows) => rows.map((e): WorkItem => ({ key: `edit:${e.id}`, kind: "Edit", icon: Clapperboard, title: e.name, to: `/editor/${e.id}`, at: e.updatedAt, ...(e.last?.state === "running" ? { busy: true } : {}) }))));
+      loads.push(listEdits(project).then((rows) => rows.map((e): WorkItem => ({ key: `edit:${e.id}`, kind: "Edit", icon: Clapperboard, title: e.name, to: `/editor/${e.id}`, open: openOf(e), at: e.updatedAt, ...(e.last?.state === "running" ? { busy: true } : {}) }))));
     // a list that fails is left out: the rest still shows
     void Promise.allSettled(loads).then((done) => live && setGot({ project, items: done.flatMap((d) => (d.status === "fulfilled" ? d.value : [])) }));
     return () => {

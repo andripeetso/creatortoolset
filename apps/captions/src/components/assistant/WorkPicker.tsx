@@ -36,7 +36,7 @@ export function WorkPicker() {
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="center" className="w-80">
-        <WorkItems items={items} onPick={(w) => w !== picked && navigate(w.to)} />
+        <WorkItems items={items} onPick={(w) => w !== picked && navigate(w.open ?? w.to)} />
         <DropdownMenuSeparator />
         {/* nothing beside the chat (whatever page stands there now is put away): it is told what to make */}
         <DropdownMenuItem onSelect={() => beside && washTo({ bare: true })}>

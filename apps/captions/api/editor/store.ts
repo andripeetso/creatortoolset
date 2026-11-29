@@ -135,10 +135,11 @@ export function unreadNote(id: string): string | undefined {
   return read ? (readEdit(id)?.feedback ?? []).filter((n) => n.from === "chat" && n.at > read.at).at(-1)?.by : undefined;
 }
 
-/** The version made last (its draft written most recently): what a note in chat is about. */
-export function newestDraft(id: string): string | undefined {
+/** The version made last (its draft written most recently): what a note in chat is about, and of `names` the one the list's Open timeline opens. */
+export function newestDraft(id: string, names = draftNames(id).filter((n) => n.startsWith("v"))): string | undefined {
   const at = (n: string) => statSync(path.join(editDir(id), "drafts", `${n}.json`)).mtimeMs;
-  return draftNames(id).filter((n) => n.startsWith("v")).sort((a, b) => at(b) - at(a))[0];
+  // written in the same instant: the later name, the first card of its page
+  return [...names].reverse().sort((a, b) => at(b) - at(a))[0];
 }
 
 /** What the steps found, each in its own file beside edit.json, so a step never overwrites a change the user made meanwhile. */
@@ -805,8 +806,8 @@ export function summaryOf(e: EditMeta): EditSummary {
   const last = row ? { kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);
   // every run starts with analyze: a version with none was cut by hand on an empty timeline
-  const byHand = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id) && draftNames(e.id).length > 0;
-  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(byHand ? { byHand: true as const } : {}) };
+  const handMade = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id) && draftNames(e.id).length > 0;
+  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(handMade ? { handMade: true as const } : {}) };
 }
 
 /** Who made it, by name and picture, where the edit's workspace has a team: one person's own edits carry none. */

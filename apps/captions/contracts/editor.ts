@@ -219,10 +219,11 @@ export interface EditSummary {
   /** GET /api/editor only: how many versions it has (drafts not deleted), and the newest one's Review still (/api/review/assets/<asset>/v/<n>/thumb) */
   versionCount?: number;
   still?: { asset: string; n: number };
-  /** GET /api/editor only: its newest version's name (Open timeline on its card) */
+  /** GET /api/editor only: the version written last, by name (Open timeline on its card) */
   newest?: string;
-  /** cut by hand on an empty timeline, never run through the AI: with one version its card opens the timeline, and its page has no Script or Brief */
-  byHand?: true;
+  /** cut by hand on an empty timeline, never run through the AI: with one version its card opens the timeline, and its page has no Script or Brief.
+   *  Not POST /:id/feedback's `byHand`, the versions cut by hand since the last run. */
+  handMade?: true;
   /** what its steps' AI calls spent so far, in dollars at the API's price (absent: nothing yet) */
   costUsd?: number;
   /** GET /api/editor only: something of it waits for the person's go (a held pass, a cards look sheet: GET /api/editor/todo) */

@@ -18,9 +18,10 @@ vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: (
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
 const { EditProjectPage } = await import("./ProjectView");
 
-const tracks = (clips: number): Timeline["tracks"] => ({
-  V1: { name: "Speaker", items: Array.from({ length: clips }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never) },
-  V2: { name: "B-roll", items: [] }, A1: { name: "Voice", items: [] }, A2: { name: "Music", items: [] }, A3: { name: "Sound effects", items: [] },
+const items = (n: number) => Array.from({ length: n }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never);
+const tracks = (clips: number, voice = 0): Timeline["tracks"] => ({
+  V1: { name: "Speaker", items: items(clips) },
+  V2: { name: "B-roll", items: [] }, A1: { name: "Voice", items: items(voice) }, A2: { name: "Music", items: [] }, A3: { name: "Sound effects", items: [] },
 });
 const edit = (more: Partial<Edit>): Edit => ({
   id: "e1", name: "Tiny tumbles", createdBy: "tiny", createdAt: 0, updatedAt: 1, sources: [], last: null, workspaceId: "tiny", drafts: ["v1"], previews: {}, marks: {}, plans: [], lines: [],
@@ -33,9 +34,9 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function open(e: Edit, clips: number) {
+async function open(e: Edit, clips: number, voice = 0) {
   fake.edit = e;
-  fake.draft = { timeline: { name: "v1", fps: 25, width: 1080, height: 1920, sources: {}, tracks: tracks(clips), markers: [] }, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null } as unknown as Draft;
+  fake.draft = { timeline: { name: "v1", fps: 25, width: 1080, height: 1920, sources: {}, tracks: tracks(clips, voice), markers: [] }, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null } as unknown as Draft;
   vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/drafts/v1") ? new Response(JSON.stringify(fake.draft)) : new Response(null, { status: 404 })));
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -56,9 +57,16 @@ describe("the edit's page", () => {
   });
 
   it("a timeline cut by hand with nothing on it: no tabs, nothing to send to Review, and the picture's place opens the timeline", async () => {
-    const { host, named } = await open(edit({ byHand: true }), 0);
+    const { host, named } = await open(edit({ handMade: true }), 0);
     expect((named("Send to Review")[0] as HTMLButtonElement).disabled).toBe(true);
     expect(host.querySelector("nav")).toBeNull();
     expect(host.querySelector('[aria-label="Open timeline of v1"]')?.getAttribute("href")).toBe("/editor/e1/v1");
+    expect(host.querySelector('[aria-label="Voice enhancer"]')).toBeNull();
+  });
+
+  it("a timeline cut by hand with a voice clip: its voice is set under its versions, with no Media tab", async () => {
+    const { host } = await open(edit({ handMade: true }), 1, 1);
+    expect(host.querySelector('[aria-label="Voice enhancer"]')).not.toBeNull();
+    expect(host.querySelector("nav")).toBeNull();
   });
 });

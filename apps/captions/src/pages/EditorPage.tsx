@@ -22,7 +22,7 @@ import { droppedFiles, isMediaFile } from "@/components/assistant/draft";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
-import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, makeVoice, patchEdit, restoreEdit, runEdit } from "@/lib/editor";
+import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, makeVoice, openOf, patchEdit, restoreEdit, runEdit, timelineOf } from "@/lib/editor";
 import { changeFolderItems, getAsset, listAssets, listCollections, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
 import { importPlace } from "@/pages/library/Import";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -119,10 +119,6 @@ export function useProjectEdits(folderId: string): { name: string; ids: string[]
 export const projectUrl = (folderId: string) => `/editor/p/${folderId}`;
 /** An edit's picture: its newest version's still in Review, else its first clip's. */
 const pictureOf = (e: EditSummary) => (e.still ? `/api/review/assets/${e.still.asset}/v/${e.still.n}/thumb` : e.sources[0] ? thumb(e.sources[0]) : undefined);
-/** Its timeline: its newest version's, if it has one. */
-const timelineOf = (e: EditSummary) => e.newest && `/editor/${e.id}/${e.newest}`;
-/** Where an edit's card goes: a timeline cut by hand, with one version, opens as that timeline; any other edit on its page, the versions to watch. */
-export const openOf = (e: EditSummary) => (e.byHand && e.versionCount === 1 && timelineOf(e)) || `/editor/${e.id}`;
 const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 const versionsText = (n: number) => `${n} ${n === 1 ? "version" : "versions"}`;
 
@@ -442,7 +438,7 @@ function EditorList() {
                 <EditMenu key={e.id} e={e} act={act}>
                   <div>
                     <ItemCard
-                      to={openOf(e)}
+                      to={openOf(e, editable)}
                       picture={pictureOf(e)}
                       icon={Clapperboard}
                       name={e.name}
@@ -467,7 +463,7 @@ function EditorList() {
                 return (
                   <EditMenu key={e.id} e={e} act={act}>
                     <li className="flex items-center">
-                      <Link to={openOf(e)} {...(editable ? folders.drag(e.id) : {})} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 hover:bg-zinc-500/10">
+                      <Link to={openOf(e, editable)} {...(editable ? folders.drag(e.id) : {})} className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 hover:bg-zinc-500/10">
                         {/* a take with no picture (a voice recording) has no thumbnail: the box stays, with no broken-image icon */}
                         <span className="h-10 w-16 shrink-0 overflow-hidden rounded-md border border-zinc-500/30 bg-zinc-800">
                           {pic && <Picture src={pic} alt="" className="h-full w-full object-cover" />}

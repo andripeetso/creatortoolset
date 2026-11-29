@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -370,6 +370,11 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
     expect(e.marks?.v3).toEqual({ label: "Hook first copy" });
     expect(queued(e)).toEqual([["post", "v3"]]);
+    // the list's Open timeline opens the version written last, not the highest number
+    const newest = async () => (await json<EditSummary[]>(call("maker", "GET", "/api/editor"))).find((x) => x.id === id)?.newest;
+    expect(await newest()).toBe("v3");
+    utimesSync(path.join(dir, "editor", id, "drafts", "v1.json"), new Date(), new Date(Date.now() + 60_000));
+    expect(await newest()).toBe("v1");
     await stopAll(id);
   });
 
@@ -461,9 +466,9 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const { id, draft } = (await res.json()) as { id: string; draft: string };
     expect(draft).toBe("v1");
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
-    expect(e).toMatchObject({ name: "Tiny blank", sources: [], drafts: ["v1"], jobs: [], workspaceId: "maker", byHand: true });
+    expect(e).toMatchObject({ name: "Tiny blank", sources: [], drafts: ["v1"], jobs: [], workspaceId: "maker", handMade: true });
     // the list says its card opens the timeline: made by hand, and which version
-    expect((await json<EditSummary[]>(call("maker", "GET", "/api/editor"))).find((x) => x.id === id)).toMatchObject({ byHand: true, newest: "v1", versionCount: 1 });
+    expect((await json<EditSummary[]>(call("maker", "GET", "/api/editor"))).find((x) => x.id === id)).toMatchObject({ handMade: true, newest: "v1", versionCount: 1 });
     expect(readDraft(id, "v1")!.timeline).toMatchObject({ fps: 25, width: 1080, height: 1920, sources: {} });
     const clip = (c: string, user = "maker") => call(user, "GET", `/api/editor/${id}/clips/${c}`);
     expect((await clip("ver_b")).status).toBe(404); // another workspace's
@@ -630,8 +635,10 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
   it("POST /:id/feedback reports byHand when plan.json is absent; draftStep keeps a version with a restorable handCut", async () => {
     const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Hand first" }));
     await saveDraft(id, "v1", { timeline: cutOf(), notes: ["Cut by hand on the timeline: the whole timeline saved"] });
-    const fb = await json<{ byHand?: string[]; queued: boolean }>(call("maker", "POST", `/api/editor/${id}/feedback`, { text: "Tighter opening" }));
+    const fb = await json<Edit & { byHand?: string[]; queued: boolean }>(call("maker", "POST", `/api/editor/${id}/feedback`, { text: "Tighter opening" }));
     expect(fb.byHand).toEqual(["v1"]);
+    // the note queued a run: with versions and a first step, it is no longer a timeline only cut by hand
+    expect(fb.handMade).toBeUndefined();
     // while a whole-edit job is queued, /restore is refused with 409 instead of racing the run
     expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`)).status).toBe(409);
     await stopAll(id);

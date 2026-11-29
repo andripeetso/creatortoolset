@@ -32,7 +32,7 @@ describe("the edit page's step line", () => {
 describe("the edit page's tabs", () => {
   it("an edit the AI made has all four; a timeline cut by hand has no Script, Media or Brief, and Activity once something ran on it", () => {
     expect(tabsOf({ jobs: [] }).map((t) => t.key)).toEqual(["script", "media", "brief", "activity"]);
-    expect(tabsOf({ byHand: true, jobs: [] })).toEqual([]);
-    expect(tabsOf({ byHand: true, jobs: [job({ kind: "preview", state: "done" })] }).map((t) => t.key)).toEqual(["activity"]);
+    expect(tabsOf({ handMade: true, jobs: [] })).toEqual([]);
+    expect(tabsOf({ handMade: true, jobs: [job({ kind: "preview", state: "done" })] }).map((t) => t.key)).toEqual(["activity"]);
   });
 });

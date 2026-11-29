@@ -5,7 +5,8 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EditSummary, VoicesView } from "@contracts/editor";
 import type { EditingStyle, EditingStylesView } from "@contracts/editor-styles";
-import { NewEditSheet, openOf } from "./EditorPage";
+import { NewEditSheet } from "./EditorPage";
+import { openOf } from "@/lib/editor";
 
 // New edit and editing styles: an account with no style sends what it always sent, and its Style select offers to make
 // one; with styles the sheet opens on the one used last, fills the fields it sets, and says which one the edit is made
@@ -401,9 +402,11 @@ describe("New edit: short videos from a long recording", () => {
 describe("the list: where an edit's card goes", () => {
   const edit = (more: Partial<EditSummary>): EditSummary => ({ id: "e1", name: "Tiny tumbles", createdBy: "maker", createdAt: 0, updatedAt: 0, sources: [], last: null, ...more });
   it("a timeline cut by hand opens as that timeline; an edit the AI made, or one with several versions, opens its page", () => {
-    expect(openOf(edit({ byHand: true, versionCount: 1, newest: "v1" }))).toBe("/editor/e1/v1");
+    expect(openOf(edit({ handMade: true, versionCount: 1, newest: "v1" }))).toBe("/editor/e1/v1");
     expect(openOf(edit({ versionCount: 1, newest: "v1" }))).toBe("/editor/e1");
-    expect(openOf(edit({ byHand: true, versionCount: 2, newest: "v2" }))).toBe("/editor/e1");
+    expect(openOf(edit({ handMade: true, versionCount: 2, newest: "v2" }))).toBe("/editor/e1");
     expect(openOf(edit({}))).toBe("/editor/e1");
+    // someone who only looks (a plain browser, Read access) gets the page with the video, never the timeline
+    expect(openOf(edit({ handMade: true, versionCount: 1, newest: "v1" }), false)).toBe("/editor/e1");
   });
 });

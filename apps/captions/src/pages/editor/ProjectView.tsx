@@ -36,7 +36,7 @@ import { Maker, StateBadge, thumb, useProjectEdits } from "../EditorPage";
  * first. A card has one main button, Open timeline, then Review (Send to Review, or Open in Review once it is there) and
  * Download; everything else (the person's editor, a changed timeline, Duplicate, Rename, Delete with Undo) is in its
  * More menu and its right-click. Under them the tabs Script, Media, Brief and Activity of one edit; an edit with one
- * version has them beside it. A timeline cut by hand has no Script, Media or Brief. For looking and reviewing: what
+ * version has them beside it. A timeline cut by hand has no Script, Media or Brief (its voice is under its versions). For looking and reviewing: what
  * runs shows quietly on the card it will change, and there is no feedback box here (the chat and Review take what to
  * change).
  */
@@ -221,6 +221,8 @@ function EditVersions({ id, named, beside }: { id: string; named: boolean; besid
           ))}
         </div>
       )}
+      {/* a timeline cut by hand has no Media tab: its voice, that tab's one setting it uses, is here once a version has a voice clip */}
+      {e.handMade && editable && versions.some((n) => drafts[n]?.timeline.tracks.A1.items.length) && <VoicePick e={e} act={act} />}
       {!!e.costUsd && <p className="text-xs text-zinc-500">AI so far: ${e.costUsd.toFixed(2)} at the API's prices</p>}
     </section>
   );
@@ -479,7 +481,7 @@ const TABS = [
 ] as const;
 type Tab = (typeof TABS)[number]["key"];
 /** The tabs an edit has: all four where the AI made it; a timeline cut by hand has no script, footage to line up or brief, only what ran on it. */
-export const tabsOf = (e: Pick<Edit, "byHand" | "jobs">) => (e.byHand ? TABS.filter((t) => t.key === "activity" && e.jobs.length > 0) : [...TABS]);
+export const tabsOf = (e: Pick<Edit, "handMade" | "jobs">) => (e.handMade ? TABS.filter((t) => t.key === "activity" && e.jobs.length > 0) : [...TABS]);
 
 /** The tabs under the cards: one edit's script, media, brief and activity (a project's: the edit picked above them). */
 function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id: string) => void }) {
