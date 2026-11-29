@@ -197,8 +197,32 @@ describe("a preview reported done", () => {
   it("fails when its file never reached the server", async () => {
     const j = held("v2", "preview");
     await buildPackage(j, me);
-    await applyResult(j.id, me.id, result({}));
+    await applyResult(j.id, me.id, result({ effects: { review: { variant: "v2", fails: [], thumb: "", wave: "" }, queue: [{ version: `${EDIT}:v2`, kind: "file" }] } }));
     expect(row(j.id).state).not.toBe("done");
     expect(row(j.id).error).toBe("The preview did not reach the server");
+    expect(libraryDb().prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'file'").get(`${EDIT}:v2`)).toBeUndefined();
+  });
+
+  it("stays done when fileInReview moves the uploaded preview out of previews/", async () => {
+    const j = held("v2", "preview");
+    await buildPackage(j, me);
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.mp4`, Readable.from([Buffer.from("video")]))).toBe(true);
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.jpg`, Readable.from([Buffer.from("jpg")]))).toBe(true);
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.wave.json`, Readable.from([Buffer.from("{}")]))).toBe(true);
+    put("drafts/v2.json", {
+      timeline: { fps: 25, w: 1080, h: 1920, sources: { ver_a1: { name: "Take 1.mp4", fps: 25, frames: 25, w: 1080, h: 1920 } }, tracks: { V1: { items: [] }, V2: { items: [] }, A1: { items: [] }, A2: { items: [] }, A3: { items: [] } }, markers: [] },
+      notes: ["cut 1"],
+    });
+    await applyResult(
+      j.id,
+      me.id,
+      result({
+        uploads: [`editor/${EDIT}/previews/v2.mp4`, `editor/${EDIT}/previews/v2.jpg`, `editor/${EDIT}/previews/v2.wave.json`],
+        effects: { review: { variant: "v2", fails: [], thumb: `editor/${EDIT}/previews/v2.jpg`, wave: `editor/${EDIT}/previews/v2.wave.json` } },
+      }),
+    );
+    expect(row(j.id).state).toBe("done");
+    expect(row(j.id).error).toBeNull();
+    expect(existsSync(path.join(editDir, "previews/v2.mp4"))).toBe(false);
   });
 });

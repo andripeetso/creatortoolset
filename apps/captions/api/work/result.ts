@@ -154,6 +154,15 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
     await rename(from, to);
   }
 
+  // an older Mac app reports a preview done even when the server refused its file: check right after uploads land,
+  // before step 4's fileInReview moves previews/<variant>.mp4 into Review and before downstream steps are queued
+  if ("done" in r.outcome && job.kind === "preview" && !(await stat(previewFile(editId, variant)).catch(() => null))) {
+    failForDevice(deviceId, jobId, "The preview did not reach the server");
+    await rm(inc, { recursive: true, force: true });
+    await rm(keptPath(jobId), { force: true });
+    return true;
+  }
+
   // 2. JSON files, per top-level key; a draft saved as a new revision through saveDraft, so the server's revisions rotate
   const put = Object.entries(r.edit.put).filter(([p]) => plain(p) && p.endsWith(".json") && pkg.edit[p] !== r.edit.put[p]);
   const newRevision = (name: string) => put.some(([p]) => new RegExp(`^drafts/${name}\\.r\\d+\\.json$`).test(p) && !(p in pkg.edit));
@@ -205,9 +214,7 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   // 6. the outcome, as runStep classifies a throw (editor/worker.ts)
   const o = r.outcome;
   const moved = () => (announce(job.actor ?? "", "editor"), runEnded(job));
-  // an older Mac app reports a preview done even when the server refused its file: Check the cut would fail on it
-  if ("done" in o && job.kind === "preview" && !(await stat(previewFile(editId, variant)).catch(() => null))) failForDevice(deviceId, jobId, "The preview did not reach the server");
-  else if ("done" in o) doneForDevice(deviceId, jobId);
+  if ("done" in o) doneForDevice(deviceId, jobId);
   else if ("error" in o) failForDevice(deviceId, jobId, o.error);
   else {
     db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(jobId);
