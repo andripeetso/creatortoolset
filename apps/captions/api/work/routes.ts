@@ -7,6 +7,7 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { parseMachine, type Device } from "../../contracts/providers";
 import { WORK_MIN, type MadeProxy, type WorkClaim, type WorkResult } from "../../contracts/work";
+import { editLeaves } from "../editor/preview";
 import { beatForDevice, claimForComputer, failForDevice } from "../editor/worker";
 import { spending } from "../editor/store";
 import { deviceForToken, deviceOf, noteMachine, setDeviceWork, touchDevice } from "../lib/devices";
@@ -19,7 +20,7 @@ import { claimExtras, offlineFor } from "./offline";
 import { claimLibraryForComputer, libWorkApp } from "./library-package";
 import { claimPictures, picturesWorkApp } from "./pictures";
 import { claimTask, taskWorkApp } from "./tasks";
-import { buildPackage, ownFile } from "./package";
+import { buildPackage, ownFile, splitJob } from "./package";
 import { noteProgress, parseBeat } from "./place";
 import { acceptUpload, applyResult } from "./result";
 import { serveAi, serveCall } from "./serve";
@@ -262,12 +263,17 @@ workApp.put("/:id/file", async (c) => {
   const d = caller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const id = idOf(c);
-  if (!held(id, d.id)) return c.json({ error: "Not found" }, 404);
+  const job = held(id, d.id);
+  if (!job) return c.json({ error: "Not found" }, 404);
   if (Number(c.req.header("content-length") ?? NaN) > FILE_MAX) return c.json({ error: "The file is too big." }, 413);
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "Send the file." }, 400);
-  const ok = await acceptUpload(id, d.id, c.req.query("path") ?? "", Readable.fromWeb(body as never), Number(c.req.query("offset") ?? 0) || 0);
-  return ok ? c.json({ ok }) : c.json({ error: "Not a file this step may send" }, 400);
+  const rel = c.req.query("path") ?? "";
+  const ok = await acceptUpload(id, d.id, rel, Readable.fromWeb(body as never), Number(c.req.query("offset") ?? 0) || 0);
+  if (ok) return c.json({ ok });
+  const { editId, variant } = splitJob(job);
+  const left = rel.startsWith(`editor/${editId}/`) ? editLeaves(editId, variant) : null;
+  return left && !left.ok ? c.json({ error: left.body.message }, 409) : c.json({ error: "Not a file this step may send" }, 400);
 });
 
 workApp.post("/:id/done", async (c) => {

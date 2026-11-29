@@ -659,7 +659,8 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
       // the server files what it accepted and skips the rest (api/work/result.ts), except a size/server error or the preview itself must fail the step
       if (res.ok) uploads.push(rel);
       else if ("done" in outcome && (res.status === 413 || res.status >= 500 || mustUpload(rel))) {
-        throw new Error(res.status === 413 ? `The server rejected ${path.basename(rel)} as too large (413)` : `Could not send ${path.basename(rel)} to the server (${res.status})`);
+        const why = res.status === 409 ? ((await res.json().catch(() => null)) as { error?: string } | null)?.error : undefined;
+        throw new Error(res.status === 413 ? `The server rejected ${path.basename(rel)} as too large (413)` : why || `Could not send ${path.basename(rel)} to the server (${res.status})`);
       } else console.warn(`[work] step ${id}: the server refused ${rel} (${res.status})`);
     }
     let kept: Record<string, string> | undefined;

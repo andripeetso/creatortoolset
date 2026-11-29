@@ -203,6 +203,20 @@ describe("a preview reported done", () => {
     expect(libraryDb().prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'file'").get(`${EDIT}:v2`)).toBeUndefined();
   });
 
+  it("reports the pending blur reason when face blur blocked the preview upload", async () => {
+    const j = held("v2", "preview");
+    await buildPackage(j, me);
+    libraryDb().prepare("UPDATE assets SET blur = 'yes' WHERE id = 'ast_a1'").run();
+    try {
+      await applyResult(j.id, me.id, result({ effects: { queue: [{ version: `${EDIT}:v2`, kind: "critique" }] } }));
+      expect(row(j.id).state).not.toBe("done");
+      expect(row(j.id).error).toBe("Waiting for blur on Take 1");
+      expect(libraryDb().prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'critique' AND state = 'queued'").get(`${EDIT}:v2`)).toBeUndefined();
+    } finally {
+      libraryDb().prepare("UPDATE assets SET blur = NULL WHERE id = 'ast_a1'").run();
+    }
+  });
+
   it("stays done when fileInReview moves the uploaded preview out of previews/", async () => {
     const j = held("v2", "preview");
     await buildPackage(j, me);

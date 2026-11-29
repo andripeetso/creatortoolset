@@ -157,7 +157,8 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   // an older Mac app reports a preview done even when the server refused its file: check right after uploads land,
   // before step 4's fileInReview moves previews/<variant>.mp4 into Review and before downstream steps are queued
   if ("done" in r.outcome && job.kind === "preview" && !(await stat(previewFile(editId, variant)).catch(() => null))) {
-    failForDevice(deviceId, jobId, "The preview did not reach the server");
+    const left = editLeaves(editId, variant);
+    failForDevice(deviceId, jobId, left.ok ? "The preview did not reach the server" : left.body.message);
     await rm(inc, { recursive: true, force: true });
     await rm(keptPath(jobId), { force: true });
     return true;
