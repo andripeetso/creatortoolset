@@ -14,7 +14,7 @@ import { defer, enqueueJob, type JobRow, parkJob } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
 import { runEnded } from "../editor/ended";
 import { coreSteps } from "../editor/engine";
-import { editLeaves, fileInReview } from "../editor/preview";
+import { editLeaves, fileInReview, previewFile } from "../editor/preview";
 import { editDir, readDraft, readEdit, readStep, saveDraft, saveStep, type DraftFile } from "../editor/store";
 import { doneForDevice, failForDevice } from "../editor/worker";
 import { CACHE_EXTS, keptPath, readKept, splitJob } from "./package";
@@ -55,8 +55,11 @@ function allowed(jobId: number, rel: string): { editId: string; cap: number } | 
 
 const incoming = (editId: string, jobId: number) => path.join(editDir(editId), ".incoming", String(jobId));
 
-/** Streams one result file into editor/<editId>/.incoming/<jobId>/ when `rel` is allowed; false when it is not. */
-export async function acceptUpload(jobId: number, deviceId: string, rel: string, body: Readable): Promise<boolean> {
+/**
+ * Streams one result file into editor/<editId>/.incoming/<jobId>/ when `rel` is allowed; false when it is not. `offset`
+ * appends a part to what came so far (a proxy in front caps one request's size), only when exactly that much came.
+ */
+export async function acceptUpload(jobId: number, deviceId: string, rel: string, body: Readable, offset = 0): Promise<boolean> {
   const job = heldBy(jobId, deviceId);
   if (!job) return false;
   const ok = allowed(jobId, rel);
@@ -70,7 +73,8 @@ export async function acceptUpload(jobId: number, deviceId: string, rel: string,
   if (variant && rel.startsWith(preview) && !rel.slice(preview.length).startsWith(`${variant}.`)) return false;
   const out = path.join(incoming(ok.editId, jobId), rel);
   await mkdir(path.dirname(out), { recursive: true });
-  let n = 0;
+  if (offset && (await stat(out).catch(() => null))?.size !== offset) return false;
+  let n = offset;
   const cap = new Transform({
     transform(chunk: Buffer, _enc, done) {
       n += chunk.length;
@@ -78,7 +82,7 @@ export async function acceptUpload(jobId: number, deviceId: string, rel: string,
     },
   });
   try {
-    await pipeline(body, cap, createWriteStream(out));
+    await pipeline(body, cap, createWriteStream(out, { flags: offset ? "a" : "w" }));
   } catch {
     await rm(out, { force: true });
     return false;
@@ -201,7 +205,9 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   // 6. the outcome, as runStep classifies a throw (editor/worker.ts)
   const o = r.outcome;
   const moved = () => (announce(job.actor ?? "", "editor"), runEnded(job));
-  if ("done" in o) doneForDevice(deviceId, jobId);
+  // an older Mac app reports a preview done even when the server refused its file: Check the cut would fail on it
+  if ("done" in o && job.kind === "preview" && !(await stat(previewFile(editId, variant)).catch(() => null))) failForDevice(deviceId, jobId, "The preview did not reach the server");
+  else if ("done" in o) doneForDevice(deviceId, jobId);
   else if ("error" in o) failForDevice(deviceId, jobId, o.error);
   else {
     db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(jobId);

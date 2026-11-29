@@ -66,6 +66,8 @@ export interface WorkerOptions {
 const CLAIM_TIMEOUT_MS = 60_000;
 /** How long this computer's token may be refused before the worker stops (a server restart answers 401 a moment). */
 const REFUSED_MS = 5 * 60_000;
+/** One upload request's most bytes, under a proxy's per-request cap. */
+const PART = 64 * 1024 ** 2;
 
 /** How long a worker waits with nothing to do before it ends: 10 minutes under the Mac app, else a day (a Linux service). */
 export const idleFor = (e: NodeJS.ProcessEnv): number => (e.CT_EXIT_WITH_PARENT === "1" ? 10 * 60_000 : 24 * 3600_000);
@@ -639,13 +641,21 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
     const mustUpload = (rel: string) => pkg.job.kind === "preview" && rel === `editor/${pkg.job.editId}/previews/${pkg.job.variant}.mp4`;
     for (const rel of listed) {
       const file = path.join(env.dataDir, rel);
-      const res = await c.raw(`work/${id}/file?path=${encodeURIComponent(rel)}`, {
-        method: "PUT",
-        headers: { "content-type": "application/octet-stream", "content-length": String(statSync(file).size) },
-        body: Readable.toWeb(createReadStream(file)) as ReadableStream,
-        signal: ctl.signal,
-        duplex: "half",
-      } as RequestInit);
+      const size = statSync(file).size;
+      // in parts: a proxy in front of the server (Cloudflare's is 100 MB) refuses one request that big
+      let res: Response;
+      let at = 0;
+      do {
+        const len = Math.min(PART, size - at);
+        res = await c.raw(`work/${id}/file?path=${encodeURIComponent(rel)}${at ? `&offset=${at}` : ""}`, {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", "content-length": String(len) },
+          body: Readable.toWeb(createReadStream(file, { start: at, end: Math.max(at, at + len - 1) })) as ReadableStream,
+          signal: ctl.signal,
+          duplex: "half",
+        } as RequestInit);
+        at += len;
+      } while (res.ok && at < size);
       // the server files what it accepted and skips the rest (api/work/result.ts), except a size/server error or the preview itself must fail the step
       if (res.ok) uploads.push(rel);
       else if ("done" in outcome && (res.status === 413 || res.status >= 500 || mustUpload(rel))) {

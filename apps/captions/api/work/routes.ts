@@ -266,7 +266,7 @@ workApp.put("/:id/file", async (c) => {
   if (Number(c.req.header("content-length") ?? NaN) > FILE_MAX) return c.json({ error: "The file is too big." }, 413);
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "Send the file." }, 400);
-  const ok = await acceptUpload(id, d.id, c.req.query("path") ?? "", Readable.fromWeb(body as never));
+  const ok = await acceptUpload(id, d.id, c.req.query("path") ?? "", Readable.fromWeb(body as never), Number(c.req.query("offset") ?? 0) || 0);
   return ok ? c.json({ ok }) : c.json({ error: "Not a file this step may send" }, 400);
 });
 

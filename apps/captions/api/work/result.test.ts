@@ -180,7 +180,9 @@ describe("acceptUpload", () => {
     }
     expect(await acceptUpload(j.id, "dev_two", `editor/${EDIT}/previews/v1.mp4`, body("x"))).toBe(false);
     expect(await acceptUpload(j.id, me.id, "editor/cache/ver_a1.energy.f32", Readable.from([Buffer.alloc(MAX_CACHE + 1)]))).toBe(false);
-    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v1.mp4`, body("video"))).toBe(true);
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v1.mp4`, body("vid"))).toBe(true);
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v1.mp4`, body("xx"), 2)).toBe(false); // a part that does not follow what came
+    expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v1.mp4`, body("eo"), 3)).toBe(true);
     expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v1.wave.json`, body("{}"))).toBe(true);
     expect(await acceptUpload(j.id, me.id, "editor/cache/ver_a1.energy.f32", body("energy"))).toBe(true);
     expect(readdirSync(path.join(dir, "editor", OTHER))).toEqual([]);
@@ -188,5 +190,15 @@ describe("acceptUpload", () => {
     expect(readFileSync(path.join(editDir, "previews/v1.mp4"), "utf8")).toBe("video");
     expect(readFileSync(path.join(dir, "editor/cache/ver_a1.energy.f32"), "utf8")).toBe("energy");
     expect(existsSync(path.join(editDir, ".incoming", String(j.id)))).toBe(false);
+  });
+});
+
+describe("a preview reported done", () => {
+  it("fails when its file never reached the server", async () => {
+    const j = held("v2", "preview");
+    await buildPackage(j, me);
+    await applyResult(j.id, me.id, result({}));
+    expect(row(j.id).state).not.toBe("done");
+    expect(row(j.id).error).toBe("The preview did not reach the server");
   });
 });
