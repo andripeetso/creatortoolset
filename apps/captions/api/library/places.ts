@@ -410,7 +410,7 @@ placesApp.get("/:id/places/moves", async (c) => {
 /**
  * Checks/queues proxies for `ids` in `libraryId` visible to `username` (readerOf + canSee + not left-hidden).
  * `pending`: a proxy is on its way; `light`: those of them whose original plays meanwhile; `failed` (a check only): its
- * proxy could not be made. `edit`: the editor asks, so a video that plays as it is gets one too when its keyframes are
+ * proxy could not be made; `proxied`: the play route gives its proxy, not its original. `edit`: the editor asks, so a video that plays as it is gets one too when its keyframes are
  * far apart (media/proxy.ts SPARSE_S), measured here once and kept in its summary. Null when the caller cannot read the
  * library.
  * shortcut: far-apart keyframes are measured on the Mac app's own server only, where the file is on this disk and the
@@ -422,7 +422,7 @@ export async function ensureLibraryProxies(
   libraryId: string,
   ids: string[],
   opts: { check?: boolean; prioritize?: boolean; edit?: boolean } = {},
-): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[] } | null> {
+): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[]; proxied: string[] } | null> {
   const viewer = await readerOf(username, libraryId);
   if (!viewer) return null;
   const d = libraryDb();
@@ -432,6 +432,7 @@ export async function ensureLibraryProxies(
      SELECT 1 FROM version_places p WHERE p.version_id = ? AND p.kind = 'proxy' AND p.state IN ('verified','found')
      LIMIT 1`,
   );
+  const onServer = d.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = 'proxy' AND storage_key IS NOT NULL");
   const jobOf = d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'proxy'");
   const info = d.prepare(
     "SELECT v.probe, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind = 'video' AND a.current_version_id = v.id AND a.left_hidden_at IS NULL",
@@ -440,6 +441,7 @@ export async function ensureLibraryProxies(
   const pending: string[] = [];
   const light: string[] = [];
   const failed: string[] = [];
+  const proxied: string[] = [];
   const maybe: { id: string; key: string; p: Keyed }[] = [];
   const queue = (id: string) => {
     enqueueJob(d, libraryId, id, "proxy", username, true);
@@ -449,10 +451,14 @@ export async function ensureLibraryProxies(
   };
   const measures = !!opts.edit && serverKind() === "mac" && !proxiesInCloud(libraryId);
   for (const v of await versionsOf(libraryId, viewer, "", ids)) {
-    if (hasProxy.get(v.id, v.id)) continue;
-    const state = (jobOf.get(v.id) as { state: string } | undefined)?.state;
     const r = info.get(v.id) as { probe: string | null; source_key: string } | undefined;
     const p = r?.probe ? (JSON.parse(r.probe) as Keyed) : null;
+    if (hasProxy.get(v.id, v.id)) {
+      // as the play route picks (routes.ts mediaFile): a library that keeps its proxies in the cloud plays a light original itself
+      if (onServer.get(v.id) && !(p && proxiesInCloud(libraryId) && !needsProxy(p))) proxied.push(v.id);
+      continue;
+    }
+    const state = (jobOf.get(v.id) as { state: string } | undefined)?.state;
     // the page plays the original while its proxy is made (never a file indexed on a Mac: it is not on this server)
     const plays = !!p && p.vcodec !== "mac" && !needsProxy(p);
     if (state === "queued" || state === "running") {
@@ -485,7 +491,7 @@ export async function ensureLibraryProxies(
       }),
     );
   if (queued.length) libraryChanged(libraryId);
-  return { queued, pending, light, failed };
+  return { queued, pending, light, failed, proxied };
 }
 
 /**

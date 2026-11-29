@@ -504,8 +504,8 @@ editorApp.post("/:id/pass", async (c) => {
  * or one the page can't play (4K, HEVC, 10-bit, an .mkv), and one whose keyframes are far apart (a screen recording:
  * library/places.ts ensureLibraryProxies). With `versions`, those version ids (capped at PLACES_MAX); else every
  * library clip of the edit and its draft(s). `check: true` queues nothing; GET is that check for someone who may only
- * read the edit (?draft=). Answers `pending` (on its way), `light` (those of them whose original plays meanwhile) and,
- * from a check, `failed`.
+ * read the edit (?draft=). Answers `pending` (on its way), `light` (those of them whose original plays meanwhile),
+ * `proxied` (the play route gives its proxy) and, from a check, `failed`.
  */
 async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
   const r = await load(c);
@@ -524,7 +524,7 @@ async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
     }
     ids = [...set].filter(isId).slice(0, PLACES_MAX);
   }
-  const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[] };
+  const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[], proxied: [] as string[] };
   if (!ids.length) return c.json(out);
   const rows = libraryDb()
     .prepare(
@@ -540,7 +540,7 @@ async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
   }
   for (const [libId, libIds] of byLib) {
     const res = await ensureLibraryProxies(r.user, libId, libIds, { check: checkOnly, prioritize: true, edit: true });
-    if (res) for (const k of ["queued", "pending", "light", "failed"] as const) out[k].push(...res[k]);
+    if (res) for (const k of ["queued", "pending", "light", "failed", "proxied"] as const) out[k].push(...res[k]);
   }
   return c.json(out);
 }

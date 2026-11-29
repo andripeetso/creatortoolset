@@ -39,6 +39,18 @@ export function editorProxy(card: Pick<AssetCard, "versionId" | "proxy">, check:
   return url ? { url, w: p.w, h: p.h } : null;
 }
 
+/**
+ * The file the editor plays for a clip (`play`: the server's, its proxy or its original): this computer's copy of its
+ * proxy, else its own original where no proxy plays in its place (`proxied` false), else the server's. Disk is as fast
+ * as the Mac app's own server for a small file and about twice as fast to seek in a file of gigabytes; from another
+ * server it saves the network.
+ * shortcut: a file here that then fails to read shows its line and does not fall back to the server's, as in Review
+ */
+export function editorSource(check: PlaceCheck | undefined, proxied: boolean, play: string): string {
+  const cached = check?.state === "cached" ? check.url : check?.cached;
+  return cached ?? (!proxied && check?.state === "here" && check.url ? check.url : play);
+}
+
 /** "footage (office-nas)": a root as the lines under a player name it. */
 export const rootName = (r: RootLabel) => (r.server ? `${r.name} (${r.server})` : r.name);
 

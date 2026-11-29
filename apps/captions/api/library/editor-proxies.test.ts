@@ -74,6 +74,8 @@ describe("proxies for the editor", () => {
     expect(proxyJobs()).toEqual(["mac4k", "phone4k"]);
     // asked again while they wait: nothing new
     expect((await ask("ana", all)).json).toEqual({ queued: [] });
+    // the editor is told which of them the server plays as a proxy (one kept on a computer only is not played from here)
+    expect((await ensureLibraryProxies("ana", "lib", all, { check: true }))!.proxied).toEqual(["hasproxy"]);
     // someone who can't see the library gets nothing queued
     expect((await ask("stranger", all)).status).toBe(404);
   });
@@ -123,15 +125,15 @@ describe("an opened edit's clips that play as they are", () => {
     try {
       expect((await ensureLibraryProxies("ana", "lib", both))!.queued).toEqual([]);
       expect(keyGap).not.toHaveBeenCalled();
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
       // its job reads the wait from the summary: the proxy is kept whatever its size (worker.ts farApart)
       expect(JSON.parse((d.prepare("SELECT probe FROM asset_versions WHERE id = 'screen'").get() as { probe: string }).probe).keyGap).toBe(5);
       // asked again: on its way, and the phone clip is not read a second time
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: ["screen"], light: ["screen"], failed: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
       expect(keyGap).toHaveBeenCalledTimes(2);
       // its job failed: a check says so, and the next ask queues it again
       d.prepare("UPDATE jobs SET state = 'failed' WHERE version_id = 'screen' AND kind = 'proxy'").run();
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, check: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, check: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [] });
       expect((await ensureLibraryProxies("ana", "lib", both, { edit: true }))!.queued).toEqual(["screen"]);
     } finally {
       delete process.env.CT_SERVER;

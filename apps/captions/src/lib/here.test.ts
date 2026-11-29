@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceCheck } from "@contracts/places";
-import { awayLine, editorProxy, pickSource, useHere, type Here } from "./here";
+import { awayLine, editorProxy, editorSource, pickSource, type Here, useHere } from "./here";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -19,6 +19,19 @@ describe("editorProxy: what the editor plays in place of a clip's original", () 
     expect(editorProxy(card({ w: 1280, h: 720, server: true }), undefined, false)).toBeNull();
     expect(editorProxy(card({ w: 1280, h: 720, cached: true }), { state: "here", path: "/a", url: "ctlocal://media/a" })).toBeNull();
     expect(editorProxy(card(), { state: "gone", cached: "ctlocal://media/c" })).toBeNull();
+  });
+});
+
+describe("editorSource: the file the editor plays for a clip", () => {
+  const play = "/api/library/media/v1/play";
+  it("this computer's copy of the proxy, else its own original where no proxy plays in its place, else the server's", () => {
+    expect(editorSource({ state: "here", path: "/a", url: "ctlocal://media/a", cached: "ctlocal://media/c" }, true, play)).toBe("ctlocal://media/c");
+    expect(editorSource({ state: "cached", url: "ctlocal://media/c" }, false, play)).toBe("ctlocal://media/c");
+    expect(editorSource({ state: "here", path: "/a", url: "ctlocal://media/a" }, false, play)).toBe("ctlocal://media/a");
+    // a heavy original here whose proxy the server plays: the proxy
+    expect(editorSource({ state: "here", path: "/a", url: "ctlocal://media/a" }, true, play)).toBe(play);
+    expect(editorSource({ state: "gone" }, false, play)).toBe(play);
+    expect(editorSource(undefined, false, play)).toBe(play);
   });
 });
 

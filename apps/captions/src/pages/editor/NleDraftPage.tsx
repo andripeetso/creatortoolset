@@ -12,6 +12,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from "@/components/ui/input";
 import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
+import { editorSource, useHere } from "@/lib/here";
+import { macPlaces } from "@/lib/thisMac";
 import { clipSource, duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, saveTimeline } from "@/lib/editor";
 import { listAssets, listLibraries, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -60,8 +62,16 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   // the Review version that is exactly the saved timeline
   const [filed, setFiled] = useState<Draft["filed"]>(null);
   // what the server said of each library clip's proxy (none until it answers): on its way ("light": its original plays
-  // meanwhile), or not made. A clip whose proxy lands gets a new retryRev, so NlePlayer loads /play again and plays it
-  const [proxies, setProxies] = useState<Readonly<Record<string, "making" | "light" | "failed" | "none">>>({});
+  // meanwhile), there ("proxied": /play gives it), or not made. A clip whose proxy lands gets a new retryRev, so NlePlayer
+  // loads /play again and plays it
+  const [proxies, setProxies] = useState<Readonly<Record<string, "making" | "light" | "failed" | "proxied" | "none">>>({});
+  // the edit's library clips, and what the Mac app says of each on this computer (lib/here.ts; none in a plain browser)
+  const [versions, setVersions] = useState<string[]>([]);
+  const [libraries, setLibraries] = useState<string[] | null>(null);
+  useEffect(() => {
+    if (macPlaces()) void listLibraries().then((ls) => setLibraries(ls.map((l) => l.id)), () => {});
+  }, []);
+  const [here] = useHere(libraries, versions);
   const [retryRev, setRetryRev] = useState<Record<string, number>>({});
   const proxiesRef = useRef(proxies);
   proxiesRef.current = proxies;
@@ -79,10 +89,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       const was = proxiesRef.current;
       const now = { ...was };
       // no answer: as it was, and a clip never answered for is no longer taken for one whose proxy is on its way
-      for (const v of versions) now[v] = !r ? (was[v] ?? "none") : r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? "none" : r.light?.includes(v) ? "light" : "making";
+      for (const v of versions) now[v] = !r ? (was[v] ?? "none") : r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? (r.proxied?.includes(v) ? "proxied" : "none") : r.light?.includes(v) ? "light" : "making";
       proxiesRef.current = now;
       setProxies(now);
-      const done = versions.filter((v) => (was[v] === "making" || was[v] === "light") && now[v] === "none");
+      const done = versions.filter((v) => (was[v] === "making" || was[v] === "light") && (now[v] === "none" || now[v] === "proxied"));
       if (done.length) {
         setRetryRev((prev) => {
           const next = { ...prev };
@@ -99,6 +109,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     let gone = false;
     setDraft(null);
     setProxies({});
+    setVersions([]);
     setRetryRev({});
     seenSources.current = new Set();
     getDraft(id, name).then((d) => {
@@ -113,6 +124,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     if (!draft) return;
     const versions = [...new Set(Object.entries(draft.timeline.sources).flatMap(([k, s]) => (s.file ? [] : [String(s.versionId ?? k)])))];
     seenSources.current = new Set(versions);
+    setVersions(versions);
     ensureProxies(versions);
   }, [draft, ensureProxies]);
 
@@ -133,18 +145,20 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     return () => void (gone = true);
   }, [id, name, doneKey]);
 
-  // a library clip plays from the server (its proxy, or the original); a card made in the edit's own folder doesn't play here
+  // a library clip plays from the server (its proxy, or the original), or from this computer where the Mac app has its
+  // file (lib/here.ts editorSource); a card made in the edit's own folder doesn't play here
   const urlOf = useCallback((src: string, tl: NleTimeline): NleFile | null => {
     const s = tl.sources[src];
     if (!s || s.file) return null;
     const ver = String(s.versionId ?? src);
     const rev = retryRev[ver];
-    const url = `/api/library/media/${encodeURIComponent(ver)}/play${rev ? `?r=${rev}` : ""}`;
     // until the server answers, a clip that won't play may be one whose proxy is on its way: drawn as that, never a
     // flash of Media Offline
     const st = proxies[ver];
-    return st === undefined || st === "making" ? { url, preparing: true } : { url };
-  }, [proxies, retryRev]);
+    const wait = st === undefined || st === "making";
+    const url = editorSource(here?.[ver], wait || st === "proxied", `/api/library/media/${encodeURIComponent(ver)}/play${rev ? `?r=${rev}` : ""}`);
+    return wait ? { url, preparing: true } : { url };
+  }, [proxies, retryRev, here]);
   const save = async (tl: NleTimeline) => {
     setSaving(true);
     setRefused(null);
@@ -225,6 +239,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               }))];
               if (added.length) {
                 for (const v of added) seenSources.current.add(v);
+                setVersions((had) => [...had, ...added]);
                 ensureProxies(added);
               }
             }}

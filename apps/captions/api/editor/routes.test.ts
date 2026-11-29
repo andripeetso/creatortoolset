@@ -602,15 +602,15 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(first.pending.sort()).toEqual(["ver_4k", "ver_mkv"]);
     // calling again while active reports them pending without re-queueing
     const again = await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_4k", "ver_mkv"] }));
-    expect(again).toEqual({ queued: [], pending: ["ver_4k", "ver_mkv"], light: [], failed: [] });
+    expect(again).toEqual({ queued: [], pending: ["ver_4k", "ver_mkv"], light: [], failed: [], proxied: [] });
     // the same read by GET, for someone who may only read the edit: the draft's library clips, nothing queued
-    expect(await json(call("maker", "GET", `/api/editor/${id}/proxies?draft=v1`))).toEqual({ queued: [], pending: ["ver_4k", "ver_mkv"], light: [], failed: [] });
+    expect(await json(call("maker", "GET", `/api/editor/${id}/proxies?draft=v1`))).toEqual({ queued: [], pending: ["ver_4k", "ver_mkv"], light: [], failed: [], proxied: ["ver_hasp"] });
     // once ver_4k gets a proxy and ver_mkv fails, check: true reports neither pending, says which failed and does NOT re-queue it
     db.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('ver_4k', 'proxy', 'p/ver_4k.mp4', 100)").run();
     db.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'ver_4k' AND kind = 'proxy'").run();
     db.prepare("UPDATE jobs SET state = 'failed', error = 'bad' WHERE version_id = 'ver_mkv' AND kind = 'proxy'").run();
     const checked = await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_4k", "ver_mkv"], check: true }));
-    expect(checked).toEqual({ queued: [], pending: [], light: [], failed: ["ver_mkv"] });
+    expect(checked).toEqual({ queued: [], pending: [], light: [], failed: ["ver_mkv"], proxied: ["ver_4k"] });
     expect((db.prepare("SELECT state FROM jobs WHERE version_id = 'ver_mkv' AND kind = 'proxy'").get() as { state: string }).state).toBe("failed");
     // oversized version lists are rejected with 400
     const tooMany = Array.from({ length: 201 }, (_, i) => `ver_${i}`);
@@ -622,7 +622,7 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
       INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
         ('ver_hidden', 'ast_hidden', 1, 'khidden', 1000, 'xhidden', 'ready', 'maker', 0, '{"duration":5,"width":3840,"height":2160,"fps":30,"rotation":0,"format":"mov,mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}');
     `);
-    expect(await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_hidden"] }))).toEqual({ queued: [], pending: [], light: [], failed: [] });
+    expect(await json<{ queued: string[]; pending: string[] }>(call("maker", "POST", `/api/editor/${id}/proxies`, { versions: ["ver_hidden"] }))).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
   });
 });
 

@@ -132,7 +132,8 @@ export const saveTimeline = (id: string, name: string, timeline: NleTimeline) =>
 /** A Media Library clip as the editor lays it on the edit's timeline: its source and whether it has sound. */
 export const clipSource = (id: string, clip: string) => send<{ source: TimelineSource; sound: boolean }>(`${base(id)}/clips/${encodeURIComponent(clip)}`);
 /** An edit's clips whose proxy is on its way (`pending`; `light`: those of them whose original plays meanwhile) or could not be made (`failed`, from a check). */
-export type EditProxies = { pending: string[]; light?: string[]; failed?: string[] };
+/** `proxied`: the server plays the clip's proxy, not its original (none from a server older than this). */
+export type EditProxies = { pending: string[]; light?: string[]; failed?: string[]; proxied?: string[] };
 /** Queues a proxy for each clip of this edit that plays slowly as it is (heavy, one the page can't play, or with keyframes far apart); `check` queues nothing. */
 export const ensureEditProxies = (editId: string, versions?: string[], opts?: { check?: boolean }) =>
   send<EditProxies>(`${base(editId)}/proxies`, "POST", { ...(versions ? { versions } : {}), ...(opts?.check ? { check: true } : {}) });
