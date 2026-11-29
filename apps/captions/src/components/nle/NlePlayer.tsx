@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
-import { glStage, type GlStage, type Look, type Painter } from "@/lib/nle/gl-stage";
+import { glStage, type GlStage, type KeptPicture, type Look, type Painter } from "@/lib/nle/gl-stage";
+import { FrameBank, frameSourceOn, type FrameSource } from "@/lib/nle/frames";
 import { gradeOf, hasLook, lutOf } from "@/lib/nle/looks";
 import type { EdjCamera } from "@contracts/editor";
 import { readSound } from "@/lib/synced-sound";
@@ -52,6 +53,8 @@ type Media = {
   preparing?: boolean;
   /** a numbered picture sequence: its pictures by number, loaded ahead of the playhead */
   seq?: { frame: (n: number) => string; got: Map<number, HTMLImageElement> };
+  /** the file's frame source (frames.ts) when it serves the picture: no element, the frames are kept on the card */
+  kept?: FrameSource;
 };
 
 /** A source's file as this browser plays it; `lead`: seconds into the file where the source's frame 0 is; `frame`: the
@@ -103,7 +106,11 @@ const MAX_VIDEOS = 6;
 /** elements per file: the one playing and the one waiting on the next clip's first frame */
 const PER_FILE = 2;
 const isImage = (url: string) => /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url);
-type Drawable = { el: CanvasImageSource; w: number; h: number };
+type Drawable = { el: CanvasImageSource | KeptPicture; w: number; h: number; /** a kept frame: its time, and whether it is the frame at the time asked */ us?: number; exact?: boolean };
+/** how far ahead of the playhead a playing picture from a frame source is decoded (frames.ts) */
+const PLAY_AHEAD_S = 1;
+/** a cut's first frames decoded ahead of the cut, from a frame source */
+const CUT_AHEAD_S = 0.5;
 type Vfc = HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number; fastSeek?: (t: number) => void };
 const canFilter = typeof CanvasRenderingContext2D !== "undefined" && "filter" in CanvasRenderingContext2D.prototype;
 const chainsOf = new WeakMap<NleTimeline, Map<string, string>>();
@@ -115,7 +122,7 @@ const chainOf = (tl: NleTimeline) => {
 
 /** Whether a picture at the playhead is ready for the clock to start (a <video> with its frame there and more coming). */
 const readyToPlay = (m: Media | null, d: Drawable | null) =>
-  !m || m.bad || (m.el instanceof HTMLVideoElement ? m.el.readyState >= 3 && !m.el.seeking : !!d);
+  !m || m.bad || (m.el instanceof HTMLVideoElement ? m.el.readyState >= 3 && !m.el.seeking : m.kept ? !!d?.exact : !!d);
 
 export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onScopes }: {
   tl: NleTimeline;
@@ -192,6 +199,8 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       if (canvas.current) canvas.current.style.visibility = on && stage ? "hidden" : "";
     };
     toStage(true);
+    // the frame source (frames.ts), off unless its development switch is on; its frames are kept on this viewer's stage
+    const bank = frameSourceOn() ? new FrameBank({ keep: (f, turn, w, h) => stage?.keep(f, turn, w, h) ?? null, maxSide: () => Math.max(W, H) * px, changed: () => void (painted = false) }) : null;
     const videos = () => [...pool.current.values()].filter((m) => m.el instanceof HTMLVideoElement);
     const make = (u: string, file: NleFile, el: Media["el"], owner: string): Media => {
       const m: Media = { el, url: u, lead: file.lead ?? 0, bad: false, used: tick, owner, frames: 0, vfc: false, aim: null, soughtAt: 0, rough: false, slow: false, preparing: !!file.preparing, ...(file.frame ? { seq: { frame: file.frame, got: new Map() } } : {}) };
@@ -243,6 +252,15 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       const file = now.current.urlOf(src);
       if (!file?.url) return null;
       const u = file.url;
+      // a file the frame source serves: no element for it, its frames kept on the stage (until it opens, its element plays)
+      const fs = bank && stage && !file.frame && !isImage(u) ? bank.sourceOf(u) : null;
+      if (fs) {
+        let k = pool.current.get(`kept:${u}`);
+        if (!k) pool.current.set(`kept:${u}`, (k = { el: new Image(), url: u, lead: 0, bad: false, used: tick, owner, frames: 0, vfc: false, aim: null, soughtAt: 0, rough: false, slow: false, kept: fs }));
+        Object.assign(k, { kept: fs, owner, lead: file.lead ?? 0, used: tick });
+        claimed.add(k);
+        return k;
+      }
       let m: Media | undefined;
       if (file.frame || isImage(u)) {
         m = pool.current.get(u);
@@ -288,6 +306,14 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     };
     /** The picture of `m` at `secs` into its file (a sequence: picture n, the nearest earlier one while n loads). */
     const pictureOf = (m: Media, secs: number, fps: number, run: boolean, speed: number): Drawable | null => {
+      if (m.kept) {
+        // playing: the next second, or the last second when reversed; stopped: the frame itself, its group once it rests
+        const at = secs + m.lead;
+        if (now.current.clock.state === "running") m.kept.ask(speed < 0 ? at - PLAY_AHEAD_S : at, speed < 0 ? at : at + PLAY_AHEAD_S);
+        else m.kept.ask(at, at, !quick);
+        const hit = m.kept.at(at);
+        return hit ? { el: hit.pic, w: hit.pic.w, h: hit.pic.h, us: hit.us, exact: hit.exact } : null;
+      }
       if (m.seq) {
         const n = Math.max(0, Math.floor(secs * fps + 1e-6));
         const { got, frame } = m.seq;
@@ -316,7 +342,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     };
     /** what a picture shows now, for knowing whether to draw again: its frame count, else its time or image */
     const stamp = (m: Media | null, d: Drawable | null) =>
-      !m ? "x" : m.bad ? `bad${m.preparing ? "!" : ""}${m.why ?? ""}` : !d ? "-" : m.el instanceof HTMLVideoElement ? `${m.vfc ? `f${m.frames}` : `t${m.el.currentTime}`}${m.el.seeking ? "s" : ""}${m.el.readyState}` : (d.el as HTMLImageElement).src;
+      !m ? "x" : m.bad ? `bad${m.preparing ? "!" : ""}${m.why ?? ""}` : !d ? "-" : d.us !== undefined ? `k${d.us}${d.exact ? "" : "~"}` : m.el instanceof HTMLVideoElement ? `${m.vfc ? `f${m.frames}` : `t${m.el.currentTime}`}${m.el.seeking ? "s" : ""}${m.el.readyState}` : (d.el as HTMLImageElement).src;
     // a picture with no file here: red Media Offline frame with name and why, or a calm dark card while a proxy is being made
     const missing = (ctx: CanvasRenderingContext2D, it: NleItem, track: string, name: string, why?: string, preparing = false) => {
       if (stage) {
@@ -360,10 +386,10 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       small.width = w;
       small.height = h;
       const s = small.getContext("2d")!;
-      s.drawImage(d.el, ...op.src, 0, 0, w, h); // under the blur: its edges stay filled where the blur thins out
+      s.drawImage(d.el as CanvasImageSource, ...op.src, 0, 0, w, h); // under the blur: its edges stay filled where the blur thins out
       if (canFilter) {
         s.filter = `blur(${sigma}px)`;
-        s.drawImage(d.el, ...op.src, 0, 0, w, h);
+        s.drawImage(d.el as CanvasImageSource, ...op.src, 0, 0, w, h);
         s.filter = "none";
       }
       for (const [mode, fill] of [["difference", "#fff"], ["lighter", `rgb(${by},${by},${by})`], ["difference", "#fff"]] as const) {
@@ -402,6 +428,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       tick++;
       claimed.clear();
       if (stage?.lost) {
+        bank?.dispose(); // its frames were kept on the card that is gone
         toStage(false);
         if (stage.tainted) stage.dispose(); // for good: a picture the card may not read
         else {
@@ -594,6 +621,11 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
           // the first frame it shows: a transition into it starts before its cut (its head handle)
           const k = spanOf(t, item)[0] - item.rec;
           const at = track === "V1" ? shotTime(item, "main", k, fps, srcFps) : sourceTime(t, item, (item.rec + k) / fps);
+          // a frame source's file: its first half second decoded ahead, so the cut shows its frame at once
+          if (m?.kept) {
+            m.kept.prefetch(at + m.lead, at + m.lead + CUT_AHEAD_S);
+            continue;
+          }
           if (!m || m.seq || !(m.el instanceof HTMLVideoElement)) continue;
           // stopped, held or reversed: waiting on that frame. Playing: rolling towards it, there as its cut comes
           const speed = item.speed || 1;
@@ -629,6 +661,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       cancelAnimationFrame(raf);
       ro?.disconnect();
       for (const k of [...all.keys()]) drop(k);
+      bank?.dispose();
       toStage(false);
       stage?.dispose();
       old?.dispose();
