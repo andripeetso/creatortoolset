@@ -18,6 +18,8 @@ export type Look = { lut?: LutTable | null; grade?: GradeCdl | null };
 type M = [number, number, number, number, number, number];
 type Target = { fb: WebGLFramebuffer | null; tex: WebGLTexture | null; w: number; h: number; used?: number };
 type Tex = { tex: WebGLTexture; w: number; h: number; gen: number; used: number; mips: boolean; still: boolean };
+/** A decoded frame kept on the card (gl-stage.ts keep): drawn like a video's texture, codes on the screen's step. */
+export type KeptPicture = { readonly kept: true; tex: WebGLTexture; w: number; h: number; free(): void };
 type State = { m: M; alpha: number; fill: string; filter: string; look: Look | null };
 
 /** The calls NlePlayer draws with: a CanvasRenderingContext2D has all of them, a GlPainter too. */
@@ -31,7 +33,7 @@ export interface Painter {
   restore(): void;
   fillRect(x: number, y: number, w: number, h: number): void;
   clearRect(x: number, y: number, w: number, h: number): void;
-  drawImage(src: CanvasImageSource, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number): void;
+  drawImage(src: CanvasImageSource | KeptPicture, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number): void;
 }
 
 const VERTEX = `#version 300 es
@@ -245,13 +247,15 @@ export type GlStage = {
   scopes(w: number, h: number): [ImageData, ImageData] | null;
   /** lets go of a source's texture (its element is gone) */
   forget(src: CanvasImageSource): void;
+  /** a decoded frame (a VideoFrame, not closed here) drawn upright into a texture of its own, `w`×`h`, turned `turn` degrees clockwise */
+  keep(frame: VideoFrame, turn: number, w: number, h: number): KeptPicture | null;
   dispose(): void;
 };
 type Rect = [number, number, number, number];
 export type GlPainter = Painter & {
   look: Look | null;
   /** a darkened blur of `src`'s part: made `w`×`h`, blurred `sigma` px there, `dimBy` (0-1) off, drawn at `dst` */
-  blurFill(src: CanvasImageSource, part: Rect, w: number, h: number, sigma: number, dimBy: number, dst: Rect): void;
+  blurFill(src: CanvasImageSource | KeptPicture, part: Rect, w: number, h: number, sigma: number, dimBy: number, dst: Rect): void;
 };
 
 /** The stage, or null where WebGL 2 is not to be had. */
@@ -341,7 +345,9 @@ export function glStage(): GlStage | null {
   const texs = new Map<CanvasImageSource, Tex>();
   const layerToken = document.createElement("canvas");
   type Src = { tex: WebGLTexture; w: number; h: number; t?: Tex; srgb?: boolean };
-  const sourceOf = (src: CanvasImageSource): Src | null => {
+  const sourceOf = (src: CanvasImageSource | KeptPicture): Src | null => {
+    // a kept frame is codes, as a video is: no own texture cache, it lives until its frame is let go
+    if ("kept" in src) return { tex: src.tex, w: src.w, h: src.h, srgb: false };
     if (src === layerToken) {
       const t = targets.get("layer");
       return t ? { tex: t.tex!, w: t.w, h: t.h } : null;
@@ -471,6 +477,42 @@ export function glStage(): GlStage | null {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
     gl.enable(gl.BLEND);
+  };
+
+  // a frame drawn through the same picture shader as a video is, turned and scaled into a texture of its own (RGBA8, first
+  // row on top, as a video's): the frame's own texture is one reused upload
+  let inTex: WebGLTexture | null = null;
+  const keep = (frame: VideoFrame, turn: number, w: number, h: number): KeptPicture | null => {
+    if (lost || tainted || w < 1 || h < 1) return null;
+    const [fw, fh] = [frame.displayWidth, frame.displayHeight];
+    inTex ??= gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, inTex);
+    texParams(gl.LINEAR);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame as unknown as TexImageSource);
+    } catch {
+      return null;
+    }
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    texParams(gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    // the frame's centre to the picture's centre, turned about it, then scaled to w×h (after the turn)
+    const th = (turn * Math.PI) / 180;
+    const [c, s] = [Math.cos(th), Math.sin(th)];
+    const [rw, rh] = turn % 180 ? [fh, fw] : [fw, fh];
+    const [sx, sy] = [w / rw, h / rh];
+    const [cx, cy] = [fw / 2, fh / 2];
+    const m: M = [sx * c, sy * s, -sx * s, sy * c, w / 2 - (sx * c * cx - sx * s * cy), h / 2 - (sy * s * cx + sy * c * cy)];
+    gl.disable(gl.BLEND);
+    picture({ fb, tex, w, h, used: gen }, { tex: inTex!, w: fw, h: fh, srgb: false }, m, 0, 0, fw, fh, 0, 0, fw, fh, 1, false, null);
+    gl.enable(gl.BLEND);
+    gl.deleteFramebuffer(fb);
+    return { kept: true, tex, w, h, free: () => gl.deleteTexture(tex) };
   };
 
   const painter = (to: () => Target): GlPainter => {
@@ -617,6 +659,7 @@ export function glStage(): GlStage | null {
       if (t) gl.deleteTexture(t.tex);
       texs.delete(src);
     },
+    keep,
     dispose() {
       lost = true;
       gl.getExtension("WEBGL_lose_context")?.loseContext();
