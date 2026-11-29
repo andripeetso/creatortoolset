@@ -11,7 +11,7 @@ import { critiqueStep } from "./critique";
 import { eyelineFile } from "./eyeline";
 import { allBroll, isPlanned } from "./plan";
 import { postStep } from "./post";
-import { fileStep, previewStep } from "./preview";
+import { fileStep, previewFile, previewStep } from "./preview";
 import { reviseStep } from "./revise";
 import { scriptStep } from "./script";
 import { speakersFile } from "./speakers";
@@ -104,7 +104,8 @@ const KINDS: Record<string, EditKind> = {
   sound: { source: "core", next: ["preview"], run: soundStep, place: () => "server" },
   preview: { source: "core", next: ["file"], run: previewStep, place: () => "computer" },
   // the look at a planned cut the AI made, after its preview (nextFor): it files the cut itself, failing shots named on it
-  critique: { source: "core", next: [], run: critiqueStep, place: () => "computer" },
+  // a missing preview file stays on the server so it queues preview again at once, even with an older Mac app online
+  critique: { source: "core", next: [], run: critiqueStep, place: (e, v) => computerIf(!!v && existsSync(previewFile(e.id, v))) },
   // a cut revised from its Review comments: an AI reads them, timeline edits are cut in (no decoding); it queues post itself
   revise: { source: "core", next: [], run: reviseStep, place: () => "server" },
   // marks the cut's library version as made from its sources: rows only, no decoding

@@ -27,12 +27,13 @@ const { MacClaudeError } = await import("../lib/mac-claude");
 const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta } = await import("../review");
-const { critiquePrompt, critiqueStep, parseCritique, shotFrames, withFlaws } = await import("./critique");
-const { nextFor } = await import("./engine");
+const { critiquePrompt, parseCritique, shotFrames, withFlaws } = await import("./critique");
+const { nextFor, placeOf } = await import("./engine");
 const { shotLog } = await import("./index");
+const { previewFile } = await import("./preview");
 const { addFeedback, createEdit, readDraft, readEdit, readStep, saveDraft, saveEdit, saveStep } = await import("./store");
 const { lastLook } = await import("./plan");
-const { emptyTracks } = await import("./timeline");
+const { draftStep, emptyTracks } = await import("./timeline");
 const { NEXT, tick } = await import("./worker");
 
 const db = () => libraryDb();
@@ -164,14 +165,22 @@ describe("the look at a planned cut before Review", () => {
     expect([d.due, d.critique]).toEqual([undefined, { ok: false, fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }], round: 1 }]);
   }, 120_000);
 
-  it("a preview whose file never reached the server is rendered again instead of failing the look", async () => {
+  it("a preview whose file never reached the server stays on the server, renders again, then runs the look and files it", async () => {
     const e = await planned();
-    await run(e, "draft"); // filed: previews/v1.mp4 has moved into Review
-    const job = { id: 999, library_id: e.workspaceId, version_id: `${e.id}:v1`, kind: "critique", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: "mem-a", error: null } as never;
-    await critiqueStep({ edit: e, job, variant: "v1", signal: new AbortController().signal });
+    await draftStep({ edit: e, job: { actor: "mem-a" } as never, variant: "v1", signal: new AbortController().signal });
+    // an older Mac app reported preview done without uploading previews/v1.mp4
+    enqueueJob(db(), e.workspaceId, `${e.id}:v1`, "preview", "mem-a", true, "edit_jobs");
+    db().prepare("UPDATE edit_jobs SET state = 'done' WHERE edit_id = ? AND kind = 'preview'").run(e.id);
+    const file = previewFile(e.id, "v1");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "");
+    expect(placeOf({ kind: "critique", version_id: `${e.id}:v1` })).toBe("computer");
+    rmSync(file);
+    expect(placeOf({ kind: "critique", version_id: `${e.id}:v1` })).toBe("server");
+    expect(await run(e, "critique")).toEqual(doneAll(["preview", "critique", "file"]));
     expect(looks).toHaveLength(1);
-    expect(db().prepare("SELECT state FROM edit_jobs WHERE edit_id = ? AND kind = 'preview'").get(e.id)).toEqual({ state: "queued" });
-    db().prepare("DELETE FROM edit_jobs WHERE edit_id = ?").run(e.id); // the next test's worker would run it
+    expect(readDraft(e.id, "v1")!.due).toBeUndefined();
+    expect((await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions.map((x) => x.n)).toEqual([1]);
   }, 120_000);
 
   it("a cut the person saved (not the AI's) is never looked at: its preview is filed as before", async () => {
