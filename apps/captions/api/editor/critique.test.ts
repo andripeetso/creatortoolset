@@ -27,7 +27,7 @@ const { MacClaudeError } = await import("../lib/mac-claude");
 const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta } = await import("../review");
-const { critiquePrompt, parseCritique, shotFrames, withFlaws } = await import("./critique");
+const { critiquePrompt, critiqueStep, parseCritique, shotFrames, withFlaws } = await import("./critique");
 const { nextFor } = await import("./engine");
 const { shotLog } = await import("./index");
 const { addFeedback, createEdit, readDraft, readEdit, readStep, saveDraft, saveEdit, saveStep } = await import("./store");
@@ -162,6 +162,16 @@ describe("the look at a planned cut before Review", () => {
     expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }] });
     const d = readDraft(e.id, "v1")!;
     expect([d.due, d.critique]).toEqual([undefined, { ok: false, fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }], round: 1 }]);
+  }, 120_000);
+
+  it("a preview whose file never reached the server is rendered again instead of failing the look", async () => {
+    const e = await planned();
+    await run(e, "draft"); // filed: previews/v1.mp4 has moved into Review
+    const job = { id: 999, library_id: e.workspaceId, version_id: `${e.id}:v1`, kind: "critique", state: "running", attempts: 1, run_after: 0, lease_until: null, actor: "mem-a", error: null } as never;
+    await critiqueStep({ edit: e, job, variant: "v1", signal: new AbortController().signal });
+    expect(looks).toHaveLength(1);
+    expect(db().prepare("SELECT state FROM edit_jobs WHERE edit_id = ? AND kind = 'preview'").get(e.id)).toEqual({ state: "queued" });
+    db().prepare("DELETE FROM edit_jobs WHERE edit_id = ?").run(e.id); // the next test's worker would run it
   }, 120_000);
 
   it("a cut the person saved (not the AI's) is never looked at: its preview is filed as before", async () => {

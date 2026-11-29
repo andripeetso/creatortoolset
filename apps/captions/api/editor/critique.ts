@@ -323,7 +323,13 @@ async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut
  */
 export async function critiqueStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   const d = readDraft(edit.id, variant);
-  if (!d || !existsSync(previewFile(edit.id, variant))) throw new Error("The preview video is missing — click Send to Review to render it");
+  if (!d) throw new Error(`Draft ${variant || "the versions"} first`);
+  // a preview reported done whose file never reached the server (an older Mac app's refused upload): render it again,
+  // and the preview goes on to this look once more (engine.ts nextFor, as the draft is still `due`)
+  if (!existsSync(previewFile(edit.id, variant))) {
+    enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "preview", job.actor, true, "edit_jobs");
+    return;
+  }
   const { due, ...looked } = d;
   // `skipped`: the look or the fix that could not be made, said on the Review version and kept with the draft
   const file = async (c: Critique | undefined, skipped?: string) => {
