@@ -207,6 +207,7 @@ describe("proxy", () => {
     ff(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", wav]);
     ff(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", mp3]);
     expect(needsProxy(await probe(mp3))).toBe(false);
+    expect(needsProxy({ ...(await probe(mp3)), format: "ogg", acodec: "vorbis" })).toBe(true);
     expect(needsProxy(await probe(wav))).toBe(true);
     const out = path.join(dir, "song-proxy.mp4");
     await makeProxy(wav, out, true);

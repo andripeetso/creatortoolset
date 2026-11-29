@@ -9,7 +9,8 @@ const PLAYABLE_AUDIO = ["aac", "mp3", "opus", "vorbis"];
 
 /** True when the browser cannot play this probed file directly without a proxy. */
 export function isUnplayable(p: ProbeSummary): boolean {
-  if (p.cover || !p.vcodec) return !PLAYABLE_AUDIO.includes(p.acodec);
+  // never an Ogg file (.ogg, .opus): Safari and the apps play it only from macOS 15.4 and iOS 18.4
+  if (p.cover || !p.vcodec) return !PLAYABLE_AUDIO.includes(p.acodec) || p.format === "ogg";
   return !browserPlayable(p);
 }
 
