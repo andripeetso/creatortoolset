@@ -141,7 +141,7 @@ describe("triggers", () => {
       return id;
     };
     const ok = edit("done");
-    const bad = edit("failed", "The render\nstopped");
+    const bad = edit("failed", "The render stopped");
     await settle();
     expect(sent().map((a) => [a.kind, a.title, a.headline, a.path, a.workspace])).toEqual([
       ["review", "Gym day", "Ready for review", `/editor/${ok}`, "ws_3"],

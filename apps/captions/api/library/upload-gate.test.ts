@@ -579,6 +579,7 @@ const STREAMS: Record<string, string> = {
   "apps/captions/api/library/attach.ts": "PASS: a thumbnail (a derivative)",
   "apps/captions/api/library/smart.ts": "PASS: a picture the AI reads (pictures pass under none)",
   "apps/captions/api/library/shots.ts": "PASS: kept sheets (derivatives)",
+  "apps/captions/api/library/places.ts": "PASS: This Mac reads how far apart its own file's keyframes are, for an edit proxy; nothing is served",
   "apps/captions/api/work/pictures.ts": "PASS: a picture's thumbnail for a computer's work",
   "apps/captions/api/library/db.ts": "PASS: the blob adapter wiring, no route",
   "apps/captions/api/library/storage/types.ts": "PASS: the adapter interface",

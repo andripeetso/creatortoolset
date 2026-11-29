@@ -764,14 +764,14 @@ interface JobDbRow {
 }
 
 // What a program printed, not a line a step wrote for a person: more than one line, a file path, a system or JavaScript
-// error's name, ffmpeg's and SQLite's own words.
+// error's name, an encoder's and SQLite's own words.
 // shortcut: told by its looks; give the steps an error type for their own lines when one of those is taken for this
 const PRINTED =
   /\n|(^|[\s'"(:=])(\/|[A-Za-z]:\\)[\w.-]+[/\\]|\bE(NOENT|ACCES|PERM|EXIST|NOSPC|PIPE|CONN\w+|TIMEDOUT|MFILE|BUSY|ISDIR|NOTDIR|IO)\b|\b[A-Z][A-Za-z]*(Error|Exception)\b|SQLITE_|\[[^\]]* @ 0x|^\[|Unexpected (token|end|identifier)|Cannot read propert|is not (a function|iterable|defined|valid JSON)|constraint failed|database is locked|fetch failed|exited( with)?( code)? \d|Invalid (data|argument)|Conversion failed|Error (opening|while|initializing)/;
 
 /**
  * Why a step failed, as a person may read it: the line the step wrote for them, or null for what a program printed
- * (ffmpeg's lines, a path, a JavaScript error). That stays in the job's row for the log; the page and the chat say only
+ * (an encoder's lines, a path, a JavaScript error). That stays in the job's row for the log; the page and the chat say only
  * that the step failed.
  */
 export function plainWhy(error: string | null | undefined): string | null {

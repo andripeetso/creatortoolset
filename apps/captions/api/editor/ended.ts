@@ -78,7 +78,7 @@ export function runEnded(job: JobRow): void {
     let end: Parameters<typeof workEnded>[2] = { status: "done", detail: "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
     if (bad(row)) {
-      // the step's own line; what a program printed (ffmpeg's lines, a path) is never said, and goes in the person's next report only
+      // the step's own line; what a program printed (an encoder's lines, a path) is never said, and goes in the person's next report only
       const why = plainWhy(row.error)?.slice(0, 200);
       const what = `“${variant ? `${edit.name} ${variant}` : edit.name}”`;
       const said = row.state === "needs_key" ? "needs setup" : "did not finish";
