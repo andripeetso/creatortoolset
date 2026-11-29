@@ -23,19 +23,31 @@ export async function dropOf(edit: string, clip: string): Promise<NleDrop> {
 
 /** The version of a file the import queue added, once the Media Library has read it (ready); null when it failed, was
  *  cancelled, or the edit was left (`alive`). */
-async function readyVersion(libraryId: string, key: number, alive: () => boolean): Promise<string | null> {
-  for (;;) {
-    if (!alive()) return null;
-    const u = useImportQueue.getState().items.find((x) => x.key === key);
-    if (!u || u.status === "failed" || u.status === "cancelled") return null;
-    // a duplicate the library already has: its clip is the one it has (no assetId: nothing to wait for)
-    if (u.status === "duplicate" && !u.assetId) return null;
-    if (u.assetId) {
-      const a = await getAsset(libraryId, u.assetId).catch(() => null);
-      if (a?.state === "ready") return a.versionId;
-      if (a?.state === "failed" || a?.state === "missing") return null;
+export async function readyVersion(libraryId: string, key: number, alive: () => boolean): Promise<string | null> {
+  // capture assetId synchronously from store updates: a second drop prunes finished items before the next poll tick
+  let assetId: string | undefined;
+  let aborted = false;
+  const inspect = (items: { key: number; status: string; assetId?: string }[]) => {
+    if (assetId || aborted) return;
+    const u = items.find((x) => x.key === key);
+    if (!u || u.status === "failed" || u.status === "cancelled" || (u.status === "duplicate" && !u.assetId)) aborted = true;
+    else if (u.assetId) assetId = u.assetId;
+  };
+  inspect(useImportQueue.getState().items);
+  const unsub = assetId || aborted ? null : useImportQueue.subscribe((s) => inspect(s.items));
+  try {
+    for (;;) {
+      if (!alive() || aborted) return null;
+      if (assetId) {
+        unsub?.();
+        const a = await getAsset(libraryId, assetId).catch(() => null);
+        if (a?.state === "ready") return a.versionId;
+        if (a?.state === "failed" || a?.state === "missing") return null;
+      }
+      await new Promise((done) => setTimeout(done, 1000));
     }
-    await new Promise((done) => setTimeout(done, 1000));
+  } finally {
+    unsub?.();
   }
 }
 
@@ -102,12 +114,13 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
       if (holds) return toast.error(holds);
       const got = await adds.add(files, paths.size ? paths : undefined);
       if (!alive()) return;
-      setKeys(got);
+      setKeys((was) => [...was.filter((k) => useImportQueue.getState().items.some((u) => u.key === k)), ...got]);
       if (!at || !got.length) return;
-      setWaiting(got.length);
+      setWaiting((w) => w + got.length);
+      const pending = got.map((key) => readyVersion(library.id, key, alive));
       let frame = at.frame;
-      for (const key of got) {
-        const version = await readyVersion(library.id, key, alive);
+      for (const next of pending) {
+        const version = await next;
         if (!alive()) return;
         if (version) {
           const d = await dropOf(id, version).catch((e: unknown) => {

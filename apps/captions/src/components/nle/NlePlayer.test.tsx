@@ -297,4 +297,95 @@ describe("on the graphics stage", () => {
     // a file already converted (log: false) is never converted again: with no grade it plays as it is
     expect(await shown({}, { curve: "slog3", on: true }, false)).toEqual({ video: true, drawn: false });
   });
+
+  it("pre-cues the next clip attached hidden in the host, parked paused on its first frame, and holds the previous clip while a cut is still seeking", async () => {
+    fake.on = true;
+    vi.spyOn(HTMLMediaElement.prototype, "readyState", "get").mockReturnValue(4);
+    for (const [k, v] of [["videoWidth", 1080], ["videoHeight", 1920]] as const) Object.defineProperty(HTMLVideoElement.prototype, k, { get: () => v, configurable: true });
+    onTestFinished(() => {
+      for (const k of ["videoWidth", "videoHeight"]) Reflect.deleteProperty(HTMLVideoElement.prototype, k);
+    });
+    const seeking = new WeakMap<HTMLMediaElement, boolean>();
+    vi.spyOn(HTMLMediaElement.prototype, "seeking", "get").mockImplementation(function (this: HTMLMediaElement) {
+      return seeking.get(this) ?? false;
+    });
+    const plays: HTMLMediaElement[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
+      plays.push(this);
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(() => {});
+    const run = byHand();
+    const cut = withKeys({
+      timeline: { fps: 25, width: 1080, height: 1920 },
+      sources: { a: { fps: 25 }, b: { fps: 25 } },
+      tracks: { V1: { items: [{ src: "a", rec: 0, len: 50, in: 0 }, { src: "b", rec: 50, len: 50, in: 250 }] } },
+    } as unknown as NleTimeline);
+    const urls: Record<string, string> = { a: "/tiny/a.mp4", b: "/tiny/b.mp4" };
+    const clock = new NleClock();
+    const box = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(box);
+    await act(async () => root.render(<NlePlayer tl={cut} clock={clock} rate={1} urlOf={(s) => ({ url: urls[s] })} nameOf={(s) => s} />));
+    clock.play(1);
+    clock.ready();
+    clock.seek(1.5); // 0.5 s before the cut to b (in = 250 = 10 s)
+    run(2);
+    const vids = [...box.querySelectorAll("video")];
+    expect(vids).toHaveLength(2);
+    const [va, vb] = vids as [HTMLVideoElement, HTMLVideoElement];
+    // b is already attached to the host (hidden), parked paused on its exact first frame (10 s), never rolling ahead
+    expect(va.style.visibility).toBe("visible");
+    expect(vb.style.visibility).toBe("hidden");
+    expect(vb.currentTime).toBeCloseTo(10, 2);
+    expect(plays).toContain(va);
+    expect(plays).not.toContain(vb);
+    // at the cut while b is still seeking: keep a visible and never draw the seeking b to the stage
+    seeking.set(vb, true);
+    fake.drawn.length = 0;
+    clock.seek(2.0);
+    run(2);
+    expect(va.style.visibility).toBe("visible");
+    expect(vb.style.visibility).toBe("hidden");
+    expect(fake.drawn).toEqual([]);
+    // once b finishes seeking: swap cleanly to b
+    seeking.set(vb, false);
+    run(1);
+    expect(vb.style.visibility).toBe("visible");
+    expect(va.style.visibility).toBe("hidden");
+    // stopped jump to an unparked idle clip (m.aim === null) holds the previous frame until its first seek lands
+    clock.stop();
+    const curDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+    const times = new WeakMap<HTMLMediaElement, number>();
+    vi.spyOn(HTMLMediaElement.prototype, "currentTime", "get").mockImplementation(function (this: HTMLMediaElement) {
+      return times.get(this) ?? 0;
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "currentTime", "set").mockImplementation(function (this: HTMLMediaElement, v: number) {
+      times.set(this, v);
+      seeking.set(this, true);
+    });
+    seeking.set(va, false);
+    clock.seek(0.8);
+    run(1);
+    expect(seeking.get(va)).toBe(true);
+    expect(va.style.visibility).toBe("hidden");
+    expect(vb.style.visibility).toBe("visible");
+    // once that first seek lands (hadAim is true), a continuous drag seek still shows va immediately
+    seeking.set(va, false);
+    clock.seek(1.0);
+    run(1);
+    expect(seeking.get(va)).toBe(true);
+    expect(va.style.visibility).toBe("visible");
+    // starting playback slightly into a clip parked elsewhere (within SEEK_S) still seeks to the playhead before play()
+    seeking.set(vb, false);
+    times.set(vb, 10);
+    clock.seek(2.0);
+    run(1); // parks vb at aim = 10
+    seeking.set(vb, false);
+    clock.seek(2.4); // 0.4 s into b (want = 10.4, under SEEK_S = 0.6)
+    clock.play(1);
+    clock.ready();
+    run(1);
+    expect(times.get(vb)).toBeCloseTo(10.4, 2);
+    if (curDesc) Object.defineProperty(HTMLMediaElement.prototype, "currentTime", curDesc);
+    act(() => root.unmount());
+  });
 });

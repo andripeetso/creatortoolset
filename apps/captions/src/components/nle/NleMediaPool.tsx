@@ -120,8 +120,15 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
     try { localStorage.setItem(PREFS, JSON.stringify(now)); } catch { /* kept for this page only */ }
     return now;
   });
-  // an empty timeline opens on its Library: that is where its clips come from
+  // an empty timeline opens on its Library: that is where its clips come from (including when the bin arrives after the
+  // draft on first load, before the person picked another bin)
   const [open, setOpen] = useState<Bin>(() => (bin && !poolRows(tl, nameOf).length ? "library" : "timeline"));
+  const hadBin = useRef(!!bin);
+  const chosen = useRef(false);
+  const pickBin = (b: Bin) => {
+    chosen.current = true;
+    setOpen(b);
+  };
   const picker = useRef<HTMLInputElement>(null);
   const [find, setFind] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
@@ -132,6 +139,16 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
   const showBin = open === "library" && !bin ? "timeline" : open;
 
   const all = poolRows(tl, nameOf);
+  const hasBin = !!bin;
+  useEffect(() => {
+    if (!hasBin) {
+      hadBin.current = false;
+      return;
+    }
+    if (hadBin.current) return;
+    hadBin.current = true;
+    if (!chosen.current && !all.length) setOpen("library");
+  }, [hasBin, all.length]);
   const q = find?.trim().toLowerCase();
   const rows = sortRows(q ? all.filter((r) => r.name.toLowerCase().includes(q)) : all, prefs.sort);
   // as the timeline marks a clip: no file here, or one the computer said won't play (a flash needs none)
@@ -163,6 +180,7 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
   const pool = showBin !== "library";
   useEffect(() => {
     if (!reveal) return;
+    chosen.current = true;
     setOpen("timeline");
     setFind(null);
     setPicked(reveal.src);
@@ -209,10 +227,10 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
                 onClick={() => set({ master: !prefs.master })}>
                 {prefs.master ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
               </button>
-              <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => setOpen("master")}>Master</button>
+              <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => pickBin("master")}>Master</button>
             </div>
             {prefs.master && bins.map(([b, name, n]) => (
-              <button key={b} type="button" onClick={() => setOpen(b)} aria-current={showBin === b}
+              <button key={b} type="button" onClick={() => pickBin(b)} aria-current={showBin === b}
                 className={cn("flex h-6 w-full min-w-0 items-center gap-1 pr-1.5 pl-6 text-left text-zinc-400 hover:bg-white/[0.04]", showBin === b && "bg-zinc-800 text-zinc-50 hover:bg-zinc-800")}>
                 <span className="min-w-0 flex-1 truncate">{name}</span>
                 {n !== null && <span className="shrink-0 tabular-nums text-[10px] text-zinc-500">{n}</span>}
@@ -224,8 +242,8 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
         {/* a file from the computer dropped on the pool goes to the library (the page adds it; no lane to lay it on) */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col"
           onContextMenu={(e) => { if (e.defaultPrevented || !onNewText || !pool) return; e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, src: "" }); }}
-          onDragOver={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
-          onDrop={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); onFiles(e.dataTransfer); } }}>
+          onDragOver={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; } }}
+          onDrop={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.stopPropagation(); onFiles(e.dataTransfer); } }}>
           <input ref={picker} type="file" multiple hidden aria-hidden tabIndex={-1}
             onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; if (files.length) onFiles?.(files); }} />
           {pool && find !== null && (
@@ -242,7 +260,7 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
               <div className="flex min-h-0 flex-1 flex-col p-2" onDragStart={(e) => onBinDrag(e.dataTransfer)} onDragEnd={() => onBinDrag(null)}>{bin}</div>
             </PickFiles.Provider>
           ) : showBin === "master" ? (
-            <Folders view={prefs.view} size={prefs.size} bins={bins} onOpen={setOpen} />
+            <Folders view={prefs.view} size={prefs.size} bins={bins} onOpen={pickBin} />
           ) : prefs.view === "thumb" ? (
             <div role="group" aria-label="Clips" className="grid min-h-0 flex-1 content-start gap-x-2 gap-y-2.5 overflow-y-auto p-2"
               style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${prefs.size}px, 1fr))` }}>

@@ -190,17 +190,17 @@ export function plainVideo(on: Playing[]): "cover" | "contain" | null {
   return covers(track) ? "cover" : "contain";
 }
 
-/** Which of a file's open elements a run (`owner`) plays from: the one it has; else, under `max`, a new one (-1); else the
- *  one used longest ago that nothing else wants now; else none (null). */
+/** Which of a file's open elements a run (`owner`) plays from: the one it has; else the idle one used longest ago;
+ *  else, under `max`, a new one (-1); else none (null). */
 export function pickSlot(slots: { owner: string; used: number; busy: boolean }[], owner: string, max = 2): number | null {
   const own = slots.findIndex((s) => s.owner === owner);
   if (own >= 0) return own;
-  if (slots.length < max) return -1;
   let best: number | null = null;
   slots.forEach((s, i) => {
     if (!s.busy && (best === null || s.used < slots[best].used)) best = i;
   });
-  return best;
+  if (best !== null) return best;
+  return slots.length < max ? -1 : null;
 }
 
 /** A sound to play: from `at` seconds on the timeline, `offset` seconds into its file, for `dur` seconds of timeline, at
@@ -303,24 +303,8 @@ export const QUICK_FRAMES = 4;
 export function scrubSeek(s: { at: number; want: number; seeking: boolean; since: number; aim: number | null; rough: boolean; slow: boolean; quick: boolean; canFast: boolean }): "none" | "exact" | "fast" {
   const fast = s.quick && s.canFast;
   if (s.seeking) return fast && !s.rough && s.since > SLOW_SEEK_MS && s.aim !== s.want ? "fast" : "none";
-  if (Math.abs(s.at - s.want) <= 0.01) return "none";
+  if (Math.abs(s.at - s.want) <= 0.01 || (!s.rough && s.aim === s.want)) return "none";
   // the keyframe for this very frame is the one on screen
   if (fast && s.slow) return s.rough && s.aim === s.want ? "none" : "fast";
   return "exact";
-}
-
-/** A clip about to start plays for this long before its first frame shows (not seen, not heard). Started on the cut's
- *  own frame, a video stands for 100 to 250 ms in WebKit before it moves: a hitch at every cut, and a second of
- *  catching up. */
-export const ROLL_S = 1;
-
-/**
- * Where a clip that starts in `until` s of timeline waits or plays, in seconds into its file: `first` is its first frame
- * there, `speed` the file's seconds a timeline second plays. Within ROLL_S of its start (less at a file's very start,
- * with nothing before `first`) it plays towards `first`, there exactly as the cut comes; before that it waits where
- * that run begins.
- */
-export function rollAhead(first: number, until: number, speed: number): { at: number; play: boolean } {
-  const roll = Math.max(0, Math.min(ROLL_S, first / speed));
-  return { at: first - Math.min(Math.max(0, until), roll) * speed, play: roll > 0.05 && until <= roll };
 }

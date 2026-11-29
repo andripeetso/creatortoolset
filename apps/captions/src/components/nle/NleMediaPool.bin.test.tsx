@@ -1,26 +1,38 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { withKeys, type NleTimeline } from "@/lib/nle/model";
 import { NleMediaPool } from "./NleMediaPool";
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
 // An empty timeline opens its Media Pool on the Library bin, and files dropped on the pool go to onFiles
 const empty = withKeys({ timeline: { fps: 25, name: "New" }, sources: {}, tracks: { V1: { items: [] }, A1: { items: [] } } } as unknown as NleTimeline);
+const oneClip = withKeys({
+  timeline: { fps: 25, name: "Clip" },
+  sources: { s1: { path: "clip.mp4", fps: 25, dur: 50 } },
+  tracks: { V1: { items: [{ src: "s1", in: 0, len: 50, rec: 0 }] }, A1: { items: [] } },
+} as unknown as NleTimeline);
 
-function mount(onFiles = vi.fn()) {
+function mount(opts: { onFiles?: (files: DataTransfer | File[]) => void; bin?: ReactNode; tl?: NleTimeline } = {}) {
+  const onFiles = opts.onFiles ?? vi.fn<(files: DataTransfer | File[]) => void>();
+  const initialBin = "bin" in opts ? opts.bin : <p>bin</p>;
+  const initialTl = opts.tl ?? empty;
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   onTestFinished(() => {
     void act(() => root.unmount());
     host.remove();
   });
-  void act(() => {
-    root.render(
-      <NleMediaPool tl={empty} nameOf={() => ""} here={() => null} bin={<p>bin</p>} onPick={() => {}} onOpen={() => {}} onDrag={() => {}} onBinDrag={() => {}} onFiles={onFiles} />,
-    );
-  });
-  return { host, onFiles };
+  const render = (nextBin = initialBin, nextTl = initialTl) =>
+    void act(() => {
+      root.render(
+        <NleMediaPool tl={nextTl} nameOf={(s) => s} here={() => null} bin={nextBin} onPick={() => {}} onOpen={() => {}} onDrag={() => {}} onBinDrag={() => {}} onFiles={onFiles} />,
+      );
+    });
+  render();
+  return { host, onFiles, render };
 }
 
 describe("the Media Pool of a new timeline", () => {
@@ -32,6 +44,25 @@ describe("the Media Pool of a new timeline", () => {
     const { host } = mount();
     expect(host.textContent).toContain("bin");
     expect(host.querySelector<HTMLButtonElement>('button[aria-label="Add files"]')).toBeTruthy();
+  });
+
+  it("switches an empty timeline to the Library bin when the bin arrives after initial mount, and stays there after a clip is added", () => {
+    const { host, render } = mount({ bin: undefined, tl: empty });
+    expect(host.textContent).not.toContain("bin");
+    render(<p>bin</p>, empty);
+    expect(host.textContent).toContain("bin");
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Add files"]')).toBeTruthy();
+    // adding a clip to the timeline keeps the user in the Library bin
+    render(<p>bin</p>, oneClip);
+    expect(host.textContent).toContain("bin");
+  });
+
+  it("does not override a bin the user already selected before Library arrived", () => {
+    const { host, render } = mount({ bin: undefined, tl: empty });
+    const master = [...host.querySelectorAll<HTMLButtonElement>('nav[aria-label="Bins"] button')].find((b) => b.textContent?.trim() === "Master")!;
+    act(() => master.click());
+    render(<p>bin</p>, empty);
+    expect(host.textContent).not.toContain("bin");
   });
 
   it("hands files dropped on the pool to onFiles", () => {

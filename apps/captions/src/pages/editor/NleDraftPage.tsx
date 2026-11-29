@@ -16,6 +16,7 @@ import { promptDialog } from "@/lib/dialogs";
 import { editorSource, useHere } from "@/lib/here";
 import { macPlaces } from "@/lib/thisMac";
 import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, saveTimeline } from "@/lib/editor";
+import { onImported } from "@/lib/import-queue";
 import { listAssets, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { toNle } from "@/lib/nle/draft";
@@ -292,6 +293,8 @@ function MediaBin({ library, onUse }: { library: LibrarySummary | null; onUse: (
   const genRef = useRef(0);
   const lib = library?.id;
   useLibraryChanges(() => setRev((r) => r + 1));
+  // useLibraryChanges skips this tab's own writes: refresh when an import from this tab lands too
+  useEffect(() => onImported((importedLib) => { if (importedLib === lib) setRev((r) => r + 1); }), [lib]);
   const query = { q: q.trim() || undefined, kind: ["video", "audio"] as ("video" | "audio")[] };
   useEffect(() => {
     const gen = ++genRef.current;

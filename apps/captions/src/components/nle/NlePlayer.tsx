@@ -6,7 +6,7 @@ import type { EdjCamera } from "@contracts/editor";
 import { readSound } from "@/lib/synced-sound";
 import { fadePoints, isSoundFile, nleAudio, nleOut, runningAudio, type NleClock } from "@/lib/nle/audio";
 import { lengthOf, type NleItem, type NleTimeline } from "@/lib/nle/model";
-import { chains, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, QUICK_FRAMES, REST_MS, rollAhead, scrubSeek, SLOW_SEEK_MS, soundPieces, sourceTime, spanOf, steer, type SoundPiece } from "@/lib/nle/picture";
+import { chains, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, QUICK_FRAMES, REST_MS, scrubSeek, SLOW_SEEK_MS, soundPieces, sourceTime, spanOf, steer, type SoundPiece } from "@/lib/nle/picture";
 import { localFileState, pathLine } from "@/lib/local-files";
 import { drawnAsShot, lookFilter, shotPlan, shotSource, shotTime, type Pic, type ShotOp } from "@/lib/nle/shot";
 
@@ -15,9 +15,8 @@ import { drawnAsShot, lookFilter, shotPlan, shotSource, shotTime, type Pic, type
 // crop and opacity, and a shot-list edit's V1 shots with their frame size, blurred fill, split rows and smooth zoom, as the renderer draws them (lib/nle/shot.ts);
 // the sound tracks play through Web Audio with each clip's gain. Everything follows one clock (lib/nle/audio.ts NleClock):
 // the sound engine's time while sound plays. Play waits for the pictures at the playhead (at most half a second) before
-// the clock starts. Each file has at most two <video> elements, one playing and one for the next clip, which waits on
-// its first frame while stopped and plays towards it from a second before its cut (picture.ts rollAhead), and a clip
-// that plays on from the one before it in the same file keeps its element across the cut (no seek);
+// the clock starts. Each file has at most two <video> elements, one playing and one waiting on the next clip's first
+// frame, and a clip that plays on from the one before it in the same file keeps its element across the cut (no seek);
 // at most MAX_VIDEOS are open at once. A video is played at the clip's speed and its speed bent when it drifts; stopped, it
 // is moved to the playhead's frame, and in a quick scrub over a file that takes long to get there to the keyframe
 // nearest, the exact frame once the playhead rests (picture.ts scrubSeek). The canvas
@@ -276,9 +275,12 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
         else if (i === -1 || urgent) {
           if (!trim(MAX_VIDEOS) && !urgent) return null;
           const el = Object.assign(document.createElement("video"), { muted: true, playsInline: true, preload: "auto" });
+          // in the DOM from birth so WebKit attaches the video layer while pre-cueing, not with a black flash on the cut
+          Object.assign(el.style, { position: "absolute", inset: "0", width: "100%", height: "100%", background: "#000", visibility: "hidden" });
+          host.current?.appendChild(el);
           pool.current.set(`${u}#${++made}`, (m = make(u, file, el, owner)));
         } else return null;
-        m.owner = owner;
+        if (m.owner !== owner) Object.assign(m, { owner, aim: null, rough: false });
         m.lead = file.lead ?? 0;
       }
       m.preparing = !!file.preparing;
@@ -290,11 +292,13 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     const keep = (m: Media, el: Vfc, want: number, run: boolean, speed: number, fps = 25, scrub = false) => {
       if (el.readyState < 1) return;
       if (run) {
-        m.aim = null;
         const go = steer(el.currentTime - want, Math.min(16, Math.max(0.0625, speed)), fps);
+        // a paused video not already parked at want seeks to its cut point before play, even within SEEK_S
+        const seek = go.seek || (el.paused && (m.aim === null || Math.abs(m.aim - want) > 2 / fps) && Math.abs(el.currentTime - want) > 2 / fps);
+        m.aim = null;
         if (Math.abs(el.playbackRate - go.rate) > 0.005) el.playbackRate = go.rate;
+        if (seek && !el.seeking) el.currentTime = want;
         if (el.paused) void el.play().catch(() => {});
-        if (go.seek && !el.seeking) el.currentTime = want;
       } else {
         if (!el.paused) el.pause();
         const since = performance.now() - m.soughtAt;
@@ -338,8 +342,11 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       }
       const el = m.el;
       if (el instanceof HTMLVideoElement) {
+        const wasSeeking = el.seeking;
+        const hadAim = m.aim !== null;
         keep(m, el, secs + m.lead, run, speed, fps, true);
-        return el.readyState >= 2 && el.videoWidth ? { el, w: el.videoWidth, h: el.videoHeight } : null;
+        const settled = run ? !el.seeking : el === shown || (!wasSeeking && (hadAim || !el.seeking));
+        return settled && el.readyState >= 2 && el.videoWidth ? { el, w: el.videoWidth, h: el.videoHeight } : null;
       }
       return el.complete && el.naturalWidth ? { el, w: el.naturalWidth, h: el.naturalHeight } : null;
     };
@@ -524,7 +531,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       const fit = plainVideo(on);
       const one = pics[0];
       // a colour change or the scopes need the picture drawn
-      const direct = fit && !(stage && (one?.look || scope)) && one?.d && one.m && !one.m.seq && one.m.el instanceof HTMLVideoElement && !one.m.el.seeking ? one.m.el : null;
+      const direct = fit && !(stage && (one?.look || scope)) && one?.d && one.m && !one.m.seq && one.m.el instanceof HTMLVideoElement ? one.m.el : null;
       if (direct) {
         show(direct, fit!);
         painted = true;
@@ -621,7 +628,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
           if (item.fx === "flash") continue;
           const key = keyOf(item);
           const m = media(chain.get(key) ?? key, item.src, false);
-          // the first frame it shows: a transition into it starts before its cut (its head handle)
+          // waiting on the first frame it shows: a transition into it starts before its cut (its head handle)
           const k = spanOf(t, item)[0] - item.rec;
           const at = track === "V1" ? shotTime(item, "main", k, fps, srcFps) : sourceTime(t, item, (item.rec + k) / fps);
           // a frame source's file: its first half second decoded ahead, so the cut shows its frame at once
@@ -629,11 +636,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
             m.kept.prefetch(at + m.lead, at + m.lead + CUT_AHEAD_S);
             continue;
           }
-          if (!m || m.seq || !(m.el instanceof HTMLVideoElement)) continue;
-          // stopped, held or reversed: waiting on that frame. Playing: rolling towards it, there as its cut comes
-          const speed = item.speed || 1;
-          const go = forward && !(track === "V1" && (item.freeze || item.rev)) ? rollAhead(at + m.lead, (item.rec + k) / fps - s, speed) : null;
-          keep(m, m.el, go ? go.at : at + m.lead, !!go?.play, speed * r, srcFps(item.src));
+          if (m && !m.seq && m.el instanceof HTMLVideoElement) keep(m, m.el, at + m.lead, false, 1);
         }
       }
       // near a loop's end: the pictures at the other end open and waiting there (a clip playing now and there too is
@@ -717,8 +720,7 @@ function piecesNear(pieces: Piece[], t: number, ahead = 2): { p: Piece; now: boo
  * The sound tracks on the clock. A sound file's clips are laid from its decoded samples on the engine's clock, at each
  * start or seek (never again for drift: the clock is the engine's). A video file's sound is never read whole: it plays
  * from the file's own <audio> element (at most two per file, the next clip's waiting), routed through the engine with
- * the clip's gain and fades, kept on the clock as the pictures are; the next clip's plays towards its start from a second
- * before it, silent until then (picture.ts rollAhead), so it is heard from its first sample. Stopped, nothing is heard: the elements are opened
+ * the clip's gain and fades, kept on the clock as the pictures are. Stopped, nothing is heard: the elements are opened
  * and moved to the playhead only once it rests (REST_MS), never at every step of a scrub, where each move read the same
  * file the picture's own move was waiting for.
  */
@@ -838,24 +840,19 @@ function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip
         if (!v || v.el.readyState < 1) continue;
         const pos = p.offset + Math.max(0, t - p.at) * p.speed;
         const ctx = runningAudio();
-        // the next clip while it plays: where it rolls towards its start
-        const ahead = run && !now && ctx ? rollAhead(p.offset, p.at - t, p.speed) : null;
-        const to = ahead ? ahead.at : pos;
-        if (run && ctx && (now || ahead?.play)) {
+        if (now && run && ctx) {
           if (v.piece !== p.key || v.laid !== anchors) {
             const t0 = clock.leader ? clock.engineTimeOf(p.at) : ctx.currentTime + (p.at - t) / clock.rate;
             ramp(v.gain, p, t0, Math.max(0, t - p.at));
-            // silent until its start (the gain's own points begin there)
-            if (!now) v.gain.gain.setValueAtTime(0, ctx.currentTime);
             Object.assign(v, { piece: p.key, laid: anchors });
           }
-          const go = steer(v.el.currentTime - to, p.speed * clock.rate, fps);
+          const go = steer(v.el.currentTime - pos, p.speed * clock.rate, fps);
           if (Math.abs(v.el.playbackRate - go.rate) > 0.005) v.el.playbackRate = go.rate;
+          if (go.seek && !v.el.seeking) v.el.currentTime = pos;
           if (v.el.paused) void v.el.play().catch(() => {});
-          if (go.seek && !v.el.seeking) v.el.currentTime = to;
         } else {
           if (!v.el.paused) v.el.pause();
-          if (Math.abs(v.el.currentTime - to) > 0.01 && !v.el.seeking) v.el.currentTime = to;
+          if (Math.abs(v.el.currentTime - pos) > 0.01 && !v.el.seeking) v.el.currentTime = pos;
         }
       }
       for (const v of [...voices]) {

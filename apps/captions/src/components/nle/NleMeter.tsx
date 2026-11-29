@@ -36,8 +36,9 @@ export function NleMeter({ clock, target = MIX_TARGET }: { clock: NleClock; targ
     <div className="flex justify-between gap-1"><span className="text-zinc-500">{label}</span><span className={cn("tabular-nums", cls)}>{v}</span></div>
   );
   return (
-    <div className="flex w-[76px] shrink-0 select-none flex-col gap-2 border-l border-zinc-800 bg-zinc-950 px-1.5 py-2 text-[10px] text-zinc-300" aria-label="Loudness">
-      <div className="relative flex min-h-16 flex-1 gap-1 pl-5">
+    // leave room at the foot for the assistant's round button while it sits in the bottom right corner
+    <div className="flex min-h-0 w-[76px] shrink-0 select-none flex-col gap-2 border-l border-zinc-800 bg-zinc-950 px-1.5 py-2 text-[10px] text-zinc-300 [html:has(button[data-assistant-dock][data-corner=br])_&]:pb-20" aria-label="Loudness">
+      <div className="relative flex min-h-0 flex-1 gap-1 pl-5">
         {TICKS.map((t) => (
           <span key={t} className="absolute left-0 -translate-y-1/2 text-[9px] text-zinc-600 tabular-nums" style={{ bottom: height(t) }}>{t}</span>
         ))}
@@ -50,7 +51,7 @@ export function NleMeter({ clock, target = MIX_TARGET }: { clock: NleClock; targ
           );
         })}
       </div>
-      <div className="flex flex-col gap-0.5">
+      <div className="flex shrink-0 flex-col gap-0.5">
         {row("M", show(r?.m ?? -Infinity))}
         {row("S", show(r?.s ?? -Infinity))}
         <button type="button" title={`Integrated loudness since Play (target ${target} LUFS). Click to start over`} onClick={resetMeter} className="text-left">

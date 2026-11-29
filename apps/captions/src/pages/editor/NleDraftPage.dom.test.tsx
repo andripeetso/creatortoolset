@@ -37,14 +37,18 @@ const fake = vi.hoisted(() => ({
   failed: [] as string[],
   onLibraryChange: null as (() => void) | null,
   libraryCalls: [] as Array<string | undefined>,
-  libraries: [] as Array<{ id: string; name: string }>,
+  libraries: [] as Array<{ id: string; name: string; settings?: Record<string, unknown> }>,
   assets: [] as Array<{ id: string; libraryId: string; kind: string; title: string; versionId: string; state: string }>,
+  editGate: null as (() => Promise<void>) | null,
 }));
 const SOUND = ["gain_db", "fade_in", "fade_out", "enabled", "mute"];
 const renders = { edj_version: 1, tracks: { V1: ["zoom", "tilt", "fade_in", "fade_out", "enabled"], V2: ["zoom", "tilt", "enabled", "hidden"], A1: SOUND, A2: SOUND, A3: SOUND } };
 vi.mock("@/lib/editor", async (orig) => ({
   ...(await orig<typeof import("@/lib/editor")>()),
-  getEdit: async (id: string) => ({ id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }) as unknown as Edit,
+  getEdit: async (id: string) => {
+    if (fake.editGate) await fake.editGate();
+    return { id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} } as unknown as Edit;
+  },
   getDraft: async () => fake.draft,
   saveTimeline: async (id: string, name: string, tl: NleTimeline) => (fake.saved.push([id, name, tl]), { id: "e1", name: "Rolls", jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }),
   ensureEditProxies: async (editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => {
@@ -70,12 +74,31 @@ vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/aut
 vi.mock("@/lib/library", () => ({
   listLibraries: async (workspace?: string) => (fake.libraryCalls.push(workspace), fake.libraries),
   listAssets: async () => ({ items: fake.assets }),
+  getWatch: async () => ({ allowed: false, folders: [] }),
+  getAsset: async (_lib: string, id: string) => fake.assets.find((a) => a.id === id) ?? null,
   useLibraryChanges: (cb: () => void) => {
     fake.onLibraryChange = cb;
   },
 }));
+const importedListeners = new Set<(libraryId: string, folderId?: string) => void>();
+vi.mock("@/lib/import-queue", async (orig) => {
+  const actual = await orig<typeof import("@/lib/import-queue")>();
+  return {
+    ...actual,
+    onImported: (fn: (libraryId: string, folderId?: string) => void) => {
+      importedListeners.add(fn);
+      const off = actual.onImported(fn);
+      return () => {
+        importedListeners.delete(fn);
+        off();
+      };
+    },
+  };
+});
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
 const { NleDraftPage } = await import("./NleDraftPage");
+const { readyVersion } = await import("./DraftFiles");
+const { useImportQueue } = await import("@/lib/import-queue");
 
 const flush = () => act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
 const deliver = async (a: Partial<NleAsk> & { id: string }) => {
@@ -98,6 +121,7 @@ beforeEach(() => {
   fake.libraryCalls.length = 0;
   fake.libraries = [];
   fake.assets = [];
+  fake.editGate = null;
   fake.draft = { timeline, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null, renders };
   delete document.documentElement.dataset.macPlaces;
   delete (window as unknown as { webkit?: object }).webkit;
@@ -306,5 +330,65 @@ describe("the public timeline page on the editor", () => {
       ["e1", ["ver_b"], undefined],
     ]);
     act(() => root.unmount());
+  });
+
+  it("opens an empty timeline on the Library bin even when getEdit resolves after getDraft", async () => {
+    let releaseEdit!: () => void;
+    fake.editGate = () => new Promise<void>((r) => { releaseEdit = r; });
+    fake.libraries = [{ id: "lib_1", name: "Studio", settings: {} }];
+    fake.assets = [{ id: "a2", libraryId: "lib_1", kind: "video", title: "Extra 4K", versionId: "ver_b", state: "ready" }];
+    fake.draft = {
+      ...fake.draft,
+      timeline: {
+        ...timeline,
+        sources: {},
+        tracks: { V1: { name: "Speaker", items: [] }, V2: { name: "B-roll", items: [] }, A1: { name: "Voice", items: [] }, A2: { name: "Music", items: [] }, A3: { name: "Sound effects", items: [] } },
+      },
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e-empty/v1"]}><NleDraftPage id="e-empty" name="v1" /></MemoryRouter>));
+    await flush();
+    // draft resolved first while edit is still pending -> NleEditor mounted without bin
+    expect(host.querySelector('[data-lane="V1"]')).toBeTruthy();
+    expect(host.querySelector('button[aria-label="Add files"]')).toBeNull();
+    // edit resolves -> Library bin arrives and opens automatically with clips and Add files
+    await act(async () => releaseEdit());
+    await flush();
+    await act(() => new Promise((done) => setTimeout(done, 250)));
+    await flush();
+    const libBtn = [...host.querySelectorAll<HTMLButtonElement>('nav[aria-label="Bins"] button')].find((b) => b.textContent?.trim() === "Library")!;
+    expect(libBtn?.getAttribute("aria-current")).toBe("true");
+    expect(host.querySelector('button[aria-label="Add files"]')).toBeTruthy();
+    expect(host.querySelector('[title="Extra 4K"]')).toBeTruthy();
+    // a same-tab import refreshes the Library bin via onImported (useLibraryChanges skips this tab's own writes)
+    fake.assets = [...fake.assets, { id: "a3", libraryId: "lib_1", kind: "video", title: "Fresh Drop", versionId: "ver_c", state: "ready" }];
+    act(() => { for (const fn of importedListeners) fn("lib_1"); });
+    await act(() => new Promise((done) => setTimeout(done, 250)));
+    await flush();
+    expect(host.querySelector('[title="Fresh Drop"]')).toBeTruthy();
+    act(() => root.unmount());
+  });
+
+  it("readyVersion keeps tracking an uploaded file even when an overlapping drop prunes it from the import queue", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = new File(["x"], "drop2.mp4", { type: "video/mp4" });
+      useImportQueue.setState({
+        items: [{ key: 7, libraryId: "lib_1", mac: true, file: f, sent: 0, status: "uploading", inPlace: true }],
+      });
+      const pending = readyVersion("lib_1", 7, () => true);
+      // upload finishes and sets assetId, then a second drop immediately prunes finished items before the next 1 s tick
+      useImportQueue.setState({
+        items: [{ key: 7, libraryId: "lib_1", mac: true, file: f, sent: 1, status: "added", inPlace: true, assetId: "a_drop" }],
+      });
+      useImportQueue.setState({ items: [] });
+      fake.assets = [{ id: "a_drop", libraryId: "lib_1", kind: "video", title: "Drop 2", versionId: "ver_drop", state: "ready" }];
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await pending).toBe("ver_drop");
+    } finally {
+      useImportQueue.setState({ items: [] });
+      vi.useRealTimers();
+    }
   });
 });
