@@ -54,6 +54,8 @@ export interface IndexSource {
   hud?: number[];
   /** what happens when, from Gemini watching it with its sound (the library's timeline, api/library/timeline.ts) */
   timeline?: TimelineEvent[];
+  /** when the clip was filmed (unix ms, from probe.capturedAt), for chronological story order */
+  capturedAt?: number;
 }
 
 /** A song or any sound to cut to, from `startS` on. */
@@ -195,8 +197,10 @@ export interface Coverage {
  */
 export interface Critique {
   ok: boolean;
-  /** `at`, `dur`: the shot's place in the cut, seconds (older looks have none), so Review marks it on the timeline */
-  fails: { n: number; why: string; at?: number; dur?: number }[];
+  /** `at`, `dur`: the shot's place in the cut, seconds (older looks have none), so Review marks it on the timeline; `fix`/`want`: optional hint for the silent pre-Review self-fix */
+  fails: { n: number; why: string; at?: number; dur?: number; fix?: "replace" | "drop" | "reorder"; want?: string }[];
+  /** overall narrative flow note when the sequence itself breaks down (optional, backward-compatible) */
+  flow?: string;
   /** 1: the first cut; 2: after the one fix round */
   round: number;
 }

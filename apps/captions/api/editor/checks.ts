@@ -110,5 +110,5 @@ export function withFound(c: Critique, found: Found[], shots: { at: number; dur:
       if (!named.why.includes(x.why)) named.why = `${named.why}; ${x.why}`.slice(0, 200);
     } else fails.push({ n: k + 1, why: x.why, ...(s ? { at: s.at, dur: s.dur } : {}) });
   }
-  return { ...c, ok: !fails.length, fails: fails.sort((a, b) => a.n - b.n) };
+  return { ...c, ok: c.ok && !fails.length, fails: fails.sort((a, b) => a.n - b.n) };
 }

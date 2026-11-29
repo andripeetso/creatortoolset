@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { blurOf, pictureHash, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, shiftOf } from "./look";
+import { blurOf, lookPrompt, measuresOf, pictureHash, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, type PictureRead } from "./look";
 import { MIGRATIONS } from "./schema";
 import { setUserLine, storeStretches, stretchesOf } from "./stretches";
 
@@ -84,6 +84,58 @@ describe("how a shot is taken", () => {
     expect(blurOf(new Uint8Array(W * H).fill(90), W, H)).toBe(-1);
   });
 
+  it("flags a steady stretch with a sustained violent camera-drop tail as shaky", () => {
+    const fps = 30;
+    const n = 180; // 6 s: 4.5 s steady + 1.5 s violent camera-drop tail
+    const shift = new Float32Array(n * 2);
+    for (let i = 135; i < n; i++) {
+      shift[2 * i] = i % 2 === 0 ? 0.012 : -0.012;
+      shift[2 * i + 1] = i % 2 === 0 ? 0.008 : -0.008;
+    }
+    const read: PictureRead = {
+      fps,
+      step: new Float32Array(n),
+      cut: new Float32Array(n),
+      lag: new Float32Array(n),
+      hi: new Float32Array(n).fill(0.8),
+      blur: new Float32Array(Math.ceil((n / fps) * 2)).fill(0.3),
+      shift,
+    };
+    const m = measuresOf(read, 0, n)!;
+    expect(m.shake).toBeLessThan(SHAKE_OK); // whole-shot median alone stays steady
+    expect(m.shakeBurst).toBeGreaterThanOrEqual(SHAKE_BURST_BAD);
+    const q = qualityOf(read, 0, n);
+    expect(q.flaws).toEqual(["shaky"]);
+    expect(q.quality!).toBeLessThanOrEqual(0.5);
+  });
+
+  it("does not flag a single-frame spike or a smooth pan as shaky", () => {
+    const fps = 30;
+    const n = 150; // 5 s
+    const makeRead = (shift: Float32Array): PictureRead => ({
+      fps,
+      step: new Float32Array(n),
+      cut: new Float32Array(n),
+      lag: new Float32Array(n),
+      hi: new Float32Array(n).fill(0.8),
+      blur: new Float32Array(Math.ceil((n / fps) * 2)).fill(0.3),
+      shift,
+    });
+    // single-frame displacement glitch (shift +0.04 on frame 75, -0.04 on frame 76 -> 3 consecutive large jolts)
+    const spike = new Float32Array(n * 2);
+    spike[2 * 75] = 0.04;
+    spike[2 * 76] = -0.04;
+    expect(qualityOf(makeRead(spike), 0, n)).toEqual({ quality: 1 });
+
+    // smooth pan with gentle 0.4 s ramp-in and ramp-out
+    const pan = new Float32Array(n * 2);
+    for (let i = 1; i < n; i++) {
+      const ramp = Math.min(1, i / 12, (n - i) / 12);
+      pan[2 * i] = 0.015 * ramp;
+    }
+    expect(qualityOf(makeRead(pan), 0, n)).toEqual({ quality: 1 });
+  });
+
   it("is kept with the stretch, also under the person's own line", () => {
     const db = new DatabaseSync(path.join(dir, "l.db"));
     db.exec("PRAGMA foreign_keys = OFF");
@@ -97,5 +149,18 @@ describe("how a shot is taken", () => {
       ["the jump", 0.3, ["blurry"]],
       ["", null, []],
     ]);
+  });
+});
+
+describe("lookPrompt", () => {
+  it("instructs the rated vision rubric to reject camera-handling / floor / putting-camera-away frames and note framing", () => {
+    const rated = lookPrompt(["Picture 1"], false, "", true);
+    expect(rated.system).toMatch(/camera handling/i);
+    expect(rated.system).toMatch(/putting the camera away/i);
+    expect(rated.system).toMatch(/floor/i);
+    expect(rated.system).toMatch(/action:\s*0,\s*clear:\s*false/i);
+    expect(rated.system).toMatch(/wide, medium, close-up, detail/i);
+    const unrated = lookPrompt(["Picture 1"], false, "", false);
+    expect(unrated.system).not.toMatch(/putting the camera away/i);
   });
 });

@@ -505,16 +505,30 @@ export const HI_OK = 0.5;
 export const HI_BAD = 0.4;
 export const SHAKE_OK = 0.003;
 export const SHAKE_BAD = 0.005;
+/** Sustained violent shake/camera-drop burst: the worst sliding window of SHAKE_BURST_S seconds (odd frame count, at
+ * least 7 frames so a single-frame glitch of 2–3 jolts never shifts the window median). Twice whole-shot shake limits
+ * so normal handheld sway passes while a camera-drop or whip-away tail inside an otherwise steady stretch is caught. */
+export const SHAKE_BURST_S = 0.5;
+export const SHAKE_BURST_OK = 0.006;
+export const SHAKE_BURST_BAD = 0.01;
 /** What a shot is named for when a measure reaches its BAD, in the words the editor's check gives as its reason */
 export const FLAWS = ["blurry", "too dark", "shaky"] as const;
 export type Flaw = (typeof FLAWS)[number];
 
+export interface Measures {
+  blur: number | null;
+  hi: number | null;
+  shake: number | null;
+  /** Worst sustained SHAKE_BURST_S-second window median jolt; null when the shot is shorter than one burst window. */
+  shakeBurst?: number | null;
+}
+
 /** A measure's share of the way from fine (0) past BAD (0.5) to twice as far (1). */
 const severity = (v: number, ok: number, bad: number) => Math.max(0, Math.min(1, (0.5 * (v - ok)) / (bad - ok)));
 
-/** What frames [a, b) measure (qualityOf): blur, the bright end and shake, each the shot's median; null when the read
- * has no measures, a measure null when the shot is too short or flat to tell. */
-export function measuresOf(read: PictureRead, a: number, b: number): { blur: number | null; hi: number | null; shake: number | null } | null {
+/** What frames [a, b) measure (qualityOf): blur, the bright end and shake (shot median plus worst sustained burst
+ * window); null when the read has no measures, a measure null when the shot is too short or flat to tell. */
+export function measuresOf(read: PictureRead, a: number, b: number): Measures | null {
   const { hi, shift, blur, fps } = read;
   if (!hi?.length || !shift || !blur) return null;
   const end = Math.min(b, hi.length);
@@ -522,14 +536,33 @@ export function measuresOf(read: PictureRead, a: number, b: number): { blur: num
   for (let k = Math.ceil((a / fps) * SHARP_FPS); k < blur.length && (k / SHARP_FPS) * fps < end; k++) if (blur[k]! >= 0) blurs.push(blur[k]!);
   const jolts: number[] = [];
   for (let i = a + 2; i < Math.min(end, shift.length / 2); i++) jolts.push(Math.hypot(shift[2 * i]! - shift[2 * i - 2]!, shift[2 * i + 1]! - shift[2 * i - 1]!) * (fps / 30) ** 2);
-  return { blur: blurs.length ? median(blurs) : null, hi: end > a ? median(Array.from(hi.subarray(a, end))) : null, shake: jolts.length >= 3 ? median(jolts) : null };
+  const burstWin = Math.max(7, Math.round(SHAKE_BURST_S * fps) | 1);
+  let shakeBurst: number | null = null;
+  if (jolts.length >= burstWin) {
+    let peak = 0;
+    for (let i = 0; i <= jolts.length - burstWin; i++) {
+      const m = median(jolts.slice(i, i + burstWin));
+      if (m > peak) peak = m;
+    }
+    shakeBurst = peak;
+  }
+  return {
+    blur: blurs.length ? median(blurs) : null,
+    hi: end > a ? median(Array.from(hi.subarray(a, end))) : null,
+    shake: jolts.length >= 3 ? median(jolts) : null,
+    shakeBurst,
+  };
 }
 
 /** The quality of frames [a, b): 1 well taken … 0 far past a flaw, and its flaws; nothing when the read has no measures. */
 export function qualityOf(read: PictureRead, a: number, b: number): Pick<IndexShot, "quality" | "flaws"> {
   const m = measuresOf(read, a, b);
   if (!m) return {};
-  const sev = [m.blur === null ? 0 : severity(m.blur, BLUR_OK, BLUR_BAD), m.hi === null ? 0 : severity(m.hi, HI_OK, HI_BAD), m.shake === null ? 0 : severity(m.shake, SHAKE_OK, SHAKE_BAD)];
+  const shakeSev = Math.max(
+    m.shake === null ? 0 : severity(m.shake, SHAKE_OK, SHAKE_BAD),
+    m.shakeBurst == null ? 0 : severity(m.shakeBurst, SHAKE_BURST_OK, SHAKE_BURST_BAD),
+  );
+  const sev = [m.blur === null ? 0 : severity(m.blur, BLUR_OK, BLUR_BAD), m.hi === null ? 0 : severity(m.hi, HI_OK, HI_BAD), shakeSev];
   const flaws = FLAWS.filter((_, k) => sev[k]! >= 0.5);
   return { quality: Math.round((1 - Math.max(...sev)) * 100) / 100, ...(flaws.length ? { flaws } : {}) };
 }
@@ -720,13 +753,17 @@ export function lookPrompt(lines: string[], story: boolean, workspace = "", rate
 }
 
 /**
- * How a rated look scores each shot (lookPrompt `rated`), word for word as measured on 2026-11-15 (tasks/flywheel stage
- * 1.0): with three frames a stretch (stretchSheet) it scored 97% of dull stretches 2 or lower and 95% of action ones 3
- * or higher. Only 0 and 5 are named: the steps between were not measured, so they are not defined here.
+ * How a rated look scores each shot (lookPrompt `rated`): the opening sentence is word for word as measured on
+ * 2026-11-15 (tasks/flywheel stage 1.0, where three frames a stretch scored 97% of dull stretches 2 or lower and 95% of
+ * action ones 3 or higher; only 0 and 5 are named, since steps between were not measured), followed by guidance to
+ * flag camera-handling/accidental frames and note framing when helpful.
  */
 export const RATE_RUBRIC =
   "For each shot also give action from 0 to 5: 0 nothing changes (a menu, loading, standing), 5 a peak; clear: the main subject " +
-  "is easy to see; and up to three tags, free words.";
+  "is easy to see; and up to three tags, free words. " +
+  "Camera handling, putting the camera away, aiming at the floor, ceiling, pocket, or an obstructed lens, and accidental " +
+  'start-stop frames must be rated action: 0, clear: false and described plainly (e.g. "camera pointed at floor, putting camera away"). ' +
+  "Note shot framing/scale (wide, medium, close-up, detail) naturally in the short description or tags when it helps tell shots apart.";
 
 export interface RatedLine {
   text: string;

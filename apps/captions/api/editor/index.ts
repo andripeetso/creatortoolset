@@ -126,6 +126,24 @@ async function keep(src: Omit<IndexSource, "speech"> & { speech?: boolean }, loo
   await writeJsonAtomic(indexFile(src.id), { v: INDEX_V, src: rest, ...(looked ? { looked } : {}) } satisfies Cached);
 }
 
+const beatsFile = (versionId: string) => path.join(env.dataDir, "editor", "cache", `${versionId}.beats.json`);
+
+/** Cached SongBeats for a library audio/video version (from 0 s), or null when not measured yet. */
+export async function cachedBeats(versionId: string): Promise<SongBeats | null> {
+  try {
+    const b = JSON.parse(await readFile(beatsFile(versionId), "utf8")) as SongBeats;
+    return Array.isArray(b?.beats) ? b : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves measured SongBeats beside the editor cache so critique self-fix keeps beat sync without re-decoding. */
+export async function keepBeats(versionId: string, beats: SongBeats): Promise<void> {
+  await mkdir(path.dirname(beatsFile(versionId)), { recursive: true });
+  await writeJsonAtomic(beatsFile(versionId), beats);
+}
+
 /** The stamp of the context the AI Editor's own look at a source was made under; one from before stamps had none. */
 const lookedUnder = (workspace = "") => stampOf(workspace, "editor-look-1");
 
@@ -236,7 +254,14 @@ export async function indexSources(edit: IndexEdit, signal: AbortSignal, now = D
       if (read || !picture) await keep(src);
     }
     if (described) src = { ...src, ...size, shots: lines.map((l) => lineShot(l, src!.shots)) };
-    sources.push({ ...src, title: row.title, speech, ...(timeline?.length ? { timeline } : {}) });
+    const capturedAt = typeof probe.capturedAt === "number" && Number.isFinite(probe.capturedAt) ? probe.capturedAt : undefined;
+    sources.push({
+      ...src,
+      title: row.title,
+      speech,
+      ...(timeline?.length ? { timeline } : {}),
+      ...(capturedAt !== undefined ? { capturedAt } : {}),
+    });
   }
   return { sources, left };
 }
@@ -331,11 +356,13 @@ export async function knownShots(versionId: string): Promise<IndexShot[]> {
 
 /** One shot description as the plan reads a shot, with what the picture measured at its middle (`measured`, the same
  * finder's stretches): whether it is junk and where it moves, so its crop follows the action, and how well it is taken
- * (the library's measure, else this read's). */
-const lineShot = (s: Stretch, measured: IndexShot[] = []): IndexShot => {
+ * (merging library measures with any newly detected flaws from this read, e.g. shakeBurst on already-analyzed clips). */
+export const lineShot = (s: Stretch, measured: IndexShot[] = []): IndexShot => {
   const mid = (s.a + s.b) / 2;
   const m = measured.find((x) => x.a <= mid && mid < x.b);
-  const q = typeof s.quality === "number" ? { quality: s.quality, ...(s.flaws?.length ? { flaws: s.flaws } : {}) } : { ...(m?.quality !== undefined ? { quality: m.quality } : {}), ...(m?.flaws ? { flaws: m.flaws } : {}) };
+  const quality = typeof s.quality === "number" && typeof m?.quality === "number" ? Math.min(s.quality, m.quality) : typeof s.quality === "number" ? s.quality : m?.quality;
+  const flaws = [...new Set([...(s.flaws ?? []), ...(m?.flaws ?? [])])];
+  const q = { ...(quality !== undefined ? { quality } : {}), ...(flaws.length ? { flaws } : {}) };
   return { a: s.a, b: s.b, motion: s.motion, ...(s.text ? { desc: s.text } : {}), action: s.action, clear: s.clear, tags: s.tags, ...(s.ph ? { ph: s.ph } : {}), ...(m?.junk ? { junk: m.junk } : {}), ...(m?.moves ? { moves: m.moves } : {}), ...q };
 };
 

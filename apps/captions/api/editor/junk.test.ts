@@ -14,8 +14,9 @@ process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-junk-test-secret";
 
 const { focusOf, frameJunk, hudOf, isJunk, junkOf, looks, readPicture, shotsOf } = await import("./index");
-const { junkAt, placeShots, repairPlan, shotPool } = await import("./plan");
+const { junkAt, lastLook, placeShots, repairPlan, shotPool } = await import("./plan");
 const { shotFilter } = await import("./preview");
+const { blobs, libraryDb } = await import("../library/db");
 
 /**
  * Never a shot of nothing (a world map or a dark crop of a game's skill buttons in a cut is noise): dark, flat, still and screen-of-menus stretches never become shots, and a crop follows what moves,
@@ -111,6 +112,58 @@ describe("junk never becomes a shot", () => {
     still(at("doc.mp4"), (x, y) => (y % 6 === 2 && x > 20 && x < W - 20 ? 30 : 250));
     expect(await frameJunk(at("sunlit.mp4"), 0.1, { w: W, h: H }, null)).toBe("");
     expect(await frameJunk(at("doc.mp4"), 0.1, { w: W, h: H }, null)).toBe("ui");
+  });
+
+  it("lastLook skips flawed stretches in the same source and never jumps to an unrelated clip when none are clean", async () => {
+    // 10 s clip: 0-2 s dark (triggers lastLook), 2-10 s bright world
+    const drawBright = world();
+    const drawDark = world(false, 0.1);
+    video(at("mixed.mp4"), (i, px) => (i < 50 ? drawDark(i, px) : drawBright(i, px)));
+    const db = libraryDb();
+    db.exec("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_j', 'j', 'J', 'local', 0)");
+    for (const [id, file] of [["ver_mixed", at("mixed.mp4")], ["ver_other", at("world.mp4")]] as const) {
+      db.prepare("INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES (?, 'lib_j', 'video', ?, 'j', 0)").run(`a_${id}`, id);
+      const key = `libraries/lib_j/v/${id}/source`;
+      db.prepare("INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, ?, 1, ?, 'ready', 'j', 0)").run(id, `a_${id}`, key, `sha-${id}`);
+      const copy = `${file}.blob`;
+      execFileSync("cp", [file, copy]);
+      await blobs.put(key, copy);
+    }
+    const otherSrc: IndexSource = { id: "ver_other", title: "Other", dur: 10, fps: 25, w: W, h: H, speech: false, sound: true, shots: [{ a: 0, b: 10, motion: 0.5, action: 4, clear: true }] };
+    // 2-6 s is shaky; 6-10 s is clean -> lastLook must skip shaky 2-6 s and pick clean 6-10 s in the same source
+    const mixedWithClean: IndexSource = {
+      id: "ver_mixed",
+      title: "Mixed",
+      dur: 10,
+      fps: 25,
+      w: W,
+      h: H,
+      speech: false,
+      sound: true,
+      shots: [
+        { a: 0, b: 2, motion: 0.1, action: 1, clear: false },
+        { a: 2, b: 6, motion: 0.5, action: 3, clear: true, flaws: ["shaky"] },
+        { a: 6, b: 10, motion: 0.5, action: 3, clear: true },
+      ],
+    };
+    const plan1 = { kind: "story", w: W, h: H, fps: 25, lead: { type: "sources" as const }, shots: [{ at: 0, dur: 2, src: { source: "ver_mixed", inS: 0 }, frame: "fit" as const }] };
+    const moved1 = await lastLook(plan1, { sources: [mixedWithClean, otherSrc] }, signal);
+    expect(moved1).toBe(1);
+    expect(plan1.shots[0]!.src).toEqual({ source: "ver_mixed", inS: 6 });
+
+    // when all other stretches of ver_mixed are flawed, lastLook keeps the planned shot rather than jumping to ver_other
+    const mixedAllFlawed: IndexSource = {
+      ...mixedWithClean,
+      shots: [
+        { a: 0, b: 2, motion: 0.1, action: 1, clear: false },
+        { a: 2, b: 6, motion: 0.5, action: 3, clear: true, flaws: ["shaky"] },
+        { a: 6, b: 10, motion: 0.5, action: 3, clear: true, flaws: ["blurry"] },
+      ],
+    };
+    const plan2 = { kind: "story", w: W, h: H, fps: 25, lead: { type: "sources" as const }, shots: [{ at: 0, dur: 2, src: { source: "ver_mixed", inS: 0 }, frame: "fit" as const }] };
+    const moved2 = await lastLook(plan2, { sources: [mixedAllFlawed, otherSrc] }, signal);
+    expect(moved2).toBe(0);
+    expect(plan2.shots[0]!.src).toEqual({ source: "ver_mixed", inS: 0 });
   });
 });
 

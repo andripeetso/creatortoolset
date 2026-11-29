@@ -7,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { EditPlan, IndexSource } from "../../contracts/edit-plan";
 import type { Timeline } from "../../contracts/editor";
 import { ffmpegCommand } from "../ffmpeg-runtime";
+import type { JobRow } from "../library/jobs";
 
 // the person's AI: the look and the fix are the test's answers
 vi.mock("../ai-complete", async (real) => {
@@ -26,10 +27,12 @@ const { completeVisionWithFallback } = await import("../ai-vision");
 const { MacClaudeError } = await import("../lib/mac-claude");
 const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
+const { NeedsKey } = await import("../library/transcribe");
 const { readMeta } = await import("../review");
-const { critiquePrompt, parseCritique, shotFrames, withFlaws } = await import("./critique");
+const { critiquePrompt, critiqueStep, parseCritique, shotFrames, withFlaws } = await import("./critique");
 const { nextFor, placeOf } = await import("./engine");
-const { shotLog } = await import("./index");
+const { keepBeats, shotLog } = await import("./index");
+const { fixPlannedCut } = await import("./plan-fix");
 const { previewFile } = await import("./preview");
 const { addFeedback, createEdit, readDraft, readEdit, readStep, saveDraft, saveEdit, saveStep } = await import("./store");
 const { lastLook } = await import("./plan");
@@ -73,6 +76,30 @@ async function run(e: { id: string; workspaceId: string }, kind: string) {
   return db().prepare("SELECT kind, state, error FROM edit_jobs WHERE edit_id = ? ORDER BY id").all(e.id);
 }
 
+/** Runs draft -> broll -> post -> preview for v1 and stops right before critique runs. */
+async function renderDraftPreview(e: { id: string; workspaceId: string }) {
+  enqueueJob(db(), e.workspaceId, `${e.id}:v1`, "draft", "mem-a", true, "edit_jobs");
+  for (let i = 0; i < 400; i++) {
+    const next = db().prepare("SELECT kind FROM edit_jobs WHERE edit_id = ? AND state = 'queued' AND run_after <= ? ORDER BY id LIMIT 1").get(e.id, clock + 60_000) as { kind: string } | undefined;
+    if (!next || next.kind === "critique") break;
+    await tick((clock += 60_000));
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+const fakeCritiqueJob = (e: { id: string; workspaceId: string }, attempts = 1): JobRow => ({
+  id: 999,
+  library_id: e.workspaceId,
+  version_id: `${e.id}:v1`,
+  kind: "critique",
+  state: "running",
+  attempts,
+  run_after: 0,
+  lease_until: null,
+  actor: "mem-a",
+  error: null,
+});
+
 /** A planned edit of both recordings, its plan written as the plan step writes it, with a note and a style. */
 async function planned() {
   const e = (await createEdit("mem-a", { name: "Tiny Acrobatics hard edit", sources: ["ver_a", "ver_b"] }))!;
@@ -87,6 +114,7 @@ async function planned() {
 let looks: { user: string; images: string[] }[] = [];
 let answers: unknown[] = [];
 let fixes: string[] = [];
+let fixAnswer: unknown = undefined;
 const doneAll = (kinds: string[]) => kinds.map((kind) => ({ kind, state: "done", error: null }));
 
 beforeAll(async () => {
@@ -114,16 +142,18 @@ beforeEach(() => {
   looks = [];
   answers = [];
   fixes = [];
+  fixAnswer = undefined;
   vi.mocked(completeVisionWithFallback).mockImplementation(async (_s, user, images, _sig, parse) => {
     looks.push({ user, images: images.map((i) => i.jpegBase64) });
     const a = answers[looks.length - 1] ?? { ok: true, fails: [] };
     if (a instanceof Error) throw a;
     return { value: parse(JSON.stringify(a)), provider: "mac" };
   });
-  // a plan asked for after the look: there must be none (no fix round, owner 2026-11-19)
   vi.mocked(completeWithFallback).mockImplementation(async (_s, user, _sig, parse) => {
     fixes.push(user);
-    return parse(JSON.stringify({ plans: [{ shots: [{ keep: 1 }, { src: "S1", in: 3, dur: 2.5, fx: [], why: "the fight at the gate" }, { keep: 3 }] }] }));
+    if (fixAnswer instanceof Error) throw fixAnswer;
+    const reply = fixAnswer ?? { plans: [{ shots: [{ keep: 1 }, { src: "S1", in: 3, dur: 2.5, fx: [], why: "the fight at the gate" }, { keep: 3 }] }] };
+    return parse(JSON.stringify(reply));
   });
 });
 
@@ -150,19 +180,49 @@ describe("the look at a planned cut before Review", () => {
     expect(readDraft(e.id, "v1")!.due).toBeUndefined();
   }, 120_000);
 
-  it("a failed check files the cut it ran on, its failing shots named, and makes no second draft", async () => {
+  it("round 1 failure silently self-fixes once before Review, then round 2 files ONLY v1 (never Draft 2)", async () => {
     const e = await planned();
-    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
-    // one draft, one look, filed: no fix round's plan, draft or second look (owner, 2026-11-19: "He never wants a draft he didn't ask for")
-    expect(await run(e, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    await renderDraftPreview(e);
+    answers = [
+      { ok: false, flow: "middle shot breaks the action pace", fails: [{ n: 2, why: TOWN, fix: "replace", want: "arena fight action" }] },
+      { ok: true, fails: [] },
+    ];
+
+    // Round 1: fails -> runs 1 silent self-fix, writes round: 2 to shots.json, queues draft, does NOT file in Review
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
     expect(looks).toHaveLength(1);
-    expect(fixes).toHaveLength(0);
-    expect(readStep(e.id, "shots")!.v1).toEqual({ plan: PLAN, notes: [] });
+    expect(fixes).toHaveLength(1);
+    expect(fixes[0]).toContain("Narrative flow issue: middle shot breaks the action pace");
+    expect(fixes[0]).toContain("S2 @ 2.00–3.00s (DO NOT REUSE)");
+    expect(fixes[0]).toContain("[fix: replace]");
+    expect(fixes[0]).toContain("[want: arena fight action]");
+    expect(fixes[0]).not.toContain("S2 0:02.0–0:04.0");
+    // shots.json updated with round: 2 and replaced shot 2, preserving kind/w/h/fps/lead
+    const saved = readStep(e.id, "shots")!.v1!;
+    expect(saved.round).toBe(2);
+    expect(saved.plan.kind).toBe(PLAN.kind);
+    expect([saved.plan.w, saved.plan.h, saved.plan.fps]).toEqual([PLAN.w, PLAN.h, PLAN.fps]);
+    expect(saved.plan.lead).toEqual(PLAN.lead);
+    expect(saved.plan.shots[1]!.src).toEqual({ source: "ver_a", inS: 3 });
+    expect(saved.notes.at(-1)).toBe("Fixed before Review: updated 1 failing shot");
+    // NOT filed in Review yet, and draft is queued for re-render
+    expect(readStep(e.id, "review")).toBeNull();
+    const draftJob = db().prepare("SELECT state FROM edit_jobs WHERE edit_id = ? AND kind = 'draft'").get(e.id) as { state: string } | undefined;
+    expect(draftJob?.state).toBe("queued");
+
+    // Re-render the fixed draft through the real draftPlan -> broll -> post -> preview pipeline and verify due: 2
+    await renderDraftPreview(e);
+    expect(readDraft(e.id, "v1")!.due).toBe(2);
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
+    expect(looks).toHaveLength(2);
+    expect(fixes).toHaveLength(1);
+    const d2 = readDraft(e.id, "v1")!;
+    expect(d2.due).toBeUndefined();
+    expect(d2.critique).toEqual({ ok: true, fails: [], round: 2 });
+    // Review has ONLY ONE version (n: 1), never Draft 2!
     const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
-    expect(v).toHaveLength(1);
-    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }] });
-    const d = readDraft(e.id, "v1")!;
-    expect([d.due, d.critique]).toEqual([undefined, { ok: false, fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }], round: 1 }]);
+    expect(v.map((x) => x.n)).toEqual([1]);
+    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a" });
   }, 120_000);
 
   it("a preview whose file never reached the server stays on the server, renders again, then runs the look and files it", async () => {
@@ -181,6 +241,68 @@ describe("the look at a planned cut before Review", () => {
     expect(looks).toHaveLength(1);
     expect(readDraft(e.id, "v1")!.due).toBeUndefined();
     expect((await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions.map((x) => x.n)).toEqual([1]);
+  }, 120_000);
+
+  it("round 2 failure still files Draft 1 in Review and never queues another draft", async () => {
+    const e = await planned();
+    await saveStep(e.id, "shots", { v1: { plan: PLAN, notes: [], round: 2 } });
+    await renderDraftPreview(e);
+    expect(readDraft(e.id, "v1")!.due).toBe(2);
+    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
+
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
+    expect(looks).toHaveLength(1);
+    expect(fixes).toHaveLength(0);
+    const d = readDraft(e.id, "v1")!;
+    expect(d.due).toBeUndefined();
+    expect(d.critique).toEqual({ ok: false, fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }], round: 2 });
+    // Draft job stays done (not re-queued) and Review has only version 1 with fails named
+    const draftJob = db().prepare("SELECT state FROM edit_jobs WHERE edit_id = ? AND kind = 'draft'").get(e.id) as { state: string } | undefined;
+    expect(draftJob?.state).toBe("done");
+    const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(v.map((x) => x.n)).toEqual([1]);
+    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }] });
+  }, 120_000);
+
+  it("when self-fix fails (NeedsKey or usage limit), round 1 is filed immediately with 'Not fixed before Review'", async () => {
+    const e1 = await planned();
+    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
+    fixAnswer = new NeedsKey("No AI connected");
+    expect(await run(e1, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    expect(looks).toHaveLength(1);
+    expect(fixes).toHaveLength(1);
+    const line1 = "Not fixed before Review: No AI connected";
+    const v1 = (await readMeta(readStep(e1.id, "review")!.v1!.assetId))!.versions;
+    expect(v1.map((x) => x.n)).toEqual([1]);
+    expect(v1[0]!.draft).toEqual({ edit: e1.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }, { n: 0, why: line1 }] });
+    expect(readDraft(e1.id, "v1")!.unchecked).toBe(line1);
+    expect(readDraft(e1.id, "v1")!.due).toBeUndefined();
+
+    // Usage limit during self-fix also files Round 1 immediately
+    looks = [];
+    fixes = [];
+    const e2 = await planned();
+    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
+    fixAnswer = Object.assign(new MacClaudeError("Your Claude plan's 5-hour limit is reached; it resets 5pm.", "limit"), { limited: { until: clock + 10 ** 9 } });
+    expect(await run(e2, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    const line2 = "Not fixed before Review: Your Claude plan's 5-hour limit is reached; it resets 5pm";
+    const v2 = (await readMeta(readStep(e2.id, "review")!.v1!.assetId))!.versions;
+    expect(v2.map((x) => x.n)).toEqual([1]);
+    expect(v2[0]!.draft).toEqual({ edit: e2.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }, { n: 0, why: line2 }] });
+    expect(readDraft(e2.id, "v1")!.unchecked).toBe(line2);
+  }, 120_000);
+
+  it("when self-fix returns an unchanged plan, round 1 is filed immediately without re-queuing draft", async () => {
+    const e = await planned();
+    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
+    fixAnswer = { plans: [{ shots: [{ keep: 1 }, { keep: 2 }, { keep: 3 }] }] };
+    expect(await run(e, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    expect(looks).toHaveLength(1);
+    expect(fixes).toHaveLength(1);
+    expect(readStep(e.id, "shots")!.v1!.round).toBeUndefined();
+    const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(v.map((x) => x.n)).toEqual([1]);
+    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }] });
   }, 120_000);
 
   it("a cut the person saved (not the AI's) is never looked at: its preview is filed as before", async () => {
@@ -277,6 +399,40 @@ describe("the look's parts", () => {
     expect(parseCritique('{"fails": [{"n": 2, "why": "dark"}]}', [{ at: 0, dur: 1 }, { at: 1, dur: 1.5 }], 1).fails).toEqual([{ n: 2, why: "dark", at: 1, dur: 1.5 }]);
   });
 
+  it("parses optional flow, fix, and want while keeping minimal JSON free of undefined keys", () => {
+    const rich = parseCritique(
+      JSON.stringify({
+        ok: false,
+        flow: "  jumps   backwards\n  between beats  ",
+        fails: [
+          { n: 2, why: "shaky drop", fix: "drop", want: "  remove   tail " },
+          { n: 1, why: "jump cut", fix: "reorder", want: "move after wide shot" },
+          { n: 3, why: "blurry", fix: "invalid_fix", want: "   " },
+        ],
+      }),
+      [{ at: 0, dur: 1 }, { at: 1, dur: 1 }, { at: 2, dur: 1 }],
+      1,
+    );
+    expect(rich).toEqual({
+      ok: false,
+      flow: "jumps backwards between beats",
+      fails: [
+        { n: 1, why: "jump cut", at: 0, dur: 1, fix: "reorder", want: "move after wide shot" },
+        { n: 2, why: "shaky drop", at: 1, dur: 1, fix: "drop", want: "remove tail" },
+        { n: 3, why: "blurry", at: 2, dur: 1 },
+      ],
+      round: 1,
+    });
+    expect("fix" in rich.fails[2]!).toBe(false);
+    expect("want" in rich.fails[2]!).toBe(false);
+
+    const minimal = parseCritique('{"ok": false, "flow": "  ", "fails": [{"n": 2, "why": "dark"}]}', 3, 1);
+    expect(minimal).toEqual({ ok: false, fails: [{ n: 2, why: "dark" }], round: 1 });
+    expect("flow" in minimal).toBe(false);
+    expect("fix" in minimal.fails[0]!).toBe(false);
+    expect("want" in minimal.fails[0]!).toBe(false);
+  });
+
   it("a shot of footage measured as badly taken fails for it, unless the AI named it already", () => {
     const shown = [{ a: 0, b: 2, motion: 0.5, flaws: ["blurry"] }, undefined, { a: 4, b: 6, motion: 0.5, flaws: ["too dark", "shaky"] }, { a: 6, b: 8, motion: 0.5, quality: 0.9 }];
     expect(withFlaws({ ok: false, fails: [{ n: 3, why: "dull" }], round: 1 }, shown, [{ at: 0, dur: 1 }])).toEqual({
@@ -287,27 +443,43 @@ describe("the look's parts", () => {
     expect(withFlaws({ ok: true, fails: [], round: 1 }, [undefined, { a: 0, b: 1, motion: 0 }])).toEqual({ ok: true, fails: [], round: 1 });
   });
 
-  it("the last look never moves a shot onto a picture the cut already shows", async () => {
-    // a recording that is black all through: the last look moves its shot to the best moment of the arena
-    const file = path.join(dir, "ver_dark.mp4");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:duration=10:size=320x180:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
+  it("the last look never moves a shot onto a picture the cut already shows or onto another source", async () => {
+    // a clip with a black middle stretch (2-4 s) surrounded by clean video: lastLook moves a shot on the black stretch
+    // to the next clean moment in the same source whose picture is not already shown (never jumping to another source)
+    const mixFile = path.join(dir, "ver_mix.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=30",
+      "-f", "lavfi", "-i", "color=black:duration=2:size=320x180:rate=30",
+      "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=30",
+      "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+      "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", mixFile,
+    ]);
+    db().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_mix', 'lib_a', 'video', 'Mix', 'mem-a', 0)");
+    db().exec("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_mix', 'a_ver_mix', 1, 'libraries/lib_a/v/ver_mix/source', 1, 's_mix', 'ready', 'mem-a', 0)");
+    await blobs.put("libraries/lib_a/v/ver_mix/source", mixFile);
+
+    const darkFile = path.join(dir, "ver_dark.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:duration=10:size=320x180:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", darkFile]);
     db().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_dark', 'lib_a', 'video', 'Dark', 'mem-a', 0)");
     db().exec("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_dark', 'a_ver_dark', 1, 'libraries/lib_a/v/ver_dark/source', 1, 's_dark', 'ready', 'mem-a', 0)");
-    await blobs.put("libraries/lib_a/v/ver_dark/source", file);
+    await blobs.put("libraries/lib_a/v/ver_dark/source", darkFile);
+
     const line = (k: number, action: number, picture: string) => ({ a: k * 2, b: k * 2 + 2, motion: 0.5, action, clear: true, ph: ph(picture) });
     const src = (id: string, dur: number, shots: IndexSource["shots"]): IndexSource => ({ id, title: id, dur, fps: 30, w: 320, h: 180, speech: false, sound: true, shots });
-    // the arena's busiest stretch (2-4 s) shows the gate again, the picture the cut opens on; the jump (4-6 s) is not shown yet
-    const arena = src("ver_a", 10, [line(0, 3, "gate"), line(1, 5, "gate"), line(2, 2, "jump"), line(3, 1, "walk"), line(4, 1, "rest")]);
-    const dark = src("ver_dark", 1, [{ a: 0, b: 1, motion: 0, action: 1, clear: false, ph: ph("dark") }]);
-    const plan: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_a", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "dark opener" }] };
-    expect(await lastLook(plan, { sources: [arena, dark] })).toBe(1);
-    expect(plan.shots[1]!.src).toEqual({ source: "ver_a", inS: 4 });
+    // shot 1 opens on "gate" (0-2 s); shot 2 lands on black (2-4 s); 4-6 s repeats "gate" so lastLook skips it and moves to "jump" (6-8 s)
+    const mix = src("ver_mix", 10, [line(0, 3, "gate"), line(1, 1, "black"), line(2, 5, "gate"), line(3, 2, "jump"), line(4, 1, "rest")]);
+    const plan: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_mix", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_mix", inS: 2 }, sound: "full", why: "dark stretch" }] };
+    expect(await lastLook(plan, { sources: [mix] })).toBe(1);
+    expect(plan.shots[1]!.src).toEqual({ source: "ver_mix", inS: 6 });
     expect(plan.shots[1]!.why).toBeUndefined();
-    // when every replacement try is also dark, lastLook keeps the original planned shot unchanged
+
+    // when a clip has no clean moment of its own, lastLook keeps it unchanged rather than jumping to an unrelated source
+    const arena = src("ver_a", 10, [line(0, 3, "gate"), line(1, 5, "fight"), line(2, 2, "jump")]);
     const allDark = src("ver_dark", 10, [0, 2, 4, 6, 8].map((a) => ({ a, b: a + 2, motion: 0, action: 1, clear: false })));
-    const stuck: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "keep me" }] };
-    expect(await lastLook(stuck, { sources: [allDark] })).toBe(0);
-    expect(stuck.shots[0]!).toMatchObject({ src: { source: "ver_dark", inS: 0 }, why: "keep me" });
+    const stuck: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_a", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "keep me" }] };
+    expect(await lastLook(stuck, { sources: [arena, allDark] })).toBe(0);
+    expect(stuck.shots[1]!).toMatchObject({ src: { source: "ver_dark", inS: 0 }, why: "keep me" });
   }, 60_000);
 
   it("asks one judgement of the whole cut, with no notes or style when there are none", () => {
@@ -318,5 +490,121 @@ describe("the look's parts", () => {
     expect(user).not.toContain("own words");
     expect(user).toContain("The cut: 1.0 s, 1 shots, cut to a song.");
     expect(system).toContain('"fails"');
+  });
+
+  it("treats flow-only ok:false critiques as failing, self-fixes narrative flow, and surfaces unfixed flow notes in Review", async () => {
+    const flow = "opening and closing play out of chronological order";
+    expect(parseCritique(JSON.stringify({ ok: false, flow, fails: [] }), 3, 1)).toEqual({ ok: false, flow, fails: [], round: 1 });
+    // Round 1 flow-only failure triggers self-fix and writes the narrative-flow note
+    const e = await planned();
+    fixAnswer = { plans: [{ shots: [{ keep: 3 }, { keep: 2 }, { keep: 1 }] }] };
+    const fixed = await fixPlannedCut(e, "mem-a", "v1", { plan: PLAN, notes: [] }, { ok: false, flow, fails: [], round: 1 }, new AbortController().signal);
+    expect(fixed).not.toBeNull();
+    expect(fixed!.notes.at(-1)).toBe("Fixed before Review: improved narrative flow");
+
+    // Round 2 flow-only failure files v1 with shot-0 Narrative flow note in Review
+    const e2 = await planned();
+    await saveStep(e2.id, "shots", { v1: { plan: PLAN, notes: [], round: 2 } });
+    await renderDraftPreview(e2);
+    answers = [{ ok: false, flow, fails: [] }];
+    await critiqueStep({ edit: e2, job: fakeCritiqueJob(e2), variant: "v1", signal: new AbortController().signal });
+    const v = (await readMeta(readStep(e2.id, "review")!.v1!.assetId))!.versions;
+    expect(v.map((x) => x.n)).toEqual([1]);
+    expect(v[0]!.draft).toEqual({ edit: e2.id, name: "v1", by: "mem-a", fails: [{ n: 0, why: `Narrative flow: ${flow}` }] });
+  }, 120_000);
+
+  it("blocks banned failed ranges and non-reorder keeps in self-fix while allowing reorder keeps", async () => {
+    const e = await planned();
+    // AI changes shot 3 but tries to keep failed shot 2 (ver_b @ 2..3s) AND explicitly re-pick the banned range: neither survives
+    fixAnswer = {
+      plans: [
+        {
+          shots: [
+            { keep: 1 },
+            { keep: 2 },
+            { src: "S2", in: 2.0, dur: 1.0, why: "sneaky banned reuse" },
+          ],
+        },
+      ],
+    };
+    const fixed = await fixPlannedCut(
+      e,
+      "mem-a",
+      "v1",
+      { plan: PLAN, notes: [] },
+      { ok: false, fails: [{ n: 2, why: TOWN, fix: "replace" }], round: 1 },
+      new AbortController().signal,
+    );
+    expect(fixed).not.toBeNull();
+    for (const s of fixed!.plan.shots) {
+      if ("source" in s.src && s.src.source === "ver_b") {
+        expect(s.src.inS >= 3 || s.src.inS + s.dur <= 2).toBe(true);
+      }
+    }
+
+    // When fix === "reorder", keeping/moving the shot IS allowed and its range is not marked DO NOT REUSE
+    fixes = [];
+    fixAnswer = { plans: [{ shots: [{ keep: 2 }, { keep: 1 }, { keep: 3 }] }] };
+    const reordered = await fixPlannedCut(
+      e,
+      "mem-a",
+      "v1",
+      { plan: PLAN, notes: [] },
+      { ok: false, fails: [{ n: 2, why: "wrong position", fix: "reorder" }], round: 1 },
+      new AbortController().signal,
+    );
+    expect(reordered).not.toBeNull();
+    expect(fixes[0]).not.toContain("DO NOT REUSE");
+    expect(reordered!.plan.shots[0]!.src).toEqual({ source: "ver_b", inS: 2 });
+  });
+
+  it("song-led self-fix loads cached SongBeats, includes beats & filming chronology in prompt, and snaps cuts to the song", async () => {
+    // Give ver_b an earlier capturedAt than ver_a so S1/S2 are out of chronological order
+    const t0 = Date.UTC(2026, 6, 1, 10, 0, 0);
+    const setCap = (v: string, capturedAt: number) => {
+      const row = db().prepare("SELECT probe FROM asset_versions WHERE id = ?").get(v) as { probe: string };
+      db().prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.probe), capturedAt }), v);
+    };
+    setCap("ver_a", t0 + 120_000);
+    setCap("ver_b", t0);
+    // Insert a song version + cached beats
+    const songProbe = JSON.stringify({ duration: 30, width: 0, height: 0, fps: 0, rotation: 0, format: "mp3", vcodec: "", acodec: "aac" });
+    db().prepare("INSERT OR REPLACE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_song', 'lib_a', 'audio', 'Drive Track', 'mem-a', 0)").run();
+    db().prepare("INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_song', 'a_ver_song', 1, 'libraries/lib_a/v/ver_song/source', 1, 's_song', ?, 'ready', 'mem-a', 0)").run(songProbe);
+    const beats = Array.from({ length: 40 }, (_, k) => k * 0.5);
+    await keepBeats("ver_song", {
+      source: "ver_song",
+      startS: 0,
+      bpm: 120,
+      beats,
+      downbeats: beats.filter((_, k) => k % 4 === 0),
+      strong: beats.filter((_, k) => k % 4 === 0),
+      sections: [{ a: 0, b: 20, energy: 0.8 }],
+    });
+
+    const e = await planned();
+    const songPlan: EditPlan = { ...PLAN, lead: { type: "song", source: "ver_song", startS: 1.0 } };
+    fixAnswer = {
+      plans: [{ shots: [{ keep: 1 }, { src: "S1", in: 4, dur: 1.12, why: "gate fight" }, { keep: 3 }] }],
+    };
+    const fixed = await fixPlannedCut(
+      e,
+      "mem-a",
+      "v1",
+      { plan: songPlan, notes: [] },
+      { ok: false, fails: [{ n: 2, why: TOWN, fix: "replace" }], round: 1 },
+      new AbortController().signal,
+    );
+    expect(fixed).not.toBeNull();
+    expect(fixes[0]).toContain('Song "Drive Track" leads, from 1.0 s of it: 120 bpm');
+    expect(fixes[0]).toContain("Beats (seconds in the edit):");
+    expect(fixes[0]).toContain("Filming order (earliest first): S2 (+0:00) → S1 (+2:00)");
+    expect(fixed!.plan.lead).toEqual({ type: "song", source: "ver_song", startS: 1.0 });
+    // Cuts land on or 0–2 frames before song beats (0.5 s grid at 30 fps)
+    const beatFrames = beats.map((b) => Math.round((b - 1.0) * 30)).filter((f) => f > 0);
+    for (const s of fixed!.plan.shots.slice(1)) {
+      const f = Math.round(s.at * 30);
+      expect(beatFrames.some((bf) => bf - f >= 0 && bf - f <= 2)).toBe(true);
+    }
   });
 });

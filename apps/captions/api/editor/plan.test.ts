@@ -29,7 +29,7 @@ const { saveTranscript } = await import("../library/transcribe");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta } = await import("../review");
 const { NO_SPEECH } = await import("./analyze");
-const { allBroll, APART_S, briefMaxS, byAction, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB } = await import("./plan");
+const { allBroll, APART_S, briefMaxS, byAction, draftPlan, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB } = await import("./plan");
 const { toOtio } = await import("./otio");
 const { toFcpxml } = await import("./fcpxml");
 const { qaOf } = await import("./qa");
@@ -71,12 +71,12 @@ describe("the plan: checked and repaired, never trusted", () => {
     );
     expect(notes).toContain("The AI planned a shot from “nope”, which is not one of the sources: left out");
     expect(notes).toContain("The AI planned a shot from S3, which has no picture: left out");
-    // in the AI's order of `at` (none counts as 0), closed up, and each cut on a beat (every 0.5 s)
+    // in the AI's order of `at` (none counts as 0), closed up, and each cut 1–2 frames before a beat (every 0.5 s)
     expect(plan.shots.map((s) => [s.src, s.at, s.dur])).toEqual([
-      [{ source: "ver_mute", inS: 1 }, 0, 1],
+      [{ source: "ver_mute", inS: 1 }, 0, 0.967],
       // an in-point past the source's end is pulled back so the shot fits
-      [{ source: "ver_game", inS: 18.999 }, 1, 1],
-      [{ source: "ver_game", inS: 3 }, 2, 1],
+      [{ source: "ver_game", inS: 19.033 }, 0.967, 0.966],
+      [{ source: "ver_game", inS: 3 }, 1.933, 1.067],
     ]);
     // a source with no sound never plays it
     expect(plan.shots[0]!.sound).toBe("off");
@@ -106,13 +106,13 @@ describe("the plan: checked and repaired, never trusted", () => {
     expect(own.plan.shots.reduce((n, s) => n + s.dur, 0)).toBeCloseTo(4, 5);
   });
 
-  it("puts cuts on beats in whole frames, counted from the song's start, at a tempo that misses frame boundaries", () => {
+  it("puts cuts on beats (0–2 frames early for natural punch) in whole frames, counted from the song's start, at a tempo that misses frame boundaries", () => {
     const song = beatsAt(128, 2.3, 60);
     const fps = 30000 / 1001;
     const { plan } = repairPlan({ shots: [1.1, 0.4, 0.95, 2.2].map((dur) => ({ src: "S1", in: 0, dur })) }, ctx({ index: { ...index(), song }, size: { w: 1080, h: 1920, fps } }));
     const edges = plan.shots.map((s) => Math.round(s.at * fps));
     const beatFrames = song.beats.map((b) => Math.round((b - 2.3) * fps));
-    for (const f of edges.slice(1)) expect(beatFrames).toContain(f);
+    for (const f of edges.slice(1)) expect(beatFrames.some((bf) => bf - f >= 0 && bf - f <= 2)).toBe(true);
     // each shot is a whole number of frames, and they add up to the end with no frame lost
     for (const s of plan.shots) expect(Math.abs(s.dur * fps - Math.round(s.dur * fps))).toBeLessThan(0.02);
     expect(plan.lead).toMatchObject({ startS: 2.3 });
@@ -120,6 +120,25 @@ describe("the plan: checked and repaired, never trusted", () => {
     // no beat between its neighbours: kept where it was, a shot never under MIN_SHOT_S
     expect(snapCuts([0.6], 1.2, [])).toEqual([0.6]);
     expect(snapCuts([0.05, 1.19], 1.2, []).map((x) => +x.toFixed(6))).toEqual([MIN_SHOT_S, 1]);
+  });
+
+  it("cuts 1–2 frames early on strong hits, mixes lead naturally, and preserves intentional off-beat cuts on calm/story edits", () => {
+    const fps = 30;
+    const song = beatsAt(120, 0, 20); // beats every 0.5 s, strong every 2.0 s
+    // Direct snapCuts with fps + strong: beat at 2.0 is strong (2 frames early), regular beats mix 1/2/0 frames early
+    const leads = snapCuts([1.0, 2.0, 3.0, 4.0], 6.0, song.beats, { fps, strong: song.strong }).map((t, k) => Math.round(([1, 2, 3, 4][k]! - t) * fps));
+    expect(leads).toEqual([1, 2, 0, 2]);
+    // Calm story edit: shot 1 ends near a beat (3.04 -> snaps 0-2 frames before 3.0), shot 2 intentionally cuts off-beat (6.25 -> stays at 6.25)
+    const { plan } = repairPlan(
+      { shots: [{ src: "S1", in: 0, dur: 3.04 }, { src: "S1", in: 4, dur: 3.21 }, { src: "S1", in: 8, dur: 3.75 }] },
+      ctx({ brief: "A calm story recap", index: { ...index(), song }, size: { w: 1080, h: 1920, fps } }),
+    );
+    const beatFrames = song.beats.map((b) => Math.round(b * fps));
+    const cut1 = Math.round(plan.shots[1]!.at * fps);
+    const cut2 = Math.round(plan.shots[2]!.at * fps);
+    expect(beatFrames.some((bf) => bf - cut1 >= 0 && bf - cut1 <= 2)).toBe(true);
+    // 6.25 s = 188 frames, far from beats at 180 (6.0 s) and 195 (6.5 s): preserved off-beat
+    expect(cut2).toBe(Math.round(6.25 * fps));
   });
 
   it("clamps speeds, ramps and effects into their ranges and their shots, and drops what it does not know", () => {
@@ -216,15 +235,15 @@ describe("the plan: checked and repaired, never trusted", () => {
     const tl = planTimeline(plan, { ver_game: src("ver_game", 1920, 1080), ver_mute: src("ver_mute", 1080, 1920), ver_song: src("ver_song", 0, 0) }, "Run v1");
     expect(tl.plan).toEqual({ kind: "hard edit", texts: [{ at: 0.5, dur: 1.2, text: "GO", place: "top" }] });
     expect(tl.tracks.V1.items).toEqual([
-      { src: "ver_game", in: 60, len: 30, rec: 0, link: "c1", zoom: 3.16, speed: 2, fx: [{ type: "shake", at: 0, dur: 0.3, amount: 0.5 }] },
-      { src: "ver_mute", in: 0, len: 30, rec: 30, link: "c2" },
+      { src: "ver_game", in: 60, len: 29, rec: 0, link: "c1", zoom: 3.16, speed: 2, fx: [{ type: "shake", at: 0, dur: 0.3, amount: 0.5 }] },
+      { src: "ver_mute", in: 0, len: 31, rec: 29, link: "c2" },
     ]);
-    expect(tl.tracks.A1.items).toEqual([{ src: "ver_game", in: 60, len: 30, rec: 0, link: "c1", gainDb: UNDER_DB, speed: 2 }]);
+    expect(tl.tracks.A1.items).toEqual([{ src: "ver_game", in: 60, len: 29, rec: 0, link: "c1", gainDb: UNDER_DB, speed: 2 }]);
     expect(tl.tracks.A2.items).toEqual([{ src: "ver_song", in: 0, len: 60, rec: 0 }]);
     expect(tl.markers.map((m) => [m.rec, m.name, m.note])).toEqual([
       [0, "Shot 1", "speed 2 · shake at 0.00 s"],
       [15, "Text", "GO"],
-      [30, "Shot 2", ""],
+      [29, "Shot 2", ""],
     ]);
     // the checks don't hold a planned cut to the speaker's rules: no voice gap, no shortest shot
     expect(qaOf(tl).notes).toEqual([]);
@@ -234,7 +253,7 @@ describe("the plan: checked and repaired, never trusted", () => {
     expect(otio).toContain('"OTIO_SCHEMA":"LinearTimeWarp.1","name":"","effect_name":"LinearTimeWarp","metadata":{},"time_scalar":2');
     expect(otio).toContain('"name":"Shot 1"');
     const xml = toFcpxml(tl, files);
-    expect(xml).toContain('<timept time="1s" value="2s" interp="linear"/>');
+    expect(xml).toContain('<timept time="29/30s" value="29/15s" interp="linear"/>');
     expect(xml).toContain('value="Shot 1" note="speed 2 · shake at 0.00 s"');
   });
 
@@ -518,11 +537,12 @@ describe("footage where nobody speaks reaches Review", () => {
     expect(readEdit(e.id)!.name).toBe("Hard edit");
     const tl = readDraft(e.id, "v1")!.timeline;
     expect(tl.plan?.kind).toBe("hard edit");
-    // cut on the song's beats as measured (index.ts), no longer than the 3 s asked and less than a beat short of it
+    // cut on the song's beats as measured (index.ts, 0–2 frames early for natural punch), no longer than the 3 s asked and less than a beat short of it
     const beats = await songBeats(path.join(dir, "song.wav"), 0, new AbortController().signal);
     const items = tl.tracks.V1.items;
     const end = items.at(-1)!.rec + items.at(-1)!.len;
-    for (const i of items.slice(1)) expect(beats.beats.map((x) => Math.round(x * 30))).toContain(i.rec);
+    const beatFrames = beats.beats.map((x) => Math.round(x * 30));
+    for (const i of items.slice(1)) expect(beatFrames.some((bf) => bf - i.rec >= 0 && bf - i.rec <= 2)).toBe(true);
     expect(end).toBeLessThanOrEqual(90);
     expect(end).toBeGreaterThan(90 - (60 / beats.bpm) * 30);
     expect(items.find((i) => i.speed)?.speed).toBe(2);
@@ -556,6 +576,15 @@ describe("footage where nobody speaks reaches Review", () => {
     vi.mocked(completeWithFallback).mockRejectedValue(new Error("AI is not configured"));
     await expect(planStep({ edit: readEdit(e.id)!, job: { id: 0, actor: "mem-a" } as never, variant: "", signal: new AbortController().signal }, [])).rejects.toThrow("AI is not configured");
   }, 120_000);
+
+  it("draftPlan marks due: 1 for round 1 plans and due: 2 when saved.round === 2", async () => {
+    const e = (await createEdit("mem-a", { sources: ["ver_game"], brief: "Quick check" }))!;
+    const plan = { kind: "recap", w: 320, h: 180, fps: 30, lead: { type: "sources" as const }, shots: [{ at: 0, dur: 2, src: { source: "ver_game", inS: 0 }, sound: "full" as const }] };
+    await draftPlan(e, "v1", { plan, notes: [] }, new AbortController().signal);
+    expect(readDraft(e.id, "v1")!.due).toBe(1);
+    await draftPlan(e, "v1", { plan, notes: ["Fixed by critique"], round: 2 }, new AbortController().signal);
+    expect(readDraft(e.id, "v1")!.due).toBe(2);
+  });
 });
 
 describe("badly taken shots", () => {
@@ -568,13 +597,17 @@ describe("badly taken shots", () => {
     ]);
     expect(byAction(s).map((x) => x.a)).toEqual([8, 4, 0]);
   });
-  it("are offered last in the plan's pool, and named on its lines", () => {
+  it("are excluded from the plan's pool when clean shots exist, and offered with warning only when all shots are flawed", () => {
     const shots = Array.from({ length: 12 }, (_, k) => ({ a: 3 * k, b: 3 * k + 3, motion: k % 2 ? 0.9 : 0.3, ...(k % 2 ? { quality: 0.1, flaws: ["too dark"] } : {}) }));
     const pool = shotPool(src(shots), 4);
     expect(pool.every((x) => !x.flaws)).toBe(true);
-    const { user } = planPrompt({ brief: "", versions: 1, targetS: 0, setup: "", index: { sources: [src(shots.slice(0, 2))] }, words: {}, gen: [] });
-    expect(user).toContain("motion 0.90 · too dark");
-    expect(user).toContain("A shot marked blurry, too dark or shaky is badly taken");
-    expect(planPrompt({ brief: "", versions: 1, targetS: 0, setup: "", index: { sources: [src(shots.slice(0, 1))] }, words: {}, gen: [] }).user).not.toContain("badly taken");
+    // Even on a short clip (<= pool size), flawed shots are omitted when clean ones exist
+    const mixed = planPrompt({ brief: "", versions: 1, targetS: 0, setup: "", index: { sources: [src(shots.slice(0, 2))] }, words: {}, gen: [] }).user;
+    expect(mixed).not.toContain("too dark");
+    expect(mixed).not.toContain("badly taken");
+    // When every shot is flawed, fallback offers them with their flaw label and warning
+    const allFlawed = planPrompt({ brief: "", versions: 1, targetS: 0, setup: "", index: { sources: [src(shots.slice(1, 2))] }, words: {}, gen: [] }).user;
+    expect(allFlawed).toContain("motion 0.90 · too dark");
+    expect(allFlawed).toContain("A shot marked blurry, too dark or shaky is badly taken");
   });
 });

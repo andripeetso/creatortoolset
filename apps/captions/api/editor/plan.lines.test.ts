@@ -13,6 +13,7 @@ process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-plan-lines-test-secret";
 
 const { LINES_MAX, planPrompt, repairPlan, reviseOf } = await import("./plan");
+const { lineShot } = await import("./index");
 const { samePicture } = await import("../library/look");
 const { saveStep } = await import("./store");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -55,16 +56,84 @@ describe("the plan reads the whole shot log", () => {
     expect(user).toMatch(/S3 "ver_c".*\n {2}\d+ of its 50 shots:/);
   });
 
-  it("keeps at most LINES_MAX lines in all: every line with action 2 or more, then the rest by action", () => {
+  it("keeps at most LINES_MAX lines in all: balances high-action peaks with clear quiet story moments", () => {
     const { user } = planPrompt(input({ sources: [logged("ver_a", 600), logged("ver_b", 600), logged("ver_c", 600)] }));
     const rows = lineRows(user);
     expect(rows).toHaveLength(LINES_MAX);
-    // 1,200 lines have action 2-5, 300 have 1: those fill the rest, none with 0
+    // 1,200 lines have action 2-5 and 300 are quiet clear (a0 clear); clear quiet moments survive instead of unclear a1
     expect(rows.filter((l) => / a[2-5] /.test(l))).toHaveLength(1200);
-    expect(rows.filter((l) => / a1 /.test(l))).toHaveLength(300);
-    expect(rows.some((l) => / a0 /.test(l))).toBe(false);
-    // each source keeps its lines with action 1 or more
-    expect(user).toContain("  500 of its 600 shot lines (the busiest):");
+    expect(rows.filter((l) => / a0 clear /.test(l))).toHaveLength(300);
+    expect(rows.some((l) => / a1 /.test(l))).toBe(false);
+    // each source keeps 500 of its 600 lines
+    expect(user).toContain("  500 of its 600 shot lines:");
+  });
+
+  it("keeps quiet clear establishing and payoff moments even when high-action shots alone exceed LINES_MAX", () => {
+    // 3 sources x 650 shots = 1,950 shots; mostly action 4, with quiet clear establishing (start), middle, and payoff (end) shots
+    const make = (id: string): IndexSource => {
+      const s = logged(id, 650, (k) => (k === 0 || k === 325 || k === 649 ? 0 : k === 1 || k === 648 ? 1 : 4));
+      for (const [k, x] of s.shots.entries()) x.clear = k === 0 || k === 1 || k === 325 || k === 648 || k === 649 ? true : false;
+      return s;
+    };
+    const { user } = planPrompt(input({ sources: [make("ver_a"), make("ver_b"), make("ver_c")] }));
+    const rows = lineRows(user);
+    expect(rows).toHaveLength(LINES_MAX);
+    // establishing (0:00.0), mid, and payoff (64:54.0) quiet clear shots survive across every clip
+    for (const tag of ["S1", "S2", "S3"]) {
+      expect(rows.some((l) => l.startsWith(`${tag} 0:00.0–`) && l.includes(" a0 clear "))).toBe(true);
+      expect(rows.some((l) => l.startsWith(`${tag} 32:30.0–`) && l.includes(" a0 clear "))).toBe(true);
+      expect(rows.some((l) => l.startsWith(`${tag} 64:54.0–`) && l.includes(" a0 clear "))).toBe(true);
+    }
+  });
+
+  it("excludes junk and flawed stretches in shotLines when clean ones exist, and falls back only when none are clean", () => {
+    const mixed = logged("ver_mix", 5, () => 3);
+    mixed.shots[0]!.junk = "dark";
+    mixed.shots[1]!.desc = "junk: settings menu";
+    mixed.shots[2]!.flaws = ["shaky"];
+    mixed.shots[3]!.flaws = ["blurry", "too dark"];
+    // only shot 4 (24s-30s) is clean
+    const cleanOnly = planPrompt(input({ sources: [mixed] })).user;
+    const cleanRows = lineRows(cleanOnly);
+    expect(cleanRows).toHaveLength(1);
+    expect(cleanRows[0]).toContain("0:24.0–0:30.0");
+    expect(cleanOnly).not.toContain("badly taken");
+
+    // when a source has only flawed (plus junk) stretches, junk stays out and flawed stretches are offered with the warning
+    const allFlawed = logged("ver_flawed", 3, () => 2);
+    allFlawed.shots[0]!.junk = "flat";
+    allFlawed.shots[1]!.flaws = ["shaky"];
+    allFlawed.shots[2]!.flaws = ["blurry"];
+    const fallback = planPrompt(input({ sources: [allFlawed] })).user;
+    const fallbackRows = lineRows(fallback);
+    expect(fallbackRows).toHaveLength(2);
+    expect(fallbackRows[0]).toContain("0:06.0–0:12.0");
+    expect(fallbackRows[0]).toContain("shaky");
+    expect(fallbackRows[1]).toContain("blurry");
+    expect(fallback).toContain("A shot marked blurry, too dark or shaky is badly taken");
+  });
+
+  it("includes filming offsets and chronological order hint when 2+ footage sources carry capturedAt", () => {
+    const t0 = Date.UTC(2026, 6, 1, 10, 0, 0);
+    const a: IndexSource = { ...logged("ver_a", 2), title: "IMG_5429.MOV", capturedAt: t0 + (64 * 60) * 1000 }; // +1h04m
+    const b: IndexSource = { ...logged("ver_b", 2), title: "IMG_5428.MOV", capturedAt: t0 + (2 * 60 + 15) * 1000 }; // +2:15
+    const c: IndexSource = { ...logged("ver_c", 2), title: "IMG_5427.MOV", capturedAt: t0 }; // +0:00
+    const outOfOrder = planPrompt(input({ sources: [a, b, c] })).user;
+    // S1/S2/S3 stay aligned with index.sources order
+    expect(outOfOrder).toContain('S1 "IMG_5429.MOV": 12.0 s, 1920x1080 at 30 fps, sound, filmed +1h04m');
+    expect(outOfOrder).toContain('S2 "IMG_5428.MOV": 12.0 s, 1920x1080 at 30 fps, sound, filmed +2:15');
+    expect(outOfOrder).toContain('S3 "IMG_5427.MOV": 12.0 s, 1920x1080 at 30 fps, sound, filmed +0:00');
+    expect(outOfOrder).toContain("Filming order (earliest first): S3 (+0:00) → S2 (+2:15) → S1 (+1h04m)");
+
+    // already chronological: offsets shown, no redundant order hint
+    const inOrder = planPrompt(input({ sources: [c, b, a] })).user;
+    expect(inOrder).toContain('S1 "IMG_5427.MOV": 12.0 s, 1920x1080 at 30 fps, sound, filmed +0:00');
+    expect(inOrder).not.toContain("Filming order (earliest first):");
+
+    // fewer than 2 non-song footage sources with capturedAt: no filming offset
+    const song: IndexSource = { id: "ver_song", title: "Track", dur: 60, fps: 0, w: 0, h: 0, speech: false, sound: true, shots: [], capturedAt: t0 };
+    const single = planPrompt(input({ sources: [a, song] }, { song: { id: "ver_song", key: "k", title: "Track", dur: 60, from: "" } })).user;
+    expect(single).not.toContain("filmed +");
   });
 
   it("measures the prompt for 1,000 lines", () => {
@@ -180,5 +249,17 @@ describe("the same picture is shown once", () => {
       { index: { sources: [logged("ver_a", 10)] }, targetS: 0, size: { w: 1080, h: 1920, fps: 30 }, fixedSize: true, gen: [] },
     );
     expect(plan.shots.map((s) => "source" in s.src && s.src.inS)).toEqual([5, 6.1]);
+  });
+
+  it("lineShot unions freshly measured flaws (e.g. shakeBurst) with stored stretch flaws and takes the lower quality", () => {
+    const base = { versionId: "ver_x", seg: 0, a: 0, b: 4, motion: 0.4, action: 3, clear: true, tags: ["walk"], text: "camera drops at end", ph: ph("x"), flaws: [] as string[], source: "ai" as const, stamp: "s" };
+    // Stored stretch had no flaws (indexed before shakeBurst existed), fresh editor-cache measurement detected shaky
+    const picked = lineShot({ ...base, quality: 0.9 }, [{ a: 0, b: 4, motion: 0.4, quality: 0.25, flaws: ["shaky"] }]);
+    expect(picked.flaws).toEqual(["shaky"]);
+    expect(picked.quality).toBe(0.25);
+    // Both carry flaws: union without duplicates, lower quality wins
+    const merged = lineShot({ ...base, quality: 0.4, flaws: ["blurry"] }, [{ a: 0, b: 4, motion: 0.4, quality: 0.6, flaws: ["blurry", "shaky"] }]);
+    expect(merged.flaws).toEqual(["blurry", "shaky"]);
+    expect(merged.quality).toBe(0.4);
   });
 });

@@ -51,4 +51,18 @@ describe("a replaced shot keeps the story's order", () => {
     );
     expect(plan.shots[0]!.src).toMatchObject({ source: "pour", inS: 15 });
   });
+
+  it("strict spare skips flawed stretches and never jumps to another clip when no clean in-order moment remains", () => {
+    const pour = clip("pour", 1);
+    for (const x of pour.shots) x.flaws = ["shaky"];
+    const used = new Map([["pour", [[10, 13]] as Array<[number, number]>]]);
+    // every remaining stretch of pour is flawed: strict returns undefined rather than jumping to serve
+    expect(spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10 }, true)).toBeUndefined();
+    // even with a clean stretch outside [after, before], strict stays in-order and returns undefined
+    pour.shots[0]!.flaws = undefined; // 0-5 s is clean, but before after=8
+    expect(spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10, after: 8, before: 15 }, true)).toBeUndefined();
+    // once a clean in-order stretch exists in the same source, strict picks it
+    pour.shots[3]!.flaws = undefined; // 15-20 s is clean and within [8, 15]
+    expect(spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10, after: 8, before: 15 }, true)).toMatchObject({ source: { id: "pour" }, inS: 15 });
+  });
 });

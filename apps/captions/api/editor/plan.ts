@@ -22,7 +22,7 @@ import type { StepContext } from "./engine";
 import { fitted } from "./framing";
 import { clearPasses } from "./passes";
 import { macAway } from "./script";
-import { describeShots, focusOf, frameJunk, indexSources, isJunk, logged, songBeats, type LeftOut } from "./index";
+import { cachedBeats, describeShots, focusOf, frameJunk, indexSources, isJunk, keepBeats, logged, songBeats, type LeftOut } from "./index";
 import { measurable, readable } from "./media";
 import { generateClip, styles } from "./generate";
 import { editDir, ownerOf, readEdit, readStep, saveDraft, saveEdit, saveStep, sourcesWorkspace, UNNAMED, type EditMeta, type PlannedVersion } from "./store";
@@ -295,22 +295,23 @@ function worth(shots: IndexShot[], k: number): number {
  * whose picture matches the brief (its `pic`, matchPictures).
  */
 export function shotPool(s: IndexSource, n: number, brief = ""): IndexShot[] {
-  if (s.shots.length <= n) return s.shots.filter((x) => !isJunk(x));
+  const shots = eligibleShots(s);
+  if (shots.length <= n) return shots.filter((x) => !isJunk(x));
   const words = wordsOf(brief);
   // junk (a map, a menu, loading, dark, a desktop) is never offered: its change is no action
   // a badly taken shot goes behind every well taken one; of two takes, the better taken counts a little more
-  const score = s.shots.map((x, k) => (isJunk(x) ? -Infinity : worth(s.shots, k) + hits(words, x.desc) - 2 * (1 - flawless(x)) + 0.2 * ((x.quality ?? 1) - 1) + PIC_WEIGHT * (x.pic ?? 0)));
+  const score = shots.map((x, k) => (isJunk(x) ? -Infinity : worth(shots, k) + hits(words, x.desc) - 2 * (1 - flawless(x)) + 0.2 * ((x.quality ?? 1) - 1) + PIC_WEIGHT * (x.pic ?? 0)));
   const gap = Math.max(POOL_GAP_S, s.dur / 40);
   const picked: number[] = [];
-  const free = (k: number) => !picked.includes(k) && picked.every((j) => Math.abs(s.shots[j]!.a - s.shots[k]!.a) >= gap);
-  const byScore = s.shots.map((_, k) => k).sort((a, b) => score[b]! - score[a]!);
+  const free = (k: number) => !picked.includes(k) && picked.every((j) => Math.abs(shots[j]!.a - shots[k]!.a) >= gap);
+  const byScore = shots.map((_, k) => k).sort((a, b) => score[b]! - score[a]!);
   const parts = Math.max(1, Math.ceil(n / 2));
   for (let p = 0; p < parts; p++) {
-    const k = byScore.find((j) => s.shots[j]!.a >= (p * s.dur) / parts && s.shots[j]!.a < ((p + 1) * s.dur) / parts && free(j));
+    const k = byScore.find((j) => shots[j]!.a >= (p * s.dur) / parts && shots[j]!.a < ((p + 1) * s.dur) / parts && free(j));
     if (k !== undefined) picked.push(k);
   }
   for (const k of byScore) if (picked.length < n && free(k) && score[k] !== -Infinity) picked.push(k);
-  return picked.filter((k) => score[k] !== -Infinity).sort((a, b) => a - b).map((k) => s.shots[k]!);
+  return picked.filter((k) => score[k] !== -Infinity).sort((a, b) => a - b).map((k) => shots[k]!);
 }
 
 /** What the best picture match is worth in a shot's score: a bit more than one of the brief's words in its description. */
@@ -346,11 +347,15 @@ const poolSize = (index: FootageIndex) => clamp(Math.floor(POOL_MAX / Math.max(1
 
 const SYSTEM = `You edit a video. You get what the person asked for (the brief), how their workspace works, an index of the footage and, when a song leads, its beats. You don't watch the footage: the index tells you each source's length, picture, sound, whether someone speaks, and its shots with how much moves in each and what is seen.
 
-Make exactly the kind of edit the brief asks for, whatever it is: a hard edit cut on the beat, a calm recap, a trailer, a music video, a montage. The brief decides the pace, the order, the effects and the texts; the workspace's setup decides the rest. Pick the moments that fit.
+Make exactly the kind of edit the brief asks for, whatever it is: a hard edit cut on the beat, a calm recap, a documentary story, a trailer, a music video, a montage. The brief decides the pace, the order, the effects and the texts; the workspace's setup decides the rest. Pick the moments that fit.
 
-Write the edit as shots played one after another from 0, with no gaps. Times are seconds. When a song leads, cut on its beats (given as seconds in the edit) and land the hits (punch, flash, shake, stutter, zoomblur) on its strong beats. An effect's time is inside its shot, from 0.
+Write the edit as shots played one after another from 0, with no gaps. Times are seconds. When a song leads, use its beats (given as seconds in the edit) as a rhythmic anchor rather than a robotic grid: for hard edits and beat-synced montages, cut with the beats (landing 1–2 frames early on hits or subtly varying by a frame or two feels punchier and more natural than metronomic exactness) and land hits (punch, flash, shake, stutter, zoomblur) on strong beats; for story, recap or calm edits, it is fine to hold across beats or intentionally cut off-beat when action or emotion leads. An effect's time is inside its shot, from 0.
 
-Never use the same moment of a source twice: each shot is a different stretch of footage. Show each action once too: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again. When the brief doesn't set the order, tell what happens in the order it happened: from one source, a later moment never plays before an earlier one, and an action's start plays before its end (walking up before pouring, pouring before serving). The listed shots are the strongest moments, spread out for you. When the brief says what to open with, the first shot is that. Never make the edit longer than the length given.
+Editorial craft:
+- Narrative arc: unless the brief sets another order, shape a real story arc (Hook / Establish → Process / Build → Climax / Payoff → Clean Closing). Follow real filming chronology (filmed offsets / timeline order, and within one source never play a later moment before an earlier one; an action's start plays before its end). Let micro-actions finish cleanly instead of cutting mid-motion or trailing into camera drops.
+- Visual grammar: vary framing, angle and shot scale across adjacent cuts (avoid jump cuts or back-to-back shots of the same framing/angle on the same beat). Never use the same moment of a source twice, and show each action once: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again.
+- Pacing by length: short cuts (15–30 s) commit to one tight arc; longer story, recap, family, lifestyle or product cuts (45 s–2:00) give calm, emotional and process moments breathing room (roughly 3–6 s holds when clear and steady) instead of chopping into jittery 1–2 s fragments. Keep rapid beat cuts for hard edits, gaming and high-energy montages.
+- Openers & limits: the listed shots are the cleanest moments, spread out for you. When the brief says what to open with, the first shot is that. Never make the edit longer than the length given.
 
 Answer with JSON only, in this shape:
 {"plans":[{"kind":"the brief's words for this kind of edit","variation":"what sets this version apart","lead":"song","shots":[{"src":"S1","in":12.5,"dur":1.0,"speed":1,"fx":[{"type":"punch","at":0,"amount":1.2}],"enter":"cut","frame":"fill","sound":"off","why":"a few words"}],"texts":[{"at":0,"dur":1.5,"text":"words on screen","place":"middle"}]}]}
@@ -397,8 +402,10 @@ const list = (xs: number[], from: number, to: number) =>
     .map((b) => b.toFixed(2))
     .join(" ");
 
-/** Shot lines the plan reads in all: past this, the busiest (every line with action 2 or more first, then by action, then clear; never by motion). */
+/** Shot lines the plan reads in all: past this, clean moments with balanced action peaks and clear establishing/story shots (never by motion). */
 export const LINES_MAX = 1500;
+/** Share of LINES_MAX reserved for quiet, clear establishing/payoff moments (action <= 1, clear: true) when trimming. */
+const QUIET_SHARE = 0.2;
 /** A shot line's words, cut for the plan. */
 const LINE_TEXT = 100;
 const LINES_HOW =
@@ -416,23 +423,136 @@ const mmss = (t: number) => {
   return `${Math.floor(d / 60)}:${(d % 60).toFixed(1).padStart(4, "0")}`;
 };
 
-/**
- * Each source's shot descriptions from the library as plan lines (`S3 12:30.0–12:36.0 a4 clear · fight, boss · what
- * happens`), by source id; a source without them has none here. Past LINES_MAX in all, the lines with the most action
- * stay, in order.
- */
-export function shotLines(index: FootageIndex): Map<string, string[]> {
-  const all = index.sources.filter((s) => pictured(s) && logged(s)).flatMap((s) => s.shots.map((x) => ({ s, x })));
-  // a shot that looks like the brief counts as two steps more action
-  const rank = (x: IndexShot) => (x.action ?? 0) + 2 * (x.pic ?? 0);
-  const keep = new Set(all.length <= LINES_MAX ? all : [...all].sort((p, q) => rank(q.x) - rank(p.x) || Number(!!q.x.clear) - Number(!!p.x.clear)).slice(0, LINES_MAX));
-  const out = new Map<string, string[]>();
+/** Relative filming offset from the earliest clip: `+0:00`, `+2:15`, `+1h04m`, `+1d3h`. */
+function filmedOffset(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 3600) return `+${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  if (sec < 86400) return `+${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, "0")}m`;
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  return `+${d}d${h ? `${h}h` : ""}`;
+}
+
+/** Filming chronology across pictured non-song sources with finite capturedAt (active when >= 2 clips have timestamps). */
+export function filmingInfo(index: FootageIndex, songId?: string): { tagFor: (id: string) => string; orderLine?: string } {
+  const filmed = index.sources.filter((s) => pictured(s) && s.id !== songId && typeof s.capturedAt === "number" && Number.isFinite(s.capturedAt));
+  if (filmed.length < 2) return { tagFor: () => "" };
+  const earliest = Math.min(...filmed.map((s) => s.capturedAt!));
+  const byId = new Map(filmed.map((s) => [s.id, `, filmed ${filmedOffset(s.capturedAt! - earliest)}`]));
+  const chrono = [...filmed].sort((a, b) => a.capturedAt! - b.capturedAt!);
+  const outOfOrder = chrono.some((s, k) => s !== filmed[k]);
+  return {
+    tagFor: (id) => byId.get(id) ?? "",
+    ...(outOfOrder ? { orderLine: `Filming order (earliest first): ${chrono.map((s) => `${tagOf(index, s.id)} (${filmedOffset(s.capturedAt! - earliest)})`).join(" → ")}` } : {}),
+  };
+}
+
+/** Song beat/section prompt block shared by initial planning and pre-Review self-fix. */
+export function songPromptBlock(song: Pick<Song, "title" | "dur">, b: SongBeats, maxS = 0): string {
+  const left = song.dur - b.startS;
+  const to = Math.min(left, (maxS || left) + 5);
+  return [
+    `Song ${JSON.stringify(song.title)} leads, from ${b.startS.toFixed(1)} s of it: ${Math.round(b.bpm)} bpm, ${left.toFixed(1)} s left.`,
+    `Beats (seconds in the edit): ${list(b.beats, b.startS, to)}`,
+    `Downbeats: ${list(b.downbeats, b.startS, to)}`,
+    `Strong: ${list(b.strong, b.startS, to)}`,
+    `Sections: ${b.sections.map((s) => `${(s.a - b.startS).toFixed(1)}-${(s.b - b.startS).toFixed(1)} energy ${s.energy.toFixed(2)}`).join(", ")}`,
+  ].join("\n");
+}
+
+/** Non-junk stretches whenever a source has any, and clean (non-flawed) stretches whenever any exist; falls back only when none are left. */
+function eligibleShots(s: IndexSource): IndexShot[] {
+  const nonJunk = s.shots.filter((x) => !isJunk(x));
+  if (!nonJunk.length) return s.shots;
+  const clean = nonJunk.filter((x) => !x.flaws?.length);
+  return clean.length ? clean : nonJunk;
+}
+
+/** Picks `m` items spread evenly from start to end of `items`, preserving order. */
+function spread<T>(items: T[], m: number): T[] {
+  if (m <= 0) return [];
+  if (m >= items.length) return items;
+  if (m === 1) return [items[Math.floor(items.length / 2)]!];
+  return Array.from({ length: m }, (_, k) => items[Math.round((k * (items.length - 1)) / (m - 1))]!);
+}
+
+/** Selects each logged source's shot stretches for the plan prompt, filtering junk/flaws and keeping balanced action + clear quiet moments within LINES_MAX. */
+function selectShotLines(index: FootageIndex): Map<string, IndexShot[]> {
+  type Entry = { s: IndexSource; x: IndexShot };
+  const all: Entry[] = index.sources.filter((s) => pictured(s) && logged(s)).flatMap((s) => eligibleShots(s).map((x) => ({ s, x })));
+  const keep = new Set<Entry>();
+  if (all.length <= LINES_MAX) {
+    for (const l of all) keep.add(l);
+  } else {
+    // reserve room for quiet clear establishing/payoff moments spread across each clip so pure action ranking never starves story beats
+    const quietAll = all.filter((l) => (l.x.action ?? 0) <= 1 && !!l.x.clear);
+    const quietCap = Math.min(quietAll.length, Math.floor(LINES_MAX * QUIET_SHARE));
+    if (quietCap > 0) {
+      if (quietAll.length <= quietCap) {
+        for (const l of quietAll) keep.add(l);
+      } else {
+        const bySrc = new Map<string, Entry[]>();
+        for (const l of quietAll) bySrc.set(l.s.id, [...(bySrc.get(l.s.id) ?? []), l]);
+        const groups = [...bySrc.values()];
+        if (groups.length > quietCap) {
+          for (const l of spread(quietAll, quietCap)) keep.add(l);
+        } else {
+          const shares = groups.map(() => 0);
+          for (let left = quietCap, i = 0; left > 0; i = (i + 1) % groups.length) {
+            if (shares[i]! < groups[i]!.length) {
+              shares[i]!++;
+              left--;
+            }
+          }
+          groups.forEach((g, k) => {
+            for (const l of spread(g, shares[k]!)) keep.add(l);
+          });
+        }
+      }
+    }
+    // a shot that looks like the brief counts as two steps more action; spread ties evenly so later clips aren't starved
+    const rank = (x: IndexShot) => (x.action ?? 0) + 2 * (x.pic ?? 0);
+    const rest = all.filter((l) => !keep.has(l));
+    const need = LINES_MAX - keep.size;
+    if (rest.length <= need) {
+      for (const l of rest) keep.add(l);
+    } else if (need > 0) {
+      const sorted = [...rest].sort((p, q) => rank(q.x) - rank(p.x) || Number(!!q.x.clear) - Number(!!p.x.clear));
+      const cut = sorted[need - 1]!;
+      const cutRank = rank(cut.x);
+      const cutClear = !!cut.x.clear;
+      const above = rest.filter((l) => rank(l.x) > cutRank || (rank(l.x) === cutRank && !!l.x.clear && !cutClear));
+      for (const l of above) keep.add(l);
+      const tied = rest.filter((l) => rank(l.x) === cutRank && !!l.x.clear === cutClear);
+      for (const l of spread(tied, need - above.length)) keep.add(l);
+    }
+  }
+  const out = new Map<string, IndexShot[]>();
   for (const l of all) {
     if (!keep.has(l)) continue;
-    const { x } = l;
-    const text = (x.desc ?? "").replace(/\s+/g, " ").trim().slice(0, LINE_TEXT);
-    const line = `${tagOf(index, l.s.id)} ${mmss(x.a)}–${mmss(x.b)} a${x.action ?? 0}${x.clear ? " clear" : ""}${looksLike(x)}${flawTail(x)}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
-    out.set(l.s.id, [...(out.get(l.s.id) ?? []), line]);
+    out.set(l.s.id, [...(out.get(l.s.id) ?? []), l.x]);
+  }
+  return out;
+}
+
+const formatShotLine = (tag: string, x: IndexShot) => {
+  const text = (x.desc ?? "").replace(/\s+/g, " ").trim().slice(0, LINE_TEXT);
+  return `${tag} ${mmss(x.a)}–${mmss(x.b)} a${x.action ?? 0}${x.clear ? " clear" : ""}${looksLike(x)}${flawTail(x)}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
+};
+
+/**
+ * Each source's shot descriptions from the library as plan lines (`S3 12:30.0–12:36.0 a4 clear · fight, boss · what
+ * happens`), by source id; a source without them has none here. Junk and flawed stretches are excluded whenever cleaner
+ * stretches exist. Past LINES_MAX in all, balanced action peaks and clear establishing/story moments stay, in order.
+ */
+export function shotLines(index: FootageIndex): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [id, shots] of selectShotLines(index)) {
+    const tag = tagOf(index, id);
+    out.set(
+      id,
+      shots.map((x) => formatShotLine(tag, x)),
+    );
   }
   return out;
 }
@@ -482,42 +602,39 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
   if (len.max) parts.push(len.about ? `Length: about ${len.max} seconds, never longer` : `Length: ${len.min ? `${len.min} to ` : "at most "}${len.max} seconds${len.min ? ", never longer, ending on a downbeat" : ""}`);
   const open = openerOf(i.brief, i.index);
   if (open) parts.push(`Open with: ${tagOf(i.index, open.source.id)}${open.shot ? ` at ${open.shot.a.toFixed(1)}-${open.shot.b.toFixed(1)}${open.shot.desc ? ` (${open.shot.desc})` : ""}` : ""}`);
-  // only when a shot is marked: a prompt without measures stays word for word as it was
-  if (i.index.sources.some((s) => s.shots.some((x) => x.flaws?.length))) parts.push("A shot marked blurry, too dark or shaky is badly taken: use it only when no other shot shows what the brief needs.");
-  if (overdone(i.brief)) parts.push("Effects: overdone. Every shot gets at least one effect, the shots on strong beats get stacks of two to four (punch + flash + shake, stutter + zoomblur…), and the sizes vary (fill, fit, blur, letterbox, inset, split).");
   const n = poolSize(i.index);
-  const lines = shotLines(i.index);
+  const selected = selectShotLines(i.index);
+  const pools = new Map<string, IndexShot[]>();
+  for (const s of i.index.sources) {
+    if (!selected.has(s.id) && pictured(s)) pools.set(s.id, shotPool(s, n, i.brief));
+  }
+  const offeredFlaws = [...selected.values(), ...pools.values()].some((xs) => xs.some((x) => x.flaws?.length));
+  // only when an offered shot carries flaws: a prompt without flawed lines stays word for word as it was
+  if (offeredFlaws) parts.push("A shot marked blurry, too dark or shaky is badly taken: use it only when no other shot shows what the brief needs.");
+  if (overdone(i.brief)) parts.push("Effects: overdone. Every shot gets at least one effect, the shots on strong beats get stacks of two to four (punch + flash + shake, stutter + zoomblur…), and the sizes vary (fill, fit, blur, letterbox, inset, split).");
   const timed = timelineLines(i.index);
+  const chrono = filmingInfo(i.index, i.song?.id);
   const src = i.index.sources.map((s) => {
-    const head = `${tagOf(i.index, s.id)} ${JSON.stringify(s.title)}: ${s.dur.toFixed(1)} s, ${pictured(s) ? `${s.w}x${s.h} at ${Math.round(s.fps)} fps` : "sound only (no picture: not a shot)"}, ${s.sound === false ? "no sound" : "sound"}${s.speech ? ", someone speaks" : ""}`;
-    // the library's shot descriptions: every line (LINES_MAX in all, the busiest kept); else the strongest shots, spread out
-    const own = lines.get(s.id);
-    const pool = !own && pictured(s) ? shotPool(s, n, i.brief) : [];
+    const tag = tagOf(i.index, s.id);
+    const head = `${tag} ${JSON.stringify(s.title)}: ${s.dur.toFixed(1)} s, ${pictured(s) ? `${s.w}x${s.h} at ${Math.round(s.fps)} fps` : "sound only (no picture: not a shot)"}, ${s.sound === false ? "no sound" : "sound"}${s.speech ? ", someone speaks" : ""}${chrono.tagFor(s.id)}`;
+    // the library's shot descriptions: clean lines (LINES_MAX in all, balanced action + clear quiet moments); else the strongest shots, spread out
+    const own = selected.get(s.id)?.map((x) => formatShotLine(tag, x));
+    const pool = pools.get(s.id) ?? [];
     const shots = own ?? pool.map((x) => `  ${x.a.toFixed(1)}-${x.b.toFixed(1)} motion ${x.motion.toFixed(2)}${looksLike(x)}${flawTail(x)}${x.desc ? `: ${x.desc}` : ""}`);
-    if (own && own.length < s.shots.length) shots.unshift(`  ${own.length} of its ${s.shots.length} shot lines (the busiest):`);
+    if (own && own.length < s.shots.length) shots.unshift(`  ${own.length} of its ${s.shots.length} shot lines:`);
     else if (!own && pool.length < s.shots.length) shots.unshift(`  ${pool.length} of its ${s.shots.length} shots:`);
     const said = i.words[s.id] ? [`  said: ${i.words[s.id]}`] : [];
     const t = timed.get(s.id) ?? [];
     if (t.length && t.length < s.timeline!.length) t.unshift(`  ${t.length} of its ${s.timeline!.length} timeline lines:`);
     return [head, ...shots, ...t, ...said].join("\n");
   });
-  if (lines.size) parts.push(LINES_HOW);
+  if (selected.size) parts.push(LINES_HOW);
   if (timed.size) parts.push(TIMELINE_HOW);
+  if (chrono.orderLine) parts.push(chrono.orderLine);
   parts.push(`Sources:\n${src.join("\n")}`);
   const b = i.index.song;
-  if (i.song && b) {
-    const left = i.song.dur - b.startS;
-    const to = Math.min(left, (len.max || left) + 5);
-    parts.push(
-      [
-        `Song ${JSON.stringify(i.song.title)} leads, from ${b.startS.toFixed(1)} s of it: ${Math.round(b.bpm)} bpm, ${left.toFixed(1)} s left.`,
-        `Beats (seconds in the edit): ${list(b.beats, b.startS, to)}`,
-        `Downbeats: ${list(b.downbeats, b.startS, to)}`,
-        `Strong: ${list(b.strong, b.startS, to)}`,
-        `Sections: ${b.sections.map((s) => `${(s.a - b.startS).toFixed(1)}-${(s.b - b.startS).toFixed(1)} energy ${s.energy.toFixed(2)}`).join(", ")}`,
-      ].join("\n"),
-    );
-  } else parts.push("No song: the footage's own sound leads.");
+  if (i.song && b) parts.push(songPromptBlock(i.song, b, len.max));
+  else parts.push("No song: the footage's own sound leads.");
   if (i.index.story) parts.push(`What happens across the footage, from the pictures:\n${i.index.story}`);
   if (i.revise) parts.push(...revisePrompt(i.revise, i.index));
   if (i.gen.length)
@@ -719,16 +836,32 @@ export const byAction = (s: IndexSource): IndexShot[] =>
 /**
  * A moment not in the edit yet, `span` long, never junk or a picture the cut shows already (`shown`): the clean free
  * one nearest `near` in its own source (well-taken first, keeping `[after, before]` order and preferring forward on
- * ties), else the best free one of the least used source.
+ * ties), else the best free one of the least used source. When `strict` is true, only non-flawed, in-order moments in
+ * the same source are returned (never jumping to another clip).
  */
-export function spare(index: FootageIndex, used: Map<string, Array<[number, number]>>, span: number, shown: string[], near?: { id: string; inS: number; after?: number; before?: number }): { source: IndexSource; inS: number } | undefined {
+export function spare(
+  index: FootageIndex,
+  used: Map<string, Array<[number, number]>>,
+  span: number,
+  shown: string[],
+  near?: { id: string; inS: number; after?: number; before?: number },
+  strict = false,
+): { source: IndexSource; inS: number } | undefined {
   const own = near && index.sources.find((s) => s.id === near.id);
   if (own && pictured(own)) {
     const taken = used.get(own.id) ?? [];
     const apart = logged(own) ? 0 : APART_S;
     const ats = [near.inS, ...taken.flatMap(([a, b]) => [b + apart, a - apart - span]), ...own.shots.map((x) => x.a), 0, own.dur - span];
     const at = [...new Set(ats)]
-      .filter((x) => x >= -1e-9 && x + span <= own.dur + 1e-6 && clearOf(taken, x, span, apart) && !junkAt(own, x, span) && !shownAlready(picturesAt(own, x, span), shown))
+      .filter(
+        (x) =>
+          x >= -1e-9 &&
+          x + span <= own.dur + 1e-6 &&
+          clearOf(taken, x, span, apart) &&
+          !junkAt(own, x, span) &&
+          (!strict || (!flawedAt(own, x, span) && inWindow(x, near))) &&
+          !shownAlready(picturesAt(own, x, span), shown),
+      )
       .sort(
         (x, y) =>
           Number(flawedAt(own, x, span)) - Number(flawedAt(own, y, span)) ||
@@ -738,6 +871,7 @@ export function spare(index: FootageIndex, used: Map<string, Array<[number, numb
       )[0];
     if (at !== undefined) return { source: own, inS: at };
   }
+  if (strict) return undefined;
   const pics = index.sources.filter(pictured).sort((a, b) => (used.get(a.id)?.length ?? 0) - (used.get(b.id)?.length ?? 0));
   for (const s of pics)
     for (const x of logged(s) ? byAction(s) : shotPool(s, poolSize(index))) {
@@ -802,14 +936,48 @@ function denser(fx: PlanEffect[], k: number, dur: number, hit: number | undefine
   return out;
 }
 
-/** Moves each cut onto the nearest beat between its neighbours (each shot at least MIN_SHOT_S); cuts with no beat between stay. */
-export function snapCuts(cuts: number[], end: number, beats: number[]): number[] {
+/** A brief whose pacing should allow intentional off-beat cuts instead of forcing every cut onto the beat grid. */
+const CALM_PACE = /\b(calm|story|recap|vlog|documentary|cinematic|lifestyle|natural|slow|emotional|family|travel|wedding|product|tutorial|behind the scenes)\b/i;
+/** Natural-feel beat snap window (seconds): cuts further than this from a beat stay intentionally off-beat. */
+const NATURAL_SNAP_S = 0.12;
+
+export interface SnapCutsOptions {
+  /** Only snap a cut if a beat lies within this many seconds (default Infinity: always snap to nearest beat). */
+  maxSnapS?: number;
+  /** Frame rate for perceptual beat pre-lap (cutting 0–2 frames before the beat hit for punchier, natural feel). */
+  fps?: number;
+  /** Strong beat timestamps (seconds from edit start); cuts landing on strong beats lead by 1–2 frames. */
+  strong?: number[];
+}
+
+/**
+ * Moves each cut onto the nearest beat between its neighbours (each shot at least MIN_SHOT_S). When `opts` sets
+ * `maxSnapS`, cuts intentionally placed further from any beat stay off-beat; when `fps` is given, snapped cuts apply a
+ * subtle perceptual pre-lap (2 frames on strong hits, varied 0–2 frames on regular beats) so cuts feel hand-edited
+ * rather than robotically metronomic.
+ */
+export function snapCuts(cuts: number[], end: number, beats: number[], opts?: SnapCutsOptions): number[] {
+  const maxSnapS = opts?.maxSnapS ?? Infinity;
+  const fps = opts?.fps && opts.fps >= 20 ? opts.fps : 0;
+  const strong = opts?.strong ?? [];
   const out: number[] = [];
   let prev = 0;
-  for (const c of cuts) {
+  for (let k = 0; k < cuts.length; k++) {
+    const c = cuts[k]!;
     let best: number | undefined;
     for (const b of beats) if (b >= prev + MIN_SHOT_S && b <= end - MIN_SHOT_S && (best === undefined || Math.abs(b - c) < Math.abs(best - c))) best = b;
-    const at = best ?? clamp(c, prev + MIN_SHOT_S, end - MIN_SHOT_S);
+    let at: number;
+    if (best !== undefined && Math.abs(best - c) <= maxSnapS) {
+      if (fps) {
+        const isStrong = strong.some((s) => Math.abs(s - best!) <= 0.06);
+        const leadFrames = isStrong ? (k % 3 === 2 ? 1 : 2) : ([1, 2, 0, 1][k % 4]!);
+        at = Math.max(prev + MIN_SHOT_S, best - leadFrames / fps);
+      } else {
+        at = best;
+      }
+    } else {
+      at = clamp(c, prev + MIN_SHOT_S, end - MIN_SHOT_S);
+    }
     if (at < prev + MIN_SHOT_S - 1e-9 || at > end - MIN_SHOT_S + 1e-9) continue; // no room: this cut goes and its shot runs on
     out.push(at);
     prev = at;
@@ -919,6 +1087,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   const asked = len.max > 0 ? len.max : total;
   let end = Math.min(asked, left, total);
   const beats = beat ? beat.beats.map((b) => b - beat.startS).filter((b) => b > 0) : [];
+  const strong = beat && song ? beat.strong.map((b) => b - beat.startS) : [];
   if (song) {
     // the end on a beat, when one is close; on a downbeat within a bar when the edit has a limit of its own
     const near = beats.reduce<number | undefined>((best, b) => (b <= Math.min(asked, left, total) + 1e-9 && (best === undefined || Math.abs(b - end) < Math.abs(best - end)) ? b : best), undefined);
@@ -930,14 +1099,18 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     notes.push(`It is ${end.toFixed(1)} s, ${len.max} s were asked for: ${left <= total && left < asked ? "the song ends there" : "the plan had no more shots"}`);
   else if (len.min && end < len.min - 0.5) notes.push(`It is ${end.toFixed(1)} s, under the ${len.min}-${len.max} s such an edit runs: ${left < len.min ? "the song ends there" : "the plan had no more shots"}`);
 
-  // cuts where the plan put them, moved onto beats when a song leads, then onto whole frames
+  // cuts where the plan put them, moved onto beats (with subtle perceptual pre-lap) when a song leads, then onto whole frames
   let at = 0;
   const cuts: number[] = [];
   for (const s of shots) {
     at += s.dur;
     if (at < end - 1e-9) cuts.push(at);
   }
-  const kept = song && beats.length ? snapCuts(cuts, end, beats) : snapCuts(cuts, end, []);
+  const brief = c.brief ?? "";
+  const tightBeat = overdone(brief) || SOCIAL.test(brief) || (!CALM_PACE.test(brief) && cuts.length > 0 && end / (cuts.length + 1) < 2.2);
+  const kept = song && beats.length
+    ? snapCuts(cuts, end, beats, { maxSnapS: tightBeat ? Infinity : NATURAL_SNAP_S, fps, strong })
+    : snapCuts(cuts, end, []);
   if (kept.length < cuts.length) notes.push(`${cuts.length - kept.length} cuts had no room and were left out`);
   const frames = [0, ...kept, end].map((t) => Math.round(t * fps)).filter((f, k, all) => k === 0 || f > all[k - 1]!);
   const n = Math.min(shots.length, frames.length - 1);
@@ -965,13 +1138,12 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   let moved = 0;
   let gone = 0;
   let junked = 0;
-  const dense = overdone(c.brief ?? "");
-  const strong = beat && song ? beat.strong.map((b) => b - beat.startS) : [];
+  const dense = overdone(brief);
   let added = 0;
   for (let k = 0; k < n; k++) {
     const s = shots[k]!;
     const a = frames[k]! / fps;
-    const dur = (frames[k + 1]! - frames[k]!) / fps;
+    const dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
     if (s.kept) {
       // ponytail: a kept shot keeps its effects and speed as they were; a slot whose length moved (a shot before it
       // changed length) is not re-fitted
@@ -1032,14 +1204,16 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         inS = free;
         moved++;
       }
-      take(source.id, inS, span);
-      shown.push(...picturesAt(source, inS, span));
-      src = { source: source.id, inS: r3(inS) };
+      const inR = r3(inS);
+      take(source.id, inR, span);
+      shown.push(...picturesAt(source, inR, span));
+      src = { source: source.id, inS: inR };
       const pics = (s.split ?? []).flatMap((p) => {
         const at = freeIn(used.get(p.source.id) ?? [], span, clamp(p.inS, 0, Math.max(0, p.source.dur - span - 0.001)), p.source.dur, logged(p.source) ? 0 : APART_S);
         if (at === undefined) return [];
-        take(p.source.id, at, span);
-        return [{ source: p.source.id, inS: r3(at) }];
+        const atR = r3(at);
+        take(p.source.id, atR, span);
+        return [{ source: p.source.id, inS: atR }];
       });
       if (pics.length) split = pics;
     } else {
@@ -1055,6 +1229,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
       // the hits land on the beat nearest them, when one is that close and inside the shot
       fx = fx.map((f) => {
         if (f.type !== "punch" && f.type !== "flash" && f.type !== "shake") return f;
+        // an entry flash at the cut stays on frame 0 so pre-lap cuts don't leave a 1-frame un-flashed orphan frame
+        if (f.type === "flash" && (f.at ?? 0) === 0) return f;
         const t = a + (f.at ?? 0);
         const b = beats.find((x) => Math.abs(x - t) <= FX_SNAP_S && x >= a && x < a + dur);
         return b === undefined ? f : { ...f, at: r3(b - a) };
@@ -1107,8 +1283,11 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   // a shot that went leaves no gap: the ones after it move up, counted in whole frames
   let f0 = 0;
   out.forEach((s, k) => {
-    s.at = r3(f0 / fps);
+    const a0 = r3(f0 / fps);
     f0 += lens[k]!;
+    const a1 = r3(f0 / fps);
+    s.at = a0;
+    s.dur = r3(a1 - a0);
   });
   const length = f0 / fps;
 
@@ -1359,7 +1538,13 @@ async function planContext(edit: EditMeta, actor: string, sentences: Sentence[],
     s.sound = !!(JSON.parse((probe.get(s.id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null)?.acodec;
   }
   const song = songFor(edit, index);
-  if (song) index.song = await songBeats(await measurable(song.id, song.key), 0, signal);
+  if (song) {
+    index.song = (await cachedBeats(song.id)) ?? undefined;
+    if (!index.song) {
+      index.song = await songBeats(await measurable(song.id, song.key), 0, signal);
+      await keepBeats(song.id, index.song);
+    }
+  }
   // the song is what is heard, not footage to cut
   if (song) index.sources = index.sources.filter((s) => s.id !== song.id || pictured(s));
   // what is seen in each shot and across the footage, from the person's own AI looking at contact sheets (asked once per footage)
@@ -1418,10 +1603,11 @@ export function coverageOf(edit: Pick<EditMeta, "sources">, index: FootageIndex,
 
 /**
  * The last look before a plan is drawn, so no shot is a frame of nothing: each shot's middle frame
- * as it will show (its crop, frameJunk). One that is dark, flat or a screen of menus is moved to the nearest moment no
- * shot shows yet (spare: never junk, never a picture the cut shows, the bad stretch left out), its crop placed again; up to LOOKS tries a shot. Counts
- * the shots moved. A shot with no clean moment left keeps its picture; one showing a moment of `before` (the last
- * version, whose kept shots were looked at then) is left as it is.
+ * as it will show (its crop, frameJunk). One that is dark, flat or a screen of menus is moved to the nearest clean,
+ * non-flawed, non-junk, in-order moment in the same source no shot shows yet (spare with strict=true), its crop placed
+ * again; up to LOOKS tries a shot. Counts the shots moved. If no clean same-source moment exists, it keeps the planned
+ * shot (never jumping to an unrelated clip) so Critique's self-fix can replace or drop it cleanly; one showing a moment
+ * of `before` (the last version, whose kept shots were looked at then) is left as it is.
  */
 export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: AbortSignal, before: PlanShot[] = []): Promise<number> {
   const db = libraryDb();
@@ -1460,7 +1646,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
     const planned = { id: orig.src.source, inS: orig.src.inS, after, before: beforeIn };
     let clean = false;
     for (let k = 0; k < LOOKS && !signal?.aborted; k++) {
-      const other = spare(index, used, n, pictures, planned);
+      const other = spare(index, used, n, pictures, planned, true);
       if (!other) break;
       used.set(other.source.id, [...(used.get(other.source.id) ?? []), [other.inS, other.inS + n]]);
       s.src = { source: other.source.id, inS: r3(other.inS) };
@@ -1535,7 +1721,7 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
   const sfx = edit.bundle?.sfxSet === "library" && lib ? { sounds: librarySounds(lib), broll: brollOf(plan.shots.flatMap((s) => ("source" in s.src ? [s.src.source] : []))) } : null;
   const timeline = planTimeline(plan, sources, `${edit.name} ${variant}`, sfx);
   if (!timeline.tracks.V1.items.length) throw new Error(`Nothing in ${variant}'s plan can be shown`);
-  // the AI's cut waits for its look before Review (critique.ts); a plan whose cut was looked at already carries the look
-  await saveDraft(edit.id, variant, { timeline, notes: saved.notes, due: 1 });
+  // the AI's cut waits for its look before Review (critique.ts); round 2 (after Critique's one silent fix) marks due: 2 so it never loops
+  await saveDraft(edit.id, variant, { timeline, notes: saved.notes, due: saved.round ?? 1 });
   await clearPasses(edit.id, variant);
 }

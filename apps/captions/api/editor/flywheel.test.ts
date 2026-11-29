@@ -126,6 +126,24 @@ describe.skipIf(rootReplaced)("the gate waits, and only waits", () => {
     expect((await indexSources(e, signal)).sources.map((s) => s.id)).toEqual(["ver_2"]);
     libraryDb().prepare("UPDATE stretches SET stamp = ? WHERE version_id = 'ver_2'").run(stamp);
   });
+
+  it("reads finite probe.capturedAt onto IndexSource when present", async () => {
+    const db = libraryDb();
+    const prev1 = (db.prepare("SELECT probe FROM asset_versions WHERE id = 'ver_1'").get() as { probe: string }).probe;
+    const prev2 = (db.prepare("SELECT probe FROM asset_versions WHERE id = 'ver_2'").get() as { probe: string }).probe;
+    try {
+      const t0 = Date.UTC(2026, 6, 1, 9, 30, 0);
+      db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_1'").run(JSON.stringify({ ...JSON.parse(prev1), capturedAt: t0 }));
+      db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_2'").run(JSON.stringify({ ...JSON.parse(prev2), capturedAt: t0 + 90_000 }));
+      const { sources } = await indexSources({ id: randomUUID(), createdBy: "maker", projectId, sources: ["ver_1", "ver_2", "ver_3"] }, signal);
+      expect(sources[0]).toMatchObject({ id: "ver_1", capturedAt: t0 });
+      expect(sources[1]).toMatchObject({ id: "ver_2", capturedAt: t0 + 90_000 });
+      expect(sources[2]!.capturedAt).toBeUndefined();
+    } finally {
+      db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_1'").run(prev1);
+      db.prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_2'").run(prev2);
+    }
+  });
 });
 
 describe.skipIf(rootReplaced)("the gate asks for what is missing, each once", () => {

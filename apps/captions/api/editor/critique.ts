@@ -21,22 +21,22 @@ import { Waiting } from "./analyze";
 import type { StepContext } from "./engine";
 import { knownShots } from "./index";
 import { noteLines, sourceSpan, workspaceSetup } from "./plan";
+import { fixPlannedCut } from "./plan-fix";
 import { fileInReview, previewFile, saidOf } from "./preview";
 import { saidUnder } from "./broll";
 import { macAway } from "./script";
-import { editDir, markDraft, plainWhy, readDraft, readStep, type DraftFile, type EditMeta } from "./store";
+import { editDir, markDraft, plainWhy, readDraft, readStep, saveStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
 
 /**
  * The look at a planned cut before the person sees it (tasks/flywheel/PLAN.md stage 4). Two frames of every shot, from
  * the rendered preview, on numbered sheets go to the person's own AI with the brief, their notes word for word, the
- * editing style and each shot's line, for one judgement of the whole cut: the shots that don't hold up, and why (a shot
- * whose footage is measured as blurry, too dark or shaky fails for that too: withFlaws). The cut it looked at goes to
- * Review with the shots that don't hold up named on it, and no other cut is made: a new draft only when the person or
- * their chat asks for one (owner, 2026-11-19, on the fix round that made a second draft by itself: "He never wants a
- * draft he didn't ask for"). A cut is never held back (PLAN.md D7): a look that can't be made (the plan's usage limit,
- * no AI connected, footage still being read, or a failure after its last try) files the cut as it is, at once, with one
- * line on its Review version saying it was not looked at, and why.
+ * editing style and each shot's line, for a judgement of both shot quality and narrative flow (a shot whose footage is
+ * measured as blurry, too dark or shaky fails for that too: withFlaws). When round 1 fails on a planned cut, one silent
+ * pre-Review self-fix (plan-fix.ts) updates shots.json with round: 2 and re-queues draft before anything is filed, so
+ * only ONE version (v1) is ever filed in Review (never a second unasked draft). A cut is never held back (PLAN.md D7):
+ * a look or fix that can't be made (usage limit, no AI connected, footage still being read, or a failure after its last
+ * try) files the cut as it is, at once, with one line on its Review version saying why.
  */
 
 const LABEL = "Editor check";
@@ -44,6 +44,10 @@ const LABEL = "Editor check";
 const PER_SHEET = (COLS * ROWS) / 2;
 /** A failing shot's reason, in characters */
 const WHY_MAX = 120;
+/** Optional narrative flow note, in characters */
+const FLOW_MAX = 200;
+/** Optional replacement/adjustment hint per failed shot, in characters */
+const WANT_MAX = 120;
 /** What a shot's footage is described as, in characters (as the plan reads it) */
 const LINE_TEXT = 100;
 /** Why a look or a fix could not be made, in characters */
@@ -120,7 +124,7 @@ export function withFlaws(c: Critique, shown: (IndexShot | undefined)[], shots: 
     const s = shots[k];
     fails.push({ n: k + 1, why: x.flaws.join(", "), ...(s ? { at: s.at, dur: s.dur } : {}) });
   });
-  return { ...c, ok: !fails.length, fails: fails.sort((a, b) => a.n - b.n) };
+  return { ...c, ok: c.ok && !fails.length, fails: fails.sort((a, b) => a.n - b.n) };
 }
 
 /** ffmpeg's output, read through the server's ffmpeg limit. */
@@ -207,11 +211,22 @@ const spokenOf = async (tl: Timeline): Promise<Record<string, { w: string; s: nu
 
 export const CRITIQUE_SYSTEM = `You watch a cut of a video before the person who asked for it does. You get what they asked for (the brief), their own words on earlier versions when there are any, the editing style, a line for each shot (when it plays, which footage it is and where in it, what that stretch of footage is described as, and why it was picked), and pictures of the cut: two frames of every shot, one just after it starts and one just before it ends.
 
-Judge the whole cut against all of that at once, the way the person will when they watch it. A shot fails when it doesn't hold up in this cut: watching it, the person would want it out or changed (a stretch where nothing happens in a cut that asks for action, say, a picture you can't make out, or something already shown: the same picture, or the same action again from another stretch). Name only the shots that fail, by number, each with one short reason in plain words, under ten words, about what is seen ("walking through town, nothing happens"). When every shot holds up, name none.
+Evaluate BOTH individual shot quality AND narrative flow as a viewer watches from start to finish:
+- Opening hook & establishing context: does the cut open cleanly and pull the viewer in?
+- Causal & chronological flow: does the story progress naturally, or jump around confusingly (effect before cause, jarring time jumps)?
+- Visual variety: flag adjacent jump cuts or duplicate framings of the same beat or action.
+- Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
+- Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
+
+Name only the shots that fail, by number, each with:
+- "why": one short reason in plain words, under ten words, about what is seen ("walking through town, nothing happens")
+- "fix": optional "replace" | "drop" | "reorder"
+- "want": optional short note on what shot should replace it or how to adjust
+If the overall sequence/narrative flow breaks down, also include a short "flow" note. When every shot and the flow hold up, name none.
 
 ${RULE}
 
-Answer with JSON only: {"ok": true, "fails": []}, or {"ok": false, "fails": [{"n": 7, "why": "walking through town, nothing happens"}]}`;
+Answer with JSON only: {"ok": true, "fails": []}, or {"ok": false, "flow": "short narrative flow note if flow breaks", "fails": [{"n": 7, "why": "walking through town, nothing happens", "fix": "replace", "want": "action shot from the arena"}]}`;
 
 export interface CritiqueInput {
   brief: string;
@@ -249,15 +264,24 @@ export function critiquePrompt(i: CritiqueInput): { system: string; user: string
 export function parseCritique(text: string, shots: number | { at: number; dur: number }[], round: number): Critique {
   const count = typeof shots === "number" ? shots : shots.length;
   const o = parseJsonObject(text);
+  const flow = typeof o.flow === "string" ? o.flow.replace(/\s+/g, " ").trim().slice(0, FLOW_MAX) : "";
   const fails: Critique["fails"] = [];
   for (const f of Array.isArray(o.fails) ? (o.fails as Record<string, unknown>[]) : []) {
     const n = Math.round(Number(f?.n));
     const why = typeof f?.why === "string" ? f.why.replace(/\s+/g, " ").trim().slice(0, WHY_MAX) : "";
     if (!(n >= 1 && n <= count && why && !fails.some((x) => x.n === n))) continue;
     const s = typeof shots === "number" ? undefined : shots[n - 1];
-    fails.push(s ? { n, why, at: s.at, dur: s.dur } : { n, why });
+    const fix = f?.fix === "replace" || f?.fix === "drop" || f?.fix === "reorder" ? f.fix : undefined;
+    const want = typeof f?.want === "string" ? f.want.replace(/\s+/g, " ").trim().slice(0, WANT_MAX) : "";
+    fails.push({
+      n,
+      why,
+      ...(s ? { at: s.at, dur: s.dur } : {}),
+      ...(fix ? { fix } : {}),
+      ...(want ? { want } : {}),
+    });
   }
-  return { ok: !fails.length, fails: fails.sort((a, b) => a.n - b.n), round };
+  return { ok: !fails.length && !(o.ok === false && Boolean(flow)), ...(flow ? { flow } : {}), fails: fails.sort((a, b) => a.n - b.n), round };
 }
 
 /** A cut as the look reads it: its shots in order (seconds), a line for each, and what its shots show when known. */
@@ -317,9 +341,10 @@ async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut
 
 /**
  * The critique step (one version), after its preview: a cut the AI made (DraftFile.due), planned or around speech, is
- * looked at and checked (checks.ts) and filed in Review here, with any failing shots named on it; any other cut (one the
- * person saved) is filed as it is. A look that can't be made files
- * the cut it has, and says so on it.
+ * looked at and checked (checks.ts). On round 1 of a planned cut, a failing verdict triggers one silent pre-Review
+ * self-fix (plan-fix.ts) that updates shots.json with round: 2 and re-queues draft without filing in Review, so only
+ * ONE version (v1) is ever filed. On round 2, a passing cut, a speech-led cut, or any error that cannot retry, the cut
+ * is filed in Review immediately (never held back and never creating Draft 2).
  */
 export async function critiqueStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   const d = readDraft(edit.id, variant);
@@ -351,6 +376,7 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     return `Not checked before Review${why ? `: ${why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX)}` : ""}`;
   };
   if (!due) return file(d.critique);
+  const round: 1 | 2 = due === 2 ? 2 : 1;
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
   const saved = readStep(edit.id, "shots")?.[variant];
   // words for the checks: none when they can't be read (a server too old to give them a computer)
@@ -369,12 +395,12 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     return [];
   });
   if (signal.aborted) return;
-  const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round: 1 }, found, cut.shots, cut.fps) : c);
-  // looked at already by a try that stopped after it: not asked again
-  let c = d.critique;
+  const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round }, found, cut.shots, cut.fps) : c);
+  // looked at already in this round by a try that stopped after it: not asked again
+  let c = d.critique?.round === round ? d.critique : undefined;
   if (!c) {
     try {
-      c = await look(edit, job.actor!, variant, cut, 1, signal);
+      c = await look(edit, job.actor!, variant, cut, round, signal);
     } catch (e) {
       const why = await cant(e);
       if (why) return file(checked(undefined), why);
@@ -383,5 +409,22 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (signal.aborted) return;
     await markDraft(edit.id, variant, { ...d, critique: c });
   }
-  return file(checked(c));
+  const verdict = checked(c);
+  if (round === 1 && verdict && !verdict.ok && saved && saved.round !== 2) {
+    let fixed: { plan: EditPlan; notes: string[] } | null;
+    try {
+      fixed = await fixPlannedCut(edit, job.actor!, variant, saved, verdict, signal);
+    } catch (e) {
+      const why = await cant(e);
+      if (why) return file(verdict, why.replace(/^Not checked/, "Not fixed"));
+      throw e;
+    }
+    if (signal.aborted) return;
+    if (fixed) {
+      await saveStep(edit.id, "shots", { ...(readStep(edit.id, "shots") ?? {}), [variant]: { plan: fixed.plan, notes: fixed.notes, round: 2 } });
+      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "draft", job.actor, true, "edit_jobs");
+      return;
+    }
+  }
+  return file(verdict);
 }

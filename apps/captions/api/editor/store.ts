@@ -183,6 +183,8 @@ export interface StepFiles {
 export interface PlannedVersion {
   plan: EditPlan;
   notes: string[];
+  /** set to 2 after the one silent pre-Review self-fix (critique.ts), so draftPlan marks due: 2 instead of looping */
+  round?: 2;
 }
 
 export function readStep<K extends keyof StepFiles>(id: string, name: K): StepFiles[K] | null {
@@ -215,8 +217,8 @@ export const saveStep = <K extends keyof StepFiles>(id: string, name: K, value: 
 export interface DraftFile {
   timeline: Timeline;
   notes: string[];
-  /** a planned version's cut as the AI made it: it waits for the look before Review (critique.ts) */
-  due?: 1;
+  /** a planned version's cut as the AI made it: 1 awaits the look (and one silent fix if needed) before Review; 2 awaits the final look after that fix (critique.ts) */
+  due?: 1 | 2;
   /** the look at this cut before Review: the shots that don't hold up */
   critique?: Critique;
   /** the look, or the fix after it, could not be made (a usage limit, no AI connected, a failure): the cut went to

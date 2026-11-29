@@ -485,7 +485,11 @@ export async function withMix(video: string, dir: string): Promise<void> {
  * What a draft's Review version says of the look before Review: the shots that don't hold up and, as shot 0 (no shot's
  * own line), that the look or its fix could not be made and why. Nothing for a cut that passed, or was never due one.
  */
-export const saidOf = (d: Pick<DraftFile, "critique" | "unchecked">): Critique["fails"] => [...(d.critique?.fails ?? []), ...(d.unchecked ? [{ n: 0, why: d.unchecked }] : [])];
+export const saidOf = (d: Pick<DraftFile, "critique" | "unchecked">): Critique["fails"] => [
+  ...(d.critique?.fails ?? []),
+  ...(d.critique && !d.critique.ok && d.critique.flow ? [{ n: 0, why: `Narrative flow: ${d.critique.flow}` }] : []),
+  ...(d.unchecked ? [{ n: 0, why: d.unchecked }] : []),
+];
 /** Max flagged shots listed in chat before summarizing the rest. */
 const MAX_SAID_SHOTS = 4;
 
