@@ -1211,7 +1211,7 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
       await settle();
       expect(document.querySelector("video")?.getAttribute("src")).toContain("/api/library/media/ver_mac1/play");
     } finally {
-      useAuth.setState({ kind: prev });
+      act(() => void useAuth.setState({ kind: prev })); // the page is still up and follows the server's kind
     }
   });
 
@@ -1229,7 +1229,7 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
       await settle();
       expect(document.querySelector("video")?.getAttribute("src")).toBeNull();
     } finally {
-      useAuth.setState({ kind: prev });
+      act(() => void useAuth.setState({ kind: prev })); // the page is still up and follows the server's kind
     }
   });
 
@@ -1256,6 +1256,8 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
       expect(timelineBtn()).toBeUndefined();
 
       // editable account: selecting two clips reveals Open on timeline and sends both versionIds to /api/editor/empty
+      // the first page goes first: one left up would draw again after the file's last test, with no window
+      act(() => root?.unmount());
       useAuth.setState({ me: { username: "maker", role: "admin", cloud: false, off: [] } });
       host = await mount();
       const cards2 = [...host.querySelector("main")!.querySelectorAll<HTMLElement>("[data-keep-picked]")];
@@ -1267,7 +1269,7 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
       await settle();
       expect(sent).toEqual([{ url: "/api/editor/empty", body: { sources: ["ver_one", "ver_two"] } }]);
     } finally {
-      useAuth.setState({ me: prev });
+      act(() => void useAuth.setState({ me: prev }));
       vi.stubGlobal("fetch", origFetch);
     }
   });
