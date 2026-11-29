@@ -114,6 +114,8 @@ export interface NleSide {
 export interface NleControl {
   /** a clip from the bin laid at the playhead on V1 (or the In mark) */
   put: (d: NleDrop) => void;
+  /** a clip laid at a lane's drop point; returns the frame it ends at, where the next clip of the same drop starts */
+  dropAt: (d: NleDrop, at: { track: string; frame: number }) => number;
   /** a clip from the bin opened in the viewer as the source, to mark and lay */
   source: (d: NleDrop) => void;
 }
@@ -218,7 +220,7 @@ function useTransport(last: number, fps: number, loop: [number, number] | null) 
 }
 
 
-export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving, bin, readDrop, control, status, notes, readOnly, onRelink, picker, onChange, captions, renders, rendered, cached, bar, foot, side, audio, processing }: {
+export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving, bin, readDrop, onFiles, control, status, notes, readOnly, onRelink, picker, onChange, captions, renders, rendered, cached, bar, foot, side, audio, processing }: {
   initial: NleTimeline;
   /** a new key opens `initial` afresh (another version); the same key keeps what is being edited */
   resetKey: string;
@@ -232,6 +234,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   saving?: { line: string; done?: number } | null;
   bin?: ReactNode;
   readDrop?: (dt: DataTransfer) => Promise<NleDrop | null>;
+  /** files from the computer (Finder) dropped on a lane (`at`) or on the Media Pool (no `at`): the page adds them to its library */
+  onFiles?: (files: DataTransfer | File[], at?: { track: string; frame: number }) => void;
   control?: MutableRefObject<NleControl | null>;
   /** what else the transport row says (files not found here, a save that failed) */
   status?: ReactNode;
@@ -589,7 +593,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   // a clip from the bin: its picture on a video track, its sound with it on a free sound track (F9 / F10: the one given),
   // linked; on a sound track its sound alone; only its `from`–`to` part when it has one
   const lay = (d: NleDrop, at: { track: string; frame: number; sound?: string }, how: PlaceMode = mode) => {
-    if (readOnly) return;
+    if (readOnly) return at.frame;
     const known = { path: d.path, fps: d.fps, ...(d.seconds ? { dur: Math.round(d.seconds * (d.fps || fps)) } : {}), w: d.w, h: d.h };
     const s = d.src ? { src: d.src, tl: tl.sources[d.src] ? tl : { ...tl, sources: { ...tl.sources, [d.src]: { ...known, ...d.source } } } } : addSource(tl, known);
     let next = s.tl;
@@ -610,6 +614,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     commit(made.tl);
     setSelected(made.keys.slice(0, 1));
     if (isVideo(track)) lookCamera(s.src, d.path, made.tl);
+    const placed = made.tl.tracks[track]?.items.find((i) => i._k === made.keys[0]);
+    return placed ? endOf(placed) : endOf(item);
   };
   // the camera curve its file names, read in the background onto its source: never in the way of laying the clip, and a
   // failed read records nothing
@@ -663,7 +669,11 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     const track = srcPicture ? t.picture : t.sound;
     if (tl.tracks[track]) lay(marked(source), { track, frame: marks[0] ?? Math.round(now() * fps), sound: t.sound }, how);
   };
-  if (control) control.current = { put: (d) => lay(marked(d), { track: "V1", frame: marks[0] ?? Math.round(now() * fps) }), source: openSource };
+  if (control) control.current = {
+    put: (d) => lay(marked(d), { track: "V1", frame: marks[0] ?? Math.round(now() * fps) }),
+    dropAt: (d, at) => lay(marked(d), at),
+    source: openSource,
+  };
 
   // the Captions lane: Caption Studio's clip (components/nle/NleCaptions.tsx), made from the saved cut's render
   const cap = useCaptionClip(tl.captions);
@@ -894,6 +904,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   // a drop on a lane: one of the timeline's own sources, or what the page reads from its bin
   const dropOn = (dt: DataTransfer, at: { track: string; frame: number }) => {
     if (source && dt.types.includes(VIEWER_MIME)) return lay(marked(source), at);
+    if (onFiles && dt.files.length) return onFiles(dt, at);
     const d = dropOfSrc(dt.getData(SOURCE_MIME));
     if (d) return lay(marked(d), at);
     if (readDrop) void readDrop(dt).then((d) => d && lay(marked(d), at), (e: Error) => toast.error(e.message));
@@ -935,7 +946,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
           </>
         }
         media={
-          <NleMediaPool tl={tl} nameOf={nameOfSrc} here={urlFor} bin={bin} reveal={reveal} onRelink={onRelink} onNewText={readOnly ? undefined : () => run("newText")}
+          <NleMediaPool tl={tl} nameOf={nameOfSrc} here={urlFor} bin={bin} reveal={reveal} onRelink={onRelink} onNewText={readOnly ? undefined : () => run("newText")} onFiles={readOnly ? undefined : onFiles}
             onPick={(src) => setSelected(Object.values(tl.tracks).flatMap((t) => t.items.filter((i) => i.src === src).map((i) => i._k!)))}
             onOpen={(src) => { const d = dropOfSrc(src); if (d) openSource(d); }}
             onDrag={(src) => note(src ? dropOfSrc(src) : null)} onBinDrag={binDrag} />

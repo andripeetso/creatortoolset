@@ -1,5 +1,5 @@
-import { useContext, useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
-import { AlertTriangle, ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Film, Folder, LayoutGrid, List, Music, PanelLeft, Search, X } from "lucide-react";
+import { createContext, useContext, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { AlertTriangle, ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Film, Folder, LayoutGrid, List, Music, PanelLeft, Plus, Search, X } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { PointMenu, WHY } from "@/components/ui/point-menu";
 import { isVideo, timecode, type NleTimeline } from "@/lib/nle/model";
@@ -14,6 +14,9 @@ import { NleGate, Panel } from "./NleLayout";
 
 /** A drag of one of the timeline's own sources (Media Pool → In this timeline): its key. */
 export const SOURCE_MIME = "application/x-ct-nle-source";
+
+/** The Library bin's Add files: its empty list offers the button too (NleDraftPage's MediaBin). Null: nothing to add to. */
+export const PickFiles = createContext<(() => void) | null>(null);
 
 /** One source of the timeline as the pool lists it. */
 export interface PoolRow {
@@ -86,7 +89,7 @@ const loadPrefs = (): Prefs => {
   }
 };
 
-export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, onDrag, onBinDrag, onRelink, onNewText }: {
+export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, onDrag, onBinDrag, onRelink, onNewText, onFiles }: {
   tl: NleTimeline;
   nameOf: (src: string) => string;
   /** a source's file here (null: not here) */
@@ -107,6 +110,8 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
   onRelink?: () => void;
   /** New Text, in its menu */
   onNewText?: () => void;
+  /** files from the computer: dropped on the pool, or picked with Add files (its own button in the Library bin) */
+  onFiles?: (files: DataTransfer | File[]) => void;
 }) {
   const gate = useContext(NleGate);
   const [prefs, setPrefs] = useState(loadPrefs);
@@ -115,7 +120,9 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
     try { localStorage.setItem(PREFS, JSON.stringify(now)); } catch { /* kept for this page only */ }
     return now;
   });
-  const [open, setOpen] = useState<Bin>("timeline");
+  // an empty timeline opens on its Library: that is where its clips come from
+  const [open, setOpen] = useState<Bin>(() => (bin && !poolRows(tl, nameOf).length ? "library" : "timeline"));
+  const picker = useRef<HTMLInputElement>(null);
   const [find, setFind] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; src: string } | null>(null);
@@ -149,6 +156,8 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
     onDragStart: (e: DragEvent) => { e.dataTransfer.setData(SOURCE_MIME, r.src); e.dataTransfer.effectAllowed = "copy"; onDrag(r.src); },
     onDragEnd: () => onDrag(null),
     onClick: () => { setPicked(r.src); onOpen(r.src); },
+    // a clip is a div with the button's role: WebKit does not start a drag from a <button draggable>
+    onKeyDown: (e: KeyboardEvent) => { if (e.key === "Enter") { setPicked(r.src); onOpen(r.src); } },
     onContextMenu: (e: MouseEvent) => { e.preventDefault(); setPicked(r.src); setMenu({ x: e.clientX, y: e.clientY, src: r.src }); },
   });
   const pool = showBin !== "library";
@@ -170,6 +179,11 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
           </button>
           {/* the open bin's name, when the bin list doesn't already show it lit */}
           <span className="min-w-0 flex-1 truncate pl-1 text-zinc-300">{!prefs.bins || (!prefs.master && showBin !== "master") ? title : ""}</span>
+          {showBin === "library" && onFiles && (
+            <button type="button" className={tool} title="Add files" aria-label="Add files" onClick={() => picker.current?.click()}>
+              <Plus className="size-3.5" />
+            </button>
+          )}
           {pool && (
             <>
               <button type="button" className={tool} title={prefs.view === "thumb" ? "Thumbnail View" : "List View"} aria-haspopup="menu"
@@ -207,8 +221,13 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
           </nav>
         )}
         {/* a right-click off the clips: the pool's own menu */}
+        {/* a file from the computer dropped on the pool goes to the library (the page adds it; no lane to lay it on) */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col"
-          onContextMenu={(e) => { if (e.defaultPrevented || !onNewText || !pool) return; e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, src: "" }); }}>
+          onContextMenu={(e) => { if (e.defaultPrevented || !onNewText || !pool) return; e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, src: "" }); }}
+          onDragOver={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+          onDrop={(e) => { if (onFiles && e.dataTransfer.types.includes("Files")) { e.preventDefault(); onFiles(e.dataTransfer); } }}>
+          <input ref={picker} type="file" multiple hidden aria-hidden tabIndex={-1}
+            onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; if (files.length) onFiles?.(files); }} />
           {pool && find !== null && (
             <div className="flex h-7 shrink-0 items-center gap-1.5 border-b border-black/60 px-2">
               <Search className="size-3 shrink-0 text-zinc-500" />
@@ -219,17 +238,19 @@ export function NleMediaPool({ tl, nameOf, here, bin, reveal, onPick, onOpen, on
             </div>
           )}
           {showBin === "library" ? (
-            <div className="flex min-h-0 flex-1 flex-col p-2" onDragStart={(e) => onBinDrag(e.dataTransfer)} onDragEnd={() => onBinDrag(null)}>{bin}</div>
+            <PickFiles.Provider value={onFiles ? () => picker.current?.click() : null}>
+              <div className="flex min-h-0 flex-1 flex-col p-2" onDragStart={(e) => onBinDrag(e.dataTransfer)} onDragEnd={() => onBinDrag(null)}>{bin}</div>
+            </PickFiles.Provider>
           ) : showBin === "master" ? (
             <Folders view={prefs.view} size={prefs.size} bins={bins} onOpen={setOpen} />
           ) : prefs.view === "thumb" ? (
             <div role="group" aria-label="Clips" className="grid min-h-0 flex-1 content-start gap-x-2 gap-y-2.5 overflow-y-auto p-2"
               style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${prefs.size}px, 1fr))` }}>
               {rows.map((r) => (
-                <button key={r.src} type="button" {...clip(r)} className="group flex min-w-0 flex-col items-center gap-1 text-left">
+                <div key={r.src} role="button" tabIndex={0} {...clip(r)} className="group flex min-w-0 flex-col items-center gap-1 text-left">
                   <Card row={r} file={offline(r) ? null : here(r.src)} offline={offline(r)} picked={picked === r.src} />
                   <span className={cn("w-full truncate text-center text-[11px]", offline(r) ? "text-red-300" : "text-zinc-300")}>{r.name}</span>
-                </button>
+                </div>
               ))}
               {!rows.length && <p className="col-span-full px-1 py-2 text-[12px] text-zinc-500">{q ? "No clips match" : "Empty"}</p>}
             </div>
