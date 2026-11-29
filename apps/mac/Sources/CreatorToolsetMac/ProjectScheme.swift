@@ -4,7 +4,7 @@ import WebKit
 // Serves a local recording's files to the web page as `ctlocal://<projectId>/<file>`, so the editor can play, seek and
 // read the screen video without an upload. Only the listed files of one project folder are reachable: the id goes
 // through ProjectStore, and the file name must be an exact key of `types`. Files are read on a background queue in
-// 1 MB pieces; a stop from WebKit ends the read, and nothing is sent to WebKit after it.
+// 4 MB pieces; a stop from WebKit ends the read, and nothing is sent to WebKit after it.
 //
 // `ctlocal://media/<base64url of an absolute path>` serves an edit's original video and sound files the same way, only
 // from the folders the user granted in this app's own open panel (MediaFiles.swift decides).
@@ -198,14 +198,16 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         stream(project.folder.appendingPathComponent(name), type: type, url, range: range, task: task)
     }
 
-    /// One file as the answer to `url`: all of it, or the one range asked for, in 1 MB pieces.
+    /// One file as the answer to `url`: all of it, or the one range asked for, in 4 MB pieces. The response goes with
+    /// the first piece and the end with the last, each in one hop to the main thread: a playing video asks for its
+    /// bytes in pieces of 64 KB and less, about a hundred a second, and every hop waits for the main thread.
     private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask) {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-              let size = (attributes[.size] as? NSNumber)?.int64Value,
-              let handle = try? FileHandle(forReadingFrom: file) else {
+        var info = stat()
+        guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
             return reply(task, url, 404)
         }
         defer { try? handle.close() }
+        let size = Int64(info.st_size)
 
         var start: Int64 = 0, end = size - 1, status = 200
         var headers = ["Content-Type": type, "Accept-Ranges": "bytes"]
@@ -219,18 +221,29 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         }
         headers["Content-Length"] = "\(end - start + 1)"
         guard (try? handle.seek(toOffset: UInt64(start))) != nil else { return reply(task, url, 500) }
-        guard deliver(task, { $0.didReceive(Self.response(url, status, headers)) }) else { return }
 
         var left = end - start + 1
-        while left > 0 {
-            guard let data = try? handle.read(upToCount: Int(min(left, Self.chunk))), !data.isEmpty else {
-                deliver(task, last: true) { $0.didFailWithError(CocoaError(.fileReadUnknown)) }
-                return
+        var head: HTTPURLResponse? = Self.response(url, status, headers)
+        var more = true
+        while more {
+            // each piece is let go before the next is read: held to the end, a 3 GB read took 3 GB of memory
+            more = autoreleasepool {
+                // an empty file has a response and no piece
+                let data = left > 0 ? (try? handle.read(upToCount: Int(min(left, Self.chunk)))) : Data()
+                guard let data, left == 0 || !data.isEmpty else {
+                    deliver(task, last: true) { $0.didFailWithError(CocoaError(.fileReadUnknown)) }
+                    return false
+                }
+                left -= Int64(data.count)
+                let (first, done) = (head, left == 0)
+                head = nil
+                return deliver(task, last: done) { t in
+                    if let first { t.didReceive(first) }
+                    if !data.isEmpty { t.didReceive(data) }
+                    if done { t.didFinish() }
+                } && !done
             }
-            guard deliver(task, { $0.didReceive(data) }) else { return }
-            left -= Int64(data.count)
         }
-        deliver(task, last: true) { $0.didFinish() }
     }
 
     /// A response with no body, then the end of the task.

@@ -11,6 +11,9 @@ private final class WrittenTask: NSObject, WKURLSchemeTask {
     private(set) var offMain = 0
     private(set) var bytes = 0
     private(set) var status = 0
+    /// whether the end came in the same hop to the main thread as the response (a block queued there in between has not run)
+    private(set) var oneHop = false
+    private var turned = false
 
     init(_ url: URL, _ done: XCTestExpectation, range: String? = nil) {
         var request = URLRequest(url: url)
@@ -23,9 +26,13 @@ private final class WrittenTask: NSObject, WKURLSchemeTask {
         calls.append(what)
         if !Thread.isMainThread { offMain += 1 }
     }
-    func didReceive(_ response: URLResponse) { note("response"); status = (response as? HTTPURLResponse)?.statusCode ?? 0 }
+    func didReceive(_ response: URLResponse) {
+        note("response")
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        DispatchQueue.main.async { self.turned = true }
+    }
     func didReceive(_ data: Data) { note("data"); bytes += data.count }
-    func didFinish() { note("finish"); done.fulfill() }
+    func didFinish() { note("finish"); oneHop = !turned; done.fulfill() }
     func didFailWithError(_ error: Error) { note("fail"); done.fulfill() }
 }
 
@@ -155,6 +162,27 @@ final class ProjectTests: XCTestCase {
         XCTAssertEqual(stopped.calls, [])
     }
 
+    /// An empty file is a response with no piece, and a folder named as a file is not one.
+    @MainActor
+    func testAnEmptyFileAndAFolderNamedAsOne() throws {
+        let project = try LocalProject.create(in: root, at: Date())
+        try Data().write(to: project.screenURL)
+        try FileManager.default.createDirectory(at: project.folder.appendingPathComponent("camera.mp4"), withIntermediateDirectories: true)
+        let folder = root!
+        let scheme = ProjectScheme(root: { folder })
+        let web = WKWebView(frame: .zero)
+
+        let empty = WrittenTask(ProjectScheme.url(projectID: project.id, file: "screen.mp4"), expectation(description: "empty"))
+        let named = WrittenTask(ProjectScheme.url(projectID: project.id, file: "camera.mp4"), expectation(description: "folder"))
+        scheme.webView(web, start: empty)
+        scheme.webView(web, start: named)
+        wait(for: [empty.done, named.done], timeout: 10)
+        XCTAssertEqual(empty.status, 200)
+        XCTAssertEqual(empty.calls, ["response", "finish"])
+        XCTAssertEqual(named.status, 404)
+        XCTAssertEqual(named.calls, ["response", "finish"])
+    }
+
     /// ctlocal://media/: a granted file answers a range like a recording does; an ungranted one gets 403 and no bytes.
     @MainActor
     func testMediaHostServesOnlyGrantedFiles() throws {
@@ -173,6 +201,7 @@ final class ProjectTests: XCTestCase {
         wait(for: [ok.done, refused.done], timeout: 10)
         XCTAssertEqual(ok.status, 206)
         XCTAssertEqual(ok.bytes, 100)
+        XCTAssertTrue(ok.oneHop, "a playing video asks for some hundred small pieces a second: each is one hop to the main thread, not three")
         XCTAssertEqual(refused.status, 403)
         XCTAssertEqual(refused.calls, ["response", "finish"])
     }
