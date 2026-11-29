@@ -17,7 +17,7 @@ vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/
 vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
 vi.mock("../EditorPage", async (orig) => ({ ...(await orig<typeof import("../EditorPage")>()), useProjectEdits: () => fake.project }));
-const { EditProjectPage, ProjectPage } = await import("./ProjectView");
+const { EditProjectPage, ProjectPage, shortEditName } = await import("./ProjectView");
 
 const items = (n: number) => Array.from({ length: n }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never);
 const tracks = (clips: number, voice = 0): Timeline["tracks"] => ({
@@ -94,5 +94,21 @@ describe("the edit's page", () => {
     await act(async () => chip("AI cut")!.click());
     await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
     expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Script", "Media", "Brief", "Activity"]);
+  });
+
+  it("a project folder with several 1-version edits lays every card side by side in one shared grid with trimmed labels", async () => {
+    fake.edits = {
+      a: edit({ id: "a", name: "Son's café corner – 1:30", plans: [{ name: "v1", title: "Long cut", lines: [] }] as never, costUsd: 0.31 }),
+      b: edit({ id: "b", name: "Son's café corner – 45 s", plans: [{ name: "v1", title: "Mid cut", lines: [] }] as never, costUsd: 0.33 }),
+      c: edit({ id: "c", name: "Son's café corner – 30 s", plans: [{ name: "v1", title: "Short cut", lines: [] }] as never }),
+    };
+    fake.project = { name: "Son's café corner", ids: ["a", "b", "c"] };
+    const { host } = await mount(<ProjectPage folder="f1" />, "/editor/p/f1", 1);
+    const grids = host.querySelectorAll("[data-project-cards]");
+    expect(grids).toHaveLength(1);
+    const cards = [...grids[0]!.querySelectorAll("article")];
+    expect(cards.map((el) => el.getAttribute("aria-label"))).toEqual(["Long cut", "Mid cut", "Short cut"]);
+    expect([...grids[0]!.querySelectorAll("a[href^='/editor/']")].filter((a) => !a.getAttribute("href")!.endsWith("/v1")).map((a) => a.textContent)).toEqual(["1:30", "45 s", "30 s"]);
+    expect(shortEditName("Cafeteria", "Cafe")).toBe("Cafeteria");
   });
 });

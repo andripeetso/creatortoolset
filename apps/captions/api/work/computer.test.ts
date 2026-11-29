@@ -95,6 +95,18 @@ describe("the computer worker", () => {
     expect(held()).toBe(false);
   });
 
+  it("fails the preview step instead of reporting done when the server rejects the preview upload (e.g. 413)", async () => {
+    STEPS.preview = async ({ edit, variant }) => {
+      const d = editDir(edit.id);
+      await mkdir(path.join(d, "previews"), { recursive: true });
+      await writeFile(path.join(d, "previews", `${variant}.mp4`), "big-rendered");
+    };
+    const reject413 = { ...o, fetch: (u: string, i?: RequestInit) => (i?.method === "PUT" && u.includes("/file?") ? Promise.resolve(new Response("Payload Too Large", { status: 413 })) : Promise.resolve(fake.request(u, i))) };
+    expect(await runJob(pkg("preview"), reject413)).toBe("failed");
+    expect(calls.find((c) => c.at === "done 11")).toBeUndefined();
+    expect((calls.find((c) => c.at === "fail 11")?.body as { error: string }).error).toMatch(/413/);
+  });
+
   it("a beat answered ok: false stops the step and sends nothing", async () => {
     let aborted = false;
     // the lease is lost while the step runs

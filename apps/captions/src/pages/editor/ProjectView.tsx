@@ -63,15 +63,37 @@ export function stepLine(j: EditJob): string | undefined {
   return what ? `${p.device}: ${what}` : p.device;
 }
 
+/** Trims a repeated project name from an edit's label ("Son's café corner – 1:30" → "1:30"). */
+export function shortEditName(name: string, project?: string): string {
+  if (!project) return name;
+  const p = project.trim();
+  const n = name.trim();
+  if (!p || n.length <= p.length || !n.toLowerCase().startsWith(p.toLowerCase())) return name;
+  const tail = n.slice(p.length);
+  if (!/^[\s\-–—:·/]/.test(tail)) return name;
+  const rest = tail.replace(/^\s*[-–—:·/]\s*/, "").trim();
+  return rest || name;
+}
+
 /** /editor/p/<folder>: the edits in that folder of the list, newest change first. */
 export function ProjectPage({ folder }: { folder: string }) {
   const project = useProjectEdits(folder);
   return (
     <div className="flex min-h-dvh flex-col">
       <AppBar tool="Editor" to={`/editor?f=${folder}`} trail={project?.name || "Project"} />
-      <EditsMain ids={project?.ids ?? []} several empty={!!project && !project.ids.length} />
+      {project?.ids.length === 1 ? (
+        <SingleEditMain id={project.ids[0]!} />
+      ) : (
+        <EditsMain ids={project?.ids ?? []} projectName={project?.name} several empty={!!project && !project.ids.length} />
+      )}
     </div>
   );
+}
+
+/** One edit inside a project folder: gets the same side-by-side layout as /editor/<id> when it has a single version. */
+function SingleEditMain({ id }: { id: string }) {
+  const p = useEdit(id).data;
+  return <EditsMain ids={[id]} beside={!!p && versionsOf(p).length === 1 && !p.passes?.waiting && !p.jobs.some((j) => j.sheet)} />;
 }
 
 /** /editor/<id>: one edit, the same page. */
@@ -106,17 +128,32 @@ export function EditProjectPage({ id }: { id: string }) {
   );
 }
 
-function EditsMain({ ids, several = false, empty, beside = false }: { ids: string[]; several?: boolean; empty?: boolean; beside?: boolean }) {
+function EditsMain({ ids, projectName, several = false, empty, beside = false }: { ids: string[]; projectName?: string; several?: boolean; empty?: boolean; beside?: boolean }) {
+  const editable = canChange(useMe(), "editor");
+  const editor = useEditorHere();
   const [params, setParams] = useSearchParams();
+  const [error, setError] = useState<string | null>(null);
   const asked = params.get("edit");
   const shown = asked && ids.includes(asked) ? asked : ids[0];
   const named = several && ids.length > 1;
   return (
     <main className={cn("mx-auto grid w-full max-w-6xl flex-1 grid-cols-[minmax(0,1fr)] content-start gap-8 px-4 py-5 sm:px-6", beside && "lg:grid-cols-[17rem_minmax(0,1fr)]")}>
       {empty && <div className="rounded-xl border border-dashed border-zinc-500/30 p-10 text-center text-sm text-zinc-500">No edits</div>}
-      {ids.map((id) => <EditVersions key={id} id={id} named={named} beside={beside} />)}
+      {named ? (
+        <section aria-label={projectName || "Project"} className="grid min-w-0 gap-4">
+          {error && <p className="text-sm text-red-400">{error}</p>}
+          <div className="grid gap-2 empty:hidden">
+            {ids.map((id) => <ProjectEditBanners key={id} id={id} projectName={projectName} editable={editable} onError={setError} />)}
+          </div>
+          <div data-project-cards="" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+            {ids.map((id) => <ProjectEditCards key={id} id={id} projectName={projectName} editor={editor} editable={editable} onError={setError} />)}
+          </div>
+        </section>
+      ) : (
+        ids.map((id) => <EditVersions key={id} id={id} named={false} beside={beside} editor={editor} />)
+      )}
       {shown && (
-        <EditTabs key={shown} id={shown} edits={named ? ids : undefined}
+        <EditTabs key={shown} id={shown} edits={named ? ids : undefined} projectName={named ? projectName : undefined} showCost={named}
           pick={(id) => setParams((cur) => { const n = new URLSearchParams(cur); n.set("edit", id); return n; }, { replace: true })} />
       )}
     </main>
@@ -174,13 +211,12 @@ function useEditorHere(): MacEditor | null {
   return (want && editors.find((x) => `${x.id} ${x.name}`.toLowerCase().includes(want))) || editors[0] || null;
 }
 
-function EditVersions({ id, named, beside }: { id: string; named: boolean; beside: boolean }) {
+function EditVersions({ id, named, beside, editor }: { id: string; named: boolean; beside: boolean; editor: MacEditor | null }) {
   const editable = canChange(useMe(), "editor");
   const edit = useEdit(id);
   const e = edit.data;
   const drafts = useDrafts(e);
   const states = useReviewStates(e);
-  const editor = useEditorHere();
   const [error, setError] = useState<string | null>(null);
   if (!e) return <section aria-hidden="true" className="h-[420px] min-w-0 rounded-xl border border-zinc-500/15" />;
   const act = (p: Promise<Edit>) => p.then((x) => { edit.set(x); setError(null); }, (x) => setError(message(x)));
@@ -228,6 +264,80 @@ function EditVersions({ id, named, beside }: { id: string; named: boolean; besid
   );
 }
 
+/** Per-edit notices for a multi-edit project: running whole-edit jobs, waiting passes, look sheets, or an edit with no versions yet. */
+function ProjectEditBanners({ id, projectName, editable, onError }: { id: string; projectName?: string; editable: boolean; onError: (e: string | null) => void }) {
+  const edit = useEdit(id);
+  const e = edit.data;
+  if (!e) return null;
+  const act = (p: Promise<Edit>) => p.then((x) => { edit.set(x); onError(null); }, (x) => onError(message(x)));
+  const versions = versionsOf(e);
+  const loose = e.jobs.filter((j) => busyJob(j) && (!j.variant || !versions.includes(j.variant)));
+  const sheets = e.jobs.filter((j) => j.sheet);
+  const waits = !!(e.passes?.waiting && e.passes.next);
+  if (!loose.length && !waits && !sheets.length && versions.length > 0) return null;
+  const label = shortEditName(e.name, projectName);
+  return (
+    <div className="grid gap-2">
+      {loose.map((j) => (
+        <p key={j.id} className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <Link to={`/editor/${e.id}`} title={e.name} className="shrink-0 font-medium text-foreground hover:underline">{label}</Link>
+          <span className="min-w-0 truncate">{STEP_NAME[j.kind] ?? j.kind}{stepLine(j) ? ` · ${stepLine(j)}` : j.state === "queued" ? " · queued" : ""}</span>
+          {editable && <button type="button" onClick={() => void act(stopEdit(id))} className="shrink-0 rounded px-1.5 hover:bg-zinc-500/15">Stop</button>}
+        </p>
+      ))}
+      {!loose.length && versions.length === 0 && (
+        <p className="flex items-center gap-2 text-xs text-zinc-500">
+          <Link to={`/editor/${e.id}`} title={e.name} className="font-medium text-foreground hover:underline">{label}</Link>
+          <span>No versions</span>
+        </p>
+      )}
+      {waits && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-500/20 px-3 py-2 text-sm">
+          <span className="mr-auto"><Link to={`/editor/${e.id}`} title={e.name} className="font-medium hover:underline">{label}</Link> · Next pass: {e.passes!.next === "broll" ? "B-roll" : "cards"}</span>
+          {editable && <Button size="sm" onClick={() => void act(carryOn(id))}>Carry on</Button>}
+        </div>
+      )}
+      {sheets.map((j) => <LookSheet key={j.id} e={e} job={j} editable={editable} act={act} />)}
+    </div>
+  );
+}
+
+/** One edit's version cards returned directly as items of the project's shared horizontal grid. */
+function ProjectEditCards({ id, projectName, editor, editable, onError }: {
+  id: string;
+  projectName?: string;
+  editor: MacEditor | null;
+  editable: boolean;
+  onError: (e: string | null) => void;
+}) {
+  const edit = useEdit(id);
+  const e = edit.data;
+  const drafts = useDrafts(e);
+  const states = useReviewStates(e);
+  if (!e) return <div aria-hidden="true" className="aspect-[9/16] min-w-0 rounded-lg border border-zinc-500/15 bg-zinc-500/5" />;
+  const act = (p: Promise<Edit>) => p.then((x) => { edit.set(x); onError(null); }, (x) => onError(message(x)));
+  const versions = versionsOf(e);
+  const label = shortEditName(e.name, projectName);
+  const voice = e.handMade && editable && versions.some((n) => drafts[n]?.timeline.tracks.A1.items.length);
+  return (
+    <>
+      {versions.map((n, i) => (
+        <VersionCard key={`${e.id}:${n}`} e={e} n={n} d={drafts[n]} state={states[n]} editor={editor} editable={editable}
+          header={
+            <div className="flex min-w-0 items-baseline gap-2">
+              <Link to={`/editor/${e.id}`} title={e.name} className="truncate text-sm font-medium hover:underline">{label}</Link>
+              <span className="shrink-0 text-xs text-zinc-500">{new Date(e.updatedAt).toLocaleDateString()}</span>
+              {e.maker && <Maker maker={e.maker} className="ml-auto text-xs text-zinc-500" />}
+            </div>
+          }
+          footer={i === 0 && voice ? <VoicePick e={e} act={act} /> : undefined}
+          onEdit={(x) => edit.set(x)} refresh={() => void edit.refresh().catch(() => {})} onError={onError} />
+      ))}
+    </>
+  );
+}
+
 /** A version's drawn cards on one sheet, waiting for the person's go, or a note that makes them again (api/editor/cards/step.ts). */
 function LookSheet({ e, job, editable, act }: { e: Edit; job: EditJob; editable: boolean; act: (p: Promise<Edit>) => Promise<void> }) {
   const [note, setNote] = useState("");
@@ -255,13 +365,15 @@ type MenuLine = ComponentType<{ disabled?: boolean; title?: string; onSelect?: (
 const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
 
 /** One version: its preview playing, its name and length, where it stands in Review, then Open timeline, Review, Download and More. */
-function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onError }: {
+function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit, refresh, onError }: {
   e: Edit;
   n: string;
   d?: Draft;
   state?: Approval;
   editor: MacEditor | null;
   editable: boolean;
+  header?: ReactNode;
+  footer?: ReactNode;
   onEdit: (e: Edit) => void;
   refresh: () => void;
   onError: (e: string | null) => void;
@@ -354,6 +466,7 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
 
   const card = (
     <article aria-label={title} className="grid min-w-0 content-start gap-2">
+      {header}
       <div className="relative">
         {pv ? (
           <video src={`/api/review/assets/${pv.assetId}/v/${pv.n}/play#t=1`} controls playsInline preload="metadata"
@@ -458,6 +571,7 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
           {cards.note && <p className="mt-1 text-zinc-500">{cards.note}</p>}
         </details>
       )}
+      {footer}
     </article>
   );
   if (!editable) return card;
@@ -484,7 +598,7 @@ type Tab = (typeof TABS)[number]["key"];
 export const tabsOf = (e: Pick<Edit, "handMade" | "jobs">) => (e.handMade ? TABS.filter((t) => t.key === "activity" && e.jobs.length > 0) : [...TABS]);
 
 /** The tabs under the cards: one edit's script, media, brief and activity (a project's: the edit picked above them). */
-function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id: string) => void }) {
+function EditTabs({ id, edits, projectName, showCost = false, pick }: { id: string; edits?: string[]; projectName?: string; showCost?: boolean; pick: (id: string) => void }) {
   const edit = useEdit(id);
   const e = edit.data;
   const [params, setParams] = useSearchParams();
@@ -495,8 +609,9 @@ function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id
   return (
     <section className="min-w-0 rounded-xl border border-zinc-500/20">
       {edits && (
-        <div className="flex gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 py-1.5 [scrollbar-width:none]">
-          {edits.map((x) => <EditChip key={x} id={x} on={x === id} onPick={() => pick(x)} />)}
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 py-1.5 [scrollbar-width:none]">
+          {edits.map((x) => <EditChip key={x} id={x} projectName={projectName} on={x === id} onPick={() => pick(x)} />)}
+          {showCost && !!e.costUsd && <span className="ml-auto shrink-0 px-2 text-xs text-zinc-500">AI so far: ${e.costUsd.toFixed(2)} at the API's prices</span>}
         </div>
       )}
       {tab ? (
@@ -525,12 +640,12 @@ function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id
   );
 }
 
-function EditChip({ id, on, onPick }: { id: string; on: boolean; onPick: () => void }) {
+function EditChip({ id, projectName, on, onPick }: { id: string; projectName?: string; on: boolean; onPick: () => void }) {
   const name = useEdit(id).data?.name ?? "";
   return (
-    <button type="button" onClick={onPick} aria-pressed={on}
+    <button type="button" onClick={onPick} aria-pressed={on} title={name}
       className={cn("shrink-0 rounded-md px-2.5 py-1 text-xs", on ? "bg-zinc-500/15 text-foreground" : "text-zinc-500 hover:text-foreground")}>
-      {name}
+      {shortEditName(name, projectName)}
     </button>
   );
 }

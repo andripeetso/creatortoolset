@@ -323,7 +323,7 @@ async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut
  */
 export async function critiqueStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   const d = readDraft(edit.id, variant);
-  if (!d || !existsSync(previewFile(edit.id, variant))) throw new Error(`Make ${variant || "the"} preview first`);
+  if (!d || !existsSync(previewFile(edit.id, variant))) throw new Error("The preview video is missing — click Send to Review to render it");
   const { due, ...looked } = d;
   // `skipped`: the look or the fix that could not be made, said on the Review version and kept with the draft
   const file = async (c: Critique | undefined, skipped?: string) => {

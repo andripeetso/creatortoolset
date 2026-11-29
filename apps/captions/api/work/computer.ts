@@ -636,6 +636,7 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
       if (p.startsWith(`editor/${pkg.job.editId}/`)) delete changed.put[p.slice(`editor/${pkg.job.editId}/`.length)];
     }
     const uploads: string[] = [];
+    const mustUpload = (rel: string) => pkg.job.kind === "preview" && rel === `editor/${pkg.job.editId}/previews/${pkg.job.variant}.mp4`;
     for (const rel of listed) {
       const file = path.join(env.dataDir, rel);
       const res = await c.raw(`work/${id}/file?path=${encodeURIComponent(rel)}`, {
@@ -645,9 +646,11 @@ export async function runJob(pkg: WorkPackage, o: WorkerOptions): Promise<"done"
         signal: ctl.signal,
         duplex: "half",
       } as RequestInit);
-      // the server files what it accepted and skips the rest (api/work/result.ts)
+      // the server files what it accepted and skips the rest (api/work/result.ts), except a size/server error or the preview itself must fail the step
       if (res.ok) uploads.push(rel);
-      else console.warn(`[work] step ${id}: the server refused ${rel} (${res.status})`);
+      else if ("done" in outcome && (res.status === 413 || res.status >= 500 || mustUpload(rel))) {
+        throw new Error(res.status === 413 ? `The server rejected ${path.basename(rel)} as too large (413)` : `Could not send ${path.basename(rel)} to the server (${res.status})`);
+      } else console.warn(`[work] step ${id}: the server refused ${rel} (${res.status})`);
     }
     let kept: Record<string, string> | undefined;
     if (pkg.job.kind === "post" && changed.put["post.json"]) kept = (JSON.parse(changed.put["post.json"]) as Record<string, { files?: Record<string, string> }>)[pkg.job.variant]?.files;
