@@ -10,13 +10,14 @@ import type { Draft, Edit, Timeline } from "@contracts/editor";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const fake = vi.hoisted(() => ({ edit: null as unknown as Edit, draft: null as unknown as Draft }));
-vi.mock("@/lib/editor", async (orig) => ({ ...(await orig<typeof import("@/lib/editor")>()), getEdit: async () => fake.edit }));
+const fake = vi.hoisted(() => ({ edits: {} as Record<string, Edit>, project: { name: "Folder", ids: [] as string[] }, draft: null as unknown as Draft }));
+vi.mock("@/lib/editor", async (orig) => ({ ...(await orig<typeof import("@/lib/editor")>()), getEdit: async (id: string) => fake.edits[id]! }));
 vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => true }));
 vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), editorsOnMac: async () => [] }));
 vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
-const { EditProjectPage } = await import("./ProjectView");
+vi.mock("../EditorPage", async (orig) => ({ ...(await orig<typeof import("../EditorPage")>()), useProjectEdits: () => fake.project }));
+const { EditProjectPage, ProjectPage } = await import("./ProjectView");
 
 const items = (n: number) => Array.from({ length: n }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never);
 const tracks = (clips: number, voice = 0): Timeline["tracks"] => ({
@@ -34,16 +35,20 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function open(e: Edit, clips: number, voice = 0) {
-  fake.edit = e;
+async function mount(node: React.ReactElement, url: string, clips: number, voice = 0) {
   fake.draft = { timeline: { name: "v1", fps: 25, width: 1080, height: 1920, sources: {}, tracks: tracks(clips, voice), markers: [] }, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null } as unknown as Draft;
-  vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/drafts/v1") ? new Response(JSON.stringify(fake.draft)) : new Response(null, { status: 404 })));
+  vi.stubGlobal("fetch", async (u: string) => (String(u).endsWith("/drafts/v1") ? new Response(JSON.stringify(fake.draft)) : new Response(null, { status: 404 })));
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  await act(async () => root!.render(<MemoryRouter initialEntries={["/editor/e1"]}><EditProjectPage id="e1" /></MemoryRouter>));
+  await act(async () => root!.render(<MemoryRouter initialEntries={[url]}>{node}</MemoryRouter>));
   await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
   const named = (text: string) => [...host.querySelectorAll<HTMLElement>("a,button")].filter((x) => x.textContent?.trim() === text);
   return { host, named };
+}
+
+async function open(e: Edit, clips: number, voice = 0) {
+  fake.edits = { [e.id]: e };
+  return mount(<EditProjectPage id={e.id} />, `/editor/${e.id}`, clips, voice);
 }
 
 describe("the edit's page", () => {
@@ -68,5 +73,26 @@ describe("the edit's page", () => {
     const { host } = await open(edit({ handMade: true }), 1, 1);
     expect(host.querySelector('[aria-label="Voice enhancer"]')).not.toBeNull();
     expect(host.querySelector("nav")).toBeNull();
+  });
+
+  it("a timeline cut by hand with finished jobs: Activity shows with no Run again button", async () => {
+    const { host, named } = await open(edit({ handMade: true, sources: ["ver_a"], jobs: [{ id: 1, kind: "preview", variant: "v1", state: "done", attempts: 1, error: null }] }), 1);
+    expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Activity"]);
+    expect(named("Run again")).toEqual([]);
+  });
+
+  it("a project folder with a hand-made edit first: the edit switcher stays up so another edit's tabs can be opened", async () => {
+    fake.edits = {
+      hand: edit({ id: "hand", name: "Manual cut", handMade: true }),
+      ai: edit({ id: "ai", name: "AI cut", jobs: [{ id: 1, kind: "analyze", variant: "", state: "done", attempts: 1, error: null }] }),
+    };
+    fake.project = { name: "Mixed", ids: ["hand", "ai"] };
+    const { host } = await mount(<ProjectPage folder="f1" />, "/editor/p/f1", 1);
+    const chip = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+    expect(chip("Manual cut")).toBeDefined();
+    expect(chip("AI cut")).toBeDefined();
+    await act(async () => chip("AI cut")!.click());
+    await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
+    expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Script", "Media", "Brief", "Activity"]);
   });
 });

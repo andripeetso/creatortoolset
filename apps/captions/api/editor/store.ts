@@ -137,9 +137,18 @@ export function unreadNote(id: string): string | undefined {
 
 /** The version made last (its draft written most recently): what a note in chat is about, and of `names` the one the list's Open timeline opens. */
 export function newestDraft(id: string, names = draftNames(id).filter((n) => n.startsWith("v"))): string | undefined {
-  const at = (n: string) => statSync(path.join(editDir(id), "drafts", `${n}.json`)).mtimeMs;
+  const at = new Map(
+    names.map((n) => {
+      try {
+        return [n, statSync(path.join(editDir(id), "drafts", `${n}.json`)).mtimeMs] as const;
+      } catch {
+        // saveDraft moves <name>.json aside before writing its replacement
+        return [n, 0] as const;
+      }
+    }),
+  );
   // written in the same instant: the later name, the first card of its page
-  return [...names].reverse().sort((a, b) => at(b) - at(a))[0];
+  return [...names].reverse().sort((a, b) => at.get(b)! - at.get(a)!)[0];
 }
 
 /** What the steps found, each in its own file beside edit.json, so a step never overwrites a change the user made meanwhile. */
@@ -799,14 +808,15 @@ export function jobsOf(id: string): EditJob[] {
   });
 }
 
-export function summaryOf(e: EditMeta): EditSummary {
+export function summaryOf(e: EditMeta, drafts?: string[]): EditSummary {
   // a step the person stopped is saved as failed with "Stopped" (worker.ts): `stopped` keeps it off Home's failed list
   const row = libraryDb().prepare("SELECT kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY id DESC LIMIT 1").get(e.id) as
     { kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
   const last = row ? { kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);
   // every run starts with analyze: a version with none was cut by hand on an empty timeline
-  const handMade = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id) && draftNames(e.id).length > 0;
+  const analyzed = row?.kind === "analyze" || (!!row && !!libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id));
+  const handMade = !analyzed && (drafts ?? draftNames(e.id)).length > 0;
   return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(handMade ? { handMade: true as const } : {}) };
 }
 
@@ -827,16 +837,17 @@ export function viewOf(e: EditMeta): Edit {
   delete meta.byTool; // the server's own mark (finished.ts): `meta` is this call's own copy
   const a = readStep(e.id, "analysis");
   const p = readStep(e.id, "plan");
-  const cards = cardsView(e.id, draftNames(e.id));
+  const drafts = draftNames(e.id);
+  const cards = cardsView(e.id, drafts);
   const jobs = jobsOf(e.id);
-  const passes = passesView(e, draftNames(e.id), jobs.some((j) => j.state === "queued" || j.state === "running"));
+  const passes = passesView(e, drafts, jobs.some((j) => j.state === "queued" || j.state === "running"));
   return {
     ...meta,
-    ...summaryOf(e),
+    ...summaryOf(e, drafts),
     jobs,
     eyeline: e.eyeline ?? {},
     ...(a?.eyeline ? { eyelineFound: a.eyeline } : {}),
-    drafts: draftNames(e.id),
+    drafts,
     sentences: a?.sentences.length ?? 0,
     lines: p?.lines ?? [],
     plans: p?.plans ?? [],

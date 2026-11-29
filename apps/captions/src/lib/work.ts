@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Clapperboard, NotebookPen, type LucideIcon } from "lucide-react";
-import { canUse, useMe } from "@/lib/auth";
+import { canChange, canUse, useMe } from "@/lib/auth";
 import { listEdits, openOf } from "@/lib/editor";
 import { useSessionSummaries } from "@/lib/workshop-summary";
 import { useWorkspace } from "@/lib/workspace";
@@ -53,13 +53,14 @@ export function useRecentWork(): WorkItem[] | null {
   // what was fetched, and for which project: another project's list is never shown, not even for a moment
   const [got, setGot] = useState<{ project: string | null; items: WorkItem[] } | null>(null);
   const user = me?.username;
+  const editable = canChange(me, "editor");
   useEffect(() => {
     if (!me) return;
     let live = true;
     const own = webPlugins.flatMap((p) => p.work ?? []).filter((w) => !w.gate || canUse(me, w.gate));
     const loads = own.map((w) => w.list(project).then((rows) => rows.map((r): WorkItem => ({ key: `${w.kind}:${r.id}`, kind: w.kind, icon: w.icon, title: r.title, to: r.to, at: r.at, ...(r.busy ? { busy: true } : {}) }))));
     if (canUse(me, "editor") && !webPlugins.some((p) => p.replaces?.editor))
-      loads.push(listEdits(project).then((rows) => rows.map((e): WorkItem => ({ key: `edit:${e.id}`, kind: "Edit", icon: Clapperboard, title: e.name, to: `/editor/${e.id}`, open: openOf(e), at: e.updatedAt, ...(e.last?.state === "running" ? { busy: true } : {}) }))));
+      loads.push(listEdits(project).then((rows) => rows.map((e): WorkItem => ({ key: `edit:${e.id}`, kind: "Edit", icon: Clapperboard, title: e.name, to: `/editor/${e.id}`, open: openOf(e, editable), at: e.updatedAt, ...(e.last?.state === "running" ? { busy: true } : {}) }))));
     // a list that fails is left out: the rest still shows
     void Promise.allSettled(loads).then((done) => live && setGot({ project, items: done.flatMap((d) => (d.status === "fulfilled" ? d.value : [])) }));
     return () => {
@@ -67,7 +68,7 @@ export function useRecentWork(): WorkItem[] | null {
     };
     // the person, not the object: `me` is a new object on every read of the account
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, project]);
+  }, [user, project, editable]);
   const fetched = got?.project === project ? got.items : null;
   return useMemo(() => {
     if (!me || (fetched === null && sessions === null)) return null;

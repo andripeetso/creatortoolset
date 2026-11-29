@@ -8,7 +8,7 @@ const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "edito
 // set before the modules load: env.ts reads DATA_DIR once, at import
 process.env.DATA_DIR = dir;
 
-const { draftNames, editDir, handCut, plainWhy, readDraft, restoreRevision, saveDraft } = await import("./store");
+const { draftNames, editDir, handCut, newestDraft, plainWhy, readDraft, restoreRevision, saveDraft } = await import("./store");
 const { emptyTracks } = await import("./timeline");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -29,6 +29,12 @@ describe("AI Editor draft revisions", () => {
     expect(readdirSync(path.join(editDir(id), "drafts")).sort()).toEqual(["v1.json", "v1.r1.json", "v1.r2.json"]);
     expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r1.json"), "utf8")).timeline.name).toBe("first");
     expect(draftNames(id)).toEqual(["v1"]);
+  });
+
+  it("newestDraft does not throw when a draft file is briefly absent mid-save", async () => {
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c6";
+    await saveDraft(id, "v1", { timeline: draft("v1"), notes: [] });
+    expect(newestDraft(id, ["v1", "v2"])).toBe("v1");
   });
 
   it("finds the person's newest cut by hand among the revisions once a cut not theirs replaced it, and puts it back", async () => {

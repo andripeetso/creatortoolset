@@ -169,9 +169,10 @@ editorApp.get("/", async (c) => {
 /** Every edit `user` sees, newest first, with the project it is in, how many versions it has and its newest one's Review still. */
 async function listFor(user: SessionUser): Promise<EditSummary[]> {
   return (await seenBy(user)).map(({ e, projectId }) => {
-    const names = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
+    const drafts = draftNames(e.id);
+    const names = drafts.filter((n) => !e.marks?.[n]?.trashedAt);
     const still = newestStill(e.id, names);
-    return { ...summaryOf(e), ...(projectId ? { projectId } : {}), versionCount: names.length, ...(names.length ? { newest: newestDraft(e.id, names)! } : {}), ...(still ? { still } : {}), ...(waitsGo(e) ? { waits: "go" as const } : {}) };
+    return { ...summaryOf(e, drafts), ...(projectId ? { projectId } : {}), versionCount: names.length, ...(names.length ? { newest: newestDraft(e.id, names)! } : {}), ...(still ? { still } : {}), ...(waitsGo(e) ? { waits: "go" as const } : {}) };
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 

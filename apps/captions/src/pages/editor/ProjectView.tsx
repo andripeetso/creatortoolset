@@ -325,7 +325,7 @@ function VersionCard({ e, n, d, state, editor, editable, onEdit, refresh, onErro
     acts(
       !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle, on: () => void run(async () => onEdit(await reviseDraft(e.id, n))),
         title: "Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved" },
-      !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle, on: () => void review() },
+      !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing, on: () => void review() },
       // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here
       !!d?.handCut && editable && { label: "Restore your cut", icon: RotateCcw, off: !!job, on: () => void run(async () => onEdit(await restoreCut(e.id, n))), title: "The cut made by hand, in place of this one made after it" },
       !!e.style?.animation && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
@@ -489,8 +489,9 @@ function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id
   const e = edit.data;
   const [params, setParams] = useSearchParams();
   const tabs = e ? tabsOf(e) : [];
-  if (!e || !tabs.length) return null;
-  const tab: Tab = (tabs.find((t) => t.key === params.get("tab")) ?? tabs[0]!).key;
+  // a project's edit switcher stays up even when the picked edit has no tabs, so the other edits' tabs stay reachable
+  if (!e || (!edits && !tabs.length)) return null;
+  const tab: Tab | undefined = (tabs.find((t) => t.key === params.get("tab")) ?? tabs[0])?.key;
   return (
     <section className="min-w-0 rounded-xl border border-zinc-500/20">
       {edits && (
@@ -498,22 +499,28 @@ function EditTabs({ id, edits, pick }: { id: string; edits?: string[]; pick: (id
           {edits.map((x) => <EditChip key={x} id={x} on={x === id} onPick={() => pick(x)} />)}
         </div>
       )}
-      <nav className="flex gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 [scrollbar-width:none]">
-        {tabs.map((t) => (
-          <button key={t.key} type="button" aria-pressed={tab === t.key}
-            onClick={() => setParams((cur) => { const n = new URLSearchParams(cur); if (t === tabs[0]) n.delete("tab"); else n.set("tab", t.key); return n; }, { replace: true })}
-            className={cn("relative shrink-0 px-3 py-2.5 text-sm", tab === t.key ? "text-foreground" : "text-zinc-500 hover:text-foreground")}>
-            {t.label}
-            {tab === t.key && <span className="absolute inset-x-2 bottom-0 h-0.5 rounded bg-violet-500" />}
-          </button>
-        ))}
-      </nav>
-      <div className="p-4">
-        {tab === "script" && <ScriptTab e={e} onEdit={edit.set} />}
-        {tab === "media" && <MediaTab e={e} onEdit={edit.set} />}
-        {tab === "brief" && <BriefTab e={e} onEdit={edit.set} />}
-        {tab === "activity" && <ActivityTab e={e} onEdit={edit.set} />}
-      </div>
+      {tab ? (
+        <>
+          <nav className="flex gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 [scrollbar-width:none]">
+            {tabs.map((t) => (
+              <button key={t.key} type="button" aria-pressed={tab === t.key}
+                onClick={() => setParams((cur) => { const n = new URLSearchParams(cur); if (t === tabs[0]) n.delete("tab"); else n.set("tab", t.key); return n; }, { replace: true })}
+                className={cn("relative shrink-0 px-3 py-2.5 text-sm", tab === t.key ? "text-foreground" : "text-zinc-500 hover:text-foreground")}>
+                {t.label}
+                {tab === t.key && <span className="absolute inset-x-2 bottom-0 h-0.5 rounded bg-violet-500" />}
+              </button>
+            ))}
+          </nav>
+          <div className="p-4">
+            {tab === "script" && <ScriptTab e={e} onEdit={edit.set} />}
+            {tab === "media" && <MediaTab e={e} onEdit={edit.set} />}
+            {tab === "brief" && <BriefTab e={e} onEdit={edit.set} />}
+            {tab === "activity" && <ActivityTab e={e} onEdit={edit.set} />}
+          </div>
+        </>
+      ) : (
+        <p className="p-4 text-sm text-zinc-500">No activity yet</p>
+      )}
     </section>
   );
 }
@@ -768,7 +775,7 @@ function ActivityTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   return (
     <div className="grid gap-3">
       {error && <p className="text-sm text-red-400">{error}</p>}
-      {editable && (
+      {editable && (busy || !e.handMade) && (
         <div className="flex gap-2">
           {busy ? (
             <Button size="sm" variant="outline" onClick={() => void act(stopEdit(e.id))}><Square className="h-3.5 w-3.5" /> Stop</Button>
