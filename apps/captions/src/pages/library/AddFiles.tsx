@@ -1,0 +1,76 @@
+import { useRef, useState } from "react";
+import { hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
+import { addRefused } from "@/lib/library";
+import { addImports, useImportQueue } from "@/lib/import-queue";
+import { thisMacBridge } from "@/lib/thisMac";
+import { useImportQuestion } from "./Import";
+import { ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
+
+/**
+ * Adding files to a Media Library, the same on the Library page and in the AI Editor's Media Pool: the one sheet of an add
+ * (processing, and copy or use where they are for files from outside, ./Import.tsx), then the import queue
+ * (lib/import-queue.ts), which the top bar's import indicator shows. `dialog` is the sheet: render it once on the page.
+ */
+export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onError }: {
+  library: LibrarySummary | null | undefined;
+  watch: WatchStatus | null | undefined;
+  /** the manual folder open on the page, when the files go in there */
+  folder: string | null;
+  /** the open folder's Blur faces answer: "no" leaves its files as they are */
+  folderBlur?: string;
+  faceBlur: boolean;
+  onError: (message: string) => void;
+}) {
+  const libId = library?.id;
+  const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
+  const importQ = useImportQuestion({ serverHere: !!watch?.allowed, onError });
+  // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
+  // setting says so (Library settings and Settings → Media Library, UploadSelect). A ref: an add's own answer can change it
+  const upload = useRef(library ? uploadSent(library.settings) : "none");
+  upload.current = library ? uploadSent(library.settings) : "none";
+  const macRemote = !!thisMacBridge() && !watch?.allowed;
+  const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
+
+  // a big upload says first what preparing it takes; the sheet asks how the files come in and what they get. Resolves to
+  // the import queue's keys of the files added (none when the add was refused, cancelled or had no files)
+  const add = async (files: FileList | File[] | null, paths?: Map<File, string>): Promise<number[]> => {
+    if (!files?.length) return [];
+    if (addRefused(library)) {
+      onError("Upload is off for this workspace, so files can't be added from this computer.");
+      return [];
+    }
+    const all = Array.from(files); // before the picker is cleared
+    const look = await importQ.prepare(all, paths);
+    // picked or dropped in the Mac app on its own server: they are added where they are (lib/library.ts uploadFile)
+    // indexed on this Mac: nothing uploads either
+    const here = onMac || (look.paths ? look.paths.size === all.length : false);
+    // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
+    // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
+    const outside = await importQ.outside(look, all);
+    const c = await chooseImport(all.length, outside);
+    if (!c) return [];
+    const copies = await importQ.answer(look, outside, c.copy);
+    return copies ? queue(all, here, look.paths, copies, c) : [];
+  };
+
+  // Processing: two ticks, Blur faces and Generate proxies, each from the library's and the folder's settings. Blur faces
+  // is a choice where this Mac can blur (an owner or admin may untick it where the library blurs; a member's file is
+  // always blurred there); Generate proxies always is
+  const chooseImport = (count: number, outside: { count: number }): Promise<(ImportChoice & { start: Processing }) | null> => {
+    const libraryBlurs = !!library?.settings.blurFaces;
+    const start: Processing = { blur: libraryBlurs && folderBlur !== "no", proxy: !!library && makesProxies(library.settings) };
+    const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed);
+    return new Promise((done) => setImportAsk({ id: Date.now(), count, start, blurOffered, outside: outside.count, done: (c) => (setImportAsk(null), done(c && { ...c, start })) }));
+  };
+
+  // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
+  const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { start: Processing }): number[] => {
+    if (!libId) return [];
+    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac, hostsOriginals: hostsOriginals(upload.current) });
+    addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
+    const items = useImportQueue.getState().items;
+    return files.flatMap((f) => items.filter((u) => u.file === f).slice(-1).map((u) => u.key));
+  };
+
+  return { add, dialog: <ImportChoices ask={importAsk} /> };
+}

@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, Clapperboard, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
-import { hostsOriginals, hostsProxies, levelOf, LIBRARY_WORDS, makesProxies, uploadSent } from "@contracts/library";
+import { hostsOriginals, hostsProxies, LIBRARY_WORDS, uploadSent } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -46,11 +46,11 @@ import {
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { thisMacBridge } from "@/lib/thisMac";
-import { addRefused, scanWatchNow, setAssetBlur } from "@/lib/library";
+import { scanWatchNow, setAssetBlur } from "@/lib/library";
 import { canChange, useAuth, useMe } from "@/lib/auth";
 import { createEmpty } from "@/lib/editor";
 import { faceBlurOn } from "./library/face-blur";
-import { ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./library/ImportChoices";
+import { useAddFiles } from "./library/AddFiles";
 import { useWorkspace } from "@/lib/workspace";
 import { confirmDialog } from "@/lib/dialogs";
 import { undoable } from "@/lib/undo";
@@ -59,7 +59,7 @@ import { warmThumbs } from "@/lib/warm-thumbs";
 import { ClipPanel } from "./library/ClipPanel";
 import { AssetRow, AssetTile, LIST_CONTAINER, PhotoMasonry, RowFrame, TileFrame } from "./library/ClipCards";
 import { ImportSummary, PlaceholderTile, commonAspect, going, placeholderShown, placeholderWide, summaryLine } from "./library/Placeholders";
-import { addImports, cancelImports, onImported, retryImport, useImportQueue } from "@/lib/import-queue";
+import { cancelImports, onImported, retryImport, useImportQueue } from "@/lib/import-queue";
 import { ClipView } from "./library/ClipView";
 import { FoundInClips } from "./library/FoundInClips";
 import { clipHref, folderMoveOptions, folderTo, foldersAt, holdsClips, moveOptions, moveSteps, takesFolders, trailOf } from "./library/folders";
@@ -71,7 +71,7 @@ import { thisMacDevice } from "@/lib/providers";
 import { LibrarySettings, needsAttention } from "./library/LibrarySettings";
 import { useLibraryDrop } from "./library/LibraryDrop";
 import { EmptyDrop } from "./library/EmptyDrop";
-import { CantRead, lookForNew, lookedLine, useImportQuestion, useWaitingFolders } from "./library/Import";
+import { CantRead, lookForNew, lookedLine, useWaitingFolders } from "./library/Import";
 import { repairPictures, repairStrips } from "@/lib/onMac";
 import { SourceMediaItems } from "./library/SourceMediaItems";
 import { useOrganize } from "./library/Organize";
@@ -163,8 +163,6 @@ export default function LibraryPage() {
   const [sourceList, setSources] = useState<{ id: string; label: string }[] | null>(null); // null: not read yet
   const sources = sourceList ?? [];
   const picker = useRef<HTMLInputElement>(null);
-  // the add's own choices (./library/ImportChoices.tsx): processing and location for these files
-  const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
   const seq = useRef(0);
   const loading = useRef<string | null>(null); // the cursor of the page on its way
   const loc = useLocation();
@@ -424,50 +422,14 @@ export default function LibraryPage() {
   const [pickingAll, setPickingAll] = useState<string | null>(null); // the view whose every clip is being read for Select all
 
 
-  // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's
-  // upload setting says so (Library settings and Settings → Media Library, UploadSelect). A ref: an add's own answer
-  // can change it for the files it starts
-  // Blur faces: a new file is not blurred, so it is indexed where it is and nothing is sent (uploadSent)
+  // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
+  // setting says so (Library settings and Settings → Media Library, UploadSelect)
   const upload = useRef(library ? uploadSent(library.settings) : "none");
   upload.current = library ? uploadSent(library.settings) : "none";
   const macRemote = !!thisMacBridge() && !watch?.allowed;
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
-
-  // a big upload says first what preparing it takes (time, and money on whose AI and keys); the first add, or one from a
-  // new place, asks how the files come in (./library/Import.tsx)
-  const addFiles = async (files: FileList | File[] | null, paths?: Map<File, string>) => {
-    if (!files?.length) return;
-    if (addRefused(library)) return setError("Upload is off for this workspace, so files can't be added from this computer.");
-    const all = Array.from(files); // before the picker is cleared
-    const look = await importQ.prepare(all, paths);
-    // picked or dropped in the Mac app on its own server: they are added where they are (lib/library.ts uploadFile)
-    // indexed on this Mac: nothing uploads either
-    const here = onMac || (look.paths ? look.paths.size === all.length : false);
-    // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
-    // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
-    const outside = await importQ.outside(look, all);
-    const c = await chooseImport(all.length, outside);
-    if (!c) return;
-    const copies = await importQ.answer(look, outside, c.copy);
-    if (copies) start(all, here, look.paths, copies, c);
-  };
-
-  // Processing: two ticks, Blur faces and Generate proxies, each from the library's and the folder's settings. Blur faces
-  // is a choice where this Mac can blur (an owner or admin may untick it where the library blurs; a member's file is
-  // always blurred there); Generate proxies always is
-  const chooseImport = (count: number, outside: { count: number }): Promise<(ImportChoice & { start: Processing }) | null> => {
-    const libraryBlurs = !!library?.settings.blurFaces;
-    const start: Processing = { blur: libraryBlurs && openFolder?.blur !== "no", proxy: !!library && makesProxies(library.settings) };
-    const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed);
-    return new Promise((done) => setImportAsk({ id: Date.now(), count, start, blurOffered, outside: outside.count, done: (c) => (setImportAsk(null), done(c && { ...c, start })) }));
-  };
-
-  // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
-  const start = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { start: Processing }) => {
-    if (!libId) return;
-    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac, hostsOriginals: hostsOriginals(upload.current) });
-    addImports(files, { libraryId: libId, folderId: into ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
-  };
+  // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
+  const { add: addFiles, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
   // a file of this library went in: its clips (and the folder's count) read again
   useEffect(
     () =>
@@ -482,7 +444,6 @@ export default function LibraryPage() {
 
   const saved = (l: LibrarySummary) => setLibraries((all) => all?.map((x) => (x.id === l.id ? l : x)) ?? all);
   const organize = useOrganize({ onSaved: saved, setFolders: folderList.set });
-  const importQ = useImportQuestion({ serverHere: !!watch?.allowed, onError: setError });
   const drop = useLibraryDrop({ library, ignore: DRAG, readsFolders: !!watch?.allowed, addFiles, onError: setError });
 
   const create = async () => {
@@ -1509,7 +1470,7 @@ export default function LibraryPage() {
       {sharing && libId && (
         <ClipShare libraryId={libId} assetId={sharing.id} versionId={sharing.versionId} title={sharing.title} open onOpenChange={(o) => !o && setSharing(null)} />
       )}
-      <ImportChoices ask={importAsk} />
+      {importDialog}
       <FolderSettingsDialog
         folder={setting}
         name={!readOnly}

@@ -48,20 +48,9 @@ export function useLibraryDrop({
       if (!libraryId || !e.dataTransfer.files.length) return;
       e.preventDefault();
       e.stopPropagation();
-      // the Mac app with the server elsewhere: each file gets its place on this Mac from the drop's own paths, so it is
-      // indexed where it is (lib/onMac.ts) instead of uploaded
-      const onMac = !readsFolders && !!thisMacBridge();
-      const items = onMac ? droppedOnMac() : undefined;
-      // takes the drop's items now: they are gone after the event
-      droppedFiles(e.dataTransfer, readsFolders ? droppedOnMac : undefined).then(
-        async (d) => {
-          const dropped = (await items) ?? [];
-          // a folder holding any workspace's Media folder (~/Movies with each workspace's inside): nothing of it goes in
-          const holds = await holdsMediaFolder([...new Set([...d.folders, ...dropped.filter((i) => i.folder).map((i) => i.path)])]);
+      readDropped(e.dataTransfer, readsFolders).then(
+        ({ files, paths, holds }) => {
           if (holds) return onError(holds);
-          // a folder's files: only what the library takes (a loose file dropped by itself goes in as it is)
-          const files = d.files.filter((f) => !inFolder(f) || MEDIA.test(f.name));
-          const paths = onMac ? pathsInDrop(files, dropped, d.paths) : d.paths;
           if (files.length) void addFiles(files, paths.size ? paths : undefined);
         },
         (x: unknown) => onError(x instanceof Error ? x.message : String(x)),
@@ -70,4 +59,22 @@ export function useLibraryDrop({
   };
 
   return { props, dropping, dialog: null };
+}
+
+/** The files of a drop for a Media Library: a dropped folder's media files and loose files, and where each is on this Mac
+ *  (`paths`, the Mac app's). `holds`: a folder holding a workspace's Media folder, of which nothing goes in. Reads the drop
+ *  now: its items are gone after the event. */
+export async function readDropped(dt: DataTransfer, readsFolders: boolean): Promise<{ files: File[]; paths: Map<File, string>; holds?: string }> {
+  // the Mac app with the server elsewhere: each file gets its place on this Mac from the drop's own paths, so it is
+  // indexed where it is (lib/onMac.ts) instead of uploaded
+  const onMac = !readsFolders && !!thisMacBridge();
+  const items = onMac ? droppedOnMac() : undefined;
+  const d = await droppedFiles(dt, readsFolders ? droppedOnMac : undefined);
+  const dropped = (await items) ?? [];
+  // a folder holding any workspace's Media folder (~/Movies with each workspace's inside): nothing of it goes in
+  const holds = await holdsMediaFolder([...new Set([...d.folders, ...dropped.filter((i) => i.folder).map((i) => i.path)])]);
+  if (holds) return { files: [], paths: new Map(), holds };
+  // a folder's files: only what the library takes (a loose file dropped by itself goes in as it is)
+  const files = d.files.filter((f) => !inFolder(f) || MEDIA.test(f.name));
+  return { files, paths: onMac ? pathsInDrop(files, dropped, d.paths) : d.paths };
 }

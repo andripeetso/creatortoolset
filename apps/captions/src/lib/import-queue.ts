@@ -148,7 +148,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         : null
       : await gates.server(() => alreadyThere(lib, u.file, () => ctl.signal.aborted || patch(u.key, { status: "checking", error: undefined })).catch(() => null));
     ctl.signal.throwIfAborted();
-    if (dup) return patch(u.key, { status: "duplicate", sent: u.file.size, error: undefined });
+    if (dup) return patch(u.key, { status: "duplicate", sent: u.file.size, error: undefined, assetId: dup });
     // copied into the library's folder on this Mac first (the Mac app does it), then taken in from there
     if (u.copyTo && here) {
       const from = here;
@@ -161,7 +161,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
       patch(u.key, { status: "uploading", sent: 0, error: undefined });
       return uploadFile(lib, u.file, (sent, inPlace) => patch(u.key, { sent, inPlace }), u.folderId, at, { signal: ctl.signal, onMac: u.mac, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy });
     });
-    patch(u.key, r.duplicateOf || r.duplicate ? { status: "duplicate", sent: u.file.size } : { status: "added", sent: u.file.size, assetId: r.assetId });
+    patch(u.key, r.duplicateOf || r.duplicate ? { status: "duplicate", sent: u.file.size, assetId: r.duplicateOf ?? undefined } : { status: "added", sent: u.file.size, assetId: r.assetId });
     for (const fn of landed) fn(lib, u.folderId);
   } catch (e) {
     if (ctl.signal.aborted) {
