@@ -329,12 +329,12 @@ describe.skipIf(rootReplaced)("a cut from six recordings", () => {
     // what was finished in the workspace rides the plan's setup (styles.ts finishedProfile, with footageProfile)
     expect(asked).toContain('Finished here: 1 "Hard edit" edit, 25 s.');
     const v1 = readStep(id, "shots")!.v1!;
-    // the arena's first picture is the castle run's: the busiest stretch not shown yet takes its place
+    // the arena's first picture is the castle run's: the arena's stretch nearest the planned one, not shown yet, takes its place
     expect(v1.plan.shots.map((s) => s.src)).toEqual([
       { source: "ver_1", inS: 0 },
       { source: "ver_2", inS: 6 },
       { source: "ver_3", inS: 12 },
-      { source: "ver_4", inS: 18 },
+      { source: "ver_4", inS: 6 },
     ]);
     expect(v1.notes).toContain("1 shot showed a picture already in the edit: the next best footage not shown yet is in its place");
     const coverage = {

@@ -164,8 +164,8 @@ describe("the same picture is shown once", () => {
       { shots: [{ src: "S1", in: 0, dur: 1 }, { src: "S1", in: 30, dur: 1 }, { src: "S2", in: 12.5, dur: 1 }] },
       { index, targetS: 0, size: { w: 1080, h: 1920, fps: 30 }, fixedSize: true, gen: [] },
     );
-    // the third shot showed S1's first picture: the busiest stretch not shown takes its place
-    expect(plan.shots[2]!.src).toEqual({ source: "ver_b", inS: 42 });
+    // the third shot showed S1's first picture: the stretch of S2 nearest 12.5 not shown takes its place, not S2's busiest
+    expect(plan.shots[2]!.src).toEqual({ source: "ver_b", inS: 18 });
     expect(notes).toContain("1 shot showed a picture already in the edit: the next best footage not shown yet is in its place");
     const phs = plan.shots.map((s) => {
       const at = s.src as { source: string; inS: number };

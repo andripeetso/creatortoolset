@@ -350,7 +350,7 @@ Make exactly the kind of edit the brief asks for, whatever it is: a hard edit cu
 
 Write the edit as shots played one after another from 0, with no gaps. Times are seconds. When a song leads, cut on its beats (given as seconds in the edit) and land the hits (punch, flash, shake, stutter, zoomblur) on its strong beats. An effect's time is inside its shot, from 0.
 
-Never use the same moment of a source twice: each shot is a different stretch of footage. Show each action once too: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again. Spread the shots over every source and over each source's whole length; the listed shots are the strongest moments, spread out for you. When the brief says what to open with, the first shot is that. Never make the edit longer than the length given.
+Never use the same moment of a source twice: each shot is a different stretch of footage. Show each action once too: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again. When the brief doesn't set the order, tell what happens in the order it happened: from one source, a later moment never plays before an earlier one, and an action's start plays before its end (walking up before pouring, pouring before serving). The listed shots are the strongest moments, spread out for you. When the brief says what to open with, the first shot is that. Never make the edit longer than the length given.
 
 Answer with JSON only, in this shape:
 {"plans":[{"kind":"the brief's words for this kind of edit","variation":"what sets this version apart","lead":"song","shots":[{"src":"S1","in":12.5,"dur":1.0,"speed":1,"fx":[{"type":"punch","at":0,"amount":1.2}],"enter":"cut","frame":"fill","sound":"off","why":"a few words"}],"texts":[{"at":0,"dur":1.5,"text":"words on screen","place":"middle"}]}]}
@@ -677,17 +677,19 @@ export function picturesAt(s: IndexSource, inS: number, span: number): string[] 
 const shownAlready = (phs: string[], shown: string[]) => phs.some((p) => shown.some((q) => samePicture(p, q)));
 
 /**
- * The next best stretch not in the cut, for `span` seconds: one whose picture is not shown yet, with the most action,
- * then clear, then from another source than `not`, then long enough on its own. Only sources with shot descriptions.
+ * The next best stretch not in the cut, for `span` seconds: one whose picture is not shown yet, nearest the planned
+ * moment `want` in its own source (so the story keeps its order), else with the most action, then clear, then long
+ * enough on its own. Only sources with shot descriptions.
  */
-export function nextBest(index: FootageIndex, used: Map<string, Array<[number, number]>>, shown: string[], span: number, not: string): { source: IndexSource; inS: number } | undefined {
+export function nextBest(index: FootageIndex, used: Map<string, Array<[number, number]>>, shown: string[], span: number, want: { id: string; inS: number }): { source: IndexSource; inS: number } | undefined {
   let best: { source: IndexSource; inS: number; key: number[] } | undefined;
   const ahead = (p: number[], q: number[]) => { const k = p.findIndex((v, j) => v !== q[j]); return k >= 0 && p[k]! > q[k]!; };
   for (const s of index.sources) {
     if (!pictured(s) || !logged(s)) continue;
     for (const x of s.shots) {
       if (x.a + span > s.dur + 1e-6 || !clearOf(used.get(s.id) ?? [], x.a, span, 0) || junkAt(s, x.a, span) || shownAlready(picturesAt(s, x.a, span), shown)) continue;
-      const key = [flawless(x), x.action ?? 0, x.clear ? 1 : 0, s.id !== not ? 1 : 0, x.b - x.a >= span ? 1 : 0, x.quality ?? 1];
+      const own = s.id === want.id;
+      const key = [flawless(x), own ? 1 : 0, own ? -Math.abs(x.a - want.inS) : 0, x.action ?? 0, x.clear ? 1 : 0, x.b - x.a >= span ? 1 : 0, x.quality ?? 1];
       if (!best || ahead(key, best.key)) best = { source: s, inS: x.a, key };
     }
   }
@@ -702,8 +704,19 @@ export function nextBest(index: FootageIndex, used: Map<string, Array<[number, n
 export const byAction = (s: IndexSource): IndexShot[] =>
   [...s.shots].sort((p, q) => flawless(q) - flawless(p) || (q.action ?? 0) - (p.action ?? 0) || Number(!!q.clear) - Number(!!p.clear) || (q.quality ?? 1) - (p.quality ?? 1));
 
-/** A moment not in the edit yet, `span` long: the best free one of the least used source, never a picture the cut shows already (`shown`). */
-function spare(index: FootageIndex, used: Map<string, Array<[number, number]>>, span: number, shown: string[]): { source: IndexSource; inS: number } | undefined {
+/**
+ * A moment not in the edit yet, `span` long, never junk or a picture the cut shows already (`shown`): the free one
+ * nearest `near` in its own source (the planned moment, so the story keeps its order), else the best free one of the
+ * least used source.
+ */
+export function spare(index: FootageIndex, used: Map<string, Array<[number, number]>>, span: number, shown: string[], near?: { id: string; inS: number }): { source: IndexSource; inS: number } | undefined {
+  const own = near && index.sources.find((s) => s.id === near.id);
+  if (own && pictured(own)) {
+    const taken = used.get(own.id) ?? [];
+    const ats = [near.inS, ...own.shots.map((x) => x.a)].flatMap((w) => freeIn(taken, span, w, own.dur) ?? []);
+    const at = [...new Set(ats)].sort((x, y) => Math.abs(x - near.inS) - Math.abs(y - near.inS)).find((x) => !junkAt(own, x, span) && !shownAlready(picturesAt(own, x, span), shown));
+    if (at !== undefined) return { source: own, inS: at };
+  }
   const pics = index.sources.filter(pictured).sort((a, b) => (used.get(a.id)?.length ?? 0) - (used.get(b.id)?.length ?? 0));
   for (const s of pics)
     for (const x of logged(s) ? byAction(s) : shotPool(s, poolSize(index))) {
@@ -969,7 +982,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
       }
       if (logged(source) && (free === undefined || shownAlready(picturesAt(source, free, span), shown))) {
         // a picture the cut shows already, junk, or no room left in this source: the next best stretch not shown yet
-        const other = nextBest(c.index, used, shown, span, source.id);
+        const other = nextBest(c.index, used, shown, span, { id: source.id, inS });
         if (!other) {
           gone++;
           continue;
@@ -1377,7 +1390,7 @@ export function coverageOf(edit: Pick<EditMeta, "sources">, index: FootageIndex,
 
 /**
  * The last look before a plan is drawn, so no shot is a frame of nothing: each shot's middle frame
- * as it will show (its crop, frameJunk). One that is dark, flat or a screen of menus is moved to the best moment no
+ * as it will show (its crop, frameJunk). One that is dark, flat or a screen of menus is moved to the nearest moment no
  * shot shows yet (spare: never junk, never a picture the cut shows, the bad stretch left out), its crop placed again; up to LOOKS tries a shot. Counts
  * the shots moved. A shot with no clean moment left keeps its picture; one showing a moment of `before` (the last
  * version, whose kept shots were looked at then) is left as it is.
@@ -1406,6 +1419,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
   for (const s of plan.shots) {
     if (!("source" in s.src) || signal?.aborted || shown(s)) continue;
     const n = span(s);
+    const planned = { id: s.src.source, inS: s.src.inS };
     for (let k = 0; k < LOOKS; k++) {
       const src = s.src as { source: string; inS: number };
       const at = byId.get(src.source);
@@ -1414,7 +1428,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
       // a file this server can't read keeps its picture, as an unreadable frame does (frameJunk)
       const f = await file(src.source).catch(() => "");
       if (!f || !(await frameJunk(f, src.inS + n / 2, at, shape, s.focus ?? (shape ? { x: 0.5, y: 0.5 } : undefined), signal))) break;
-      const other = spare(index, used, n, pictures);
+      const other = spare(index, used, n, pictures, planned);
       if (!other) break;
       used.set(other.source.id, [...(used.get(other.source.id) ?? []), [other.inS, other.inS + n]]);
       pictures.push(...picturesAt(other.source, other.inS, n));
@@ -1431,7 +1445,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
 const LOOKS = 4;
 
 /** What the last look moved, as the plan's notes say it. */
-const lookedNote = (n: number) => `${n} ${n === 1 ? "shot's picture was" : "shots' pictures were"} dark, empty or a screen of the game's menus as cropped: another moment instead`;
+const lookedNote = (n: number) => `${n} ${n === 1 ? "shot's picture was" : "shots' pictures were"} dark, empty or a menu screen as cropped: a nearby moment instead`;
 
 /** The draft of a planned version: its sources and generated clips, laid as a timeline. */
 export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedVersion, signal: AbortSignal): Promise<void> {
