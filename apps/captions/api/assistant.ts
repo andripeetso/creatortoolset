@@ -379,6 +379,8 @@ interface TurnInput {
   note?: string;
   /** The client keeps uploading after the reply ends: the reply starts without waiting for its videos. */
   later?: true;
+  /** Retry: ask the chat's last question again in place (TurnInput `again`). */
+  again?: true;
   /** Its videos still on their way when the reply starts. */
   uploading?: Array<{ id: string; name: string }>;
   /** The workspace picked for a new chat (its first message only: a chat keeps the one it has). */
@@ -447,7 +449,7 @@ function parseTurn(raw: unknown): TurnInput {
       }
     : undefined;
   const ai = b.ai === null ? null : b.ai === undefined ? undefined : readSelection(b.ai);
-  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
+  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
 }
 
 /** A turn's `ai`, checked for shape (its model goes to the AI program as an argument); whose AI it is, sendTurn checks. */
@@ -2282,8 +2284,12 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   chat.workspace ??= ws;
   // and is back at work in it: a chat put away till later is no longer away
   chat.snooze = undefined;
+  // Retry: the failed reply goes and its question is asked again as it stands, not said a second time
+  const [lastAsk, failed] = chat.messages.slice(-2);
+  const again = input.again && lastAsk?.role === "user" && failed?.role === "assistant" && failed.status === "error" ? lastAsk : undefined;
+  if (again) chat.messages.pop();
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
-  const asked: AssistantMessage = {
+  const asked: AssistantMessage = again ?? {
     id: randomUUID(),
     role: "user",
     text: input.text,
@@ -2298,7 +2304,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
-  chat.messages.push(asked, reply);
+  chat.messages.push(...(again ? [] : [asked]), reply);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
     const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name)];
     void nameChat(u.username, chat.id, { text: input.text, project: project?.name, page: input.context?.title, visible: input.context?.visible, quote: input.context?.selection, attachments }, chat.ai);

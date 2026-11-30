@@ -209,6 +209,8 @@ export interface AssistantTurnInput {
    * once, is told which videos are still on their way, and the tools that take them wait for them.
    */
   later?: true;
+  /** Retry: the chat's last question is asked again in place, its failed reply dropped, instead of a new message. */
+  again?: true;
   /**
    * Ids of the caller's own Media Library uploads (POST /api/library/here/uploads, the iPhone app's upload road) for the
    * files sent with the message: each is a Media Library add (AssistantAdd). The message is saved at once and its reply

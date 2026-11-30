@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "assistant-core-"));
 process.env.APP_SECRET = "assistant-core-secret";
@@ -257,6 +257,21 @@ describe("a tool asks before it deletes", () => {
     const card = (await viewOf(cookie)).messages.at(-1)!.confirms![0]!;
     expect((await app.request(`/api/assistant/confirms/${card.id}`, { method: "POST", ...json({ yes: true }, { cookie }) })).status).toBe(200);
     expect(await list()).not.toContain(made.id);
+  });
+});
+
+describe("Retry", () => {
+  it("asks the failed question again in place: the failed reply goes, the question is not said twice", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Cut the tiny video");
+    await app.request(`/api/devices/relay/${t.job.id}/fail`, { method: "POST", ...json({ error: "The Mac lost the job" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)).toMatchObject({ status: "error" }));
+    const before = (await viewOf(cookie)).messages.length;
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Cut the tiny video", again: true }, { cookie }) })).status).toBe(202);
+    const after = (await viewOf(cookie)).messages;
+    expect(after.length).toBe(before);
+    expect(after.slice(-2).map((m: AssistantMessage) => [m.role, m.text])).toEqual([["user", "Cut the tiny video"], ["assistant", ""]]);
+    await finish((await claim()).id);
   });
 });
 

@@ -401,7 +401,7 @@ export function AssistantDock() {
   // the current project's colour, like the home page's tools (violet when Settings → Appearance turns it off)
   const tint = { "--tint": "rgb(var(--violet-600))" } as React.CSSProperties; // the project's colour (data-tint on <html>)
 
-  const send = async (it: Omit<Queued, "id">): Promise<boolean> => {
+  const send = async (it: Omit<Queued, "id">, again?: true): Promise<boolean> => {
     stopSpeaking();
     unlockAudio();
     setBusy(true);
@@ -412,6 +412,7 @@ export function AssistantDock() {
       // a new chat is filed in the workspace picked for it (a chat that has one keeps it)
       ...(useWorkspace.getState().currentProjectId ? { workspace: useWorkspace.getState().currentProjectId! } : {}),
       ...(it.ai !== undefined ? { ai: it.ai } : {}),
+      ...(again ? { again } : {}),
     };
     // a message goes to the chat it was written in, even when another one is open by now
     const r = it.chat && view?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
@@ -1075,7 +1076,7 @@ export function AssistantDock() {
               // the last reply failed or was cut off (a restart, the Mac gone): send the question again
               const retry =
                 !quiet && i === all.length - 1 && m.status === "error" && asked?.role === "user" && !thinking && !busy
-                  ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}) })
+                  ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}) }, true)
                   : undefined;
               // the newest reply's buttons (offer_choices) answer it in one press, until something else is said
               const choose = i === all.length - 1 && m.status === "done" && m.choices?.length && !thinking && !busy ? chipSend : undefined;
