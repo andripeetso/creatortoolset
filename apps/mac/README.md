@@ -42,6 +42,8 @@ Build settings are environment variables, read by `scripts/build-app.sh` at buil
 | `BUNDLE_ID` | `com.creatortoolset.mac` | Bundle id. An installed build keeps its own id, or it can't receive its updates |
 | `APP_NAME` | `Creator Toolset` | The name in the menu bar and the Dock |
 | `DEFAULT_SERVER` | none | A server added to the Servers list once, on first launch (https, or localhost) |
+| `CT_SKIP_NATIVE_EDITOR` | unset | `1` builds without the native editor, so the build needs no Rust: the AI Editor's drafts open in the page's own editor |
+| `CARGO_TARGET_DIR` | `apps/editor-native/target` | Where cargo builds the native editor (`aarch64-apple-darwin`) |
 
 These can also live in `apps/mac/build.env` (git-ignored; copy `build.env.example`). The file is read first, and a
 setting already in the environment wins over it, so `release.sh`'s public feed and key are never overridden by it.
@@ -338,6 +340,18 @@ one at most once a minute). A crash of the app itself is macOS's report in
 - Drag and drop: a drop zone on the page gets the files as on the web. A file dropped
   anywhere else is ignored, so it can't replace the page.
 - The site's `confirm` and `prompt` show as Mac dialogs; WebKit would otherwise show nothing.
+- The AI Editor's drafts open in a native editor inside this window, not in a window or an app of its own.
+  `scripts/build-app.sh` builds it from `apps/editor-native` (`cargo build -p filmcraft-embed`) into
+  `Contents/Frameworks/libfilmcraft_embed.dylib`, and `FilmcraftEmbed.swift` loads its six functions
+  (`apps/editor-native/apps/embed/include/filmcraft_embed.h`). It draws into the layer of a view that lies under the
+  web view (`EmbeddedEditorView.swift`). The page leaves a see-through slot and says where it is and what it drew over
+  it (the `native-editor:viewport:` ask), so the page's menus, dialogs and toasts show above the editor. The pointer
+  in the slot is the editor's (`AppWebView.hitTest`), a press there gives it the keyboard, and a press on the page
+  takes the keyboard back. The page asks for the rest (`native-editor:open:`, `save`, `close`…) and
+  `NativeEditorBridge.swift` passes it on to the editor's control server, on a port of this Mac only, with a token
+  made for each launch. The editor is made at the first draft and lives until the app quits. A build without it, and
+  an older app, answer no `embedded` in `native-editor:status`, and the page opens its own editor.
+  `CT_EDITOR_DYLIB=<full path>` runs a library of your own (with `swift run`, which has none).
 
 ## The menu bar
 
@@ -570,6 +584,9 @@ between launches; Sign out on the site clears it. The one secret the app keeps i
 - `Sources/CreatorToolsetMac/Dictation/`: dictation (`Dictation.swift` the settings, the first press and the keys'
   routing; `Keys.swift` the taps; `Audio.swift`, `HALInput.swift` the microphone; `Whisper.swift` the model;
   `Controller.swift` the loop; `Paste.swift` the paste; `Pill.swift`; `History.swift` History and Transcribe a file).
+- `Sources/CreatorToolsetMac/NativeEditorBridge.swift`: the page's `native-editor:` asks, the editor's control
+  server calls, its events; `EmbeddedEditorView.swift`: the editor's view under the page (frames, pointer, keyboard,
+  drops); `FilmcraftEmbed.swift`: the library's functions; `NativeEditorMedia.swift`: an edit's files on this Mac.
 - `Sources/CreatorToolsetMac/Logic.swift`: the pure helpers the tests cover.
 - `Tests/CreatorToolsetMacTests/LogicTests.swift`: the pure helpers (site address, cookies, downloads, notes).
 - `Tests/CreatorToolsetMacTests/AlphaVideoTests.swift`: the see-through video (the packed download's name and

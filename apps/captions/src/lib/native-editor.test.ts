@@ -1,19 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeNativeEditor,
-  focusNativeEditor,
   hasNativeEditor,
   nativeEditorNleRun,
   nativeEditorNleState,
   nativeEditorStatus,
   onNativeEditorEvent,
   openNativeEditor,
-  PREFER_WEB_EDITOR_KEY,
-  prefersWebEditor,
   pruneNativeUnusedSources,
   relinkNativeEditor,
   saveNativeEditor,
-  setPreferWebEditor,
+  setNativeEditorViewport,
   type NativeEditorEvent,
 } from "./native-editor";
 
@@ -39,16 +36,6 @@ function setupMacNative(postMessage: (m: string) => Promise<unknown>) {
   return { win, postMessage };
 }
 
-function setupStorage() {
-  const map = new Map<string, string>();
-  vi.stubGlobal("localStorage", {
-    getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
-    setItem: (k: string, v: string) => void map.set(k, v),
-    removeItem: (k: string) => void map.delete(k),
-  });
-  return map;
-}
-
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -68,28 +55,12 @@ describe("hasNativeEditor detection", () => {
   });
 });
 
-describe("web editor fallback preference", () => {
-  it("defaults to false and persists under ct.editor.preferWeb", () => {
-    const store = setupStorage();
-    expect(PREFER_WEB_EDITOR_KEY).toBe("ct.editor.preferWeb");
-    expect(prefersWebEditor()).toBe(false);
-
-    setPreferWebEditor(true);
-    expect(store.get("ct.editor.preferWeb")).toBe("1");
-    expect(prefersWebEditor()).toBe(true);
-
-    setPreferWebEditor(false);
-    expect(store.has("ct.editor.preferWeb")).toBe(false);
-    expect(prefersWebEditor()).toBe(false);
-  });
-});
-
 describe("Mac native editor bridge wire contract", () => {
-  it("queries status, opens, focuses, saves, relinks, prunes unused, and closes with exact message prefixes", async () => {
+  it("queries status, opens at a rectangle, says where the slot is, saves, relinks, prunes unused, and closes with exact message prefixes", async () => {
     const sent: string[] = [];
     setupMacNative(async (msg) => {
       sent.push(msg);
-      if (msg === "native-editor:status") return { available: true, running: true, open: true, editId: "e1", draftName: "v1", dirty: false, localCount: 2 };
+      if (msg === "native-editor:status") return { available: true, embedded: true, running: true, open: true, editId: "e1", draftName: "v1", dirty: false, localCount: 2 };
       if (msg.startsWith("native-editor:open:")) return { ok: true };
       if (msg === "native-editor:save") return { ok: true };
       if (msg.startsWith("native-editor:relink:")) return { ok: true };
@@ -98,12 +69,13 @@ describe("Mac native editor bridge wire contract", () => {
     });
 
     const st = await nativeEditorStatus();
-    expect(st).toEqual({ available: true, running: true, open: true, editId: "e1", draftName: "v1", dirty: false, localCount: 2 });
+    expect(st).toEqual({ available: true, embedded: true, running: true, open: true, editId: "e1", draftName: "v1", dirty: false, localCount: 2 });
 
-    const opened = await openNativeEditor({ editId: "e1", draftName: "v1", bundle: { editId: "e1" } });
+    const rect = { visible: true, x: 0, y: 96, width: 1200, height: 700, interactive: true, holes: [{ x: 1100, y: 700, width: 56, height: 56 }] };
+    const opened = await openNativeEditor({ editId: "e1", draftName: "v1", bundle: { editId: "e1" }, rect });
     expect(opened).toEqual({ ok: true });
 
-    await focusNativeEditor();
+    await setNativeEditorViewport({ ...rect, interactive: false });
     const saved = await saveNativeEditor();
     expect(saved).toEqual({ ok: true });
 
@@ -113,8 +85,8 @@ describe("Mac native editor bridge wire contract", () => {
 
     expect(sent).toEqual([
       "native-editor:status",
-      `native-editor:open:${JSON.stringify({ editId: "e1", draftName: "v1", bundle: { editId: "e1" } })}`,
-      "native-editor:focus",
+      `native-editor:open:${JSON.stringify({ editId: "e1", draftName: "v1", bundle: { editId: "e1" }, rect })}`,
+      `native-editor:viewport:${JSON.stringify({ ...rect, interactive: false })}`,
       "native-editor:save",
       `native-editor:relink:${JSON.stringify({ localKey: "local_1", versionId: "ver_99", source: { versionId: "ver_99", fps: 25 } })}`,
       "native-editor:prune-unused",
@@ -126,6 +98,11 @@ describe("Mac native editor bridge wire contract", () => {
     vi.stubGlobal("window", {});
     vi.stubGlobal("document", { documentElement: { dataset: {} } });
     expect(await nativeEditorStatus()).toEqual({ available: false });
+    // a Mac app from before the editor was drawn in its window says nothing of it
+    setupMacNative(async () => ({ available: true }));
+    expect((await nativeEditorStatus()).embedded).toBeUndefined();
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", { documentElement: { dataset: {} } });
     expect((await openNativeEditor({ editId: "e1", draftName: "v1" })).ok).toBe(false);
     expect((await saveNativeEditor()).ok).toBe(false);
 

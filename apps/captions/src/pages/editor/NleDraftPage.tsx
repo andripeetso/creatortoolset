@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { Check, ChevronRight, Clapperboard, CornerUpLeft, Download, ExternalLink, Eye, Globe, Loader2, MoreHorizontal, RefreshCw, Save, Upload } from "lucide-react";
+import { AlertCircle, Check, ChevronRight, CornerUpLeft, Download, Eye, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
 import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -18,21 +18,19 @@ import { confirmDialog, promptDialog } from "@/lib/dialogs";
 import { editorSource, useHere } from "@/lib/here";
 import { macPlaces } from "@/lib/thisMac";
 import {
-  closeNativeEditor,
   fetchNativeBundle,
-  focusNativeEditor,
   hasNativeEditor,
   nativeEditorNleRun,
   nativeEditorNleState,
   nativeEditorStatus,
   onNativeEditorEvent,
   openNativeEditor,
-  prefersWebEditor,
   pruneNativeUnusedSources,
   relinkNativeEditor,
   saveNativeEditor,
-  setPreferWebEditor,
+  setNativeEditorViewport,
   type NativeEditorEvent,
+  type NativeViewport,
 } from "@/lib/native-editor";
 import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, saveTimeline, type NleAsk } from "@/lib/editor";
 import { onImported } from "@/lib/import-queue";
@@ -60,9 +58,9 @@ import { fileLine } from "@/pages/library/ClipCards";
  * from local files. What this server's renders don't draw is greyed (the draft's `renders`). While nothing is unsaved
  * the Viewer can show the render itself (Rendered): a planned edit opens on it, so its texts and effects show.
  *
- * On Mac with the native Metal editor available (lib/native-editor.ts), this page seamlessly hands off to the native
- * window and renders a lightweight Companion View while keeping AI Chat's live NLE bridge (`nle:<clientId>`) and
- * Creator Toolset's Review/Ingest/Chat workflows connected.
+ * In a Mac app that draws its own editor in the window (lib/native-editor.ts), under the page, this page is the bars
+ * and a slot that paints nothing: it tells the Mac app where the slot is and what of the page is over it, and keeps
+ * the chat's live bridge (`nle:<clientId>`), Review and local ingest going.
  */
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -72,10 +70,32 @@ const BIN_MIME = "application/x-ct-bin-clip";
 const OLD_SERVER: Renders = { edj_version: 1, tracks: {} };
 /** What the bin's drag carries: the clip's version id. */
 type BinClip = { versionId: string };
-type NativePhase = "off" | "checking" | "opening" | "open" | "closed" | "error";
+type NativePhase = "off" | "checking" | "opening" | "open" | "error";
 type NativeMutation = { run: () => Promise<void>; promise: Promise<void> | null; claim: () => void };
 
-/** Dedup set for AI Chat NLE requests handled while in Native Editor Companion mode (capped to avoid unbounded growth). */
+const MODAL_ROUTE = /^\/(?:settings|community|projects|usage)(?:\/|$)/;
+/** What takes the pointer and the keyboard for the page everywhere while it is open. Not a tooltip: it takes neither. */
+const OVERLAYS = '[data-radix-popper-content-wrapper]:not(:has([role="tooltip"])), [role="dialog"], [role="alertdialog"], [role="menu"]';
+/** What floats over the slot without being modal: the assistant, the toasts and what says so itself (the exports, the welcome). */
+const FLOATING = '[data-assistant-dock], [data-sonner-toast]:not([data-visible="false"]), [data-over-editor]';
+const HIDDEN: NativeViewport = { visible: false, x: 0, y: 0, width: 0, height: 0, interactive: false, holes: [] };
+// a popper's wrapper has no state of its own: its content, the first child, has
+const isOpen = (el: Element) => (el.getAttribute("data-state") ?? el.firstElementChild?.getAttribute("data-state")) !== "closed";
+
+/** Where the slot is in the window, whether the pointer is the editor's there, and what of the page floats over it. */
+function readViewport(slot: HTMLElement | null): NativeViewport {
+  const s = slot?.getBoundingClientRect();
+  if (!s?.width || !s.height) return HIDDEN;
+  const holes = [...document.querySelectorAll(FLOATING)].flatMap((el) => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return width > 0 && height > 0 && x < s.right && x + width > s.left && y < s.bottom && y + height > s.top ? [{ x, y, width, height }] : [];
+  });
+  // a modal route is read from the window: inside <Routes location> the router still says the page behind
+  const interactive = !MODAL_ROUTE.test(window.location.pathname) && ![...document.querySelectorAll(OVERLAYS)].some(isOpen);
+  return { visible: true, x: s.x, y: s.y, width: s.width, height: s.height, interactive, holes };
+}
+
+/** Dedup set for AI Chat NLE requests handled while the Mac app's editor is open (capped to avoid unbounded growth). */
 const NATIVE_TAKEN_MAX = 500;
 const nativeTaken = new Set<string>();
 function markNativeTaken(reqId: string) {
@@ -93,9 +113,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const edit = useCachedLoad<Edit>(`/api/editor/${id}`, () => getEdit(id));
   const e = edit.data;
   const nativeCapable = hasNativeEditor();
-  const [preferWeb, setPreferWeb] = useState(() => prefersWebEditor());
-  const [nativePhase, setNativePhase] = useState<NativePhase>(() => (nativeCapable && !prefersWebEditor() ? "checking" : "off"));
-  const [nativeError, setNativeError] = useState<string | null>(null);
+  const [nativePhase, setNativePhase] = useState<NativePhase>(() => (nativeCapable ? "checking" : "off"));
   const [nativeDirty, setNativeDirty] = useState(false);
   // the chat knows which version is open here and what the person changed by hand and has not saved yet
   const [unsaved, setUnsaved] = useState("");
@@ -103,14 +121,25 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const [nativeLocalCount, setNativeLocalCount] = useState<number | null>(null);
   const [nativeRetry, setNativeRetry] = useState(0);
   const [nativeAction, setNativeAction] = useState<"save" | "approve" | "back" | null>(null);
+  const hostSlotRef = useRef<HTMLDivElement | null>(null);
+  const sentRef = useRef("");
+  /** Tells the Mac app where the slot is, once per change. */
+  const sendViewport = useCallback((v: NativeViewport) => {
+    const now = JSON.stringify(v);
+    if (now === sentRef.current) return;
+    sentRef.current = now;
+    void setNativeEditorViewport(v);
+  }, []);
   const nativeDirtyRef = useRef(nativeDirty);
   nativeDirtyRef.current = nativeDirty;
   const nativePhaseRef = useRef(nativePhase);
   nativePhaseRef.current = nativePhase;
   const pendingNativeMutationsRef = useRef<NativeMutation[]>([]);
 
-  const inNativeMode = nativeCapable && !preferWeb && nativePhase !== "off";
+  const inNativeMode = nativePhase !== "off";
   const showWebEditor = !inNativeMode;
+  // the editor is drawn under the slot: only now does the page paint nothing there
+  const showNative = nativePhase === "open";
 
   const [draft, setDraft] = useState<Draft | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -196,15 +225,12 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const waiting = Object.keys(proxies).filter((v) => proxies[v] === "making" || proxies[v] === "light");
   const failed = Object.keys(proxies).filter((v) => proxies[v] === "failed");
 
-  // Seamless handoff to Mac Native Metal Editor when supported and not opting into Web Editor.
+  // Opens the draft in the Mac app's own editor, where the Mac app draws one in its window.
   useEffect(() => {
-    if (!nativeCapable || preferWeb) {
-      setNativePhase("off");
-      return;
-    }
+    if (!nativeCapable) return;
     let gone = false;
+    let asked = false;
     setNativePhase("checking");
-    setNativeError(null);
     setNativeDirty(false);
     setNativeChanges(0);
     setNativeLocalCount(null);
@@ -217,13 +243,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     void (async () => {
       const status = await nativeEditorStatus();
       if (gone) return;
-      if (!status.available) {
+      // a Mac app that does not draw the editor in its window gets the web editor, as a plain browser does
+      if (!status.available || !status.embedded) {
         setNativePhase("off");
         return;
       }
       setNativePhase("opening");
       try {
-        // Reattach without calling openNativeEditor if this exact draft is already open (avoids wiping unsaved edits in Rust).
+        // this draft is open there already: opening it again would drop its unsaved edits
         if (status.open && status.editId === id && status.draftName === name) {
           const d = await getDraft(id, name);
           if (gone) return;
@@ -231,9 +258,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           setFiled(d.filed ?? null);
           const dirty = Boolean(status.dirty);
           setNativeDirty(dirty);
-          setUnsaved(dirty ? "Unsaved edits in Native Editor" : "");
+          setUnsaved(dirty ? "Unsaved edits" : "");
           setNativeLocalCount(typeof status.localCount === "number" ? status.localCount : null);
-          void focusNativeEditor();
+          asked = true;
           setNativePhase("open");
           return;
         }
@@ -241,25 +268,50 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         if (gone) return;
         setDraft(bundle.draft);
         setFiled(bundle.draft.filed ?? null);
-        const opened = await openNativeEditor({ editId: id, draftName: name, bundle });
+        asked = true;
+        const opened = await openNativeEditor({ editId: id, draftName: name, bundle, rect: readViewport(hostSlotRef.current) });
         if (gone) return;
-        if (!opened.ok) {
-          setNativeError(opened.error ?? "Could not launch Native Metal Editor");
-          setNativePhase("error");
-          return;
-        }
-        setNativePhase("open");
-      } catch (x) {
-        if (gone) return;
-        setNativeError(message(x));
-        setNativePhase("error");
+        // it was given the slot: one that did not open must not take the pointer from Retry
+        if (!opened.ok) sendViewport(HIDDEN);
+        setNativePhase(opened.ok ? "open" : "error");
+      } catch {
+        if (!gone) setNativePhase("error");
       }
     })();
 
     return () => {
       gone = true;
+      // the editor stays open with its unsaved edits, and must not stay under the next page
+      if (asked) sendViewport(HIDDEN);
     };
-  }, [id, name, nativeCapable, preferWeb, nativeRetry]);
+  }, [id, name, nativeCapable, nativeRetry, sendViewport]);
+
+  // Keeps the Mac app in step with the slot: one read per frame, sent only when it changed.
+  useEffect(() => {
+    if (!showNative) return;
+    let frame = 0;
+    const sync = () => {
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        sendViewport(readViewport(hostSlotRef.current));
+      });
+    };
+    const sized = new ResizeObserver(sync);
+    if (hostSlotRef.current) sized.observe(hostSlotRef.current);
+    const changed = new MutationObserver(sync);
+    changed.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state"] });
+    // a toast or the assistant is still moving when it is added: read again where it lands
+    const moved = ["resize", "transitionend", "animationend"] as const;
+    for (const ev of moved) window.addEventListener(ev, sync);
+    sync();
+    return () => {
+      cancelAnimationFrame(frame);
+      sized.disconnect();
+      changed.disconnect();
+      for (const ev of moved) window.removeEventListener(ev, sync);
+      sendViewport(HIDDEN);
+    };
+  }, [showNative, sendViewport]);
 
   // Standard web draft load when not in native mode (plain browsers, iPhone, web fallback, or native unavailable).
   useEffect(() => {
@@ -345,17 +397,17 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     queueNativeMutation(() => pruneNativeUnusedSources());
   }, [queueNativeMutation]);
 
-  const confirmDiscardNativeEdits = useCallback(async (actionLabel: string): Promise<boolean> => {
+  const confirmDiscardNativeEdits = useCallback(async (): Promise<boolean> => {
     if (!nativeDirtyRef.current) return true;
     return confirmDialog({
-      title: "Discard unsaved native edits?",
-      body: `You have unsaved changes in the Native Metal Editor. ${actionLabel} will discard them — cancel to go back and save first (⌘S).`,
+      title: "Discard unsaved changes?",
+      body: "Changes made since the last save are discarded.",
       ok: "Discard changes",
       danger: true,
     });
   }, []);
 
-  // Provide an NleControl adapter in Native Companion mode so LocalIngestFunnel updates local preview state and
+  // Provide an NleControl adapter for the Mac app's editor so LocalIngestFunnel updates local preview state and
   // drains all pending relink/prune RPCs before triggering saveNativeEditor().
   useEffect(() => {
     if (!inNativeMode || !draft) return;
@@ -401,14 +453,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           for (const m of failed) {
             pendingNativeMutationsRef.current.push({ run: m.run, promise: null, claim: () => {} });
           }
-          const msg = errors[0] ?? "Could not sync relinked clips to Native Editor";
+          const msg = errors[0] ?? "Could not relink clips";
           setRefused(msg);
           toast.error(msg);
           return false;
         }
         const res = await saveNativeEditor();
         if (!res.ok) {
-          const msg = res.error ?? "Could not save in Native Editor";
+          const msg = res.error ?? "Could not save draft";
           setRefused(msg);
           toast.error(msg);
           return false;
@@ -423,7 +475,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     };
   }, [inNativeMode, draft]);
 
-  // Live AI Chat NLE bridge while in Native Editor Companion mode: stays subscribed across startup so asks never time out.
+  // Live AI Chat NLE bridge to the Mac app's editor: stays subscribed across startup so asks never time out.
   useEffect(() => {
     if (!inNativeMode) return;
     let on = true;
@@ -436,11 +488,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         }
         const phase = nativePhaseRef.current;
         if (phase === "checking" || phase === "opening") {
-          reply({ error: "Native Metal Editor is still opening this draft — try again in a moment." });
+          reply({ error: "The editor is still opening this draft — try again in a moment." });
           continue;
         }
         if (phase !== "open") {
-          reply({ error: "Native Metal Editor is not open for this draft." });
+          reply({ error: "The editor is not open for this draft." });
           continue;
         }
         if (a.kind === "state") {
@@ -487,7 +539,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     try {
       const res = await saveNativeEditor();
       if (!res.ok) {
-        const msg = res.error ?? "Could not save in Native Editor";
+        const msg = res.error ?? "Could not save draft";
         setRefused(msg);
         toast.error(msg);
         return false;
@@ -550,7 +602,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     setFunnel({ open: true, reason, after });
   }, [id, inNativeMode, name]);
 
-  // Listen for events pushed by the Mac native Metal editor window.
+  // Listen for events pushed by the Mac app's editor.
   const nativeEventRef = useRef<(ev: NativeEditorEvent) => void>(() => {});
   nativeEventRef.current = (ev) => {
     if (ev.editId && ev.editId !== id) return;
@@ -587,7 +639,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         setNativeDirty(ev.dirty);
         if (typeof ev.changes === "number") setNativeChanges(ev.changes);
         if (typeof ev.localCount === "number") setNativeLocalCount(ev.localCount);
-        setUnsaved(ev.dirty ? (ev.summary || "Unsaved edits in Native Editor") : "");
+        setUnsaved(ev.dirty ? (ev.summary || "Unsaved edits") : "");
         break;
       }
       case "point_chat": {
@@ -633,14 +685,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       case "switch_version": {
         if (ev.draftName && ev.draftName !== name) {
           const target = ev.draftName;
-          void confirmDiscardNativeEdits("Switching versions").then((ok) => {
+          void confirmDiscardNativeEdits().then((ok) => {
             if (ok) navigate(`/editor/${id}/${encodeURIComponent(target)}`);
           });
         }
         break;
       }
       case "closed": {
-        setNativePhase("closed");
+        setNativePhase("error");
         break;
       }
     }
@@ -649,20 +701,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     if (!inNativeMode) return;
     return onNativeEditorEvent((ev) => nativeEventRef.current(ev));
   }, [inNativeMode]);
-
-  const switchToWebEditor = async () => {
-    if (!(await confirmDiscardNativeEdits("Switching to the Web Editor"))) return;
-    setPreferWebEditor(true);
-    setPreferWeb(true);
-    setNativePhase("off");
-    void closeNativeEditor();
-  };
-
-  const switchToNativeEditor = () => {
-    setPreferWebEditor(false);
-    setPreferWeb(false);
-    setNativeRetry((n) => n + 1);
-  };
 
   // a local clip plays immediately from blob: or ctlocal://; a library clip plays from the server (its proxy, or the
   // original), or from this computer where the Mac app has its file (lib/here.ts editorSource)
@@ -739,22 +777,12 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       : "Approve this cut in Review";
 
   return (
-    <div className="flex h-dvh flex-col">
+    // one window high with no page scrollbar (data-fills-window): beside the slot its track would show the window behind.
+    // The bars over the Mac app's editor are dark in the light look too, as the editor is (owner, 2026-11-30): the
+    // text colour is set here again, or what inherits it keeps the light look's dark text
+    <div className={inNativeMode ? "dark flex h-dvh flex-col text-foreground" : "flex h-dvh flex-col"} data-fills-window={inNativeMode || undefined}>
       {/* the edit's name is the way to its page (its versions, Review, downloads); Editor goes to the list */}
       <AppBar tool="Editor" trail={e ? <><Link to={`/editor/${id}`} className="min-w-0 truncate text-zinc-500 hover:text-foreground">{e.name}</Link><ChevronRight className="mx-1.5 h-4 w-4 shrink-0 text-zinc-500" /><span className="truncate">{title}</span></> : title}>
-        {nativeCapable && preferWeb && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 px-2.5 text-xs"
-            onClick={switchToNativeEditor}
-            title="Open this draft in the Native Metal Editor"
-          >
-            <Clapperboard className="h-3.5 w-3.5 text-violet-400" />
-            <span className="hidden sm:inline">Use Native Editor</span>
-          </Button>
-        )}
         {editable && localCount > 0 && (
           <Button
             type="button"
@@ -766,6 +794,21 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             <Upload className="h-3.5 w-3.5" />
             <span>Process &amp; ingest ({localCount})</span>
           </Button>
+        )}
+        {showNative && editable && (
+          <>
+            {refused && (
+              <span className="flex min-w-0 max-w-64 items-center gap-1 text-xs text-red-400" title={refused}>
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{refused}</span>
+              </span>
+            )}
+            <Button type="button" size="sm" variant="outline" disabled={nativeAction !== null} onClick={() => void handleNativeSave()}>
+              {nativeAction === "save" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Save
+              {nativeDirty && <span role="img" aria-label="Unsaved changes" className="size-1.5 rounded-full bg-amber-400" />}
+            </Button>
+          </>
         )}
         <a
           href={exportUrl(id, name, "otio")}
@@ -785,6 +828,20 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           <Button asChild size="sm" variant="outline">
             <Link to={`/review/${filed.assetId}?v=${filed.n}`}><Eye className="h-4 w-4" /> <span className="hidden md:inline">In Review</span></Link>
           </Button>
+        )}
+        {showNative && editable && (
+          <>
+            <Button type="button" size="sm" variant="outline" disabled={nativeAction !== null || !!making} onClick={() => void handleNativeSendBack()}
+              title="Save your changes and open Chat to say what should change">
+              {nativeAction === "back" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CornerUpLeft className="h-4 w-4" />}
+              <span className="hidden md:inline">Send back</span>
+            </Button>
+            <Button type="button" size="sm" disabled={approveDisabled} onClick={() => void handleNativeApprove()} title={approveTitle}
+              className="bg-emerald-600 text-white hover:bg-emerald-500">
+              {nativeAction === "approve" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+              <span className="hidden md:inline">Approve</span>
+            </Button>
+          </>
         )}
         {editable && (
           <DropdownMenu>
@@ -829,10 +886,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           }}
         />
         {inNativeMode ? (
-          <div className="flex min-h-0 flex-1 flex-col bg-zinc-950 text-zinc-100">
+          <>
             {e && (
               <div
-                className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800/80 px-3"
+                className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800/80 bg-zinc-950 px-3 text-zinc-100"
                 onClickCapture={(ev) => {
                   if (!nativeDirtyRef.current) return;
                   const btn = (ev.target as HTMLElement | null)?.closest('span[role="group"][aria-label="Versions"] button');
@@ -849,7 +906,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                   );
                   const target = idx >= 0 ? visibleVersions[idx]?.name : undefined;
                   if (!target || target === name) return;
-                  void confirmDiscardNativeEdits("Switching versions").then((ok) => {
+                  void confirmDiscardNativeEdits().then((ok) => {
                     if (ok) navigate(`/editor/${e.id}/${encodeURIComponent(target)}`);
                   });
                 }}
@@ -857,164 +914,16 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                 <RoundBar e={e} name={name} />
               </div>
             )}
-            <div className="flex flex-1 items-center justify-center p-6">
-              {nativePhase === "checking" || nativePhase === "opening" ? (
-                <div className="flex max-w-md flex-col items-center gap-3 text-center">
-                  <Loader2 className="h-6 w-6 animate-spin text-violet-400" />
-                  <p className="text-sm font-medium text-zinc-100">
-                    {nativePhase === "checking" ? "Checking Native Metal Editor…" : "Opening in Native Metal Editor…"}
-                  </p>
-                  <p className="text-xs text-zinc-400">Hydrating {e?.name ?? id} · {title}</p>
-                  <Button type="button" size="sm" variant="ghost" className="mt-2 text-xs text-zinc-400 hover:text-zinc-100" onClick={() => void switchToWebEditor()}>
-                    <Globe className="mr-1.5 h-3.5 w-3.5" /> Switch to Web Editor
-                  </Button>
-                </div>
-              ) : nativePhase === "closed" ? (
-                <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 text-center">
-                  <div className="flex flex-col gap-1">
-                    <h2 className="text-sm font-semibold text-zinc-100">Native Editor closed</h2>
-                    <p className="text-xs text-zinc-400">{e?.name ?? id} · {title}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button type="button" size="sm" onClick={() => setNativeRetry((n) => n + 1)}>
-                      <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Reopen Native Editor
-                    </Button>
-                    <Button type="button" size="sm" variant="outline" onClick={() => void switchToWebEditor()}>
-                      <Globe className="mr-1.5 h-3.5 w-3.5" /> Open Web Editor
-                    </Button>
-                  </div>
-                </div>
-              ) : nativePhase === "error" ? (
-                <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-xl border border-red-500/30 bg-zinc-900/60 p-6 text-center">
-                  <div className="flex flex-col gap-1">
-                    <h2 className="text-sm font-semibold text-zinc-100">Could not open Native Metal Editor</h2>
-                    <p className="text-xs text-red-400">{nativeError ?? "An unexpected error occurred."}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button type="button" size="sm" onClick={() => setNativeRetry((n) => n + 1)}>
-                      <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Retry Native Editor
-                    </Button>
-                    <Button type="button" size="sm" variant="outline" onClick={() => void switchToWebEditor()}>
-                      <Globe className="mr-1.5 h-3.5 w-3.5" /> Switch to Web Editor
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex w-full max-w-lg flex-col gap-5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-6">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 rounded-full border border-violet-500/30 bg-violet-500/15 px-3 py-1 text-xs font-medium text-violet-200">
-                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                      Editing in Native Metal Editor
-                    </span>
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className={nativeDirty ? "text-amber-300" : "text-emerald-400"}>
-                        {nativeDirty ? (nativeChanges > 0 ? `Unsaved (${nativeChanges})` : "Unsaved changes") : "Saved"}
-                      </span>
-                      {localCount > 0 && (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
-                          {localCount === 1 ? "1 local clip" : `${localCount} local clips`}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-1">
-                    <h2 className="truncate text-base font-semibold text-zinc-100">{e?.name ?? id} · {title}</h2>
-                    <p className="text-xs text-zinc-400">
-                      AI Chat commands in this window edit your live native timeline directly.
-                    </p>
-                    {making && <p className="text-xs text-zinc-400">Rendering this version…</p>}
-                    {refused && <p className="text-xs text-red-400">{refused}</p>}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button type="button" size="sm" onClick={() => void focusNativeEditor()}>
-                      <ExternalLink className="mr-1.5 h-3.5 w-3.5" /> Focus Editor Window
-                    </Button>
-                    {editable && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={nativeAction !== null}
-                        onClick={() => void handleNativeSave()}
-                      >
-                        {nativeAction === "save" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
-                        Save
-                      </Button>
-                    )}
-                    {editable && localCount > 0 && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="bg-amber-500 text-zinc-950 hover:bg-amber-400"
-                        onClick={() => openIngestFunnel("manual")}
-                      >
-                        <Upload className="mr-1.5 h-3.5 w-3.5" /> Process &amp; ingest ({localCount})
-                      </Button>
-                    )}
-                    {filed && (
-                      <Button asChild size="sm" variant="outline">
-                        <Link to={`/review/${filed.assetId}?v=${filed.n}`}>
-                          <Eye className="mr-1.5 h-3.5 w-3.5" /> In Review
-                        </Link>
-                      </Button>
-                    )}
-                  </div>
-
-                  {editable && (
-                    <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 pt-4">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={nativeAction !== null || !!making}
-                        onClick={() => void handleNativeSendBack()}
-                        title="Save your changes and open Chat to say what should change"
-                      >
-                        {nativeAction === "back" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CornerUpLeft className="mr-1.5 h-3.5 w-3.5" />}
-                        Send back
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={approveDisabled}
-                        onClick={() => void handleNativeApprove()}
-                        title={approveTitle}
-                        className="bg-emerald-600 text-white hover:bg-emerald-500"
-                      >
-                        {nativeAction === "approve" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
-                        Approve
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="ml-auto text-xs text-zinc-400 hover:text-zinc-100"
-                        onClick={() => void switchToWebEditor()}
-                      >
-                        <Globe className="mr-1.5 h-3.5 w-3.5" /> Switch to Web Editor
-                      </Button>
-                    </div>
-                  )}
-
-                  {!editable && (
-                    <div className="flex items-center justify-end border-t border-zinc-800 pt-4">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="text-xs text-zinc-400 hover:text-zinc-100"
-                        onClick={() => void switchToWebEditor()}
-                      >
-                        <Globe className="mr-1.5 h-3.5 w-3.5" /> Switch to Web Editor
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              )}
+            {/* the Mac app draws the editor under this: while it is open nothing is painted here, up to <html> (index.css) */}
+            <div ref={hostSlotRef} data-editor-slot={showNative ? "open" : ""} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-3${showNative ? "" : " bg-background"}`}>
+              {nativePhase === "error" ? (
+                <>
+                  <p className="text-sm text-muted-foreground">Could not open the editor</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setNativeRetry((n) => n + 1)}>Retry</Button>
+                </>
+              ) : !showNative && <Loader2 role="status" aria-label="Opening" className="h-5 w-5 animate-spin text-muted-foreground" />}
             </div>
-          </div>
+          </>
         ) : initial && draft ? (
           <NleEditor initial={initial} resetKey={`${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
             bar={e ? <RoundBar e={e} name={name} /> : <span className="truncate text-[13px] font-medium text-zinc-200">{title}</span>}

@@ -26,15 +26,11 @@
 mod app_nap;
 mod appearance;
 mod args;
-mod audio;
-mod audio_in;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
-mod control_server;
 #[cfg(target_os = "linux")]
 mod dev_icon;
-mod file_filters;
 mod graphics;
 mod launch_profile;
 mod logging;
@@ -48,6 +44,7 @@ mod profile_root;
 mod window_raise;
 
 use args::{Cli, Launch};
+use filmcraft::{control_server, file_filters, host};
 use chrono::TimeZone;
 use filmcraft_engine::Session;
 use filmcraft_engine::autosave::{AutosaveConfig, default_data_dir};
@@ -288,7 +285,7 @@ fn main() -> eframe::Result {
     filmcraft_ui_egui::crash::install(log_dir);
     // OS hardware video decoders (VideoToolbox on macOS) in front of our own; Settings ▸ Playback ▸
     // Hardware decoding switches them off. Unsupported streams and failures use our decoders.
-    register_hardware_decoders();
+    host::register_hardware_decoders();
     // Which graphics backends and adapter the window starts with: `--graphics`, else the saved
     // mode, which moves on after starts that died before their window painted (a driver crash),
     // see graphics.rs.
@@ -307,7 +304,7 @@ fn main() -> eframe::Result {
     // The GPU export renderer creates its own wgpu instance with every backend; after a start
     // fell back, that would load the driver that failed. Exports then composite on the CPU.
     if graphics.mode() == graphics::Mode::Default {
-        register_gpu_frame_renderer();
+        host::register_gpu_frame_renderer();
     }
     // Nightly session health: a private record, finished only on a controlled exit, so a start
     // that never reached one (a crash, a kill, a driver hang) is reported next time. No document
@@ -535,18 +532,6 @@ fn start_autosave_if_needed(session: &mut Session, creator_toolset: bool, data_d
     }
 }
 
-fn attach_audio_devices(app: &mut FilmcraftApp) {
-    if std::env::var_os("FILMCRAFT_NO_AUDIO").is_some() {
-        return;
-    }
-    app.session.voiceover.input = Some(Box::new(audio_in::CpalIn::new(&app.session.prefs.audio_hardware.device_class)));
-    app.audio = Some(Box::new(audio::CpalOut::new()));
-    // The scrub grain gets its own output on its own thread (#2633): opening a device stream
-    // can take ~0.6 s, which must never happen in a playhead-drag frame.
-    let document_rate = app.session.active_sequence().map(|q| q.settings.sample_rate);
-    app.scrub_out = Some(Box::new(audio::CpalScrubOut::new(&app.session.prefs.audio_hardware, document_rate)));
-}
-
 /// What a Nightly window must say about the previous session (and that it cannot run the stable
 /// updater). `shown` records that a window posted an earlier interruption's notice, so the record
 /// is kept until someone has actually seen it.
@@ -662,23 +647,8 @@ fn app_creator(
         }
         // Keep device selection available even when the default device is unavailable.
         // Settings ▸ Audio Hardware is applied on the first frame (`apply_prefs`).
-        attach_audio_devices(&mut app);
-        app.hooks.pick_files = Some(Box::new(|exts: &[&str]| {
-            rfd::FileDialog::new()
-                .add_filter(filmcraft_ui_egui::i18n::t("Media"), &file_filters::extensions(exts))
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
-        }));
-        // Link Media ▸ Locate…, Attach Proxies, Reconnect Full Resolution: one path, not imported.
-        app.hooks.pick_file_for_relink = Some(Box::new(|exts: &[&str], _hint| {
-            rfd::FileDialog::new()
-                .add_filter(filmcraft_ui_egui::i18n::t("Media"), &file_filters::extensions(exts))
-                .pick_file()
-                .map(|p| p.to_string_lossy().to_string())
-        }));
+        host::attach_audio_devices(&mut app);
+        host::install_hooks(&mut app);
         app.hooks.pick_save = Some(Box::new(|name: &str| {
             rfd::FileDialog::new()
                 .add_filter(filmcraft_ui_egui::i18n::t("FilmCraft Project"), &file_filters::extensions(&["fcproj"]))
@@ -686,20 +656,6 @@ fn app_creator(
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         }));
-        app.hooks.pick_save_as = Some(Box::new(|filter: &str, exts: &[&str], name: &str| {
-            // a full path (Quick Export, Export mode) opens the dialog in its folder
-            let path = std::path::Path::new(name);
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter(filmcraft_ui_egui::i18n::t(filter), &file_filters::extensions(exts))
-                .set_file_name(path.file_name().map_or(name.into(), std::ffi::OsStr::to_string_lossy));
-            if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
-                dialog = dialog.set_directory(dir);
-            }
-            dialog.save_file().map(|p| p.to_string_lossy().to_string())
-        }));
-        app.hooks.pick_folder = Some(Box::new(|| rfd::FileDialog::new().pick_folder().map(|p| p.to_string_lossy().to_string())));
-        app.hooks.pick_folder_at =
-            Some(Box::new(|dir: &str| rfd::FileDialog::new().set_directory(dir).pick_folder().map(|p| p.to_string_lossy().into_owned())));
         // Linux: the XDG portal call blocks until the user chooses, which would stop the frame
         // loop (GNOME offers to force-quit the window after about five seconds, #260). Show the
         // dialog on its own thread instead; the app keeps running and acts on the answer.
@@ -707,27 +663,11 @@ fn app_creator(
         {
             app.hooks.run_dialog = Some(Box::new(run_dialog_off_thread));
         }
-        app.hooks.open_path = Some(Box::new(open_path));
-        // Help menu, About and Discord links (#642): eframe is built without its `links`
-        // feature, so `ctx.open_url` does nothing on the desktop. Detached, so a launcher
-        // that waits for the browser never freezes the UI.
-        app.hooks.open_url = Some(Box::new(|url: &str| open::that_detached(url).map_err(|e| e.to_string())));
-        app.hooks.clipboard_media = Some(Box::new(clipboard_media));
-        app.hooks.clipboard_text = Some(Box::new(|| arboard::Clipboard::new().ok()?.get_text().ok()));
-        // Settings ▸ General ▸ Interface Language ▸ System Language (#218).
-        app.hooks.cursor_screen_position = Some(Box::new(filmcraft_platform::cursor::cursor_screen_position));
-        app.hooks.system_languages = Some(Box::new(|| sys_locale::get_locales().collect()));
         // Settings ▸ Appearance ▸ Appearance Mode ▸ Sync with system on Linux desktops whose
         // compositor reports no theme to winit (no polling: see appearance.rs).
         app.hooks.system_theme = appearance::service();
         app.hooks.raise_without_focus = Some(Box::new(|| {
             window_raise::raise_without_focus();
-        }));
-        app.hooks.pick_open_file = Some(Box::new(|filter: &str, exts: &[&str]| {
-            rfd::FileDialog::new()
-                .add_filter(filmcraft_ui_egui::i18n::t(filter), &file_filters::extensions(exts))
-                .pick_file()
-                .map(|p| p.to_string_lossy().to_string())
         }));
         app.hooks.pick_open_project = Some(Box::new(|| {
             rfd::FileDialog::new()
@@ -769,94 +709,6 @@ fn app_creator(
         }
         Ok(Box::new(app))
     })
-}
-
-/// Files copied in the file manager, else an image, on the system clipboard (Paste, #611).
-fn clipboard_media() -> Option<filmcraft_ui_egui::ClipboardMedia> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    if let Ok(files) = clipboard.get().file_list()
-        && !files.is_empty()
-    {
-        return Some(filmcraft_ui_egui::ClipboardMedia::Files(files.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
-    }
-    let image = clipboard.get_image().ok()?;
-    Some(filmcraft_ui_egui::ClipboardMedia::Image { width: image.width, height: image.height, rgba: image.bytes.into_owned() })
-}
-
-/// Open a file in its default application, or reveal it in the file manager (Edit Original,
-/// Reveal Log Files).
-fn open_path(path: &str, reveal: bool) -> Result<(), String> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        if reveal {
-            c.arg("-R");
-        }
-        c.arg(path);
-        c
-    } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("explorer");
-        if reveal {
-            c.arg(format!("/select,{path}"));
-        } else {
-            c.arg(path);
-        }
-        c
-    } else {
-        // Linux file managers have no select-file flag: open the parent folder instead.
-        let mut c = std::process::Command::new("xdg-open");
-        let p = std::path::Path::new(path);
-        c.arg(if reveal { p.parent().unwrap_or(p) } else { p });
-        c
-    };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("can't open {path}: {e}"))
-}
-
-/// The GPU export frame renderer (filmcraft-gpu's off-screen compositor behind filmcraft-export's
-/// frame-renderer hook): exports with GPU rendering Auto composite on the GPU and fall back to the
-/// CPU reference renderer wherever it cannot.
-struct GpuFrameRenderer(filmcraft_gpu::ExportRenderer);
-
-impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
-    fn render(
-        &mut self,
-        project: &filmcraft_project::Project,
-        seq: filmcraft_project::ItemId,
-        t: filmcraft_time::Tick,
-        opts: filmcraft_render::RenderOptions,
-        sources: &dyn filmcraft_render::SourceProvider,
-    ) -> Option<filmcraft_render::Image> {
-        self.0.render(project, seq, t, opts, sources)
-    }
-
-    fn caps(&self) -> filmcraft_render::plan::DeviceCaps {
-        self.0.caps()
-    }
-
-    fn render_rgba8(
-        &mut self,
-        project: &filmcraft_project::Project,
-        seq: filmcraft_project::ItemId,
-        t: filmcraft_time::Tick,
-        opts: filmcraft_render::RenderOptions,
-        sources: &dyn filmcraft_render::SourceProvider,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        self.0.render_rgba8(project, seq, t, opts, sources)
-    }
-}
-
-fn register_gpu_frame_renderer() {
-    filmcraft_export::register_frame_renderer(|| {
-        filmcraft_gpu::ExportRenderer::new().map(|r| Box::new(GpuFrameRenderer(r)) as Box<dyn filmcraft_export::FrameRenderer>)
-    });
-}
-
-/// Put the OS hardware video decoders in front of our own. Registered in a statement of its own:
-/// a log macro does not evaluate its arguments while no logger takes its level, which left the
-/// hardware decoders out of every run.
-fn register_hardware_decoders() -> filmcraft_platform::Availability {
-    let hardware = filmcraft_platform::register();
-    log::info!("hardware decoding: {hardware:?}");
-    hardware
 }
 
 /// Local UTC offset at a unix time (auto-save file names and recovery times use local time).
@@ -1064,7 +916,7 @@ mod tests {
     #[test]
     fn startup_registers_the_hardware_decoders_without_a_logger() {
         assert!(!log::log_enabled!(log::Level::Info));
-        let hardware = super::register_hardware_decoders();
+        let hardware = super::host::register_hardware_decoders();
         // always on macOS and Windows; on Linux when a VA-API driver or NVIDIA's driver (NVDEC) is there
         let expected = cfg!(any(target_os = "macos", target_os = "windows"))
             || (cfg!(target_os = "linux") && matches!(hardware, filmcraft_platform::Availability::Available(_)));

@@ -638,7 +638,9 @@ fn draw_clips(
                 app.auto.add("timeline.gap", gap.intersect(content), "Selected gap");
             }
         }
-        for it in &tr.items {
+        // a clip being dragged is drawn after the track's other clips, so it is over the later ones too
+        let (still, dragged): (Vec<&TrackItem>, Vec<&TrackItem>) = tr.items.iter().partition(|it| !previews.contains_key(&it.id));
+        for it in still.into_iter().chain(dragged) {
             let it = edited.get(&it.id).unwrap_or(it);
             let (start, dur, moved_track) = previews.get(&it.id).copied().unwrap_or((it.start, it.duration, None));
             if moved_track.is_some_and(|m| m != r.track) {
@@ -838,13 +840,16 @@ fn empty_state(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let hint = tl!("Double-click a sequence in the Project panel to open it here.");
         ui.painter().text(rect.center() + vec2(0.0, 50.0), Align2::CENTER_CENTER, hint, Tokens::ui(12.0), t.text_dim);
     }
-    let b = Rect::from_center_size(rect.center() + vec2(0.0, 20.0), vec2(170.0, 26.0));
-    let resp = ui.interact(b, egui::Id::unique("tl-open-demo"), Sense::click());
-    app.auto.add("timeline.openDemo", b, "Open Demo Project");
-    ui.painter().rect_filled(b, 13.0, if resp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().text(b.center(), Align2::CENTER_CENTER, tl!("Open Demo Project"), Tokens::semibold(12.0), Color32::WHITE);
-    if resp.clicked() {
-        let _ = app.session.execute("file.openDemoProject", json!({}));
+    // a Creator Toolset draft is the one project here (menus::off_in_creator)
+    if !app.creator.enabled {
+        let b = Rect::from_center_size(rect.center() + vec2(0.0, 20.0), vec2(170.0, 26.0));
+        let resp = ui.interact(b, egui::Id::unique("tl-open-demo"), Sense::click());
+        app.auto.add("timeline.openDemo", b, "Open Demo Project");
+        ui.painter().rect_filled(b, 13.0, if resp.hovered() { t.accent_hover } else { t.accent });
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, tl!("Open Demo Project"), Tokens::semibold(12.0), Color32::WHITE);
+        if resp.clicked() {
+            let _ = app.session.execute("file.openDemoProject", json!({}));
+        }
     }
     // accept drops from the project panel
     if let Some(item) = crate::panels::dragged_project_item(ui)

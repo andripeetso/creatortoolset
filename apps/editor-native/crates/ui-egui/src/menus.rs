@@ -260,10 +260,33 @@ fn creator_save_intercept(app: &mut FilmcraftApp) -> Result<Value, String> {
     Ok(json!({ "ok": true, "creatorSave": true }))
 }
 
+/// The commands that make, open, save elsewhere or close a project file, and Quit: a Creator Toolset draft is saved to
+/// its server and its window is the Mac app's, so they are off the menus and refused.
+pub(crate) fn off_in_creator(id: &str) -> bool {
+    matches!(
+        id,
+        "file.newProject"
+            | "file.openDemoProject"
+            | "file.open"
+            | "file.clearRecent"
+            | "file.saveAs"
+            | "file.saveCopy"
+            | "file.saveAll"
+            | "file.revert"
+            | "file.recover"
+            | "file.closeProject"
+            | "file.closeAllProjects"
+            | "app.quit"
+    ) || id.starts_with("file.openRecent.")
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
     if app.creator.enabled && id == "file.save" {
         return creator_save_intercept(app);
+    }
+    if app.creator.enabled && off_in_creator(id) {
+        return Err("Not available in a Creator Toolset draft".into());
     }
     app.ui.script.sync_project(&app.session.project_instance);
     if let Some(command) = export_preview_command(app, id, &params) {
@@ -1104,6 +1127,9 @@ pub const NATIVE_APP_MENU: [&str; 4] = ["Settings", "Hide FilmCraft", "Hide Othe
 
 pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
     let mut v = menu_items_for(&app.session);
+    if app.creator.enabled {
+        v.retain(|it| !off_in_creator(&it.id));
+    }
     for it in &mut v {
         it.label = app.ui.language.tr(&it.label).to_string();
         match it.id.as_str() {

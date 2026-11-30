@@ -1349,6 +1349,23 @@ mod tests {
         assert!(events.iter().any(|e| e["type"] == "save"), "{poll}");
     }
 
+    /// A draft is saved to its server: a project file opened, saved elsewhere or closed under it would lose the draft.
+    #[test]
+    fn a_draft_has_no_project_file_commands() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        let has = |app: &FilmcraftApp, id: &str| crate::menus::menu_items(app).iter().any(|item| item.id == id);
+        assert!(has(&app, "file.saveAs") && has(&app, "file.open"));
+        let _ = app.session.execute("file.newBin", json!({"name": "unsaved"}));
+        assert!(crate::panels::clip_dialogs::intercept_quit(&mut app), "the app's own project asks before it quits");
+        app.ui.clip_dialog = None;
+        app.creator.enabled = true;
+        assert!(!has(&app, "file.saveAs") && !has(&app, "file.open") && !has(&app, "file.closeProject"));
+        assert!(has(&app, "file.save") && has(&app, "file.import"), "what a draft uses stays");
+        let ctx = egui::Context::default();
+        assert!(crate::menus::invoke_command(&mut app, &ctx, "file.saveAs", json!({})).is_err());
+        assert!(!crate::panels::clip_dialogs::intercept_quit(&mut app), "the Mac app asks about unsaved work");
+    }
+
     #[test]
     fn takes_set_merges_media_map_and_error_clears_loading() {
         let mut app = test_app();

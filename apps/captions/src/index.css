@@ -144,6 +144,8 @@ html:not(.dark) { color-scheme: light; }
 html, body, #root { height: 100%; }
 body { background: #0b0b10; }
 html:not(.dark) body { background: #fafafa; }
+/* The Mac app draws its editor under the page: while its slot is open (NleDraftPage.tsx) the body paints nothing, under a dialog's dim too. */
+html:has([data-editor-slot="open"]) body { background: transparent !important; }
 
 /* The Mac app (apps/mac) has no title bar: its window buttons sit at the left of the page's top bar. */
 html.mac-app:not(.mac-full) [data-titlebar] { padding-left: 92px; }

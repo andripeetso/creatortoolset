@@ -1,4 +1,4 @@
-import type { Draft, Edit, VersionPlan } from "@contracts/editor";
+import type { Draft, Edit, Renders, VersionPlan } from "@contracts/editor";
 import { bodyOf } from "@/lib/body";
 import { thisMacBridge } from "@/lib/thisMac";
 
@@ -6,14 +6,30 @@ import { thisMacBridge } from "@/lib/thisMac";
  * TypeScript bridge to the Mac native Metal editor (apps/mac + apps/editor-native) over WKWebView's
  * `thisMac` message handler and `"mac-native-editor"` CustomEvents.
  *
- * In plain browsers, iPhone, or older Mac app releases without `<html data-mac-native-editor="1">`,
- * `hasNativeEditor()` is false and the draft page renders the web `<NleEditor>` unchanged.
+ * The Mac app draws the editor in its own window, under the page: the page leaves a slot that paints nothing and says
+ * where it is (`native-editor:viewport`). In plain browsers, iPhone, or a Mac app whose status has no `embedded`, the
+ * draft page renders the web `<NleEditor>` unchanged.
  */
 
-export const PREFER_WEB_EDITOR_KEY = "ct.editor.preferWeb";
+/** A rectangle in CSS pixels from the top-left of the page's viewport. */
+export interface NativeRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Where the Mac app draws the editor under the page: the slot, whether the pointer is the editor's there, and what of the page floats over it. */
+export interface NativeViewport extends NativeRect {
+  visible: boolean;
+  interactive: boolean;
+  holes: NativeRect[];
+}
 
 export interface NativeEditorStatus {
   available: boolean;
+  /** This Mac app draws the editor in its window, under the page. */
+  embedded?: boolean;
   running?: boolean;
   open?: boolean;
   editId?: string | null;
@@ -33,6 +49,7 @@ export interface NativeEditorBundle {
   projectId?: string;
   readOnly: boolean;
   draft: Draft;
+  renders?: Renders;
   versions: Array<{ name: string; title: string; active: boolean; filed?: Draft["filed"] }>;
   plans: VersionPlan[];
   takesIndex: Array<{ lineId: string; text: string; takeCount: number }>;
@@ -75,27 +92,6 @@ export function hasNativeEditor(): boolean {
   return document.documentElement.dataset.macNativeEditor === "1" && !!thisMacBridge();
 }
 
-/** User preference to stay on the Web Editor even when the Mac native editor is available (default false). */
-export function prefersWebEditor(): boolean {
-  try {
-    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(PREFER_WEB_EDITOR_KEY);
-    return raw === "1" || raw === "true";
-  } catch {
-    return false;
-  }
-}
-
-/** Persists the user's choice between the native Metal editor (false) and the Web Editor fallback (true). */
-export function setPreferWebEditor(prefer: boolean): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    if (prefer) localStorage.setItem(PREFER_WEB_EDITOR_KEY, "1");
-    else localStorage.removeItem(PREFER_WEB_EDITOR_KEY);
-  } catch {
-    /* private/restricted storage */
-  }
-}
-
 /** Fetches the single-round-trip native hydration bundle for a draft. */
 export async function fetchNativeBundle(editId: string, draftName: string): Promise<NativeEditorBundle> {
   const url = `/api/editor/${encodeURIComponent(editId)}/drafts/${encodeURIComponent(draftName)}/native-bundle`;
@@ -133,6 +129,7 @@ export async function nativeEditorStatus(): Promise<NativeEditorStatus> {
     if (!r) return { available: false };
     return {
       available: r.available === true,
+      ...(r.embedded === true ? { embedded: true } : {}),
       ...(typeof r.running === "boolean" ? { running: r.running } : {}),
       ...(typeof r.open === "boolean" ? { open: r.open } : {}),
       ...(typeof r.editId === "string" || r.editId === null ? { editId: r.editId as string | null } : {}),
@@ -147,8 +144,13 @@ export async function nativeEditorStatus(): Promise<NativeEditorStatus> {
   }
 }
 
-/** Launches or switches the native Metal editor to `editId`/`draftName`, hydrated with `bundle`. */
-export async function openNativeEditor(opts: { editId: string; draftName: string; bundle?: unknown }): Promise<{ ok: boolean; error?: string }> {
+/** Opens `editId`/`draftName` in the editor, hydrated with `bundle`, drawn at `rect`. */
+export async function openNativeEditor(opts: {
+  editId: string;
+  draftName: string;
+  bundle?: unknown;
+  rect?: NativeViewport;
+}): Promise<{ ok: boolean; error?: string }> {
   if (!hasNativeEditor()) return { ok: false, error: "Native editor is not available" };
   try {
     const r = await postBridge(`native-editor:open:${JSON.stringify(opts)}`);
@@ -160,17 +162,17 @@ export async function openNativeEditor(opts: { editId: string; draftName: string
   }
 }
 
-/** Brings the native Metal editor window to the front. */
-export async function focusNativeEditor(): Promise<void> {
+/** Tells the Mac app where the editor's slot is now. */
+export async function setNativeEditorViewport(viewport: NativeViewport): Promise<void> {
   if (!hasNativeEditor()) return;
   try {
-    await postBridge("native-editor:focus");
+    await postBridge(`native-editor:viewport:${JSON.stringify(viewport)}`);
   } catch {
-    /* best-effort focus */
+    /* the next change sends it again */
   }
 }
 
-/** Closes the active native Metal editor session/window. */
+/** Closes the active native Metal editor session. */
 export async function closeNativeEditor(): Promise<void> {
   if (!hasNativeEditor()) return;
   try {

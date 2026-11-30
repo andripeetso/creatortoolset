@@ -35,7 +35,7 @@ final class Shell: NSObject, ObservableObject {
     var openWindowID: ((String) -> Void)?
     /// Screen recording (Recorder.swift): started from the page, the menu bar or the Record menu.
     let recorder = Recorder()
-    /// Native FilmCraft editor helper bridge (NativeEditorBridge.swift).
+    /// The editor inside the window (NativeEditorBridge.swift).
     let nativeEditor = NativeEditorBridge()
     /// The server on this Mac (Server.swift), when this build has one; runsHere = the window uses it, not a site.
     let server: LocalServer? = LocalServer.folder == nil ? nil : LocalServer()
@@ -202,6 +202,7 @@ final class Shell: NSObject, ObservableObject {
         }
         nativeEditor.dispatchEvent = { [weak self] detail in self?.pushNativeEditorEvent(detail) }
         nativeEditor.onShowMainWindow = { [weak self] in self?.showWindow() }
+        nativeEditor.webView = view
         view.onThisMacCommand = { [weak self] in self?.thisMacCommand($0) }
         view.onThisMacAsk = { [weak self, weak view] ask, done in
             guard let self else { return done(["aiOn": false, "paired": false]) }

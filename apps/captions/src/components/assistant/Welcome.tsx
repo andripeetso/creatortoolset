@@ -244,7 +244,7 @@ export function WelcomePill({ corner, onOpen, onDone }: { corner: Corner; onOpen
   // starts 8 px further from the bubble and slides toward it
   const away = corner.endsWith("r") ? "-translate-x-2" : "translate-x-2";
   return (
-    <div role="status" aria-live="polite" className={cn("fixed z-40 flex h-14 items-center", PILL_AT[corner])}>
+    <div data-over-editor role="status" aria-live="polite" className={cn("fixed z-40 flex h-14 items-center", PILL_AT[corner])}>
       <button
         type="button"
         onClick={onOpen}

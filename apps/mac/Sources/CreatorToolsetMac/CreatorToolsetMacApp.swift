@@ -280,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "You have unsaved changes in the editor."
-            alert.informativeText = "Quitting now will close the native editor and discard unsaved timeline edits."
+            alert.informativeText = "Quitting discards them."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Quit Anyway")
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }

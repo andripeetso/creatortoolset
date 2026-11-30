@@ -80,6 +80,11 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "mediaAccess")
         // Chat mode switched on or off (src/lib/chat-mode.ts washTo): the wave is drawn over the page (ChatWave.swift)
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chatWave")
+        // the editor under this view follows it: the slot is counted from this view's top left corner
+        postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: self, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.placeEditor() }
+        }
         installScripts()
         _ = chatWave   // its shader compiles now, not on the first switch
     }
@@ -108,6 +113,11 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     /// The Finder items of a drop on this window: a page only gets a dropped item's contents, so the assistant asks for
     /// these ("dropped") to point at a folder where it lies instead of uploading it. Only a real drop hands them over.
     private var drag = DragPaths()
+    /// Which of the page and the editor was told the drag is over it (dragMoved).
+    private enum DragOver { case nothing, page, editor }
+    private var dragOver = DragOver.nothing
+    /// The drag's Finder items, read once as it enters: the editor gets these while the drag is over its part of the slot.
+    private var dragFiles: [String] = []
     /// The files of the drops the page asked about ("dropped"): Face Blur takes these (FaceBlurBridge.swift).
     private(set) var droppedFiles: [URL] = []
     /// The files and folders of those drops: a Media Library copy reads only from under these (Import.swift).
@@ -115,12 +125,42 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         drag.entered(droppedItems(sender.draggingPasteboard))
-        return super.draggingEntered(sender)
+        dragFiles = fileURLs(sender.draggingPasteboard).map(\.path)
+        dragOver = .nothing
+        return dragMoved(sender)
     }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragMoved(sender) }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         drag.exited()
-        super.draggingExited(sender)
+        dragLeft(sender)
+    }
+
+    /// A drag at its new place: files over the editor's part of the slot are the editor's, and the page and the editor
+    /// each hear that it came and that it left as it crosses the slot's edge.
+    private func dragMoved(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let now: DragOver = !dragFiles.isEmpty && editorTakes(sender.draggingLocation) ? .editor : .page
+        if now == .editor {
+            if dragOver == .page { super.draggingExited(sender) }
+            dragOver = .editor
+            editorView?.files("hover", dragFiles, at: sender.draggingLocation)
+            return .copy
+        }
+        if dragOver == .page { return super.draggingUpdated(sender) }
+        if dragOver == .editor { editorView?.files("cancel", [], at: sender.draggingLocation) }
+        dragOver = .page
+        return super.draggingEntered(sender)
+    }
+
+    /// The drag is over or left the window: whichever of the page and the editor had it lets go.
+    private func dragLeft(_ sender: NSDraggingInfo?) {
+        if dragOver == .editor {
+            editorView?.files("cancel", [], at: sender?.draggingLocation ?? .zero)
+        } else {
+            super.draggingExited(sender)
+        }
+        dragOver = .nothing
     }
 
     // before super: the page's drop event (and its "dropped" ask) comes from inside super's handling
@@ -129,10 +169,17 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // file of the drag, not only the first 50 the page is told about)
         if let refused = blurredElsewhere(sender.draggingPasteboard) {
             drag.exited()
-            super.draggingExited(sender)   // the page's drop zone lets go, as when the drag leaves
+            dragLeft(sender)   // the page's drop zone lets go, as when the drag leaves
             refuse(refused)
             return false
         }
+        if dragOver == .editor {
+            drag.exited()
+            dragOver = .nothing
+            editorView?.files("drop", dragFiles, at: sender.draggingLocation)
+            return true
+        }
+        dragOver = .nothing
         drag.dropped()
         return super.performDragOperation(sender)
     }
@@ -152,7 +199,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     /// The refusal line for a drag or a paste whose files lie in another server's Blur faces Media folder, else nil.
     private func blurredElsewhere(_ board: NSPasteboard) -> String? {
         guard let site else { return nil }
-        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        let urls = fileURLs(board)
         return urls.isEmpty ? nil : MediaFiles.blurredElsewhere(urls.map(\.path), server: MediaFiles.serverKey(site()))
     }
 
@@ -162,6 +209,62 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         alert.messageText = line
         alert.addButton(withTitle: "OK")
         if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+    }
+
+    // MARK: The editor under the page (EmbeddedEditorView.swift)
+
+    /// The editor, drawn under this view: it shows where the page left its see-through slot.
+    var editorView: EmbeddedEditorView? {
+        didSet {
+            if oldValue !== editorView { oldValue?.removeFromSuperview() }
+            editorView?.page = self
+            placeEditor()
+        }
+    }
+    /// The slot as the page last named it (the "native-editor:viewport" ask).
+    var editorViewport = EditorViewport() {
+        didSet { placeEditor() }
+    }
+    /// A draft is open in the editor: without one it is hidden, whatever the page's slot says.
+    var editorOpen = false {
+        didSet { placeEditor() }
+    }
+
+    /// Puts the editor under this view, at the page's slot.
+    private func placeEditor() {
+        guard let editorView, let superview else { return }
+        if editorView.superview !== superview { superview.addSubview(editorView, positioned: .below, relativeTo: self) }
+        let slot = editorViewport.rect, zoom = pageZoom, shown = editorOpen && editorViewport.visible
+        // a hidden view keeps no keyboard, nor one under a dialog or a menu of the page: typing there would edit the
+        // timeline behind it
+        if !shown || !editorViewport.interactive, window?.firstResponder === editorView { window?.makeFirstResponder(self) }
+        editorView.place(convert(CGRect(x: slot.minX * zoom, y: slot.minY * zoom, width: slot.width * zoom, height: slot.height * zoom), to: superview), shown: shown)
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        placeEditor()
+    }
+
+    /// Whether the pointer at this point of the window is the editor's: in the page's slot, under nothing the page drew.
+    func editorTakes(_ point: NSPoint) -> Bool {
+        guard let editorView, !editorView.isHidden else { return false }
+        let at = convert(point, from: nil)
+        return bounds.contains(at) && editorViewport.takes(CGPoint(x: at.x / pageZoom, y: at.y / pageZoom))
+    }
+
+    /// The editor's points are the editor view's: AppKit then sends it the press with its drag and release, the wheel
+    /// and a pinch, and makes it the first responder, as for any view.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard hit != nil, let editorView, let superview, editorTakes(superview.convert(point, to: nil)) else { return hit }
+        return editorView
+    }
+
+    /// The page hears of no pointer moves while the pointer is the editor's: it would put its own cursor back at each.
+    func pageIgnoresPointer(_ on: Bool) {
+        // private key, checked first: a macOS without it shows the page's cursor over the editor now and then
+        if responds(to: NSSelectorFromString("_setIgnoresMouseMoveEvents:")) { setValue(on, forKey: "ignoresMouseMoveEvents") }
     }
 
     // A wheel mouse's steps glide instead of jumping the page (WheelGlide.swift).
@@ -180,6 +283,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     func wheelPageChanged() {
         wheelSnaps = false
         glide.stop()
+        editorViewport = EditorViewport()   // nor where its slot for the editor is: the editor is hidden until it does
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -409,7 +513,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // here or away: the places:check and places:connect asks and the mac-places event (Places.swift; contracts/places.ts);
         // 2: also Find missing files, places:search (PlacesSearch.swift)
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macPlaces = '2';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // the native FilmCraft editor bridge (NativeEditorBridge.swift): the page queries native-editor:status
+        // the editor in this window (NativeEditorBridge.swift): the page asks native-editor:status
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macNativeEditor = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let device = macDeviceScript(macDevice)
         scripts.addUserScript(WKUserScript(source: device, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -574,10 +678,14 @@ struct DragPaths {
     }
 }
 
+/// The Finder files and folders on a pasteboard.
+func fileURLs(_ board: NSPasteboard) -> [URL] {
+    board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+}
+
 /// A drag's Finder files and folders: { path, folder } each (anything else on the pasteboard is left out).
 func droppedItems(_ board: NSPasteboard) -> [[String: Any]] {
-    let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    return urls.prefix(50).map { url in
+    return fileURLs(board).prefix(50).map { url in
         let folder = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
         return ["path": url.path, "folder": folder]
     }

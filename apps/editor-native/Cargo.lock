@@ -3039,6 +3039,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-embed"
+version = "0.21.0"
+dependencies = [
+ "arboard",
+ "eframe",
+ "egui",
+ "filmcraft",
+ "filmcraft-engine",
+ "filmcraft-gpu",
+ "filmcraft-ui-egui",
+ "log",
+ "open",
+ "pollster 1.0.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "filmcraft-engine"
 version = "0.21.0"
 dependencies = [

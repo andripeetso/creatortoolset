@@ -22,9 +22,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     p.rect_filled(rect, 0.0, t.header_bg);
     p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::BLACK));
 
-    handle_window_drag(ui, rect);
-
-    let left_end = draw_left_cluster(app, ui, rect, &t);
+    // inside the Mac app's window its own bars hold the name, the versions, Save and Review: this one has the menus,
+    // which have no other place there, and the editor's own tools
+    let left_end = if app.creator.embedded {
+        crate::header::menus(app, ui, rect, rect.min.x)
+    } else {
+        handle_window_drag(ui, rect);
+        draw_left_cluster(app, ui, rect, &t)
+    };
     let (right_start, ws_anchor) = draw_right_cluster(app, ui, rect, &t);
     draw_center_status(app, ui, rect, &t, left_end, right_start);
     draw_workspace_popup(app, ui, ws_anchor);
@@ -171,6 +176,10 @@ struct PillSpec<'a> {
 fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens) -> (f32, egui::Pos2) {
     let cy = rect.center().y;
     let mut rx = rect.max.x - 12.0;
+    if app.creator.embedded {
+        let ws_anchor = draw_tools(app, ui, rect, t, &mut rx, cy);
+        return (rx, ws_anchor);
+    }
 
     // Fullscreen icon button
     let fs_rect = Rect::from_center_size(pos2(rx - 13.0, cy), vec2(26.0, 26.0));
@@ -185,30 +194,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
     }
     rx = fs_rect.min.x - 6.0;
-
-    // Workspace selector button
-    let ws_label = format!("{} ▾", app.ui.workspace);
-    let ws_spec = PillSpec { id: "workspace", label: &ws_label, fill: t.control_surface, fg: t.text, bordered: true };
-    let (ws_rect, ws_clicked) = paint_pill_button(app, ui, t, &mut rx, cy, &ws_spec);
-    if ws_clicked {
-        let popup_id = workspace_popup_id();
-        let was_open = ui.ctx().data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
-        ui.ctx().data_mut(|d| d.insert_temp(popup_id, !was_open));
-    }
-    let ws_anchor = pos2(ws_rect.min.x, rect.max.y + 4.0);
-
-    // Quick tool buttons: Design, Captions
-    let design_spec = PillSpec { id: "design", label: "Design", fill: t.control_surface, fg: t.text, bordered: true };
-    if paint_pill_button(app, ui, t, &mut rx, cy, &design_spec).1 {
-        let fps = app.creator.base_edj.as_ref().map(|e| e.fps()).unwrap_or(30.0);
-        let frame = creator::current_playhead_frame(&app.session, fps);
-        app.creator.push_event(CreatorUiEvent::DesignOnFrame { frame });
-    }
-
-    let captions_spec = PillSpec { id: "captions", label: "Captions", fill: t.control_surface, fg: t.text, bordered: true };
-    if paint_pill_button(app, ui, t, &mut rx, cy, &captions_spec).1 {
-        app.creator.push_event(CreatorUiEvent::OpenCaptions);
-    }
+    let ws_anchor = draw_tools(app, ui, rect, t, &mut rx, cy);
 
     // Review / Workflow controls: Approve, Send back, In Review
     let dirty = app.session.is_dirty();
@@ -284,6 +270,31 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     (rx, ws_anchor)
 }
 
+/// The workspace selector, Design and Captions, from `rx` leftwards. Where the workspace menu opens.
+fn draw_tools(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens, rx: &mut f32, cy: f32) -> egui::Pos2 {
+    let ws_label = format!("{} ▾", app.ui.workspace);
+    let ws_spec = PillSpec { id: "workspace", label: &ws_label, fill: t.control_surface, fg: t.text, bordered: true };
+    let (ws_rect, ws_clicked) = paint_pill_button(app, ui, t, rx, cy, &ws_spec);
+    if ws_clicked {
+        let popup_id = workspace_popup_id();
+        let was_open = ui.ctx().data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
+        ui.ctx().data_mut(|d| d.insert_temp(popup_id, !was_open));
+    }
+
+    let design_spec = PillSpec { id: "design", label: "Design", fill: t.control_surface, fg: t.text, bordered: true };
+    if paint_pill_button(app, ui, t, rx, cy, &design_spec).1 {
+        let fps = app.creator.base_edj.as_ref().map(|e| e.fps()).unwrap_or(30.0);
+        let frame = creator::current_playhead_frame(&app.session, fps);
+        app.creator.push_event(CreatorUiEvent::DesignOnFrame { frame });
+    }
+
+    let captions_spec = PillSpec { id: "captions", label: "Captions", fill: t.control_surface, fg: t.text, bordered: true };
+    if paint_pill_button(app, ui, t, rx, cy, &captions_spec).1 {
+        app.creator.push_event(CreatorUiEvent::OpenCaptions);
+    }
+    pos2(ws_rect.min.x, rect.max.y + 4.0)
+}
+
 fn paint_pill_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, rx: &mut f32, cy: f32, spec: &PillSpec<'_>) -> (Rect, bool) {
     let p = ui.painter().clone();
     let galley = p.layout_no_wrap(spec.label.to_string(), Tokens::ui(11.5), spec.fg);
@@ -341,6 +352,9 @@ fn draw_center_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
         return;
     }
 
+    if app.creator.embedded {
+        return;
+    }
     let dirty = app.session.is_dirty();
     let (dot_col, text) = if dirty {
         (Color32::from_rgb(0xf5, 0x9e, 0x0b), "Unsaved")

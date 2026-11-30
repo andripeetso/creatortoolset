@@ -1,6 +1,7 @@
-// Native FilmCraft editor bridge (CreatorToolsetEditor): manages the bundled Rust editor helper's lifecycle,
-// authenticates loopback JSON-lines RPC calls (`craft-control-protocol`), routes `native-editor:*` asks from the
-// web view (`TitleBar.swift` / `Shell.swift`), resolves local/cached media (`NativeEditorMedia.swift`), and polls
+// Native FilmCraft editor bridge: makes the editor inside the main window (`EmbeddedEditorView.swift`, drawn under the
+// page by libfilmcraft_embed.dylib), authenticates loopback JSON-lines RPC calls to its control server
+// (`craft-control-protocol`), routes `native-editor:*` asks from the web view (`TitleBar.swift` / `Shell.swift`),
+// resolves local/cached media (`NativeEditorMedia.swift`), and polls
 // user-triggered events (`ct.events.poll`) back into HTTP saves, takes/library fetches, and `mac-native-editor`
 // CustomEvents on the page.
 import AppKit
@@ -12,7 +13,8 @@ import Security
 
 enum NativeEditorAsk {
     case status
-    case open(editId: String, draftName: String, serverUrl: String?, bundle: [String: Any]?)
+    case open(editId: String, draftName: String, serverUrl: String?, bundle: [String: Any]?, rect: EditorViewport?)
+    case viewport(EditorViewport)
     case focus
     case close
     case relink(localKey: String, versionId: String, source: [String: Any])
@@ -32,6 +34,7 @@ func isNativeEditorAsk(_ ask: String) -> Bool {
         return ask.hasPrefix("native-editor:open:")
             || ask.hasPrefix("native-editor:relink:")
             || ask.hasPrefix("native-editor:nle-run:")
+            || ask.hasPrefix("native-editor:viewport:")
     }
 }
 
@@ -62,7 +65,16 @@ func nativeEditorAsk(_ ask: String) -> NativeEditorAsk? {
         }
         let serverUrl = json["serverUrl"] as? String
         let bundle = json["bundle"] as? [String: Any]
-        return .open(editId: editId, draftName: draftName, serverUrl: serverUrl, bundle: bundle)
+        let rect = (json["rect"] as? [String: Any]).flatMap { EditorViewport($0) }
+        return .open(editId: editId, draftName: draftName, serverUrl: serverUrl, bundle: bundle, rect: rect)
+    }
+    if ask.hasPrefix("native-editor:viewport:") {
+        let payload = String(ask.dropFirst("native-editor:viewport:".count))
+        guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+              let viewport = EditorViewport(json) else {
+            return nil
+        }
+        return .viewport(viewport)
     }
     if ask.hasPrefix("native-editor:relink:") {
         let payload = String(ask.dropFirst("native-editor:relink:".count))
@@ -301,7 +313,7 @@ enum NativeEditorRPC {
         return try decodeReply(replyLine)
     }
 
-    /// Calls an RPC method, retrying while the helper is starting up (`connection refused` or `"FilmCraft is still starting"`).
+    /// Calls an RPC method, retrying while the editor is starting up (`connection refused` or `"FilmCraft is still starting"`).
     static func callWithStartupRetry(
         port: UInt16,
         token: String,
@@ -309,16 +321,12 @@ enum NativeEditorRPC {
         params: [String: Any] = [:],
         timeout: TimeInterval = defaultTimeout,
         startupBudget: TimeInterval = defaultStartupTimeout,
-        backoff: TimeInterval = defaultStartupBackoff,
-        isAlive: @Sendable () -> Bool = { true }
+        backoff: TimeInterval = defaultStartupBackoff
     ) async throws -> Any {
         let requestLine = try encodeRequest(token: token, method: method, params: params)
         let deadline = Date().addingTimeInterval(startupBudget)
 
         while true {
-            guard isAlive() else {
-                throw NativeEditorRPCError.connectionFailed("native editor exited during startup")
-            }
             do {
                 let replyLine = try await Task.detached(priority: .userInitiated) {
                     try sendRawLine(requestLine, port: port, timeout: timeout)
@@ -339,61 +347,6 @@ enum NativeEditorRPC {
 
 @MainActor
 final class NativeEditorBridge {
-    /// Binary discovery order:
-    /// 1. `Bundle.main.bundleURL/Contents/Helpers/CreatorToolsetEditor`
-    /// 2. `CT_NATIVE_EDITOR_BIN` environment override
-    /// 3. Dev fallback relative to repo root (`apps/editor-native/target/{release,debug}/filmcraft`)
-    nonisolated static func binaryURL(
-        bundleURL: URL = Bundle.main.bundleURL,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        devSearchRoots: [URL]? = nil,
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> URL? {
-        // 1. Bundled helper inside the .app
-        let bundled = bundleURL.appendingPathComponent("Contents/Helpers/CreatorToolsetEditor")
-        if isExecutable(bundled.path) { return bundled }
-
-        // 2. Explicit environment override
-        if let override = environment["CT_NATIVE_EDITOR_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            let url = URL(fileURLWithPath: override)
-            if isExecutable(url.path) { return url }
-        }
-
-        // 3. Dev fallback relative to repo root
-        let roots: [URL]
-        if let devSearchRoots {
-            roots = devSearchRoots
-        } else {
-            var seeds: [URL] = [
-                URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
-                bundleURL,
-                URL(fileURLWithPath: #filePath).deletingLastPathComponent(),
-            ]
-            var walked: [URL] = []
-            var seen = Set<String>()
-            for seed in seeds {
-                var dir = seed.standardizedFileURL
-                for _ in 0..<8 {
-                    if seen.insert(dir.path).inserted { walked.append(dir) }
-                    let parent = dir.deletingLastPathComponent()
-                    if parent.path == dir.path { break }
-                    dir = parent
-                }
-            }
-            seeds = walked
-            roots = seeds
-        }
-
-        for root in roots {
-            for rel in ["apps/editor-native/target/release/filmcraft", "apps/editor-native/target/debug/filmcraft"] {
-                let candidate = root.appendingPathComponent(rel)
-                if isExecutable(candidate.path) { return candidate }
-            }
-        }
-        return nil
-    }
-
     // MARK: Dependencies wired by Shell
     var getSite: (() async -> Site)?
     var getWorkspace: (() async -> String?)?
@@ -401,17 +354,18 @@ final class NativeEditorBridge {
     var extraAllowedPaths: (() -> [String])?
     var dispatchEvent: (([String: Any]) -> Void)?
     var onShowMainWindow: (() -> Void)?
+    /// The window's web view: the editor is drawn under it, where the page says its slot is.
+    weak var webView: AppWebView?
     /// Overrideable cache root for tests.
     var mediaCacheRoot: URL? = nil
 
-    // MARK: Live helper state
-    private var process: Process?
-    private var stdinPipe: Pipe?
+    // MARK: Live editor state
+    /// The editor, made at the first open and kept until the app quits.
+    private var editorView: EmbeddedEditorView?
     private var controlPort: UInt16?
     private var controlToken: String?
     private var pollTask: Task<Void, Never>?
     private var pollingInFlight = false
-    private var shuttingDown = false
     private var sessionGeneration: UInt64 = 0
     private var eventTasks: [UUID: Task<Void, Never>] = [:]
 
@@ -423,15 +377,12 @@ final class NativeEditorBridge {
     private(set) var isDirty: Bool = false
     private(set) var localCount: Int = 0
 
-    var isRunning: Bool {
-        if let process { return process.isRunning }
-        // Supports mock RPC server attachment in unit tests
-        return controlPort != nil && controlToken != nil
-    }
+    /// The editor has been made (in tests: a mock control server is attached).
+    var isRunning: Bool { controlPort != nil && controlToken != nil }
 
     var currentPort: UInt16? { controlPort }
 
-    /// Test helper: attaches the bridge to a mock loopback RPC server without spawning a child process.
+    /// Test helper: attaches the bridge to a mock loopback RPC server without making the editor.
     func attachForTesting(
         port: UInt16,
         token: String,
@@ -457,27 +408,6 @@ final class NativeEditorBridge {
     }
 
     // MARK: - Static pure helpers (testable)
-
-    /// Builds a whitelisted environment for the helper process so arbitrary parent `FILMCRAFT_*` vars never leak.
-    nonisolated static func helperEnvironment(
-        parent: [String: String] = ProcessInfo.processInfo.environment,
-        token: String,
-        runtimePath: String? = nil
-    ) -> [String: String] {
-        let allowedExact: Set<String> = ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG"]
-        var env: [String: String] = [:]
-        for (key, value) in parent {
-            if allowedExact.contains(key) || key.hasPrefix("LC_") {
-                env[key] = value
-            }
-        }
-        env["FILMCRAFT_CONTROL_TOKEN"] = token
-        if let runtimePath, !runtimePath.isEmpty {
-            let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-            env["PATH"] = "\(runtimePath):\(currentPath)"
-        }
-        return env
-    }
 
     /// Builds `/api/library/<libId>/assets` with `URLComponents` + `[URLQueryItem]` and escapes `+` and `;`.
     nonisolated static func libraryAssetsPath(libraryId: String, query: String, cursor: String?) -> String {
@@ -546,10 +476,16 @@ final class NativeEditorBridge {
         switch ask {
         case .status:
             return statusReply()
-        case .open(let editId, let draftName, _, let bundle):
+        case .open(let editId, let draftName, _, let bundle, let rect):
+            // a page from before the editor was drawn in this window names no slot: the editor would open unseen
+            guard let rect else { return ["ok": false, "error": "This server's pages are older than this app. Update the server to edit here."] }
+            webView?.editorViewport = rect   // in place before it is shown
             return await openSession(editId: editId, draftName: draftName, providedBundle: bundle)
+        case .viewport(let viewport):
+            webView?.editorViewport = viewport
+            return ["ok": true]
         case .focus:
-            return await focusEditor()
+            return focusEditor()
         case .close:
             await closeSession()
             return ["ok": true]
@@ -567,16 +503,16 @@ final class NativeEditorBridge {
     }
 
     func statusReply() -> [String: Any] {
-        let bin = Self.binaryURL()
         return [
-            "available": bin != nil,
+            "available": FilmcraftEmbed.shared != nil,
+            // drawn in this window, under the page: the page opens a draft here only when it reads this
+            "embedded": true,
             "running": isRunning,
             "open": isRunning && activeEditId != nil,
             "editId": activeEditId as Any? ?? NSNull(),
             "draftName": activeDraftName as Any? ?? NSNull(),
             "dirty": isDirty,
             "localCount": localCount,
-            "binaryPath": bin?.path as Any? ?? NSNull(),
         ]
     }
 
@@ -649,15 +585,15 @@ final class NativeEditorBridge {
             return ["ok": false, "error": "Editor session was superseded."]
         }
 
-        // 3. Ensure helper is running (spawns if needed)
+        // 3. The editor, made at the first open; shown from here on, so the draft's first frame is in its place
         let port: UInt16
         let token: String
-        let spawnedFresh: Bool
         do {
-            (port, token, spawnedFresh) = try ensureRunning()
+            (port, token) = try ensureRunning()
         } catch {
             return ["ok": false, "error": error.localizedDescription]
         }
+        webView?.editorOpen = true
 
         // 4. Send `ct.session.open` with startup retry; always bind serverUrl to the authenticated site.base
         var openParams = bundle
@@ -670,26 +606,19 @@ final class NativeEditorBridge {
             openParams["edj"] = tl
         }
 
-        let runningProcess = process
         do {
             _ = try await NativeEditorRPC.callWithStartupRetry(
                 port: port,
                 token: token,
                 method: "ct.session.open",
-                params: openParams,
-                isAlive: { runningProcess?.isRunning ?? true }
+                params: openParams
             )
         } catch {
-            if spawnedFresh {
-                await terminateHelperAsync(graceSeconds: 1.0)
-            }
+            if sessionGeneration == gen { webView?.editorOpen = activeEditId != nil }
             return ["ok": false, "error": error.localizedDescription]
         }
 
         guard sessionGeneration == gen else {
-            if spawnedFresh {
-                await terminateHelperAsync(graceSeconds: 1.0)
-            }
             return ["ok": false, "error": "Editor session was superseded."]
         }
 
@@ -701,11 +630,8 @@ final class NativeEditorBridge {
         isDirty = false
         localCount = countLocalSources(in: bundle)
 
-        // 5. Bring native editor window to front & start 200ms event poll
-        _ = await focusEditor()
-        guard sessionGeneration == gen else {
-            return ["ok": false, "error": "Editor session was superseded."]
-        }
+        // 5. The keyboard goes to the editor & start 200ms event poll
+        _ = focusEditor()
         startPolling()
 
         return [
@@ -716,15 +642,11 @@ final class NativeEditorBridge {
         ]
     }
 
-    private func focusEditor() async -> [String: Any] {
-        guard isRunning, let port = controlPort, let token = controlToken else {
+    private func focusEditor() -> [String: Any] {
+        guard isRunning else {
             return ["ok": false, "error": "Native editor is not running."]
         }
-        _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ui.focus", params: [:], timeout: 5)
-        if let pid = process?.processIdentifier,
-           let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate()
-        }
+        if let editorView, !editorView.isHidden { editorView.window?.makeFirstResponder(editorView) }
         return ["ok": true]
     }
 
@@ -734,22 +656,26 @@ final class NativeEditorBridge {
         cancelEventTasks()
         let prevEdit = activeEditId
         let prevDraft = activeDraftName
+        // hidden before the wait, not after: an open that starts meanwhile shows it again and must not be undone
+        webView?.editorOpen = false
         if let port = controlPort, let token = controlToken {
             _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.session.close", params: [:], timeout: 3)
         }
-        await terminateHelperAsync(graceSeconds: 1.5)
         clearSessionState()
         if let prevEdit, let prevDraft {
             emitEvent(["type": "closed", "editId": prevEdit, "draftName": prevDraft])
         }
     }
 
-    /// Synchronous bounded teardown strictly for app quit (`AppDelegate.applicationShouldTerminate` / `willTerminateNotification`).
+    /// The app quits (`AppDelegate.applicationShouldTerminate` / `willTerminateNotification`): the editor goes with it.
     func terminateSynchronously() {
         sessionGeneration &+= 1
         stopPolling()
         cancelEventTasks()
-        terminateHelperSynchronously(graceSeconds: 1.0)
+        webView?.editorOpen = false
+        editorView?.destroy()
+        controlPort = nil
+        controlToken = nil
         clearSessionState()
     }
 
@@ -950,190 +876,33 @@ final class NativeEditorBridge {
         }
     }
 
-    // MARK: - Helper Process Lifecycle
+    // MARK: - The editor
 
-    private func ensureRunning() throws -> (port: UInt16, token: String, spawnedFresh: Bool) {
-        if let p = process, p.isRunning, let port = controlPort, let token = controlToken {
-            return (port, token, false)
-        }
-        // If attached to a test server without a spawned Process, reuse it
-        if process == nil, let port = controlPort, let token = controlToken {
-            return (port, token, false)
-        }
-
-        guard let binary = Self.binaryURL() else {
+    /// The editor's control server, making the editor at the first ask: it lives until the app quits.
+    private func ensureRunning() throws -> (port: UInt16, token: String) {
+        if let port = controlPort, let token = controlToken { return (port, token) }
+        guard let embed = FilmcraftEmbed.shared else {
             throw NSError(
                 domain: "NativeEditorBridge",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Native editor binary is not available on this Mac."]
+                userInfo: [NSLocalizedDescriptionKey: "Could not find the editor in this app."]
             )
         }
-
         let port = try NativeEditorRPC.pickFreePort()
         let token = try NativeEditorRPC.generateToken()
-
-        let proc = Process()
-        proc.executableURL = binary
-        proc.arguments = [
-            "--creator-toolset",
-            "--control", String(port),
-            "--exit-on-stdin-eof",
-            "--no-recover",
-        ]
-
-        // Secret control token is passed ONLY via whitelisted Process.environment, never on argv or logged.
-        proc.environment = Self.helperEnvironment(
-            token: token,
-            runtimePath: LocalServer.folder?.appendingPathComponent("runtime").path
-        )
-
-        let stdin = Pipe()
-        let output = Pipe()
-        proc.standardInput = stdin
-        proc.standardOutput = output
-        proc.standardError = output
-
-        output.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            let text = String(decoding: data, as: UTF8.self)
-            for line in text.split(whereSeparator: \.isNewline) where !line.isEmpty {
-                let sanitized = line.replacingOccurrences(of: token, with: "<redacted>")
-                AppLog.write("[native-editor] \(sanitized)")
-            }
-        }
-
-        shuttingDown = false
-        proc.terminationHandler = { [weak self] ended in
-            Task { @MainActor [weak self] in
-                self?.handleProcessTerminated(ended)
-            }
-        }
-
+        let view = EmbeddedEditorView(embed)
+        webView?.editorView = view   // under the page, at its slot: the editor starts at its real size
         do {
-            try proc.run()
+            try view.start(port: port, token: token)
         } catch {
-            output.fileHandleForReading.readabilityHandler = nil
+            webView?.editorView = nil
             throw error
         }
-
-        self.process = proc
-        self.stdinPipe = stdin
-        self.controlPort = port
-        self.controlToken = token
-        AppLog.write("[native-editor] launched pid \(proc.processIdentifier) on 127.0.0.1:\(port)")
-        return (port, token, true)
-    }
-
-    private func handleProcessTerminated(_ ended: Process) {
-        guard process === ended else { return }
-        AppLog.write("[native-editor] exited (status \(ended.terminationStatus))")
-        sessionGeneration &+= 1
-        stopPolling()
-        cancelEventTasks()
-        let prevEdit = activeEditId
-        let prevDraft = activeDraftName
-        let wasIntentional = shuttingDown
-        process = nil
-        stdinPipe = nil
-        controlPort = nil
-        controlToken = nil
-        clearSessionState()
-        if !wasIntentional, let prevEdit, let prevDraft {
-            emitEvent(["type": "closed", "editId": prevEdit, "draftName": prevDraft])
-        }
-    }
-
-    private func terminateHelperAsync(graceSeconds: TimeInterval) async {
-        shuttingDown = true
-        let proc = process
-        let pipe = stdinPipe
-        let port = controlPort
-        let token = controlToken
-        process = nil
-        stdinPipe = nil
-        controlPort = nil
-        controlToken = nil
-
-        if let port, let token, proc?.isRunning == true {
-            _ = try? await NativeEditorRPC.call(port: port, token: token, method: "app.quit", params: [:], timeout: 1.5)
-        }
-        // Closing stdin triggers `--exit-on-stdin-eof` for a clean helper shutdown.
-        try? pipe?.fileHandleForWriting.close()
-        guard let proc, proc.isRunning else { return }
-
-        let exitedAfterEof = await Self.waitForProcessExit(proc, timeout: min(0.4, graceSeconds))
-        if !exitedAfterEof && proc.isRunning {
-            proc.terminate()
-            let exitedAfterTerm = await Self.waitForProcessExit(proc, timeout: graceSeconds)
-            if !exitedAfterTerm && proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
-                await Task.detached(priority: .utility) {
-                    proc.waitUntilExit()
-                }.value
-            }
-        }
-    }
-
-    nonisolated private static func waitForProcessExit(_ proc: Process, timeout: TimeInterval) async -> Bool {
-        if !proc.isRunning { return true }
-        final class OnceGate: @unchecked Sendable {
-            private let lock = NSLock()
-            private var done = false
-            func claim() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !done else { return false }
-                done = true
-                return true
-            }
-        }
-        return await withCheckedContinuation { cont in
-            let gate = OnceGate()
-            let timer = DispatchWorkItem {
-                guard gate.claim() else { return }
-                cont.resume(returning: !proc.isRunning)
-            }
-            proc.terminationHandler = { _ in
-                guard gate.claim() else { return }
-                timer.cancel()
-                cont.resume(returning: true)
-            }
-            if !proc.isRunning, gate.claim() {
-                cont.resume(returning: true)
-                return
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.05, timeout), execute: timer)
-        }
-    }
-
-    private func terminateHelperSynchronously(graceSeconds: TimeInterval) {
-        shuttingDown = true
-        let proc = process
-        let pipe = stdinPipe
-        process = nil
-        stdinPipe = nil
-        controlPort = nil
-        controlToken = nil
-
-        // Closing stdin triggers `--exit-on-stdin-eof` for a clean helper shutdown.
-        try? pipe?.fileHandleForWriting.close()
-        guard let proc, proc.isRunning else { return }
-
-        let eofDeadline = Date().addingTimeInterval(min(0.4, graceSeconds))
-        while proc.isRunning && Date() < eofDeadline { usleep(20_000) }
-        if proc.isRunning {
-            proc.terminate()
-            let termDeadline = Date().addingTimeInterval(graceSeconds)
-            while proc.isRunning && Date() < termDeadline { usleep(25_000) }
-        }
-        if proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
-            proc.waitUntilExit()
-        }
+        editorView = view
+        controlPort = port
+        controlToken = token
+        AppLog.write("[native-editor] started in the window, control server on 127.0.0.1:\(port)")
+        return (port, token)
     }
 
     private func clearSessionState() {
@@ -1201,7 +970,7 @@ final class NativeEditorBridge {
                 await handlePolledEvent(event, generation: gen)
             }
         } catch {
-            // Transient poll failure while closing or busy; terminationHandler handles real exits.
+            // Transient poll failure while closing or busy.
         }
     }
 

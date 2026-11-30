@@ -144,12 +144,13 @@ final class NativeEditorBridgeTests: XCTestCase {
         }
 
         // Valid open
-        if case .open(let editId, let draftName, let serverUrl, _) = nativeEditorAsk(
+        if case .open(let editId, let draftName, let serverUrl, _, let rect) = nativeEditorAsk(
             #"native-editor:open:{"editId":"edit_01","draftName":"draft-2","serverUrl":"http://127.0.0.1:4100"}"#
         ) {
             XCTAssertEqual(editId, "edit_01")
             XCTAssertEqual(draftName, "draft-2")
             XCTAssertEqual(serverUrl, "http://127.0.0.1:4100")
+            XCTAssertNil(rect)
         } else {
             XCTFail("Expected valid .open ask")
         }
@@ -209,30 +210,11 @@ final class NativeEditorBridgeTests: XCTestCase {
         XCTAssertEqual(carry.tv_usec, 0)
     }
 
-    func testLibraryQueryEscapingAndHelperEnvHygiene() {
+    func testLibraryQueryEscaping() {
         let path = NativeEditorBridge.libraryAssetsPath(libraryId: "lib_1", query: "Q&A=1+2;3", cursor: "cur+a&b=c;d")
         XCTAssertTrue(path.hasPrefix("/api/library/lib_1/assets?"))
         XCTAssertTrue(path.contains("q=Q%26A%3D1%2B2%3B3"), "Unexpected escaped path: \(path)")
         XCTAssertTrue(path.contains("cursor=cur%2Ba%26b%3Dc%3Bd"), "Unexpected escaped path: \(path)")
-
-        let env = NativeEditorBridge.helperEnvironment(
-            parent: [
-                "HOME": "/Users/test",
-                "PATH": "/usr/bin:/bin",
-                "LC_ALL": "en_US.UTF-8",
-                "FILMCRAFT_DEBUG": "1",
-                "FILMCRAFT_CONTROL_TOKEN": "stale-token",
-                "AWS_SECRET_ACCESS_KEY": "super-secret",
-            ],
-            token: "fresh-token",
-            runtimePath: "/app/runtime"
-        )
-        XCTAssertEqual(env["HOME"], "/Users/test")
-        XCTAssertEqual(env["LC_ALL"], "en_US.UTF-8")
-        XCTAssertEqual(env["FILMCRAFT_CONTROL_TOKEN"], "fresh-token")
-        XCTAssertEqual(env["PATH"], "/app/runtime:/usr/bin:/bin")
-        XCTAssertNil(env["FILMCRAFT_DEBUG"])
-        XCTAssertNil(env["AWS_SECRET_ACCESS_KEY"])
     }
 
     func testRedirectStrippingDelegateStripsHeadersCrossOriginOnly() throws {
@@ -326,93 +308,9 @@ final class NativeEditorBridgeTests: XCTestCase {
         )
         XCTAssertEqual((result as? [String: Any])?["opened"] as? Bool, true)
         XCTAssertEqual((result as? [String: Any])?["attempt"] as? Int, 3)
-
-        // Exited process stops startup retry immediately
-        do {
-            _ = try await NativeEditorRPC.callWithStartupRetry(
-                port: server.port,
-                token: token,
-                method: "ct.session.open",
-                startupBudget: 5,
-                backoff: 0.02,
-                isAlive: { false }
-            )
-            XCTFail("Expected exited error")
-        } catch let err as NativeEditorRPCError {
-            if case .connectionFailed(let msg) = err {
-                XCTAssertTrue(msg.contains("exited"))
-            } else {
-                XCTFail("Unexpected error: \(err)")
-            }
-        }
     }
 
-    // MARK: - 4. Binary discovery precedence
-
-    func testBinaryDiscoveryPrecedence() {
-        let fakeBundle = URL(fileURLWithPath: "/Applications/Creator Toolset.app")
-        let bundled = "/Applications/Creator Toolset.app/Contents/Helpers/CreatorToolsetEditor"
-        let envBin = "/tmp/custom/filmcraft"
-        let devRoot = URL(fileURLWithPath: "/repo")
-        let devRelease = "/repo/apps/editor-native/target/release/filmcraft"
-        let devDebug = "/repo/apps/editor-native/target/debug/filmcraft"
-
-        // 1. Bundled beats env & dev
-        XCTAssertEqual(
-            NativeEditorBridge.binaryURL(
-                bundleURL: fakeBundle,
-                environment: ["CT_NATIVE_EDITOR_BIN": envBin],
-                devSearchRoots: [devRoot],
-                isExecutable: { [bundled, envBin, devRelease, devDebug].contains($0) }
-            )?.path,
-            bundled
-        )
-
-        // 2. Env beats dev
-        XCTAssertEqual(
-            NativeEditorBridge.binaryURL(
-                bundleURL: fakeBundle,
-                environment: ["CT_NATIVE_EDITOR_BIN": envBin],
-                devSearchRoots: [devRoot],
-                isExecutable: { [envBin, devRelease, devDebug].contains($0) }
-            )?.path,
-            envBin
-        )
-
-        // 3. Dev release beats dev debug
-        XCTAssertEqual(
-            NativeEditorBridge.binaryURL(
-                bundleURL: fakeBundle,
-                environment: [:],
-                devSearchRoots: [devRoot],
-                isExecutable: { [devRelease, devDebug].contains($0) }
-            )?.path,
-            devRelease
-        )
-
-        // 4. Dev debug when release absent
-        XCTAssertEqual(
-            NativeEditorBridge.binaryURL(
-                bundleURL: fakeBundle,
-                environment: [:],
-                devSearchRoots: [devRoot],
-                isExecutable: { $0 == devDebug }
-            )?.path,
-            devDebug
-        )
-
-        // 5. Nil when nothing exists
-        XCTAssertNil(
-            NativeEditorBridge.binaryURL(
-                bundleURL: fakeBundle,
-                environment: [:],
-                devSearchRoots: [devRoot],
-                isExecutable: { _ in false }
-            )
-        )
-    }
-
-    // MARK: - 5. NativeEditorMedia security, ProxyCache, edit-owned card files, cache eviction, & authenticated download
+    // MARK: - 4. NativeEditorMedia security, ProxyCache, edit-owned card files, cache eviction, & authenticated download
 
     func testMediaResolutionSecurityGateProxyCardFilesAndCacheEviction() async throws {
         let dir = testFolder("native-editor-media")
@@ -566,7 +464,7 @@ final class NativeEditorBridgeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path))
     }
 
-    // MARK: - 6. End-to-end NativeEditorBridge routing, save, relink, prune, library_drop, & event poll
+    // MARK: - 5. End-to-end NativeEditorBridge routing, save, relink, prune, library_drop, & event poll
 
     @MainActor
     func testBridgeSessionOpenSaveRelinkNlePruneAndEventPoll() async throws {
@@ -737,8 +635,12 @@ final class NativeEditorBridgeTests: XCTestCase {
         bridge.attachForTesting(port: control.port, token: token)
 
         // 1. Open session: ignores JS-supplied serverUrl, enriches mediaMap ONLY (no mutation of draft.timeline.sources)
+        // a page from before the editor was drawn in the window names no slot: refused, so it offers its own editor
+        let unseen = await bridge.handleAsk(#"native-editor:open:{"editId":"ed_1","draftName":"v1"}"#)
+        XCTAssertEqual(unseen["ok"] as? Bool, false)
+        XCTAssertNil(bridge.activeEditId)
         let openReply = await bridge.handleAsk(
-            #"native-editor:open:{"editId":"ed_1","draftName":"v1","serverUrl":"https://evil.example"}"#
+            #"native-editor:open:{"editId":"ed_1","draftName":"v1","serverUrl":"https://evil.example","rect":{"visible":true,"x":0,"y":96,"width":1200,"height":700,"interactive":true,"holes":[]}}"#
         )
         XCTAssertEqual(openReply["ok"] as? Bool, true)
         XCTAssertEqual(bridge.activeEditId, "ed_1")
@@ -924,10 +826,19 @@ final class NativeEditorBridgeTests: XCTestCase {
         // 11. Close sends ct.session.close, clears session, emits `closed`
         let closeReply = await bridge.handleAsk("native-editor:close")
         XCTAssertEqual(closeReply["ok"] as? Bool, true)
-        XCTAssertFalse(bridge.isRunning)
+        XCTAssertTrue(bridge.isRunning, "the editor outlives a draft: only quitting ends it")
         XCTAssertNil(bridge.activeEditId)
         XCTAssertNil(bridge.sessionServerBase)
         XCTAssertTrue(control.calls.contains { $0.method == "ct.session.close" })
         XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "closed" && ($0["editId"] as? String) == "ed_1" })
+
+        // 12. The page opens a draft here only when the status says the editor is drawn in this window
+        let closedStatus = await bridge.handleAsk("native-editor:status")
+        XCTAssertEqual(closedStatus["embedded"] as? Bool, true)
+        XCTAssertEqual(closedStatus["open"] as? Bool, false)
+
+        // 13. Quitting ends the editor
+        bridge.terminateSynchronously()
+        XCTAssertFalse(bridge.isRunning)
     }
 }

@@ -164,6 +164,7 @@ export function ExportTray() {
   if (collapsed) {
     return (
       <button
+        data-over-editor
         onClick={toggleCollapsed}
         title="Show exports"
         className="fixed bottom-16 right-4 z-40 flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] text-zinc-300 shadow-2xl transition-colors hover:border-zinc-500 hover:text-zinc-50"
@@ -187,7 +188,7 @@ export function ExportTray() {
   }
 
   return (
-    <div className="pointer-events-none fixed bottom-16 right-4 z-40 flex max-h-[60vh] w-80 flex-col gap-2 overflow-y-auto">
+    <div data-over-editor className="pointer-events-none fixed bottom-16 right-4 z-40 flex max-h-[60vh] w-80 flex-col gap-2 overflow-y-auto">
       <div className="pointer-events-auto flex items-center justify-end gap-1.5">
         {doneCount > 1 && (
           <button

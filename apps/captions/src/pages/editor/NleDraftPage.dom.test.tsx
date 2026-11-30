@@ -124,6 +124,7 @@ beforeEach(() => {
   fake.editGate = null;
   fake.draft = { timeline, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null, renders };
   delete document.documentElement.dataset.macPlaces;
+  delete document.documentElement.dataset.macNativeEditor;
   delete (window as unknown as { webkit?: object }).webkit;
   window.history.pushState({}, "", "/editor/e1/v1");
   // the clips' files and thumbnails: none here
@@ -543,3 +544,135 @@ describe("the public timeline page on the editor", () => {
   });
 });
 
+describe("in a Mac app that draws the editor in its window", () => {
+  const SLOT = { x: 0, y: 96, width: 1200, height: 700 };
+  const BUBBLE = { x: 1100, y: 700, width: 56, height: 56 };
+  /** The Mac app's side of the bridge: what the page told it, in order. */
+  const macEditor = (status: object, open: object = { ok: true }) => {
+    const sent: string[] = [];
+    document.documentElement.dataset.macNativeEditor = "1";
+    const postMessage = async (m: string) => {
+      sent.push(m);
+      return m === "native-editor:status" ? status : m.startsWith("native-editor:open:") ? open : { ok: true };
+    };
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+    vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/native-bundle") ? Response.json({ draft: fake.draft }) : new Response(null, { status: 404 })));
+    return sent;
+  };
+  /** happy-dom lays nothing out: the slot and the assistant's bubble get a place, the rest none. */
+  const layout = () => vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const r = this.hasAttribute("data-editor-slot") ? SLOT : this.hasAttribute("data-assistant-dock") ? BUBBLE : { x: 0, y: 0, width: 0, height: 0 };
+    return { ...r, left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height } as DOMRect;
+  });
+  const frame = () => act(() => new Promise<void>((done) => setTimeout(done, 40)));
+  const viewports = (sent: string[]) => sent.filter((m) => m.startsWith("native-editor:viewport:")).map((m) => JSON.parse(m.slice("native-editor:viewport:".length)));
+  const open = async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+    await flush();
+    await flush();
+    await frame();
+    return { host, root };
+  };
+
+  it("leaves a slot that paints nothing and keeps the Mac app in step with it", async () => {
+    const sent = macEditor({ available: true, embedded: true });
+    const rects = layout();
+    const { host, root } = await open();
+    try {
+      // the bars and the slot: no web editor, no card about another window
+      expect(host.querySelector('[data-editor-slot="open"]')?.childElementCount).toBe(0);
+      // the bars over it are dark whatever the look is
+      expect(host.querySelector('[data-editor-slot="open"]')?.closest(".dark")).not.toBeNull();
+      expect(host.querySelector("[data-lane]")).toBeNull();
+      expect(host.textContent).not.toMatch(/Native|Web Editor/);
+      const shown = { visible: true, ...SLOT, interactive: true, holes: [] };
+      const opened = JSON.parse(sent.find((m) => m.startsWith("native-editor:open:"))!.slice("native-editor:open:".length));
+      expect(opened).toMatchObject({ editId: "e1", draftName: "v1", rect: shown });
+      expect(viewports(sent)).toEqual([shown]);
+
+      // the assistant's bubble floats over the slot: a hole; a toast that is not shown is none
+      const bubble = document.body.appendChild(document.createElement("button"));
+      bubble.setAttribute("data-assistant-dock", "");
+      await frame();
+      expect(viewports(sent).at(-1)).toEqual({ ...shown, holes: [BUBBLE] });
+      // an open menu takes the pointer for the page; closed, the editor has it again
+      const menu = document.body.appendChild(document.createElement("div"));
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("data-state", "open");
+      await frame();
+      expect(viewports(sent).at(-1)).toMatchObject({ visible: true, interactive: false });
+      menu.setAttribute("data-state", "closed");
+      await frame();
+      expect(viewports(sent).at(-1)).toMatchObject({ interactive: true });
+      // Settings over the page: the router inside still says the page behind
+      window.history.pushState({}, "", "/settings/general");
+      menu.remove();
+      await frame();
+      expect(viewports(sent).at(-1)).toMatchObject({ interactive: false });
+      window.history.pushState({}, "", "/editor/e1/v1");
+      bubble.remove();
+      await frame();
+      expect(viewports(sent).at(-1)).toEqual(shown);
+      // nothing changed: nothing sent
+      const n = sent.length;
+      document.body.appendChild(document.createElement("i")).remove();
+      await frame();
+      expect(sent).toHaveLength(n);
+
+      // the bar's Save: the unsaved mark, a refused save beside it, and the save itself
+      const tell = (detail: object) => act(() => void window.dispatchEvent(new CustomEvent("mac-native-editor", { detail: { editId: "e1", draftName: "v1", ...detail } })));
+      tell({ type: "dirty", dirty: true });
+      expect(host.querySelector('[aria-label="Unsaved changes"]')).toBeTruthy();
+      tell({ type: "save_error", error: "Not in this server's renders yet: V2" });
+      expect(host.querySelector("header")?.textContent).toContain("Not in this server's renders yet: V2");
+      const save = [...host.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.trim() === "Save")!;
+      await act(async () => save.click());
+      expect(sent).toContain("native-editor:save");
+      // the Local Ingest funnel is a dialog over the slot
+      tell({ type: "ingest_local" });
+      await flush();
+      await frame();
+      expect(document.querySelector('[role="dialog"]')).toBeTruthy();
+      expect(viewports(sent).at(-1)).toMatchObject({ interactive: false });
+    } finally {
+      act(() => root.unmount());
+      rects.mockRestore();
+    }
+    // leaving hides it; the editor keeps its unsaved edits, so it is not closed
+    expect(viewports(sent).at(-1)).toMatchObject({ visible: false });
+    expect(sent).not.toContain("native-editor:close");
+  });
+
+  it("a Mac app that does not draw the editor in its window gets the web editor", async () => {
+    const sent = macEditor({ available: true });
+    const { host, root } = await open();
+    expect(host.querySelector('[data-lane="V1"]')).toBeTruthy();
+    expect(host.querySelector("[data-editor-slot]")).toBeNull();
+    expect(sent).toEqual(["native-editor:status"]);
+    act(() => root.unmount());
+    expect(sent).toEqual(["native-editor:status"]);
+  });
+
+  it("an editor that does not open says so, with Retry", async () => {
+    const sent = macEditor({ available: true, embedded: true }, { ok: false, error: "Binary missing" });
+    const rects = layout();
+    const { host, root } = await open();
+    try {
+      const slot = host.querySelector("[data-editor-slot]")!;
+      expect(slot.getAttribute("data-editor-slot")).toBe("");
+      expect(slot.textContent).toBe("Could not open the editorRetry");
+      expect(viewports(sent).at(-1)).toMatchObject({ visible: false });
+      const opens = () => sent.filter((m) => m.startsWith("native-editor:open:")).length;
+      expect(opens()).toBe(1);
+      await act(async () => slot.querySelector("button")!.click());
+      await flush();
+      await flush();
+      expect(opens()).toBe(2);
+    } finally {
+      act(() => root.unmount());
+      rects.mockRestore();
+    }
+  });
+});

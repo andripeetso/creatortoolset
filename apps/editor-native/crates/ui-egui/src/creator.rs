@@ -92,6 +92,8 @@ pub struct PreTrySnapshot {
 pub struct CreatorState {
     /// True when launched with `--creator-toolset` or after `ct.session.open`.
     pub enabled: bool,
+    /// True when the editor is drawn inside the Mac app's window, under its bars (apps/embed).
+    pub embedded: bool,
     /// True when the open draft is read-only.
     pub read_only: bool,
     /// Active draft display title (e.g. "Version A").

@@ -51,13 +51,13 @@ The app also bundles Node.js (its licence is `server/NODE-LICENSE` inside the ap
 ## FilmCraft native editor and loudness maths (MIT / Apache-2.0)
 
 Creator Toolset bundles the native FilmCraft video editor (`apps/editor-native/`, shipped inside the Mac app as
-`Contents/Helpers/CreatorToolsetEditor`), adapted from FilmCraft, https://github.com/storytold/filmcraft.
+`Contents/Frameworks/libfilmcraft_embed.dylib`), adapted from FilmCraft, https://github.com/storytold/filmcraft.
 Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors. FilmCraft is dual-licensed under the MIT License
 or the Apache License 2.0 (see `apps/editor-native/LICENSE-MIT`, `apps/editor-native/LICENSE-APACHE`,
 `apps/editor-native/NOTICE` and `apps/editor-native/ATTRIBUTION.md`).
 
 - `craft-libs` (workspace crates inside `apps/editor-native/`): dual-licensed MIT OR Apache-2.0.
-- `symphonia` (audio demuxing/decoding crates linked into `CreatorToolsetEditor`): MPL-2.0, unmodified; its source
+- `symphonia` (audio demuxing/decoding crates linked into `libfilmcraft_embed.dylib`): MPL-2.0, unmodified; its source
   is on crates.io and at https://github.com/pdeljanov/Symphonia.
 - The web editor's loudness meter and Normalize (`apps/captions/src/lib/nle/loudness.ts`: BS.1770 K-weighting,
   gating and true-peak oversampling) are ported from FilmCraft's `crates/audio-dsp` (`loudness.rs`, `oversample.rs`),
@@ -201,7 +201,7 @@ Google account you sign in with apply to it, not this project's licence. Delete 
     dependencies; the fingerprint tools listed above.
   - The plug-in builder's packages, `esbuild`, `tailwindcss`, `tailwindcss-animate` and `postcss` (all MIT), with
     their npm dependencies, each with its licence file in `node_modules`.
-- The native video editor helper (`apps/mac/scripts/build-app.sh` puts it in `Contents/Helpers/CreatorToolsetEditor`):
+- The native video editor (`apps/mac/scripts/build-app.sh` puts it in `Contents/Frameworks/libfilmcraft_embed.dylib`):
   built from `apps/editor-native/` (FilmCraft and `craft-libs`, MIT OR Apache-2.0, with `symphonia` under MPL-2.0
   unmodified; see the FilmCraft section above and `apps/editor-native/NOTICE` and `ATTRIBUTION.md`).
 

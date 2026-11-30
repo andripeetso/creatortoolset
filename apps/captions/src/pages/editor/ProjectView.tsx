@@ -24,7 +24,6 @@ import {
 import { useCachedLoad } from "@/lib/local-cache";
 import { confirmHeavy } from "@/lib/setup";
 import { useWorkPrefs } from "@/lib/setup";
-import { hasNativeEditor, prefersWebEditor } from "@/lib/native-editor";
 import { editorsOnMac, openInEditor, takeBackFromEditor, type MacEditor } from "@/lib/thisMac";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
@@ -433,7 +432,6 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
   });
 
   const timeline = `/editor/${e.id}/${n}`;
-  const nativeTimeline = hasNativeEditor() && !prefersWebEditor();
   const idle = !!d && !job;
   // nothing lies on any track: there is no video to make for Review
   const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
@@ -533,13 +531,8 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
       {/* each button on a line it fits: a name is never cut short */}
       <div className="grid gap-1.5">
         <Button asChild size="sm">
-          <Link to={timeline} title={nativeTimeline ? "Opens in the Native Metal Editor on this Mac" : undefined}>
+          <Link to={timeline}>
             <Rows3 /> Open timeline
-            {nativeTimeline && (
-              <span className="ml-1 rounded border border-current/25 bg-current/10 px-1 py-0 text-[10px] font-normal leading-4">
-                Metal
-              </span>
-            )}
           </Link>
         </Button>
         <div className="flex gap-1.5">
@@ -609,7 +602,7 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
     <ContextMenu>
       <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem onSelect={() => navigate(timeline)} title={nativeTimeline ? "Opens in the Native Metal Editor on this Mac" : undefined}>
+        <ContextMenuItem onSelect={() => navigate(timeline)}>
           <Rows3 /> Open timeline
         </ContextMenuItem>
         <ContextMenuSeparator />

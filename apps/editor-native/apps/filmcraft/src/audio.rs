@@ -228,6 +228,12 @@ fn output_device(h: &cpal::Host, name: &str, cache: &Mutex<Option<(String, Strin
     Some(DeviceChoice { device: d, fallback: Some(Note::Fallback(found)) })
 }
 
+impl Default for CpalOut {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CpalOut {
     pub fn new() -> Self {
         let host = cpal::default_host();
