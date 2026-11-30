@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { Check, ChevronRight, CornerUpLeft, Download, ExternalLink, Eye, Globe, Loader2, MoreHorizontal, RefreshCw, Save, Sparkles, Upload } from "lucide-react";
+import { Check, ChevronRight, Clapperboard, CornerUpLeft, Download, ExternalLink, Eye, Globe, Loader2, MoreHorizontal, RefreshCw, Save, Upload } from "lucide-react";
 import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -751,7 +751,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             onClick={switchToNativeEditor}
             title="Open this draft in the Native Metal Editor"
           >
-            <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+            <Clapperboard className="h-3.5 w-3.5 text-violet-400" />
             <span className="hidden sm:inline">Use Native Editor</span>
           </Button>
         )}

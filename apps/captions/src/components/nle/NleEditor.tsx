@@ -507,11 +507,15 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     tln.play(on);
   };
   useEffect(() => {
-    if (rendered?.first && !pickedView.current && !renderStale && view === "timeline") {
+    if (pickedView.current || renderStale) return;
+    if (rendered?.first && view === "timeline") {
       setProgramView("rendered");
       setView("rendered");
+    } else if (!rendered?.first && view === "rendered") {
+      setProgramView("timeline");
+      setView("timeline");
     }
-  }, [rendered?.first]); // eslint-disable-line react-hooks/exhaustive-deps -- only when rendered.first turns on before the user picks a view
+  }, [rendered?.first]); // eslint-disable-line react-hooks/exhaustive-deps -- only when rendered.first toggles before the user picks a view
   const toggleLoop = () => {
     const on = !loop;
     setLoop(on);
@@ -1159,8 +1163,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
       loop={loop && lengthOf(shown) ? loopPart(marks, lengthOf(shown), fps) : null}
       over={
         <>
-          {rendered && !renderStale && (
-            <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} rate={tln.rate} visible={showingRendered} />
+          {rendered && !renderStale && showingRendered && (
+            <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} rate={tln.rate} visible />
           )}
           {!showingRendered && cap?.clip && !captionsStale(shown) && (
             <CaptionsOver clip={cap.clip} clock={tln.clock} fps={fps} />
