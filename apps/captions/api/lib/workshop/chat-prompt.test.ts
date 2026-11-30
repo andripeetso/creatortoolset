@@ -250,12 +250,14 @@ describe("buildTurnPrompt", () => {
     expect(sameTurnFull).toContain("OLD ASK");
   });
 
-  it("puts the author's closest posts next to the piece, with their numbers and file, and not on a resumed turn", () => {
+  it("puts the author's closest posts next to the piece, with their numbers and file, where there is no folder, and not on a resumed turn", () => {
     const closestPosts = [{ date: "2026-05-02", keptPer1k: 65.49, file: "my-posts/2026-05-02-X.md", text: "The app got its own top" }];
-    const { user } = buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] } });
+    const { user } = buildTurnPrompt({ ...base, closestPosts });
     expect(user).toContain("The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n--- 2026-05-02 · 65.5 saves + shares per 1,000 views · my-posts/2026-05-02-X.md\nThe app got its own top\n---");
-    const resumed = buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] }, resumed: { newSources: [] } }).user;
+    const resumed = buildTurnPrompt({ ...base, closestPosts, resumed: { newSources: [] } }).user;
     expect(resumed).not.toContain("closest to this piece");
+    // the folder has every post: a few next to the piece became the only ones the writer drew on
+    expect(buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] } }).user).not.toContain("closest to this piece");
   });
 
   it("with no posts of the author's own, plain spoken examples stand in for them, on the Mac and on a key alike", () => {

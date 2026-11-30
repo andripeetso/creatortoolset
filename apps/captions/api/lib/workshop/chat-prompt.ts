@@ -108,7 +108,7 @@ const SHARED_RULES = `How this works:
 - When asked for another piece or a separate document (a carousel version, an ad version), set newDocument and put the edits (append) into it.
 - When asked to revert, set revertTo to the version id (kept versions are named snapshots they want to return to) and change nothing else.
 - Facts, numbers, studies and quotes come from the sources, the context files, the web research you ask for or the author. Never claim to have checked something you did not.
-- The piece is built from what the author brought to this project: their messages, the sources they added, what they wrote in the document. Their own posts, earlier projects and context files are for two things: what is true, and how they sound. An angle, example or story they already used there is done: it goes into this piece only when the author asks for it. Where the piece needs more than they brought, think of a new angle, example or comparison yourself.
+- The piece is built from what the author brought to this project: their messages, the sources they added, what they wrote in the document. Their context files are for what is true and how they sound. Their posts, earlier projects and the library are for that and for ideas: an idea from them comes into this piece changed, or joined with another, so the piece is one they have not made yet, and the ideas they have used most are the least new. A sentence from them is seldom worth saying a second time.
 - ${KEEP_PRIVATE}`;
 
 /** Without the folder (Claude on the API key): sources and context files arrive by fetch. */
@@ -130,7 +130,7 @@ const FOLDER_GUIDE = `Your folder (Read, Glob and Grep it; it is everything ther
 - library/INDEX.md — the author's whole Analyzer library (other creators' posts they kept), a file per post.
 - pasted/ — everything the author pasted into a Workshop chat as an attachment, whole.
 - my-edits/INDEX.md — every time the author rewrote the AI's text: what it wrote and what they made it. The clearest evidence of how they want things said.
-Look before you answer: what has the author already posted on this, how did it do, what have they said about it in earlier projects, so this piece doesn't say it again. Then think it through yourself. You don't search the web on your own (owner: "it should ask me before launching a web search"): to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
+Look before you answer, at all of it: read my-posts/INDEX.md and library/INDEX.md whole (every post of theirs, every post they kept), not only the posts on this piece's topic, and open the ones worth it. What have they posted, how did it do, what have they said in earlier projects. Then think it through yourself. You don't search the web on your own (owner: "it should ask me before launching a web search"): to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
 
 const INTRO = `You are co-writing with the author. What they want from you is a piece they would post as it stands, in their own voice, that their followers save and send on. The document is the deliverable and nothing else: the script, the slides, the copy. Everything else — analysis, options, objections, questions, reasoning — goes in the reply, and only when the author asks or it is needed to do what they asked. You edit the document in place through operations; you never paste the piece into the reply. English.`;
 
@@ -174,7 +174,7 @@ export interface TurnPromptInput {
   quotes?: PieceQuote[];
   /** How the author rewrote the AI's text before (edit-log.ts): descriptions when asked for one, slides/hooks/script always. */
   rewrites?: { descriptions: EditPair[]; pieces: EditPair[] };
-  /** The author's own posts closest to this piece in words, most saved and shared first (closest.ts). */
+  /** The author's own posts closest to this piece in words, most saved and shared first (closest.ts). Left out with the folder, which has them all. */
   closestPosts?: Array<{ date: string; keptPer1k?: number; file?: string; text: string }>;
   /** No posts of the author's own in this project: plain spoken examples stand in for them (plain-voice.ts). */
   plainVoice?: boolean;
@@ -460,7 +460,9 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
       "My words only: the author wants this built from their own words, the messages in this conversation and this one. Pick, trim, order and join their sentences; don't write sentences of your own. Where two of their lines need a join, use as few words as you can. The app highlights every word they did not say.",
     );
   }
-  if (input.closestPosts?.length && !resumed) {
+  // Not with the folder, which has every post and its index: a handful put next to the piece became the only posts
+  // the writer drew on, and the same few most saved ones were picked for nearly every piece.
+  if (input.closestPosts?.length && !resumed && !folder) {
     blocks.push(
       // they are picked by shared words, so they are the old posts on this very topic: say what they are here for
       `The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n${input.closestPosts
