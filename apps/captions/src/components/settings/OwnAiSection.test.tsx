@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LocalAiRow } from "@contracts/local-ai";
-import { commandFor, nextStep, NEEDS_MAC_APP, UPDATE_MAC_APP, installOutcome, webRowState, aiAppsShown, WEB_APPS } from "./OwnAiSection";
+import { commandFor, nextStep, NEEDS_MAC_APP, UPDATE_MAC_APP, installOutcome, webRowState, aiAppsShown, WEB_APPS, remoteApps } from "./OwnAiSection";
 
 
 const url = "https://studio.example.com/api/mcp";
@@ -67,4 +67,11 @@ it("a ChatGPT or Claude row is installed once the app has used the connection, n
   expect(webRowState()).toBe("install");
   expect(webRowState({})).toBe("finish");
   expect(webRowState({ usedAt: 1 })).toBe("installed");
+});
+
+it("an admin of a Server gets Install for the apps the box itself doesn't have; This Mac shows only its own", () => {
+  expect(remoteApps({ local: false, rows: [] }, "server")).toEqual(["claude", "codex"]);
+  expect(remoteApps({ local: true, rows: [] }, "server")).toEqual(["claude", "codex"]);
+  expect(remoteApps({ local: true, rows: [row({})] }, "server")).toEqual(["codex"]);
+  expect(remoteApps({ local: true, rows: [] }, "mac")).toEqual([]);
 });

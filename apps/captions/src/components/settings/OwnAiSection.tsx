@@ -6,6 +6,7 @@ import { AccessKeysSection, useAccessKeys } from "./AccessKeys";
 import { useLocalAi } from "./AiSetup";
 import { ProviderLogo } from "./ProviderLogos";
 import { installInMacAi, thisMacBridge } from "@/lib/thisMac";
+import { useAuth } from "@/lib/auth";
 import { Card, ErrorRow, ListRow, LoadingRow, RowMenu, Section, Status, saveFailed, InUse } from "./ui";
 import { CopyBox } from "./copy-box";
 import { shortVersion } from "./ProvidersSection";
@@ -137,12 +138,14 @@ export function OwnAiSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const kind = useAuth((s) => s.kind);
   const here = local?.local ? connectableRows(local) : [];
+  const elsewhere = local ? remoteApps(local, kind) : [];
   // ChatGPT or Claude asking to connect: the Connect sign-in page sends the person here with ?allow=<app>
   const asking = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("allow");
   const web = aiAppsShown(useLinked(), WEB_APPS, asking);
   // the apps with a row of their own above are not listed again under Other AI apps
-  const rowed = [...(local?.local ? here.map((r) => r.name) : REMOTE_APPS.map((a) => APPS[a].name)), ...web.map((a) => a.name)];
+  const rowed = [...here.map((r) => r.name), ...elsewhere.map((a) => APPS[a].name), ...web.map((a) => a.name)];
   const webRow = (a: (typeof WEB_APPS)[number]) => (
     <WebAppRow key={a.name} app={a} asking={a.name.toLowerCase() === asking?.toLowerCase()} aiKey={newest(keys ?? [], a.name)} onDone={load} />
   );
@@ -153,17 +156,12 @@ export function OwnAiSection() {
       <Section id="connect-ai" title="AI apps">
         {!local || !keys ? (
           error ? <Card><ErrorRow title="Could not load AI apps" detail={error} retry={load} /></Card> : <Card><LoadingRow /></Card>
-        ) : local.local ? (
+        ) : (
           <Card>
             {here.map((r) => (
               <LocalAppRow key={r.id} row={r} aiKey={keys.find((k) => k.name === r.name)} onDone={load} onDisconnect={disconnect} />
             ))}
-            {web.map(webRow)}
-            <OtherAppRow onMade={load} />
-          </Card>
-        ) : (
-          <Card>
-            {REMOTE_APPS.map((a) => (
+            {elsewhere.map((a) => (
               <RemoteAppRow key={a} app={a} aiKey={keys.find((k) => k.name === APPS[a].name)} onDone={load} onDisconnect={disconnect} />
             ))}
             {web.map(webRow)}
@@ -398,6 +396,13 @@ export function installOutcome(done: true | string | undefined, o: { macApp: boo
 
 /** The AI apps with a row of their own on a server that is not this computer. */
 export const REMOTE_APPS = ["claude", "codex"] as const;
+/**
+ * The REMOTE_APPS that get a RemoteAppRow (the Mac app installs into them on this Mac): all of them where the server
+ * shows no computer's apps, and on a Server an admin's view of the box itself, the ones not found on it. Without
+ * that, an admin of a Server got only "Another app" and a key to paste. Pure, so it is tested.
+ */
+export const remoteApps = (local: LocalAiView, kind?: string): Array<(typeof REMOTE_APPS)[number]> =>
+  !local.local ? [...REMOTE_APPS] : kind === "mac" ? [] : REMOTE_APPS.filter((a) => !connectableRows(local).some((r) => r.id === a));
 // this browser's note of the key the Mac app installed for an app (its last four characters): the row then says
 // Installed after a reload too, before the AI app has used it once
 const MARK = (app: string) => `ct-own-ai-installed:${app}`;
