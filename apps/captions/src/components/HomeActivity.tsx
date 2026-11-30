@@ -62,7 +62,7 @@ export function withStatus(assets: ReviewAsset[], ids: string[], status: "none" 
 
 /** The two lists the Activity list and Home's badges count, from their saved copies (the same keys as Review's page), live. */
 export function useTodoLists(me: Me | null) {
-  const edits = useCachedLoad<EditSummary[]>(canUse(me, "editor") ? "/api/editor" : null, listEdits);
+  const edits = useCachedLoad<EditSummary[]>(canUse(me, "editor") ? "/api/editor" : null, listEdits, { own: true });
   const assets = useCachedLoad<ReviewAsset[]>(canUse(me, "review") ? "/api/review" : null, listReviewAssets);
   // the edits list is every workspace's, each saying its own (EditorPage keeps them apart the same way)
   const ws = useWorkspace((s) => s.currentProjectId);
@@ -390,5 +390,5 @@ function Choices({ choices, onChoice }: { choices: ActivityChoice[]; onChoice: (
 export async function choose(c: ActivityChoice): Promise<void> {
   if (!c.post) return;
   const r = await fetch(c.post, { method: "POST" }).catch(() => null);
-  if (!r?.ok) toast.error(((await r?.json().catch(() => null)) as { error?: string } | null)?.error ?? (c.label === "Stop" ? "Could not stop" : "Could not be saved"));
+  if (!r?.ok) toast.error(((await r?.json().catch(() => null)) as { error?: string } | null)?.error ?? (c.label === "Stop" ? "Could not stop" : c.label === "Retry" ? "Could not retry" : "Could not be saved"));
 }

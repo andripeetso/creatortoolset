@@ -45,7 +45,7 @@ import { Maker, StateBadge, thumb, useProjectEdits } from "../EditorPage";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const editUrl = (id: string) => `/api/editor/${id}`;
 /** One edit, its saved copy first; every part of the page that shows it reads the same copy and stays current with it. */
-const useEdit = (id: string) => useCachedLoad<Edit>(editUrl(id), () => getEdit(id));
+const useEdit = (id: string) => useCachedLoad<Edit>(editUrl(id), () => getEdit(id), { own: true });
 const busyJob = (j: EditJob) => j.state === "queued" || j.state === "running";
 const STEP_NAME: Record<string, string> = { revise: "Revise from comments", analyze: "Analyze", script: "Script", draft: "Draft", preview: "Preview", critique: "Check the cut", file: "File in Review", broll: "B-roll", cards: "Cards", "cards-draw": "Draw cards", post: "Post-processing", sound: "Sound" };
 /** The setting a needs-key message names: a key in API keys, else (a provider, a Mac that is off) AI providers. */
