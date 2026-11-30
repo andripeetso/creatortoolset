@@ -27,7 +27,7 @@ import ImageIO
 //   card picture, hover strip and stills made here, then are indexed where they are. No file is uploaded.
 
 /// This Mac's own id, the same across pairings and servers: a UUID made once, kept in the app's defaults and the Keychain.
-/// A Keychain read that fails (after an update re-signs the app) is not "none": minting a new id there made the server
+/// A Keychain read that fails is not "none": minting a new id there made the server
 /// see a new computer and left its providers on the old one (2026-11-30).
 enum MachineID {
     static let service = AppIdentity.keychain("machine")

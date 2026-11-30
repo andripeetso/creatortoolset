@@ -511,7 +511,8 @@ devicesApp.post("/", async (c) => {
   if (!name) return c.json({ error: "Name the Mac" }, 400);
   const version = typeof b?.version === "string" ? b.version.slice(0, 40) : undefined;
   const machineId = typeof b?.machineId === "string" ? b.machineId : undefined;
-  const { device, token, replaced } = pairDevice(u.username, name, version, machineId);
+  const { device, token, replaced, left } = pairDevice(u.username, name, version, machineId);
+  if (left.length) await moveProviders(u.username, left, device.id);
   // an app from before paired again under a new id: its providers, places and copies now belong to the new record
   if (replaced.length) {
     await moveProviders(u.username, replaced, device.id);
@@ -603,6 +604,7 @@ devicePairApp.post("/", async (c) => {
     return c.json({ error: "That code is used or expired. Create a new one in Settings → Computers." }, 400);
   }
   clearTries(PAIR_TRIES, from);
+  if (paired.left.length) await moveProviders(paired.device.owner, paired.left, paired.device.id);
   if (paired.replaced.length) {
     await moveProviders(paired.device.owner, paired.replaced, paired.device.id);
     aliasDevice(paired.replaced, paired.device.id);

@@ -17,6 +17,8 @@ import { announceAdmins, findUser } from "../users";
 
 /** online = polled or posted within this many ms */
 const ONLINE_MS = 40_000;
+/** A device of the same name quiet this long has left (pairDevice `left`). */
+const LEFT_MS = 24 * 3_600_000;
 const TOKEN_RE = /^ctd_[A-Za-z0-9_-]{43}$/;
 
 type Stored = Device & { tokenHash?: string };
@@ -154,8 +156,10 @@ export function deviceForToken(authorization: string | undefined): Device | null
  * machine id (a helper app of the same name): that would refuse the worker. Its own re-pair (a pair code, no machine id)
  * keeps its id like any older app.
  * `replaced` ids move to the new one (moveProviders and whereis.ts aliasDevice, called by the route).
+ * - `left`: a new machine id beside the same owner's device of the same name with another machine id, quiet for a day
+ *   (that Mac lost its id): only its AI providers move to the new one (moveProviders, by the route); its record stays.
  */
-export function pairDevice(owner: string, name: string, version?: string, machineId?: string): { device: Device; token: string; replaced: string[] } {
+export function pairDevice(owner: string, name: string, version?: string, machineId?: string): { device: Device; token: string; replaced: string[]; left: string[] } {
   const token = `ctd_${randomBytes(32).toString("base64url")}`;
   const mid = machineId && /^[\w-]{8,80}$/.test(machineId) ? machineId : undefined;
   const known = mid && (all().find((x) => x.owner === owner && x.machineId === mid) ?? all().find((x) => x.owner === owner && x.name === name && !x.machineId && !x.work?.libraryOnly));
@@ -163,7 +167,7 @@ export function pairDevice(owner: string, name: string, version?: string, machin
     Object.assign(known, { name, tokenHash: sha(token), machineId: mid, ...(version ? { version } : {}) });
     persist();
     tell(owner);
-    return { device: strip(known), token, replaced: [] };
+    return { device: strip(known), token, replaced: [], left: [] };
   }
   const same = mid ? [] : all().filter((x) => x.owner === owner && x.name === name && !x.machineId);
   const d: Stored = {
@@ -176,11 +180,12 @@ export function pairDevice(owner: string, name: string, version?: string, machin
     ...(mid ? { machineId: mid } : {}),
   };
   const replaced = same.slice(1).map((x) => x.id);
+  const left = mid ? all().filter((x) => x.owner === owner && x.name === name && x.machineId && x.machineId !== mid && !x.work?.libraryOnly && Date.now() - (x.lastSeen ?? x.createdAt) > LEFT_MS).map((x) => x.id) : [];
   list = all().filter((x) => !same.some((y) => y.id === x.id));
   list.push(d);
   persist();
   tell(owner);
-  return { device: strip(d), token, replaced };
+  return { device: strip(d), token, replaced, left };
 }
 
 /** A report that names the computer's machine id stamps it on its device once (so a later pairing keeps the id). */

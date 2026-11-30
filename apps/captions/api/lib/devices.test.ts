@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "devices-"));
 const { deviceForToken, forViewer, listDevices, pairDevice, reportOf, saveReport, setDeviceWork } = await import("./devices");
@@ -39,6 +39,20 @@ describe("pairDevice", () => {
     expect(again.replaced).toEqual([]);
     expect(deviceForToken(`Bearer ${box.token}`)).toBeNull();
     expect(listDevices((d) => d.owner === "tinybox")).toHaveLength(2);
+  });
+
+  it("names a same-name device with another machine id as left only after a quiet day", () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    try {
+      const old = pairDevice("tinylost", "Tiny Mac", "1.0", "hw-tiny-old-1");
+      expect(pairDevice("tinylost", "Tiny Mac", "1.0", "hw-tiny-new-1").left).toEqual([]);
+      vi.setSystemTime(Date.UTC(2026, 0, 3));
+      const next = pairDevice("tinylost", "Tiny Mac", "1.0", "hw-tiny-new-2");
+      expect(next.left).toContain(old.device.id);
+      expect(deviceForToken(`Bearer ${old.token}`)?.id).toBe(old.device.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
