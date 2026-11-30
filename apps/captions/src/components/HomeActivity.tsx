@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { CircleAlert, Eye, Hourglass, Inbox, KeyRound, Loader2, MessageSquare, Monitor, Pause, X, type LucideIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
-import { canUse, useMe, type Me } from "@/lib/auth";
+import { canChange, canUse, useMe, type Me } from "@/lib/auth";
 import type { EditSummary } from "@contracts/editor";
 import type { ActivityChoice, ActivityRow } from "@contracts/activity";
 import { listEdits } from "@/lib/editor";
@@ -24,6 +24,8 @@ export interface TodoRow {
   icon: "review" | "failed" | "key";
   /** the Review video behind a review row: the row can be cleared */
   asset?: string;
+  /** what can be done about it (a failed edit: Retry) */
+  choices?: ActivityChoice[];
 }
 
 /** An edit whose last step failed (not one the person stopped), needs a key, or waits for your go: it waits on you. */
@@ -31,7 +33,7 @@ export const editWaits = (e: EditSummary) => (e.last?.state === "failed" && !e.l
 
 /** What waits on you, from the lists the Home page already reads: videos to review, and edits whose last step failed
  *  or needs a key. Pure, so the rows can be tested without a server. */
-export function todoRows(edits: EditSummary[], assets: ReviewAsset[]): TodoRow[] {
+export function todoRows(edits: EditSummary[], assets: ReviewAsset[], canRetryEdit = true): TodoRow[] {
   const review = assets
     .filter(waitsOnYou)
     .map((a): TodoRow => ({ key: `r:${a.id}`, to: `/review/${a.id}`, text: `${assetTitle(a.name)}: needs review`, icon: "review", asset: a.id }));
@@ -40,11 +42,13 @@ export function todoRows(edits: EditSummary[], assets: ReviewAsset[]): TodoRow[]
     .map((e): TodoRow => {
       const needsKey = e.last?.state === "needs_key";
       const go = !needsKey && e.waits === "go" && e.last?.state !== "failed";
+      const retry = !go && canRetryEdit && e.last?.id != null ? [{ label: "Retry", post: `/api/editor/${e.id}/jobs/${e.last.id}/retry` }] : undefined;
       return {
         key: `e:${e.id}`,
         to: `/editor/${e.id}`,
         text: needsKey ? `${e.name}: needs a key` : go ? `${e.name}: waits for your go` : `${e.name}: the last step failed`,
         icon: needsKey ? "key" : go ? "review" : "failed",
+        ...(retry ? { choices: retry } : {}),
       };
     });
   return [...review, ...edit];
@@ -153,7 +157,7 @@ export function activityLines(server: ActivityRow[], sessions: SessionSummary[],
       ...sessions.filter((s) => s.working).map((s) => session(s, "Content Workshop · writing a reply", "running")),
     ],
     waiting: [
-      ...todo.map((t): Line => ({ key: t.key, to: t.to, title: t.text, detail: "", icon: t.icon, ...(t.asset ? { asset: t.asset } : {}) })),
+      ...todo.map((t): Line => ({ key: t.key, to: t.to, title: t.text, detail: "", icon: t.icon, ...(t.asset ? { asset: t.asset } : {}), ...(t.choices?.length ? { choices: t.choices } : {}) })),
       ...sessions.filter((s) => s.ready && !s.working).map((s) => session(s, "Content Workshop · new reply", "reply")),
       ...rows.filter((r) => r.state === "ready").map((r) => line(r, "key")),
     ],
@@ -255,9 +259,10 @@ function ActivityButton({ me }: { me: Me }) {
   const [open, setOpen] = useState(false);
   // this Mac's switch, read while the list is open (its last answer is kept for the badge)
   const bridge = useThisMac(open && hasThisMac());
-  const { running, waiting } = activityLines(server.data ?? [], canUse(me, "workshop") ? sessions : [], todoRows(edits, assets), bridge);
+  const { running, waiting } = activityLines(server.data ?? [], canUse(me, "workshop") ? sessions : [], todoRows(edits, assets, canChange(me, "editor")), bridge);
   const moving = running.some((l) => !l.reason);
   const label = ["Activity", running.length && `${running.length} running`, waiting.length && `${waiting.length} waiting on you`].filter(Boolean).join(", ");
+  const actChoice = me.viewOnly ? undefined : (c: ActivityChoice) => void choose(c).then(() => { refresh(); void server.refresh().catch(() => {}); });
   return (
     <Popover
       onOpenChange={(on) => {
@@ -288,8 +293,8 @@ function ActivityButton({ me }: { me: Me }) {
         <div className="max-h-96 overflow-y-scroll pb-1">
           {!running.length && !waiting.length && <p className="px-3 py-8 text-center text-xs text-muted-foreground">No activity</p>}
           {/* a plain browser is for viewing: the rows are there, their buttons are not */}
-          <Part label="Running" lines={running} onChoice={me.viewOnly ? undefined : (c) => void choose(c).then(() => server.refresh())} />
-          <Part label="Waiting on you" lines={waiting} onClear={me.viewOnly ? undefined : (ids) => void clear(ids)} onChoice={me.viewOnly ? undefined : (c) => void choose(c).then(() => server.refresh())} />
+          <Part label="Running" lines={running} onChoice={actChoice} />
+          <Part label="Waiting on you" lines={waiting} onClear={me.viewOnly ? undefined : (ids) => void clear(ids)} onChoice={actChoice} />
         </div>
       </PopoverContent>
     </Popover>

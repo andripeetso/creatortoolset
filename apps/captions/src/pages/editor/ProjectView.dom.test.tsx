@@ -10,7 +10,13 @@ import type { Draft, Edit, Timeline } from "@contracts/editor";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const fake = vi.hoisted(() => ({ edits: {} as Record<string, Edit | Error>, project: { name: "Folder", ids: [] as string[] }, draft: null as unknown as Draft }));
+const fake = vi.hoisted(() => ({
+  edits: {} as Record<string, Edit | Error>,
+  project: { name: "Folder", ids: [] as string[] },
+  draft: null as unknown as Draft,
+  editable: true,
+  retried: [] as Array<[string, number]>,
+}));
 vi.mock("@/lib/editor", async (orig) => ({
   ...(await orig<typeof import("@/lib/editor")>()),
   getEdit: async (id: string) => {
@@ -18,8 +24,13 @@ vi.mock("@/lib/editor", async (orig) => ({
     if (v instanceof Error) throw v;
     return v!;
   },
+  retryJob: async (id: string, jobId: number) => {
+    fake.retried.push([id, jobId]);
+    const e = fake.edits[id] as Edit;
+    return { ...e, jobs: e.jobs.map((j) => (j.id === jobId ? { ...j, state: "queued" as const, error: null } : j)) };
+  },
 }));
-vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => true }));
+vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => fake.editable }));
 vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), editorsOnMac: async () => [] }));
 vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
@@ -40,6 +51,8 @@ let root: Root | undefined;
 afterEach(() => {
   act(() => root?.unmount());
   document.body.innerHTML = "";
+  fake.editable = true;
+  fake.retried = [];
 });
 
 async function mount(node: React.ReactElement, url: string, clips: number, voice = 0) {
@@ -134,5 +147,37 @@ describe("the edit's page", () => {
     fake.project = { name: "Broken", ids: ["ok1", "broken2"] };
     const multi = await mount(<ProjectPage folder="f3" />, "/editor/p/f3", 1);
     expect(multi.host.textContent).toContain("Edit not found");
+  });
+
+  it("a failed or needs-key version step shows Retry on the card (plus Open Settings for missing keys), hidden when read-only", async () => {
+    const { host, named } = await open(
+      edit({ jobs: [{ id: 7, kind: "critique", variant: "v1", state: "failed", attempts: 1, error: "Preview failed" }] }),
+      1,
+    );
+    expect(host.textContent).toContain("Check the cut: Preview failed");
+    const retry = named("Retry");
+    expect(retry).toHaveLength(1);
+    await act(async () => retry[0]!.click());
+    await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
+    expect(fake.retried).toEqual([["e1", 7]]);
+    expect(host.textContent).not.toContain("Preview failed");
+
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const key = await open(
+      edit({ id: "e2", jobs: [{ id: 8, kind: "broll", variant: "v1", state: "needs_key", attempts: 1, error: "Add a key in Settings → API keys" }] }),
+      1,
+    );
+    expect(key.named("Open Settings").map((a) => a.getAttribute("href"))).toEqual(["/settings/keys"]);
+    expect(key.named("Retry")).toHaveLength(1);
+
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    fake.editable = false;
+    const ro = await open(
+      edit({ id: "e3", jobs: [{ id: 9, kind: "critique", variant: "v1", state: "failed", attempts: 1, error: "Preview failed" }] }),
+      1,
+    );
+    expect(ro.named("Retry")).toEqual([]);
   });
 });

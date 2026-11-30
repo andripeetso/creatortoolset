@@ -212,8 +212,8 @@ export interface EditSummary {
   sources: string[];
   /** clips still uploading from a phone (its New edit); the edit starts by itself when the last is in, and these become `sources` */
   uploads?: { id: string; version?: string }[];
-  /** the latest job's state and kind, if any ran; `stopped`: it failed because the person stopped it */
-  last: (Pick<EditJob, "kind" | "state"> & { stopped?: true }) | null;
+  /** the latest job's id, state and kind, if any ran; `stopped`: it failed because the person stopped it */
+  last: (Pick<EditJob, "kind" | "state"> & { id?: number; stopped?: true }) | null;
   /** the project it is in (GET /api/editor; one from before edits had a project is the first brand's); absent for a person with no project */
   projectId?: string;
   /** GET /api/editor only: how many versions it has (drafts not deleted), and the newest one's Review still (/api/review/assets/<asset>/v/<n>/thumb) */

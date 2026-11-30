@@ -58,6 +58,24 @@ describe("todoRows", () => {
   it("leaves out an edit whose last step the person stopped", () => {
     expect(todoRows([edit("e1", { kind: "draft", state: "failed", stopped: true })], [])).toEqual([]);
   });
+
+  it("gives failed and needs_key edits a Retry action when editable, and forwards it to waiting lines", () => {
+    const rows = todoRows(
+      [
+        edit("e1", { id: 7, kind: "critique", state: "failed" }),
+        edit("e2", { id: 8, kind: "broll", state: "needs_key" }),
+        { ...edit("e3", { id: 9, kind: "cards", state: "queued" }), waits: "go" },
+      ],
+      [],
+    );
+    expect(rows.map((r) => r.choices)).toEqual([
+      [{ label: "Retry", post: "/api/editor/e1/jobs/7/retry" }],
+      [{ label: "Retry", post: "/api/editor/e2/jobs/8/retry" }],
+      undefined,
+    ]);
+    expect(activityLines([], [], rows).waiting[0]!.choices).toEqual([{ label: "Retry", post: "/api/editor/e1/jobs/7/retry" }]);
+    expect(todoRows([edit("e1", { id: 7, kind: "critique", state: "failed" })], [], false)[0]!.choices).toBeUndefined();
+  });
 });
 
 const row = (id: string, href: string, more: Partial<ActivityRow> = {}): ActivityRow => ({ id, title: "Media Library", detail: `Row ${id}`, state: "working", href, ...more });
