@@ -273,6 +273,19 @@ describe("Retry", () => {
     expect(after.slice(-2).map((m: AssistantMessage) => [m.role, m.text])).toEqual([["user", "Cut the tiny video"], ["assistant", ""]]);
     await finish((await claim()).id);
   });
+
+  it("keeps a failed reply that holds a card of work it started, and still says the question once", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Edit the tiny reel");
+    await tool(t.token, "tiny_card", { id: "e40" });
+    await app.request(`/api/devices/relay/${t.job.id}/fail`, { method: "POST", ...json({ error: "The Mac lost the job" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)).toMatchObject({ status: "error" }));
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Edit the tiny reel", again: true }, { cookie }) })).status).toBe(202);
+    const end = (await viewOf(cookie)).messages.slice(-3);
+    expect(end.map((m: AssistantMessage) => [m.role, m.status ?? null])).toEqual([["user", null], ["assistant", "error"], ["assistant", "thinking"]]);
+    expect(end[1]!.work?.length).toBeGreaterThan(0);
+    await finish((await claim()).id);
+  });
 });
 
 describe("work the assistant started ends", () => {

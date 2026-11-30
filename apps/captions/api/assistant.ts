@@ -2284,10 +2284,11 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   chat.workspace ??= ws;
   // and is back at work in it: a chat put away till later is no longer away
   chat.snooze = undefined;
-  // Retry: the failed reply goes and its question is asked again as it stands, not said a second time
+  // Retry: the question is asked again as it stands, not said a second time; the failed reply goes only when it holds
+  // nothing (a card of work it started, its steps or a question stay)
   const [lastAsk, failed] = chat.messages.slice(-2);
   const again = input.again && lastAsk?.role === "user" && failed?.role === "assistant" && failed.status === "error" ? lastAsk : undefined;
-  if (again) chat.messages.pop();
+  if (again && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
   const asked: AssistantMessage = again ?? {
     id: randomUUID(),
@@ -2312,7 +2313,8 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   // every turn goes through the queue: one with nothing ahead and its videos in starts in this call (Stop counts on that)
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
-    files: input.fileIds,
+    // its videos are the question's own: Retry sends only the words
+    files: again ? (again.files ?? []).map((f) => f.id) : input.fileIds,
     pasted: input.pasted,
     ...(input.context ? { context: input.context } : {}),
     url: `${publicOrigin(c)}/api/mcp`,
