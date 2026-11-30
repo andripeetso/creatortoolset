@@ -253,7 +253,7 @@ describe("buildTurnPrompt", () => {
   it("puts the author's closest posts next to the piece, with their numbers and file, and not on a resumed turn", () => {
     const closestPosts = [{ date: "2026-05-02", keptPer1k: 65.49, file: "my-posts/2026-05-02-X.md", text: "The app got its own top" }];
     const { user } = buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] } });
-    expect(user).toContain("The author's own posts closest to this piece, most saved and shared first:\n--- 2026-05-02 · 65.5 saves + shares per 1,000 views · my-posts/2026-05-02-X.md\nThe app got its own top\n---");
+    expect(user).toContain("The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n--- 2026-05-02 · 65.5 saves + shares per 1,000 views · my-posts/2026-05-02-X.md\nThe app got its own top\n---");
     const resumed = buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] }, resumed: { newSources: [] } }).user;
     expect(resumed).not.toContain("closest to this piece");
   });

@@ -108,6 +108,7 @@ const SHARED_RULES = `How this works:
 - When asked for another piece or a separate document (a carousel version, an ad version), set newDocument and put the edits (append) into it.
 - When asked to revert, set revertTo to the version id (kept versions are named snapshots they want to return to) and change nothing else.
 - Facts, numbers, studies and quotes come from the sources, the context files, the web research you ask for or the author. Never claim to have checked something you did not.
+- The piece is built from what the author brought to this project: their messages, the sources they added, what they wrote in the document. Their own posts, earlier projects and context files are for two things: what is true, and how they sound. An angle, example or story they already used there is done: it goes into this piece only when the author asks for it. Where the piece needs more than they brought, think of a new angle, example or comparison yourself.
 - ${KEEP_PRIVATE}`;
 
 /** Without the folder (Claude on the API key): sources and context files arrive by fetch. */
@@ -129,7 +130,7 @@ const FOLDER_GUIDE = `Your folder (Read, Glob and Grep it; it is everything ther
 - library/INDEX.md — the author's whole Analyzer library (other creators' posts they kept), a file per post.
 - pasted/ — everything the author pasted into a Workshop chat as an attachment, whole.
 - my-edits/INDEX.md — every time the author rewrote the AI's text: what it wrote and what they made it. The clearest evidence of how they want things said.
-Look before you answer: what has the author already posted on this, how did it do, what have they said about it in earlier projects. Their followers have seen what they posted: an angle they already used is old news to them unless the author asks for a remake. Then think it through yourself. You don't search the web on your own (owner: "it should ask me before launching a web search"): to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
+Look before you answer: what has the author already posted on this, how did it do, what have they said about it in earlier projects, so this piece doesn't say it again. Then think it through yourself. You don't search the web on your own (owner: "it should ask me before launching a web search"): to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
 
 const INTRO = `You are co-writing with the author. What they want from you is a piece they would post as it stands, in their own voice, that their followers save and send on. The document is the deliverable and nothing else: the script, the slides, the copy. Everything else — analysis, options, objections, questions, reasoning — goes in the reply, and only when the author asks or it is needed to do what they asked. You edit the document in place through operations; you never paste the piece into the reply. English.`;
 
@@ -461,7 +462,8 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   }
   if (input.closestPosts?.length && !resumed) {
     blocks.push(
-      `The author's own posts closest to this piece, most saved and shared first:\n${input.closestPosts
+      // they are picked by shared words, so they are the old posts on this very topic: say what they are here for
+      `The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n${input.closestPosts
         .map((p) => `--- ${p.date}${p.keptPer1k !== undefined ? ` · ${p.keptPer1k.toFixed(1)} saves + shares per 1,000 views` : ""}${p.file ? ` · ${p.file}` : ""}\n${cut(p.text.trim(), 700)}`)
         .join("\n")}\n---`,
     );

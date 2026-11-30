@@ -114,7 +114,7 @@ export function mergeLog(log: EditPair[], pairs: EditPair[]): EditPair[] {
 /** For the writer: the author's rewrites of this kind closest to the piece (closest.ts), AI draft then the author's version. */
 export function renderPairs(pairs: EditPair[], what: string): string {
   if (!pairs.length) return "";
-  return `How the author rewrote the AI's ${what} (the ones closest to this piece first): study what they changed, then write the way they did.\n${pairs
+  return `How the author rewrote the AI's ${what} (the ones closest to this piece first): study what they changed, then write the way they did. These pieces are finished: take how they are written, not what they say.\n${pairs
     .map((p) => `--- AI wrote:\n${p.from}\n--- The author made it:\n${p.to || CUT}`)
     .join("\n\n")}\n---`;
 }
