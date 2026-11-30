@@ -132,8 +132,10 @@ export async function renderScreenVideo(opts: {
           // A decoded frame is never drawn on the 2D canvas with a part of it asked for: the Mac's WebKit draws the
           // whole frame then (no zoom, a squeezed camera). The reader cuts the part; without one, and for the camera
           // (small), a bitmap of the frame is cut instead.
-          const read = reader !== null && frame instanceof VideoFrame && reader.take(frame);
-          const whole = read || !(frame instanceof VideoFrame) ? null : await createImageBitmap(frame);
+          // the camera alone draws no screen: its frame is not read or copied
+          const alone = look.camera?.layout === "only" && !!cam;
+          const read = !alone && reader !== null && frame instanceof VideoFrame && reader.take(frame);
+          const whole = alone || read || !(frame instanceof VideoFrame) ? null : await createImageBitmap(frame);
           const camFrame = cam?.toCanvasImageSource();
           const camWhole = camFrame instanceof VideoFrame ? await createImageBitmap(camFrame) : null;
           const camImage: CameraImage | null =

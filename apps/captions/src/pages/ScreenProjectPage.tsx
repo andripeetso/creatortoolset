@@ -192,7 +192,8 @@ export default function ScreenProjectPage() {
       label: "Export",
       primary: true,
       title: "Asks where it goes, then makes the video with this look and saves it there",
-      before: (name) => askSavePlace(`${name}.mp4`),
+      // with the camera's file next, only that one shows in Finder: Finder in front would hide its save panel
+      before: (name, apart) => askSavePlace(`${name}.mp4`, !apart),
       run: async ({ blob, name, camera }, _progress, signal) => {
         // with the camera's own file next, the first one is written before its place is asked
         await (camera ? saveMade(blob, `${name}.mp4`, signal) : download(blob, `${name}.mp4`));

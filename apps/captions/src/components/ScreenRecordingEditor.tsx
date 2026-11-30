@@ -42,8 +42,8 @@ export type EditorAction = {
   label: string;
   title?: string;
   primary?: boolean;
-  /** asked before the video is made (`name` with no extension); false stops there */
-  before?: (name: string) => Promise<boolean>;
+  /** asked before the video is made (`name` with no extension; `apart`: the camera comes as its own file too); false stops there */
+  before?: (name: string, apart: boolean) => Promise<boolean>;
   /** `signal`: the person pressed Stop; nothing should go on after it */
   run: (out: { blob: Blob; name: string; camera?: Blob }, progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>;
 };
@@ -416,10 +416,14 @@ export function ScreenRecordingEditor({
     setExporting(false);
     player.pause();
     const name = `${base} (zoomed)`;
+    // Separate file: the video without the camera, then the camera's whole picture alone at its own shape
+    const apart = !!a && cameraApart && settings.cameraFile && !!sourceRef.current.cameraUrl;
+    const camSize = apart ? player.cameraSize() : null;
+    if (apart && !camSize) return setError("Could not read the camera's video");
     if (a?.before) {
       if (asking.current) return;   // a second click while the save panel is on its way
       asking.current = true;
-      const go = await a.before(name).finally(() => (asking.current = false));
+      const go = await a.before(name, apart).finally(() => (asking.current = false));
       if (!go) return;
     }
     const ctl = new AbortController();
@@ -430,8 +434,6 @@ export function ScreenRecordingEditor({
     try {
       setError("");
       setMaking({ step: "Exporting", pct: 0 });
-      // Separate file: the video without the camera, then the camera's whole picture alone at its own shape
-      const apart = !!a && cameraApart && settings.cameraFile && !!sourceRef.current.cameraUrl;
       const cam = look.camera ?? defaultCamera();
       const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
         renderScreenVideo({
@@ -453,9 +455,9 @@ export function ScreenRecordingEditor({
       const blob = await render(apart ? { ...look, camera: { ...cam, layout: "hidden" } } : look, out, "Exporting");
       if (ctl.signal.aborted) return;
       let camera: Blob | undefined;
-      if (apart) {
-        const camSize = player.cameraSize();
-        const size = camSize ? outputSize("source", camSize.width, camSize.height, settings.short) : out;
+      if (camSize) {
+        // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
+        const size = outputSize("source", camSize.width, camSize.height, Math.min(settings.short, camSize.width, camSize.height));
         camera = await render({ ...look, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
         if (ctl.signal.aborted) return;
       }

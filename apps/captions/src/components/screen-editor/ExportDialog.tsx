@@ -190,7 +190,7 @@ export function ExportDialog({
     trimmed ? `${clock(length, true)} of ${clock(whole, true)}` : clock(length, true),
     custom ? "custom frame" : `shape ${SHAPE_NAMES[look.shape]}`,
     ...(hasCamera ? [separate ? "camera as its own file" : `camera ${CAMERA_NAMES[look.camera?.layout ?? "bubble"]}`] : []),
-    ...(clear ? [] : [`up to about ${mb} MB`]),
+    ...(clear ? [] : [separate ? `two files, the first up to about ${mb} MB` : `up to about ${mb} MB`]),
   ];
   const sorted = [...ways].sort((a, b) => Number(!!a.primary) - Number(!!b.primary));
 
