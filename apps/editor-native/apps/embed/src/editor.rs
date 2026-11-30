@@ -125,6 +125,7 @@ impl Editor {
         app.disable_updates();
         app.creator.enabled = true;
         app.creator.embedded = true;
+        app.session.shortcuts.start_with(filmcraft_engine::shortcuts::CREATOR_PRESET);
         if let Some(workspace) = filmcraft_ui_egui::dock::find(&app.workspaces, "Creator Toolset") {
             app.set_workspace(&workspace);
         }

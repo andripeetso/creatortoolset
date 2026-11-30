@@ -427,3 +427,27 @@ fn presets_named_active_get_their_own_files() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn creator_toolset_keys_start_only_where_no_set_was_saved() {
+    let on = |s: &Session, k: &str| s.shortcuts.resolve(&Chord::parse(k).unwrap(), None, Platform::Mac).map(|b| b.command.clone());
+    let mut s = Session::default();
+    with_ui_commands(&mut s);
+    s.shortcuts.start_with(crate::shortcuts::CREATOR_PRESET);
+    for (key, command) in
+        [("Q", "trim.ripplePrevious"), ("W", "sequence.addEdit"), ("E", "trim.rippleNext"), ("2", "playback.toggle"), ("3", "playback.forward")]
+    {
+        assert_eq!(on(&s, key).as_deref(), Some(command), "{key}");
+    }
+    // the keys they stand beside still work
+    assert_eq!(on(&s, "Space").as_deref(), Some("playback.toggle"));
+    assert_eq!(on(&s, "Cmd+K").as_deref(), Some("sequence.addEdit"));
+    // someone who changed their keys keeps them
+    let dir = temp_dir("creator");
+    let mut own = Session::default();
+    own.shortcuts.set_dir(&dir);
+    own.shortcuts.set("edit.undo", "Cmd+Shift+K", None, false, false).unwrap();
+    own.shortcuts.start_with(crate::shortcuts::CREATOR_PRESET);
+    assert_eq!(on(&own, "W").as_deref(), Some("trim.rippleNext"));
+    let _ = std::fs::remove_dir_all(dir);
+}

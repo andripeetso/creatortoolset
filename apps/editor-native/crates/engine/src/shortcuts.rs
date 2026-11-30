@@ -61,7 +61,8 @@ pub const DEFAULT_PRESET: &str = "FilmCraft Default";
 pub const PREMIERE_PRESET: &str = "Premiere Pro Compatible";
 pub const FCP_PRESET: &str = "Final Cut Pro Compatible";
 pub const AVID_PRESET: &str = "Avid Media Composer Compatible";
-pub const BUILTIN_PRESETS: [&str; 4] = [DEFAULT_PRESET, PREMIERE_PRESET, FCP_PRESET, AVID_PRESET];
+pub const CREATOR_PRESET: &str = "Creator Toolset";
+pub const BUILTIN_PRESETS: [&str; 5] = [DEFAULT_PRESET, PREMIERE_PRESET, FCP_PRESET, AVID_PRESET, CREATOR_PRESET];
 
 const FILE_FORMAT: &str = "filmcraft-keyboard-shortcuts";
 const DIR_NAME: &str = "Keyboard Shortcuts";
@@ -623,6 +624,7 @@ impl Shortcuts {
             PREMIERE_PRESET => presets::premiere(),
             FCP_PRESET => presets::FINAL_CUT.to_vec(),
             AVID_PRESET => presets::AVID.to_vec(),
+            CREATOR_PRESET => presets::CREATOR_TOOLSET.to_vec(),
             _ => return None,
         };
         self.apply_table(&mut b, &table);
@@ -702,6 +704,19 @@ impl Shortcuts {
                 self.revision += 1;
             }
             Err(e) => log::warn!("{}: {e}", path.display()),
+        }
+    }
+
+    /// Start on built-in preset `name` where the person has not chosen or changed their keys (no saved active set).
+    pub fn start_with(&mut self, name: &str) {
+        if self.presets_dir().is_some_and(|d| d.join(ACTIVE_FILE).exists()) {
+            return;
+        }
+        if let Some(b) = self.builtin(name) {
+            self.bindings = b;
+            self.preset = name.into();
+            self.modified = false;
+            self.revision += 1;
         }
     }
 

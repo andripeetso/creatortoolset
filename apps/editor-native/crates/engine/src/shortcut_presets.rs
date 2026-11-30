@@ -24,6 +24,21 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("edit.clear", "Delete", "Script"),
 ];
 
+/// Creator Toolset's keys over FilmCraft Default, the ones its web editor has: the transport on 1 2 3 and, at the
+/// playhead, trim the start, cut and trim the end on Q W E. The multicam cameras 1 to 3 and Extend Edit lose their key.
+pub const CREATOR_TOOLSET: &[Entry] = &[
+    ("playback.reverse", "J", ""),
+    ("playback.reverse", "1", ""),
+    ("playback.toggle", "Space", ""),
+    ("playback.toggle", "2", ""),
+    ("playback.forward", "L", ""),
+    ("playback.forward", "3", ""),
+    ("trim.ripplePrevious", "Q", ""),
+    ("sequence.addEdit", "Cmd+K", ""),
+    ("sequence.addEdit", "W", ""),
+    ("trim.rippleNext", "E", ""),
+];
+
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes
 /// every entry whose command has no shortcut yet and whose key is free (the shortcut audit);
 /// the "Premiere Pro Compatible" preset applies all of them.
