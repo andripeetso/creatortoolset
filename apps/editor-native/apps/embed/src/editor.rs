@@ -26,6 +26,8 @@ pub struct Config {
     pub scale: f32,
     pub control_port: Option<u16>,
     pub control_token: Option<String>,
+    /// Where what the person set in the editor is kept (their keyboard shortcuts).
+    pub data_dir: Option<PathBuf>,
 }
 
 /// A file dropped on the view: its path, read from the disk when asked.
@@ -125,6 +127,10 @@ impl Editor {
         app.disable_updates();
         app.creator.enabled = true;
         app.creator.embedded = true;
+        // their own keys first: the Creator Toolset set is only where they never chose or changed one
+        if let Some(dir) = &config.data_dir {
+            app.session.shortcuts.set_dir(dir);
+        }
         app.session.shortcuts.start_with(filmcraft_engine::shortcuts::CREATOR_PRESET);
         if let Some(workspace) = filmcraft_ui_egui::dock::find(&app.workspaces, "Creator Toolset") {
             app.set_workspace(&workspace);

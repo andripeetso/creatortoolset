@@ -12,7 +12,8 @@
  * Makes the editor. `metal_layer` is a CAMetalLayer* the host keeps alive until fc_embed_destroy.
  * `config_json`:
  *   {"width": 1200, "height": 700, "scale": 2,
- *    "controlPort": 51234, "controlToken": "<64 hex>"}   the loopback control server (docs/control-protocol.md)
+ *    "controlPort": 51234, "controlToken": "<64 hex>",   the loopback control server (docs/control-protocol.md)
+ *    "dataDir": "<folder>"}                              where the person's keyboard shortcuts are kept (optional)
  * Returns NULL when it could not start; fc_embed_last_error() says why.
  */
 void *fc_embed_create(void *metal_layer, const char *config_json);

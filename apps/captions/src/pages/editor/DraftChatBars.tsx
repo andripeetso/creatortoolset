@@ -6,12 +6,12 @@ import type { Draft, Edit } from "@contracts/editor";
 import type { NleFoot } from "@/components/nle/NleEditor";
 import { approveCut } from "@/components/assistant/VideoCard";
 import { askAbout } from "@/lib/assistant";
-import { draftName, letterOf } from "@/lib/editor-takes";
+import { letterOf } from "@/lib/editor-takes";
 import { cn } from "@/lib/utils";
 import { versionTitle } from "./ProjectView";
 
-// The draft page beside the chats (chat mode): over the viewer the draft and its versions, under the timeline what the
-// person changed and their two answers, Send back and Approve. Saving stays theirs: both save their changes first.
+// The draft page beside the chats (chat mode): over the viewer its versions (the top bar has the draft's name), under the
+// timeline what the person changed and their two answers, Send back and Approve. Saving stays theirs: both save their changes first.
 
 const making = (e: Edit, v: string) => e.jobs.some((j) => j.variant === v && (j.state === "queued" || j.state === "running"));
 
@@ -32,16 +32,6 @@ export function Versions({ e, name, go, className }: { e: Edit; name: string; go
         </button>
       ))}
     </span>
-  );
-}
-
-/** Over the web editor's viewer: the draft and its versions. */
-export function RoundBar({ e, name }: { e: Edit; name: string }) {
-  return (
-    <>
-      <span className="shrink-0 px-1 text-[13px] font-semibold text-zinc-100">{draftName(e, name)}</span>
-      <Versions e={e} name={name} />
-    </>
   );
 }
 

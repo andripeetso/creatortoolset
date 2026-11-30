@@ -44,7 +44,7 @@ import { clientId, onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { describeChanges } from "@contracts/edit-summary";
 import { draftName } from "@/lib/editor-takes";
-import { ChatFoot, RoundBar, Versions } from "./DraftChatBars";
+import { ChatFoot, Versions } from "./DraftChatBars";
 import { versionTitle } from "./ProjectView";
 import { TakePicker } from "./TakePicker";
 import { dropOf, useDraftFiles } from "./DraftFiles";
@@ -752,7 +752,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     undoable("duplicated", () => markVersion(id, made.name, { trashed: true }));
   });
   const rename = () => run(async () => {
-    const to = await promptDialog({ title: `Rename ${title}`, value: title, ok: "Rename" });
+    // the box holds the name the person gave it, not the plan's sentence: left as it is, that would become the name
+    const to = await promptDialog({ title: `Rename ${e ? draftName(e, name) : name}`, value: e?.marks?.[name]?.label ?? "", ok: "Rename" });
     if (to === null) return;
     const marks = await markVersion(id, name, { label: to.trim() === name ? "" : to.trim() });
     if (e) edit.set({ ...e, marks });
@@ -821,7 +822,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               </span>
             )}
             <Button type="button" size="sm" variant="outline" disabled={nativeAction !== null} onClick={() => void handleNativeSave()}>
-              {nativeAction === "save" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              {nativeAction === "save" || nativeAction === "back" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               Save
               {nativeDirty && <span role="img" aria-label="Unsaved changes" className="size-1.5 rounded-full bg-amber-400" />}
             </Button>
@@ -896,7 +897,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           </>
         ) : initial && draft ? (
           <NleEditor initial={initial} resetKey={`${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
-            bar={e ? <RoundBar e={e} name={name} /> : <span className="truncate text-[13px] font-medium text-zinc-200">{title}</span>}
+            bar={e ? <Versions e={e} name={name} /> : undefined}
             side={e?.lines.length ? (s) => <TakePicker key={name} s={s} e={e} name={name} title={title} /> : undefined}
             foot={e && editable ? (f) => <ChatFoot f={f} e={e} name={name} unsaved={unsaved} filed={filed} busy={saving || !!making} /> : undefined}
             onChange={(now, was) => {

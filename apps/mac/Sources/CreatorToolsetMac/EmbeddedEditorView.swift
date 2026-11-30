@@ -95,7 +95,8 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         let size = bounds.isEmpty ? CGSize(width: 1200, height: 700) : bounds.size
         metal.contentsScale = scale
         let config: [String: Any] = ["width": Double(size.width), "height": Double(size.height), "scale": Double(scale),
-                                     "controlPort": Int(port), "controlToken": token]
+                                     "controlPort": Int(port), "controlToken": token,
+                                     "dataDir": appSupport.appendingPathComponent("editor").path]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let made = embed.create(Unmanaged.passUnretained(metal).toOpaque(), json) else {
             let why = embed.lastError().map { String(cString: $0) } ?? ""
