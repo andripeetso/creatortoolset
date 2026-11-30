@@ -34,6 +34,10 @@ const EMPTY: ToolFolders = { folders: [], items: {} };
 export interface FolderTrash {
   del: (id: string) => Promise<unknown>;
   restore: (id: string) => Promise<unknown>;
+  /** read the tool's list again, once the items are deleted or back */
+  changed: () => unknown;
+  /** one item, for the error: "edit" */
+  noun: string;
 }
 
 /**
@@ -101,13 +105,26 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
     remove: async (f: ToolFolder) => {
       const items = Object.keys(data.items).filter((id) => data.items[id] === f.id);
       const kids = data.folders.filter((x) => x.parentId === f.id);
-      set((d) => ({ ...d, folders: d.folders.filter((x) => x.id !== f.id) }));
-      const gone = trash ? (await Promise.allSettled(inside(f.id).map((i) => trash.del(i.id).then(() => i.id)))).flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])) : [];
+      // with `trash` its items leave the screen with it, rather than showing at the top while they are deleted
+      const doomed = trash ? inside(f.id).map((i) => i.id) : [];
+      set((d) => ({ ...d, folders: d.folders.filter((x) => x.id !== f.id), items: Object.fromEntries(Object.entries(d.items).filter(([id]) => !doomed.includes(id))) }));
+      const tried = trash ? await Promise.allSettled(doomed.map((id) => trash.del(id))) : [];
+      const gone = doomed.filter((_, n) => tried[n]?.status === "fulfilled");
+      const failed = doomed.length - gone.length;
+      // e.g. another person's edit on a team: it stays, and moves up with the folder gone
+      if (failed) toast.error(`Could not delete ${failed} ${trash!.noun}${failed === 1 ? "" : "s"}`);
       await deleteFolder(tool, f.id).finally(again);
+      if (trash) void trash.changed();
       undoable("folder deleted", async () => {
-        await Promise.all(gone.map((id) => trash!.restore(id)));
-        const back = await makeFolder(tool, f.name, f.parentId);
-        await Promise.all([items.length ? moveItems(tool, items, back.id) : null, ...kids.map((k) => patchFolder(tool, k.id, { parentId: back.id }))]).finally(again);
+        // one that cannot come back must not keep the folder and the rest from coming back
+        await Promise.allSettled(gone.map((id) => trash!.restore(id)));
+        try {
+          const back = await makeFolder(tool, f.name, f.parentId);
+          await Promise.all([items.length ? moveItems(tool, items, back.id) : null, ...kids.map((k) => patchFolder(tool, k.id, { parentId: back.id }))]);
+        } finally {
+          again();
+          if (trash) void trash.changed();
+        }
       });
     },
     /** Whole folders can be shared by a link in this tool. */

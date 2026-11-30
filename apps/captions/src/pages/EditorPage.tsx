@@ -163,7 +163,7 @@ function EditorList() {
   const by = makers.some((m) => m.id === madeBy) ? madeBy : "";
   // the open folder's edits (every folder's when searching); the server sends them newest change first
   // deleting a project deletes its edits too; Undo brings them back with it
-  const folders = useToolFolders("editor", edits ?? [], find, true, { del: (id) => deleteEdit(id).finally(() => void list.refresh()), restore: (id) => restoreEdit(id).finally(() => void list.refresh()) });
+  const folders = useToolFolders("editor", edits ?? [], find, true, { del: deleteEdit, restore: restoreEdit, changed: () => list.refresh().catch(() => {}), noun: "edit" });
   const shown = folders.here.filter((e) => matches(find, e.name) && (!by || e.createdBy === by)).sort((a, b) => (sort === "name" ? byName(a, b) : 0));
   const anything = !!edits?.length || folders.folders.length > 0 || !!folders.open;
   const firstPicture = (id: string) => {
