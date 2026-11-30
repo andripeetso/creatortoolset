@@ -44,9 +44,13 @@ function DialogOverlay({
   )
 }
 
-/** A press the Mac app turns into a window drag: its top bar's 56px strip (titleBarHeight in TitleBar.swift). */
-export const onWindowBar = (e: PointerEvent) =>
-  document.documentElement.classList.contains("mac-app") && e.button === 0 && e.clientY < 56
+/** A press the Mac app turns into a window drag: its top bar's strip, --ct-titlebar from TitleBar.swift (56px from a Mac
+ *  app before it said so). A full-screen window does not move. */
+export const onWindowBar = (e: PointerEvent) => {
+  const html = document.documentElement
+  if (!html.classList.contains("mac-app") || html.classList.contains("mac-full") || e.button !== 0) return false
+  return e.clientY < (parseFloat(getComputedStyle(html).getPropertyValue("--ct-titlebar")) || 56)
+}
 
 function DialogContent({
   className,

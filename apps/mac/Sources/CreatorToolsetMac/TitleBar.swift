@@ -14,6 +14,7 @@ func titleBarScript(fullScreen: Bool) -> String {
     """
     document.documentElement.classList.add("mac-app");
     document.documentElement.classList.toggle("mac-full", \(fullScreen));
+    document.documentElement.style.setProperty("--ct-titlebar", "\(Int(titleBarHeight))px");
     (() => {
       const ui = "a,button,input,select,textarea,label,summary,video,audio,[role=button],[role=link],[role=menuitem],[role=tab],[role=slider],[contenteditable],[draggable=true]";
       const onBar = (e) => e.button === 0 && e.clientY < \(Int(titleBarHeight)) && !e.target.closest?.(ui);
