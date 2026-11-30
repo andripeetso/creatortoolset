@@ -23,7 +23,7 @@ describe("units", () => {
   it("never says block", () => {
     expect(docUnit("carousel")).toEqual({ one: "slide", many: "slides" });
     expect(docUnit("reel")).toEqual({ one: "script", many: "script" });
-    expect(docUnit("ad")).toEqual({ one: "line", many: "lines" });
+    expect(docUnit("ad")).toEqual({ one: "version", many: "versions" });
     expect(countUnits("carousel", 7)).toBe("7 slides");
     expect(countUnits("reel", 1)).toBe("script");
     expect(countUnits("notes", 0)).toBe("notes");

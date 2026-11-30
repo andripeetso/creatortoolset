@@ -1035,7 +1035,7 @@ export function docTabLabel(doc: { title: string; kind: DocKind }): string {
 export function docUnit(kind: DocKind): { one: string; many: string } {
   if (kind === "carousel") return { one: "slide", many: "slides" };
   if (kind === "reel") return { one: "script", many: "script" };
-  if (kind === "ad") return { one: "line", many: "lines" };
+  if (kind === "ad") return { one: "version", many: "versions" };
   if (kind === "thread") return { one: "post", many: "posts" };
   if (kind === "free" || kind === "youtube" || kind === "newsletter" || kind === "article") return { one: "section", many: "sections" };
   return { one: "note", many: "notes" };

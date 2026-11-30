@@ -1828,7 +1828,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     }
     if (theirs.size) {
       const now = await readDoc(session.id, target.id);
-      const unit = now?.kind === "carousel" ? "slide" : now?.kind === "ad" ? "line" : now?.kind === "thread" ? "post" : "section";
+      const unit = now?.kind === "carousel" ? "slide" : now?.kind === "ad" ? "version" : now?.kind === "thread" ? "post" : "section";
       const name = (id: string) =>
         id === "caption" ? "the post description" : id === "pinned" ? "the pinned comment" : isHookId(id) ? "a hook" : now?.kind === "reel" ? "the script" : now?.kind === "notes" ? "the notes" : `${unit} ${(now?.blocks.findIndex((b) => b.id === id) ?? -1) + 1}`;
       // one they have since removed is not named
