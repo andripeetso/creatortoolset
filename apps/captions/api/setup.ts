@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { aiFor, anyAiConfigured } from "./ai-complete";
-import { env, hasTeam, isCloud } from "./lib/env";
+import { env, hasTeam, serverKind } from "./lib/env";
 import { isOnline, listDevices } from "./lib/devices";
 import { connectState } from "./connect/state";
 import { joinServer, saveJoin } from "./lib/server-join";
@@ -209,10 +209,10 @@ setupApp.put("/", async (c) => {
 /* ---- your AI tool on this Mac (Connect your AI, Settings → Providers) ---- */
 
 /**
- * The AI CLIs on this computer are the owner's: only the owner's own account on a server that runs on a computer
- * (not hosted) can see or connect them. Anyone else's subscription is never run for another account.
+ * The AI CLIs on this computer are the owner's: only the owner's own account on This Mac (the Mac app's own server) can
+ * see, install or connect them. On a Server the box is not the person's computer: an install there landed on the box. Anyone else's subscription is never run for another account.
  */
-const ownComputer = (u: SessionUser): boolean => !isCloud() && u.role === "admin";
+const ownComputer = (u: SessionUser): boolean => serverKind() === "mac" && u.role === "admin";
 const port = () => Number(process.env.PORT || 3000);
 const cliOf = (v: unknown): CliId | null =>
   typeof v === "string" && (CLI_IDS as string[]).includes(v) ? (v as CliId) : null;

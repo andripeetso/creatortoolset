@@ -181,11 +181,24 @@ describe("your AI on this computer: only the owner's account, on a server that r
 
   it("refuses an unknown CLI name before anything runs", async () => {
     who = { username: "owner", role: "admin", cloud: true, off: [] };
+    process.env.CT_SERVER = "mac";
     expect((await post("/api/setup/ai/connect", { id: "rm -rf" })).status).toBe(400);
     // install and sign-in take only the AIs setup installs: never a name the list's object only inherits
     for (const id of ["toString", "constructor", "opencode"]) {
       expect((await post("/api/setup/ai/install", { id })).status).toBe(400);
       expect((await post("/api/setup/ai/signin", { id })).status).toBe(400);
+    }
+    delete process.env.CT_SERVER;
+  });
+
+  it("installs nothing on a Server, even for its admin: the box is not the person's computer", async () => {
+    who = { username: "owner", role: "admin", cloud: true, off: [] };
+    process.env.CT_SERVER = "server";
+    try {
+      expect(await (await app.request("/api/setup/ai")).json()).toEqual({ local: false, rows: [] });
+      expect((await post("/api/setup/ai/install", { id: "antigravity" })).status).toBe(403);
+    } finally {
+      delete process.env.CT_SERVER;
     }
   });
 
@@ -221,6 +234,11 @@ it("refuses to join a server through a tunnel, for a member, and a link that is 
   // a member never makes the server fetch an address: it would read what an inside address answers
   expect((await app.request("/api/setup/join", { method: "POST", headers: json, body: JSON.stringify({ link }) })).status).toBe(403);
   who = { username: "admin", role: "admin", cloud: true, off: [] };
-  const junk = await app.request("/api/setup/join", { method: "POST", headers: json, body: JSON.stringify({ link: "ftp://studio.example.com/api/auth/link/x" }) });
-  expect(junk.status).toBe(400);
+  process.env.CT_SERVER = "mac";
+  try {
+    const junk = await app.request("/api/setup/join", { method: "POST", headers: json, body: JSON.stringify({ link: "ftp://studio.example.com/api/auth/link/x" }) });
+    expect(junk.status).toBe(400);
+  } finally {
+    delete process.env.CT_SERVER;
+  }
 });
