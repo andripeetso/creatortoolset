@@ -34,7 +34,10 @@ import { useMacRecorderState } from "@/components/settings/ThisMacSection";
 import { usePlayer } from "@/components/screen-editor/usePlayer";
 import { ExportDialog, exportSize, parseExportSettings, type ExportSettings } from "@/components/screen-editor/ExportDialog";
 
-/** A way out for the finished video. `run` gets it (`name` has no extension) and reports its own steps. */
+/**
+ * A way out for the finished video. `run` gets it (`name` has no extension) and reports its own steps; `camera`: the
+ * camera as its own file, where Export's Separate file is on (`blob` then has no camera).
+ */
 export type EditorAction = {
   label: string;
   title?: string;
@@ -42,7 +45,7 @@ export type EditorAction = {
   /** asked before the video is made (`name` with no extension); false stops there */
   before?: (name: string) => Promise<boolean>;
   /** `signal`: the person pressed Stop; nothing should go on after it */
-  run: (out: { blob: Blob; name: string }, progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>;
+  run: (out: { blob: Blob; name: string; camera?: Blob }, progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>;
 };
 
 const SIZE_KEY = "screen-editor-size";
@@ -102,6 +105,7 @@ async function readDead(url: string): Promise<ScreenEvents["dead"] | null> {
  * `download` saves a file the way the page's downloads go. With it, in a Mac app that turns the editor's packed file
  * into a see-through video (lib/mac-record.ts canSaveTransparent), the background can be None: Export then has one
  * way out, that video. Anywhere else None is not offered and a look that says it is shown with the first gradient.
+ * `cameraApart`: Export offers the camera as a file of its own (each action takes `camera`).
  */
 export function ScreenRecordingEditor({
   source,
@@ -112,6 +116,7 @@ export function ScreenRecordingEditor({
   extra,
   embedded = false,
   barSlot,
+  cameraApart = false,
 }: {
   source: ScreenSource;
   meta: { name: string; duration: number; width: number; height: number };
@@ -121,6 +126,7 @@ export function ScreenRecordingEditor({
   extra?: ReactNode;
   embedded?: boolean;
   barSlot?: HTMLElement | null;
+  cameraApart?: boolean;
 }) {
   const [events, setEvents] = useState<ScreenEvents | null>(null);
   const [saved, setLook] = useState<ScreenLook | null>(null);
@@ -424,23 +430,35 @@ export function ScreenRecordingEditor({
     try {
       setError("");
       setMaking({ step: "Exporting", pct: 0 });
-      const blob = await renderScreenVideo({
-        url: sourceRef.current.url,
-        cameraUrl: sourceRef.current.cameraUrl ?? undefined,
-        file: sourceRef.current.file,
-        cameraFile: sourceRef.current.cameraFile,
-        events,
-        look,
-        faces: follower,
-        cursors: cursorImages,
-        ...out,
-        trim: look.trim ? kept : undefined,
-        ...(a ? { fps: settings.fps, bitrate: exportBitrate(out.width, out.height, settings.fps, settings.quality, settings.mbps) } : {}),
-        alpha: !a,
-        signal: ctl.signal,
-        onProgress: (p) => setMaking({ step: "Exporting", pct: Math.round(p * 100) }),
-      });
+      // Separate file: the video without the camera, then the camera's whole picture alone at its own shape
+      const apart = !!a && cameraApart && settings.cameraFile && !!sourceRef.current.cameraUrl;
+      const cam = look.camera ?? defaultCamera();
+      const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
+        renderScreenVideo({
+          url: sourceRef.current.url,
+          cameraUrl: sourceRef.current.cameraUrl ?? undefined,
+          file: sourceRef.current.file,
+          cameraFile: sourceRef.current.cameraFile,
+          events,
+          look: seen,
+          faces: follower,
+          cursors: cursorImages,
+          ...size,
+          trim: look.trim ? kept : undefined,
+          ...(a ? { fps: settings.fps, bitrate: exportBitrate(size.width, size.height, settings.fps, settings.quality, settings.mbps) } : {}),
+          alpha: !a,
+          signal: ctl.signal,
+          onProgress: (p) => setMaking({ step, pct: Math.round(p * 100) }),
+        });
+      const blob = await render(apart ? { ...look, camera: { ...cam, layout: "hidden" } } : look, out, "Exporting");
       if (ctl.signal.aborted) return;
+      let camera: Blob | undefined;
+      if (apart) {
+        const camSize = player.cameraSize();
+        const size = camSize ? outputSize("source", camSize.width, camSize.height, settings.short) : out;
+        camera = await render({ ...look, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
+        if (ctl.signal.aborted) return;
+      }
       if (!a) {
         // the app asks where the video goes and writes it; the button counts along until it is there (Stop ends it)
         const made = transparentVideoMade((part) => setMaking({ step: "Writing", pct: Math.round(part * 100) }), ctl.signal);
@@ -448,7 +466,7 @@ export function ScreenRecordingEditor({
         download?.(blob, alphaFileName(`${base} (transparent)`, out.width, out.height));
         return await made;
       }
-      await a.run({ blob, name }, (step, pct) => {
+      await a.run({ blob, name, camera }, (step, pct) => {
         if (!ctl.signal.aborted) setMaking({ step, pct: Math.round(pct) });
       }, ctl.signal);
       handed = true;
@@ -501,6 +519,7 @@ export function ScreenRecordingEditor({
               look={look}
               events={events}
               hasCamera={!!source.cameraUrl}
+              cameraApart={cameraApart}
               src={{ width, height }}
               settings={settings}
               onSettings={(s) => {

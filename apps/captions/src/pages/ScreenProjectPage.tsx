@@ -90,6 +90,22 @@ export default function ScreenProjectPage() {
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
   /**
+   * Saves a made video where the app asked (askSavePlace before), and resolves with its path once it is written; in a
+   * plain browser it is a download and resolves with none.
+   */
+  const saveMade = async (blob: Blob, fileName: string, signal: AbortSignal) => {
+    if (!canAskSavePlace()) return download(blob, fileName);
+    const saved = savedOnMac(fileName, signal);   // listening before the download starts
+    download(blob, fileName);
+    return saved;
+  };
+  /** Export's Separate file: the camera's own file, its place asked once the first file is written. False: Cancel. */
+  const saveCamera = async (camera: Blob, signal: AbortSignal, reveal = true): Promise<string | undefined | false> => {
+    const fileName = `${rec?.name ?? "Recording"} (camera).mp4`;
+    if (canAskSavePlace() && !(await askSavePlace(fileName, reveal))) return false;
+    return (await saveMade(camera, fileName, signal)) ?? undefined;
+  };
+  /**
    * Files the videos in the library, each as its own clip in the AI Editor's footage folder, then New edit opens with
    * them picked. `onPct`: how far the upload is (0–100). A part's `path` (where it is on this Mac) lets a library that
    * reads files in place add it; without one such a library refuses it.
@@ -150,16 +166,23 @@ export default function ScreenProjectPage() {
         await alertDialog({ title: "Could not send to the Editor", body: "This library adds files where they are on this Mac. Update the app to send a video made here, or Export it and add the file in the Media Library." });
         return false;
       },
-      run: async ({ blob, name }, progress, signal) => {
+      run: async ({ blob, name, camera }, progress, signal) => {
         const fileName = `${name}.mp4`;
-        let path: string | undefined;
+        const parts: { blob: Blob; name: string; path?: string }[] = [{ blob, name: fileName }];
         if (saveFirst) {
-          const saved = savedOnMac(fileName, signal);   // listening before the download starts
           progress("Saving", 0);
-          download(blob, fileName);
-          path = await saved;
+          parts[0].path = (await saveMade(blob, fileName, signal)) ?? undefined;
         }
-        await toEditorWith([{ blob, name: fileName, path }], (pct) => progress("Sending to the Editor", pct), signal);
+        if (camera) {
+          const part: (typeof parts)[number] = { blob: camera, name: `${rec?.name ?? name} (camera).mp4` };
+          if (saveFirst) {
+            const path = await saveCamera(camera, signal, false);
+            if (path === false) return;   // Cancel on where the camera goes: nothing is sent
+            part.path = path;
+          }
+          parts.push(part);
+        }
+        await toEditorWith(parts, (pct) => progress("Sending to the Editor", pct), signal);
       },
     };
   };
@@ -170,14 +193,20 @@ export default function ScreenProjectPage() {
       primary: true,
       title: "Asks where it goes, then makes the video with this look and saves it there",
       before: (name) => askSavePlace(`${name}.mp4`),
-      run: async ({ blob, name }) => download(blob, `${name}.mp4`),
+      run: async ({ blob, name, camera }, _progress, signal) => {
+        // with the camera's own file next, the first one is written before its place is asked
+        await (camera ? saveMade(blob, `${name}.mp4`, signal) : download(blob, `${name}.mp4`));
+        if (camera) await saveCamera(camera, signal);
+      },
     },
     ...(canUse(me, "editor") ? [editorWay()] : []),
     {
       label: "Upload to Review",
       title: "Makes the video with this look and uploads it to Review as a new video",
-      run: async ({ blob, name }, progress, signal) => {
+      run: async ({ blob, name, camera }, progress, signal) => {
         const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct));
+        signal.throwIfAborted();
+        if (camera) await uploadReviewFile(new File([camera], `${rec?.name ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct));
         signal.throwIfAborted();   // shortcut: Stop does not stop this upload itself (uploadReviewFile takes no signal), only the move to Review
         navigate(`/review/${asset.id}`);
       },
@@ -203,6 +232,7 @@ export default function ScreenProjectPage() {
           meta={{ name: rec.name, duration: rec.durationMs / 1000, width: rec.width, height: rec.height }}
           actions={actions}
           download={download}
+          cameraApart
           extra={
             <>
             <Button

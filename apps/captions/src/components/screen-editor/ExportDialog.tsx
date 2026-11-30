@@ -12,11 +12,12 @@ type Way = { label: string; title?: string; primary?: boolean; run: () => void }
 /**
  * Export's own settings, kept for the next export (not in the look). `short`: pixels on the frame's short side, the
  * frame keeping the shape set above the picture. `size`: a Custom resolution, width and height each as typed; the
- * background fills what the recording leaves.
+ * background fills what the recording leaves. `cameraFile`: the camera comes out as a second file of its own (its whole
+ * picture, its own shape) and the first one has no camera.
  */
-export type ExportSettings = { short: number; fps: number; quality: ExportQuality; mbps: number; size: Size | null };
+export type ExportSettings = { short: number; fps: number; quality: ExportQuality; mbps: number; size: Size | null; cameraFile: boolean };
 
-export const DEFAULT_EXPORT: ExportSettings = { short: 2160, fps: 60, quality: "high", mbps: 20, size: null };
+export const DEFAULT_EXPORT: ExportSettings = { short: 2160, fps: 60, quality: "high", mbps: 20, size: null, cameraFile: false };
 
 /** The frame an export is made at: the Custom size, else the shape's at `short`. */
 export function exportSize(settings: ExportSettings, shape: ScreenLook["shape"], srcW: number, srcH: number): Size {
@@ -67,6 +68,7 @@ export function parseExportSettings(raw: unknown): ExportSettings {
     quality: QUALITIES.some(([q]) => q === o.quality) ? (o.quality as ExportQuality) : DEFAULT_EXPORT.quality,
     mbps: num(o.mbps, 1, 400, DEFAULT_EXPORT.mbps),
     size: o.size && typeof o.size === "object" ? parseSize(o.size as Record<string, unknown>) : null,
+    cameraFile: o.cameraFile === true,
   };
 }
 
@@ -137,6 +139,7 @@ export function ExportDialog({
   look,
   events,
   hasCamera,
+  cameraApart = false,
   src,
   settings,
   onSettings,
@@ -151,6 +154,8 @@ export function ExportDialog({
   look: ScreenLook;
   events: Pick<ScreenEvents, "audio">;
   hasCamera: boolean;
+  /** the camera can come out as a file of its own (the Screen Recorder's own exports) */
+  cameraApart?: boolean;
   src: Size;
   settings: ExportSettings;
   onSettings: (settings: ExportSettings) => void;
@@ -161,6 +166,7 @@ export function ExportDialog({
   ways: Way[];
 }) {
   const custom = !clear && settings.size !== null;
+  const separate = hasCamera && cameraApart && !clear && settings.cameraFile;
   const size = clear ? outputSize(look.shape, src.width, src.height, 1080) : exportSize(settings, look.shape, src.width, src.height);
   const ratio = size.width / size.height;
   // a resolution that keeps the shape but is no preset (a width typed in) is named by its short side
@@ -183,7 +189,7 @@ export function ExportDialog({
   const summary = [
     trimmed ? `${clock(length, true)} of ${clock(whole, true)}` : clock(length, true),
     custom ? "custom frame" : `shape ${SHAPE_NAMES[look.shape]}`,
-    ...(hasCamera ? [`camera ${CAMERA_NAMES[look.camera?.layout ?? "bubble"]}`] : []),
+    ...(hasCamera ? [separate ? "camera as its own file" : `camera ${CAMERA_NAMES[look.camera?.layout ?? "bubble"]}`] : []),
     ...(clear ? [] : [`up to about ${mb} MB`]),
   ];
   const sorted = [...ways].sort((a, b) => Number(!!a.primary) - Number(!!b.primary));
@@ -292,6 +298,14 @@ export function ExportDialog({
               ) : (
                 <span className="text-xs tabular-nums text-zinc-500">about {Math.round(bitrate / 1e6)} Mbit/s</span>
               )}
+            </Row>
+          )}
+          {hasCamera && cameraApart && !clear && (
+            <Row label="Camera" title="Two files: the video without the camera, and the camera's whole picture">
+              <label className="flex items-center gap-2 text-xs text-zinc-200">
+                <input type="checkbox" checked={settings.cameraFile} onChange={(e) => set({ cameraFile: e.target.checked })} />
+                Separate file
+              </label>
             </Row>
           )}
         </section>

@@ -4,7 +4,8 @@ import { exportBitrate } from "@/lib/screen-export";
 
 describe("export settings", () => {
   it("keeps good values and drops the rest", () => {
-    expect(parseExportSettings({ short: 1440, fps: 25, quality: "custom", mbps: 40 })).toEqual({ short: 1440, fps: 25, quality: "custom", mbps: 40, size: null });
+    expect(parseExportSettings({ short: 1440, fps: 25, quality: "custom", mbps: 40 })).toEqual({ short: 1440, fps: 25, quality: "custom", mbps: 40, size: null, cameraFile: false });
+    expect(parseExportSettings({ cameraFile: true }).cameraFile).toBe(true);
     expect(parseExportSettings({ size: { width: 1921, height: 99999 } }).size).toEqual({ width: 1922, height: 8192 });
     expect(parseExportSettings({ short: 99999, fps: 61, quality: "standard", mbps: "x" })).toEqual({ ...DEFAULT_EXPORT, short: 4320 });
     expect(parseExportSettings(null)).toEqual(DEFAULT_EXPORT);
