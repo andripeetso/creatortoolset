@@ -502,10 +502,14 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
       {/* one line, always there: a state appearing never moves the buttons under the pointer */}
       <div className="flex h-5 min-w-0 items-center gap-1.5 text-[11px]">
         {failed ? (
-          <span className="truncate text-red-500" title={failed.error ?? ""}>
-            {STEP_NAME[failed.kind] ?? failed.kind}: {failed.error ?? "Failed"}
-            {failed.state === "needs_key" && failed.error && /Settings →/.test(failed.error) && <Link to={settingFor(failed.error)} className="ml-1 underline">Open Settings</Link>}
-          </span>
+          <>
+            <span className="min-w-0 truncate text-red-500" title={failed.error ?? ""}>
+              {STEP_NAME[failed.kind] ?? failed.kind}: {failed.error ?? "Failed"}
+            </span>
+            {failed.state === "needs_key" && failed.error && /Settings →/.test(failed.error)
+              ? <Link to={settingFor(failed.error)} className="shrink-0 font-medium text-zinc-200 underline">Open Settings</Link>
+              : editable && <button type="button" className="shrink-0 font-medium text-zinc-200 underline" onClick={() => void run(async () => onEdit(await retryJob(e.id, failed.id)))}>Retry</button>}
+          </>
         ) : hasLocals && !job ? (
           <span className="truncate text-amber-500" title={localWhy}>Local clips — open timeline to process</span>
         ) : postHeld && !job ? (
