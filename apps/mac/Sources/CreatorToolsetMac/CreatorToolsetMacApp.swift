@@ -276,7 +276,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Self.shell?.nativeEditor.isDirty == true {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "You have unsaved changes in the editor."
+            alert.informativeText = "Quitting now will close the native editor and discard unsaved timeline edits."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
         AppDelegate.quitting = true
+        Self.shell?.nativeEditor.terminateSynchronously()
         // the server on this Mac exits before the app does (its stop returns once the process has ended)
         guard let server = Self.shell?.server else { return .terminateNow }
         Task { await server.stop(); NSApp.reply(toApplicationShouldTerminate: true) }

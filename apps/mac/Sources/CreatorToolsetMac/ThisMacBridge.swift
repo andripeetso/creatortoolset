@@ -6,7 +6,8 @@ import Foundation
 
 /// The questions the page may ask over the "thisMac" handler (TitleBar.swift); any other is answered as off.
 /// "dropped" is answered by the window itself (AppWebView.dragItems). These have parts of their own:
-/// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), and the Media Library's "import:…" (Import.swift).
+/// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), "native-editor:…" (NativeEditorBridge.swift),
+/// and the Media Library's "import:…" (Import.swift).
 let thisMacAsks = ["state", "start", "access", "access:off", "folder", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
 
 /// The files picked in this app's open panel for the page (Shell runOpenPanelWith), newest first, each once, at most
@@ -237,6 +238,14 @@ extension Shell {
         guard let data = try? JSONSerialization.data(withJSONObject: thisMacState(problem: problem)),
               let json = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-this', {detail: \(json)}))")
+    }
+
+    /// Dispatches a `mac-native-editor` CustomEvent to the page (NativeEditorBridge.swift).
+    func pushNativeEditorEvent(_ detail: [String: Any]) {
+        guard let page = webView.url, isSite(page, base),
+              let data = try? JSONSerialization.data(withJSONObject: detail),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-native-editor', {detail: \(json)}))")
     }
 
     func thisMacState(problem: String? = nil) -> [String: Any] {

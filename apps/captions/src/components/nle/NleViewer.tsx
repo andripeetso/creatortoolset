@@ -25,7 +25,71 @@ const readPrefs = (): { zoom: Zoom; guides: boolean; scopes: boolean } => {
   }
 };
 
-export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd, onDropFiles }: {
+/** Minimum desktop viewport width (px) for Dual Viewer (Source + Program side-by-side). */
+export const DUAL_VIEWER_MIN_WIDTH = 1024;
+
+/** Minimum Viewer container width (px) for Dual Viewer so neither pane gets crushed when side panels are wide. */
+export const MIN_DUAL_VIEWER_CONTAINER_WIDTH = 560;
+
+/** Whether the viewport (and measured Viewer container, when known) has enough room for Dual Viewer. */
+export function canShowDualViewer(viewportWidth: number, containerWidth?: number | null): boolean {
+  if (viewportWidth < DUAL_VIEWER_MIN_WIDTH) return false;
+  if (containerWidth != null && containerWidth > 0) return containerWidth >= MIN_DUAL_VIEWER_CONTAINER_WIDTH;
+  return true;
+}
+
+/**
+ * Resolve whether Dual Viewer should be shown:
+ * - Narrow screens (< 1024px) or narrow Viewer panel (< 560px when measured): always false (single-pane fallback).
+ * - Desktop (>= 1024px) with enough Viewer room: honors explicit user toggle (`userPref !== null`),
+ *   otherwise auto-enables when a source clip is open (unless beside chat panel).
+ */
+export function resolveDualViewer(params: {
+  viewportWidth: number;
+  containerWidth?: number | null;
+  userPref: boolean | null;
+  hasSource: boolean;
+  besideChat?: boolean;
+}): boolean {
+  if (!canShowDualViewer(params.viewportWidth, params.containerWidth)) return false;
+  if (params.userPref !== null) return params.userPref;
+  if (params.besideChat) return false;
+  return params.hasSource;
+}
+
+/** Reactive viewport width for responsive Dual Viewer enablement. */
+export function useViewportWidth(): number {
+  const [width, setWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : DUAL_VIEWER_MIN_WIDTH));
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return width;
+}
+
+/** Empty Source Monitor pane shown when Dual Viewer is toggled on before a clip is opened from the Media Pool. */
+export function SourceEmptyPane({ header }: {
+  header?: ReactNode;
+}) {
+  return (
+    <div
+      data-viewer-pane="source"
+      className="flex min-h-0 min-w-0 flex-1 select-none flex-col"
+    >
+      {header}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1.5 bg-[#2a2a2e] px-6 text-center text-xs text-zinc-400">
+        <span className="font-medium text-zinc-300">Source Monitor</span>
+        <span className="max-w-56 text-[11px] text-zinc-500">Click or double-click a clip in the Media Pool to preview, mark In/Out, and edit into the timeline.</span>
+      </div>
+      <div className="flex h-9 shrink-0 items-center justify-center border-t border-black/60 bg-[#202024] px-2 text-[11px] text-zinc-500">
+        No source clip loaded
+      </div>
+    </div>
+  );
+}
+
+export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd, onDropFiles, videoActive = true, header, active, onFocusPane, pane }: {
   tl: NleTimeline;
   /** the playhead's clock */
   playhead: NleClock;
@@ -42,13 +106,23 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
   loop?: [number, number] | null;
   /** under the picture, above the controls (the source's marks strip) */
   below?: ReactNode;
-  /** drawn over the frame (a sound source's card) */
+  /** drawn over the frame (a sound source's card, or NleRendered) */
   over?: ReactNode;
   /** the frame can be dragged (a source's marked part onto the timeline) */
   onDragStart?: (e: DragEvent) => void;
   onDragEnd?: () => void;
   /** OS files dropped onto the viewer: placed at the playhead */
   onDropFiles?: (dt: DataTransfer) => void;
+  /** false while NleRendered covers the frame: pauses hidden <video> decoding while keeping audio synced */
+  videoActive?: boolean;
+  /** optional compact monitor header shown in Dual Viewer mode */
+  header?: ReactNode;
+  /** highlights the focused monitor in Dual Viewer mode */
+  active?: boolean;
+  /** called on pointerdown anywhere inside this viewer pane */
+  onFocusPane?: () => void;
+  /** optional identifier for dual-pane testing/styling */
+  pane?: "source" | "program";
 }) {
   const W = tl.timeline.width || 1080;
   const H = tl.timeline.height || 1920;
@@ -87,9 +161,16 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
   const seg = (on: boolean) => cn("h-6 rounded-[3px] px-1.5 tabular-nums", on ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-100");
   const scopes = useNleScopes();
   const toggle = (on: boolean) => cn("inline-flex size-6 shrink-0 items-center justify-center rounded", on ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100");
+  const narrow = room.w > 0 && room.w < 420;
 
   return (
-    <div className="flex min-h-0 flex-1 select-none flex-col">
+    <div
+      data-viewer-pane={pane}
+      data-narrow={narrow ? "" : undefined}
+      onPointerDownCapture={onFocusPane}
+      className={cn("flex min-h-0 min-w-0 flex-1 select-none flex-col", active && "ring-1 ring-inset ring-violet-400/35")}
+    >
+      {header}
       {/* the pasteboard scrolls when the frame is drawn larger than it; its bars sit in its own edge, so nothing moves */}
       <div ref={board} data-wheel="snap" data-nle-dropzone
         className={cn("relative min-h-0 flex-1 bg-[#2a2a2e]", prefs.zoom === "fit" ? "overflow-hidden" : "overflow-scroll", dropping && "ring-2 ring-inset ring-violet-400/70")}
@@ -113,7 +194,7 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
         <div className="flex min-h-full min-w-full items-center justify-center" style={{ padding: PAD, width: prefs.zoom === "fit" ? undefined : W * scale + 2 * PAD, height: prefs.zoom === "fit" ? undefined : H * scale + 2 * PAD }}>
           <div data-frame className="relative shrink-0 shadow-[0_0_0_1px_rgb(255_255_255/0.28),0_4px_24px_rgb(0_0_0/0.45)]"
             style={{ width: W * scale, height: H * scale }} onClick={onClick} onContextMenu={onMenu} draggable={!!onDragStart} onDragStart={onDragStart} onDragEnd={onDragEnd}>
-            <NlePlayer tl={tl} clock={playhead} rate={rate} urlOf={urlOf} nameOf={nameOf} loop={loop} className="block size-full"
+            <NlePlayer tl={tl} clock={playhead} rate={rate} urlOf={urlOf} nameOf={nameOf} loop={loop} videoActive={videoActive} className="block size-full"
               onScopes={prefs.scopes ? scopes.onScopes : null} />
             {over}
             {prefs.guides && (

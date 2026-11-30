@@ -15,6 +15,7 @@
 #   DEFAULT_SERVER=…      a server added to the Servers list on first launch (https, or localhost); default none
 #   OUT=…                 the .app to write (default apps/mac/build/Creator Toolset.app); scripts/fresh-user.sh uses it
 #   BUILD_ENV=…           another settings file in place of apps/mac/build.env (/dev/null: none)
+#   CT_SKIP_NATIVE_EDITOR=1  skip building/bundling Contents/Helpers/CreatorToolsetEditor (FilmCraft)
 #   apps/mac/build.env    the same settings in a git-ignored file (see build.env.example); the file is read first and
 #                         any setting already in the environment wins, so release.sh's FEED_URL still applies
 # Without both Sparkle settings, the app is built with no updater: it never checks for or installs updates.
@@ -30,7 +31,7 @@ export TMPDIR="$here/build/tmp"
 mkdir -p "$TMPDIR"
 
 # this build's own settings (build.env): read it, then put back what the environment already set
-given="$(env | grep -E '^(BUNDLE_ID|APP_NAME|DEFAULT_SERVER|SPARKLE_PUBLIC_KEY|FEED_URL|VERSION)=' || true)"
+given="$(env | grep -E '^(BUNDLE_ID|APP_NAME|DEFAULT_SERVER|SPARKLE_PUBLIC_KEY|FEED_URL|VERSION|CT_SKIP_NATIVE_EDITOR)=' || true)"
 if [ -f "${BUILD_ENV:-$here/build.env}" ]; then set -a; . "${BUILD_ENV:-$here/build.env}"; set +a; fi
 while IFS= read -r kv; do [ -z "$kv" ] || export "$kv"; done <<< "$given"
 # values go into the XML Info.plist, so & and < are escaped
@@ -189,7 +190,23 @@ find "$ort/darwin" -mindepth 1 -maxdepth 1 ! -name arm64 -exec rm -rf {} +
 bash "$captions/scripts/install-ffmpeg-runtime-mac.sh" "$server/runtime" "$cache"
 bash "$captions/scripts/install-fingerprint-runtime.sh" "$server/runtime/fingerprints" "$cache/threatexchange-ec3671b.tar.gz"
 
-# inside out: the server's programs, Sparkle's helpers, Sparkle, then the app (Sparkle's documented order)
+# ---- the native FilmCraft editor helper (Contents/Helpers/CreatorToolsetEditor) ----
+native_editor="$app/Contents/Helpers/CreatorToolsetEditor"
+if [ "${CT_SKIP_NATIVE_EDITOR:-0}" != "1" ]; then
+  [ -f "$repo/apps/editor-native/Cargo.toml" ] || { echo "apps/editor-native/Cargo.toml is missing (set CT_SKIP_NATIVE_EDITOR=1 to skip)" >&2; exit 1; }
+  command -v cargo >/dev/null 2>&1 || { echo "cargo is required to build the native editor helper (set CT_SKIP_NATIVE_EDITOR=1 to skip)" >&2; exit 1; }
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx 'aarch64-apple-darwin'; then
+    echo "Rust target aarch64-apple-darwin is not installed (run: rustup target add aarch64-apple-darwin)" >&2
+    exit 1
+  fi
+  cargo build --release --target aarch64-apple-darwin --manifest-path "$repo/apps/editor-native/Cargo.toml" --bin filmcraft
+  mkdir -p "$app/Contents/Helpers"
+  cp "$repo/apps/editor-native/target/aarch64-apple-darwin/release/filmcraft" "$native_editor"
+  chmod +x "$native_editor"
+  file -b "$native_editor" | grep -q 'arm64' || { echo "native editor helper is not arm64: $(file -b "$native_editor")" >&2; exit 1; }
+fi
+
+# inside out: the server's programs, the native editor helper, Sparkle's helpers, Sparkle, then the app (Sparkle's documented order)
 id="${SIGN_IDENTITY:--}"
 opts=(--force --sign "$id")
 [ "$id" != "-" ] && opts+=(--options runtime --timestamp)
@@ -203,6 +220,9 @@ while IFS= read -r -d '' f; do
     fi
   fi
 done < <(find "$server" -type f \( -perm -u+x -o -name '*.node' -o -name '*.dylib' \) -print0)
+if [ -f "$native_editor" ]; then
+  codesign "${opts[@]}" "$native_editor"
+fi
 fw="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
 codesign "${opts[@]}" "$fw/XPCServices/Installer.xpc"
 codesign "${opts[@]}" --preserve-metadata=entitlements "$fw/XPCServices/Downloader.xpc"

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { toast } from "sonner";
-import { Gauge, Keyboard, Link2, Loader2, Magnet, MousePointer2, MoveHorizontal, Pause, Play, Redo2, Repeat, Save, Scissors, SkipBack, SkipForward, Undo2, UnfoldHorizontal } from "lucide-react";
+import { Columns2, Gauge, Keyboard, Link2, Loader2, Magnet, MousePointer2, MoveHorizontal, Pause, Play, Redo2, Repeat, Save, Scissors, SkipBack, SkipForward, Undo2, UnfoldHorizontal } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuShortcut, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger } from "@/components/ui/dropdown-menu";
 import { PointMenu, WHY } from "@/components/ui/point-menu";
 import { freshHist, histChange, histGo, histRedo, histUndo, type Hist } from "@/lib/edit-history";
@@ -35,7 +35,7 @@ import { SpeedDialog } from "./NleSpeedDialog";
 import { DurationDialog } from "./NleDurationDialog";
 import { soundKeys } from "@/lib/nle/loudness";
 import { NleMediaPool, SOUND, SOURCE_MIME, STILL } from "./NleMediaPool";
-import { NleViewer, SoundCard, SourceStrip, Timecode } from "./NleViewer";
+import { canShowDualViewer, NleViewer, resolveDualViewer, SoundCard, SourceEmptyPane, SourceStrip, Timecode, useViewportWidth } from "./NleViewer";
 import { NleText } from "./NleText";
 import { getDesign } from "@/lib/designs";
 import { canGrab, designFile, isDesign, placeText, renderScale } from "@/lib/nle/text-clip";
@@ -320,6 +320,9 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const [srcMarks, setSrcMarks] = useState<Record<string, Marks>>({});
   // Rendered: the timeline's render (`rendered`) over the frame, while nothing is unsaved
   const [view, setView] = useState<"source" | "timeline" | "rendered">(() => (rendered?.first ? "rendered" : "timeline"));
+  const [programView, setProgramView] = useState<"timeline" | "rendered">(() => (rendered?.first ? "rendered" : "timeline"));
+  const [dualPref, setDualPref] = useState<boolean | null>(null);
+  const viewportWidth = useViewportWidth();
   const pickedView = useRef(false);
   const [loop, setLoop] = useState(() => {
     try {
@@ -392,7 +395,9 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     setTried(null);
     setSelected([]);
     pickedView.current = false;
-    setView(rendered?.first ? "rendered" : "timeline");
+    const initView = rendered?.first ? "rendered" : "timeline";
+    setView(initView);
+    setProgramView(initView);
     tln.setPlaying(false);
     tln.seek(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- a new version only
@@ -461,18 +466,51 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     : null, [srcJson]); // eslint-disable-line react-hooks/exhaustive-deps -- by what it plays
   const sm = (source && srcMarks[source.path]) || NO_MARKS;
   const srcT = useTransport((srcFrames - 1) / sfps, sfps, loop ? loopPart(sm, srcFrames, sfps) : null);
+  const viewerBodyRef = useRef<HTMLDivElement>(null);
+  const [viewerWidth, setViewerWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const el = viewerBodyRef.current;
+    if (!el) return;
+    const read = () => {
+      const w = el.clientWidth;
+      setViewerWidth(w > 0 ? w : null);
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const inSource = view === "source" && !!srcTl;
+  const dualCapable = canShowDualViewer(viewportWidth, viewerWidth);
+  const dualActive = resolveDualViewer({ viewportWidth, containerWidth: viewerWidth, userPref: dualPref, hasSource: !!srcTl, besideChat });
+  const activeTab = view === "rendered" && renderStale ? "timeline" : view;
+  const activeProgramView: "timeline" | "rendered" = !renderStale && !!rendered && programView === "rendered" ? "rendered" : "timeline";
+  const showingRendered = activeProgramView === "rendered" && (dualActive || view === "rendered");
   const T = inSource ? srcT : tln;
-  const tfps = inSource ? sfps : fps;
   const show = (v: "source" | "timeline" | "rendered") => {
     pickedView.current = true;
+    if (v === "timeline" || v === "rendered") setProgramView(v);
     if (v === view) return;
     if (v === "source") tln.play(false);
     else if (view === "source") srcT.play(false);
     setView(v);
   };
+  const playSource = (on: boolean) => {
+    if (on) tln.play(false);
+    setView("source");
+    srcT.play(on);
+  };
+  const playProgram = (on: boolean) => {
+    if (on) srcT.play(false);
+    setView(activeProgramView);
+    tln.play(on);
+  };
   useEffect(() => {
-    if (rendered?.first && !pickedView.current && !renderStale && view === "timeline") setView("rendered");
+    if (rendered?.first && !pickedView.current && !renderStale && view === "timeline") {
+      setProgramView("rendered");
+      setView("rendered");
+    }
   }, [rendered?.first]); // eslint-disable-line react-hooks/exhaustive-deps -- only when rendered.first turns on before the user picks a view
   const toggleLoop = () => {
     const on = !loop;
@@ -670,7 +708,10 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     if (source?.src && !next.sources[source.src]) {
       const match = Object.keys(next.sources).find((k) => next.sources[k].path === source.path);
       setSource(match ? { ...source, src: match } : null);
-      if (!match && view === "source") setView("timeline");
+      if (!match) {
+        srcT.play(false);
+        if (view === "source") setView("timeline");
+      }
     }
   };
   const removePoolSource = (src: string) => {
@@ -912,8 +953,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
       if (!c) return;
       const zoom = (key: string) => zoomKeys.current?.(new KeyboardEvent("keydown", { key }));
       const { id, params } = k;
-      // Q in the source viewer: back to the timeline (the owner's Q ripples on the timeline)
-      if (id === "rippleStart" && inSource) show("timeline");
+      // Q in the source viewer: back to the timeline/program (the owner's Q ripples on the timeline)
+      if (id === "rippleStart" && inSource) show(activeProgramView);
       else if (id === "addMarker") marker();
       else if (c.chat) {
         // playing, stepping and marks go to what the viewer shows (Source or Timeline)
@@ -933,10 +974,22 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
           }
         }
       } else switch (id) {
-        case "play": T.play(!T.playing); break;
-        case "stop": T.play(false); break;
-        case "forward": T.shuttle(1); break;
-        case "reverse": T.shuttle(-1); break;
+        case "play":
+          if (!T.playing) (inSource ? tln : srcT).play(false);
+          T.play(!T.playing);
+          break;
+        case "stop":
+          tln.play(false);
+          srcT.play(false);
+          break;
+        case "forward":
+          (inSource ? tln : srcT).play(false);
+          T.shuttle(1);
+          break;
+        case "reverse":
+          (inSource ? tln : srcT).play(false);
+          T.shuttle(-1);
+          break;
         case "save": void save(); break;
         case "undo": undo(); break;
         case "redo": redo(); break;
@@ -1027,6 +1080,115 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     onFiles(dt, { track, frame: marks[0] ?? Math.round(now() * fps) });
   }, [readOnly, onFiles, defaultDropTrack, marks, now, fps]);
 
+  const paneHeader = (label: string, name: string | undefined, active: boolean) => (
+    <div className={cn("flex h-6 shrink-0 items-center justify-between gap-2 border-b border-black/60 bg-[#1b1b1f] px-2 text-[11px]", active ? "text-zinc-100" : "text-zinc-500")}>
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <span className={cn("size-1.5 shrink-0 rounded-full", active ? "bg-violet-400" : "bg-zinc-600")} />
+        <span className="shrink-0 font-medium">{label}</span>
+        {name && <span className="truncate text-zinc-400">{name}</span>}
+      </span>
+    </div>
+  );
+
+  const sourcePane = srcTl && source ? (
+    <NleViewer
+      key="source-viewer"
+      pane="source"
+      tl={srcTl}
+      playhead={srcT.clock}
+      rate={srcT.rate}
+      urlOf={srcUrl}
+      nameOf={() => source.name}
+      active={dualActive && inSource}
+      header={dualActive ? paneHeader("Source", source.name, inSource) : undefined}
+      onFocusPane={() => view !== "source" && show("source")}
+      onClick={() => playSource(!srcT.playing)}
+      onMenu={(e) => { e.preventDefault(); show("source"); viewerBox.current = e.currentTarget; setMenu({ x: e.clientX, y: e.clientY, on: "viewer" }); }}
+      onDropFiles={!readOnly && onFiles ? dropAtPlayhead : undefined}
+      loop={loop ? loopPart(sm, srcFrames, sfps) : null}
+      onDragStart={(e) => { e.dataTransfer.setData(VIEWER_MIME, "1"); e.dataTransfer.effectAllowed = "copy"; note(source); }}
+      onDragEnd={() => note(null)}
+      over={!srcPicture ? <SoundCard url={srcUrl(srcKey ?? "source")?.url ?? null} seconds={srcSecs} clock={srcT.clock} /> : null}
+      below={
+        <SourceStrip clock={srcT.clock} seconds={srcSecs} from={sm[0] !== null ? sm[0] / sfps : null} to={sm[1] !== null ? (sm[1] + 1) / sfps : null}
+          onSeek={(t) => { srcT.play(false); show("source"); srcT.seek(t); }} />
+      }
+      clock={
+        <span className="font-mono tabular-nums">
+          <span className="text-[13px] text-zinc-100"><Timecode clock={srcT.clock} fps={sfps} /></span>
+          <span className="text-zinc-500"> / {timecode(srcFrames, sfps)}</span>
+          {srcT.playing && srcT.rate !== 1 && <span className="pl-1.5 text-violet-300">{srcT.rate}×</span>}
+        </span>
+      }
+      transport={
+        <>
+          <button type="button" aria-label="Start" title="Start (Home)" onClick={() => { show("source"); srcT.seek(0); }} className={cn(iconBtn(false), "w-7 justify-center")}><SkipBack className="size-3.5" /></button>
+          <button type="button" aria-label={srcT.playing ? "Pause" : "Play"} title={srcT.playing ? "Pause (Space, 2, K)" : "Play (Space, 2; 3 or L forward, 1 or J back)"} onClick={() => playSource(!srcT.playing)}
+            className="inline-flex size-7 items-center justify-center rounded-full bg-zinc-200 text-zinc-900 hover:bg-white">
+            {srcT.playing ? <Pause className="size-3.5 fill-current" /> : <Play className="size-3.5 translate-x-px fill-current" />}
+          </button>
+          <button type="button" aria-label="End" title="End (End)" onClick={() => { show("source"); srcT.seek((srcFrames - 1) / sfps); }} className={cn(iconBtn(false), "w-7 justify-center")}><SkipForward className="size-3.5" /></button>
+          <button type="button" aria-label="Loop" aria-pressed={loop} title={`Loop${tip("loop")}: plays In to Out, or all of it, round and round`} onClick={toggleLoop}
+            className={cn(iconBtn(loop), "w-7 justify-center", loop && "text-violet-300")}><Repeat className="size-3.5" /></button>
+        </>
+      }
+    />
+  ) : (
+    <SourceEmptyPane
+      key="source-empty"
+      header={dualActive ? paneHeader("Source", undefined, false) : undefined}
+    />
+  );
+
+  const programPane = (
+    <NleViewer
+      key="program-viewer"
+      pane="program"
+      tl={viewed}
+      playhead={tln.clock}
+      rate={tln.rate}
+      urlOf={urlFor}
+      nameOf={nameOfSrc}
+      videoActive={!showingRendered}
+      active={dualActive && !inSource}
+      header={dualActive ? paneHeader(showingRendered ? "Program · Rendered" : "Program", tl.timeline.name, !inSource) : undefined}
+      onFocusPane={() => view === "source" && show(activeProgramView)}
+      onClick={() => playProgram(!tln.playing)}
+      onMenu={(e) => { e.preventDefault(); if (view === "source") show(activeProgramView); viewerBox.current = e.currentTarget; setMenu({ x: e.clientX, y: e.clientY, on: "viewer" }); }}
+      onDropFiles={!readOnly && onFiles ? dropAtPlayhead : undefined}
+      loop={loop && lengthOf(shown) ? loopPart(marks, lengthOf(shown), fps) : null}
+      over={
+        <>
+          {rendered && !renderStale && (
+            <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} rate={tln.rate} visible={showingRendered} />
+          )}
+          {!showingRendered && cap?.clip && !captionsStale(shown) && (
+            <CaptionsOver clip={cap.clip} clock={tln.clock} fps={fps} />
+          )}
+        </>
+      }
+      clock={
+        <span className="font-mono tabular-nums">
+          <span className="text-[13px] text-zinc-100"><Timecode clock={tln.clock} fps={fps} /></span>
+          <span className="text-zinc-500"> / {timecode(Math.round(end * fps), fps)}</span>
+          {tln.playing && tln.rate !== 1 && <span className="pl-1.5 text-violet-300">{tln.rate}×</span>}
+        </span>
+      }
+      transport={
+        <>
+          <button type="button" aria-label="Start" title="Start (Home)" onClick={() => { if (view === "source") show(activeProgramView); tln.seek(0); }} className={cn(iconBtn(false), "w-7 justify-center")}><SkipBack className="size-3.5" /></button>
+          <button type="button" aria-label={tln.playing ? "Pause" : "Play"} title={tln.playing ? "Pause (Space, 2, K)" : "Play (Space, 2; 3 or L forward, 1 or J back)"} onClick={() => playProgram(!tln.playing)}
+            className="inline-flex size-7 items-center justify-center rounded-full bg-zinc-200 text-zinc-900 hover:bg-white">
+            {tln.playing ? <Pause className="size-3.5 fill-current" /> : <Play className="size-3.5 translate-x-px fill-current" />}
+          </button>
+          <button type="button" aria-label="End" title="End (End)" onClick={() => { if (view === "source") show(activeProgramView); tln.seek(last); }} className={cn(iconBtn(false), "w-7 justify-center")}><SkipForward className="size-3.5" /></button>
+          <button type="button" aria-label="Loop" aria-pressed={loop} title={`Loop${tip("loop")}: plays In to Out, or all of it, round and round`} onClick={toggleLoop}
+            className={cn(iconBtn(loop), "w-7 justify-center", loop && "text-violet-300")}><Repeat className="size-3.5" /></button>
+        </>
+      }
+    />
+  );
+
   return (
     <NleGate.Provider value={gateCtx}>
       <div className={cn("relative flex min-h-0 flex-1 flex-col", windowDrop && "ring-2 ring-inset ring-violet-400/70")}
@@ -1091,52 +1253,35 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="inline-flex shrink-0 rounded border border-zinc-700/70 p-0.5" role="group" aria-label="Viewer shows">
                   {(["source", "timeline", ...(rendered ? ["rendered" as const] : [])] as const).map((v) => (
-                    <button key={v} type="button" aria-pressed={view === v || (v === "timeline" && view === "rendered" && renderStale)} disabled={(v === "source" && !source) || (v === "rendered" && renderStale)} onClick={() => show(v)}
+                    <button key={v} type="button" aria-pressed={activeTab === v} disabled={(v === "source" && !source) || (v === "rendered" && renderStale)} onClick={() => show(v)}
                       title={v === "source" ? "The clip opened from the Media Pool: mark In and Out, drag it on, F9 insert, F10 overwrite (Q back)"
                         : v === "rendered" ? (renderStale ? "Save to render the edits" : "The render of the saved timeline, with its texts and effects") : "The timeline"}
-                      className={cn("h-5 rounded-[3px] px-1.5 capitalize disabled:opacity-40", view === v ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-100")}>{v}</button>
+                      className={cn("h-5 rounded-[3px] px-1.5 capitalize disabled:opacity-40", activeTab === v ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-100")}>{v}</button>
                   ))}
                 </span>
-                {(inSource || !picker || besideChat) && <span className={cn("min-w-0 truncate text-zinc-500", besideChat && "font-mono text-[11px]")}>{inSource ? source!.name : tl.timeline.name}</span>}
+                <button
+                  type="button"
+                  aria-pressed={dualActive}
+                  aria-label="Dual Viewer"
+                  disabled={!dualCapable}
+                  onClick={() => setDualPref(!dualActive)}
+                  title={dualCapable ? (dualActive ? "Switch to single viewer" : "Dual Viewer: Source + Program side-by-side") : "Dual Viewer requires a wider Viewer panel (≥ 560px) on desktop"}
+                  className={cn("inline-flex h-6 shrink-0 items-center gap-1 rounded border border-zinc-700/70 px-1.5 text-[11px] disabled:opacity-40", dualActive ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100")}
+                >
+                  <Columns2 className="size-3.5" />
+                  <span className="hidden xl:inline">Dual</span>
+                </button>
+                {!dualActive && (inSource || !picker || besideChat) && <span className={cn("min-w-0 truncate text-zinc-500", besideChat && "font-mono text-[11px]")}>{inSource ? source!.name : tl.timeline.name}</span>}
                 {/* the timeline's: in the middle, in place of its name, a way to the edit's other timelines (beside the chats the page's bar has it) */}
-                {picker && !inSource && !besideChat && (
-                  <div className="pointer-events-none absolute inset-x-0 flex justify-center"><div className="pointer-events-auto max-w-[60%]">{picker}</div></div>
+                {picker && (!inSource || dualActive) && !besideChat && (
+                  <div className="mx-auto min-w-0 truncate">{picker}</div>
                 )}
               </div>
             }>
-            <NleViewer tl={inSource ? srcTl! : viewed} playhead={T.clock} rate={T.rate} urlOf={inSource ? srcUrl : urlFor}
-              nameOf={inSource ? () => source!.name : nameOfSrc} onClick={() => T.play(!T.playing)}
-              onMenu={(e) => { e.preventDefault(); viewerBox.current = e.currentTarget; setMenu({ x: e.clientX, y: e.clientY, on: "viewer" }); }}
-              onDropFiles={!readOnly && onFiles ? dropAtPlayhead : undefined}
-              loop={loop ? (inSource ? loopPart(sm, srcFrames, sfps) : lengthOf(shown) ? loopPart(marks, lengthOf(shown), fps) : null) : null}
-              onDragStart={inSource ? (e) => { e.dataTransfer.setData(VIEWER_MIME, "1"); e.dataTransfer.effectAllowed = "copy"; note(source); } : undefined}
-              onDragEnd={() => note(null)}
-              over={inSource ? (!srcPicture ? <SoundCard url={srcUrl(srcKey ?? "source")?.url ?? null} seconds={srcSecs} clock={srcT.clock} /> : null)
-                : view === "rendered" && rendered && !renderStale ? <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} />
-                : cap?.clip && !captionsStale(shown) ? <CaptionsOver clip={cap.clip} clock={T.clock} fps={fps} /> : null}
-              below={inSource ? (
-                <SourceStrip clock={srcT.clock} seconds={srcSecs} from={sm[0] !== null ? sm[0] / sfps : null} to={sm[1] !== null ? (sm[1] + 1) / sfps : null}
-                  onSeek={(t) => { srcT.play(false); srcT.seek(t); }} />
-              ) : null}
-              clock={
-                <span className="font-mono tabular-nums">
-                  <span className="text-[13px] text-zinc-100"><Timecode clock={T.clock} fps={tfps} /></span>
-                  <span className="text-zinc-500"> / {inSource ? timecode(srcFrames, sfps) : timecode(Math.round(end * fps), fps)}</span>
-                  {T.playing && T.rate !== 1 && <span className="pl-1.5 text-violet-300">{T.rate}×</span>}
-                </span>
-              }
-              transport={
-                <>
-                  <button type="button" aria-label="Start" title="Start (Home)" onClick={() => T.seek(0)} className={cn(iconBtn(false), "w-7 justify-center")}><SkipBack className="size-3.5" /></button>
-                  <button type="button" aria-label={T.playing ? "Pause" : "Play"} title={T.playing ? "Pause (Space, 2, K)" : "Play (Space, 2; 3 or L forward, 1 or J back)"} onClick={() => T.play(!T.playing)}
-                    className="inline-flex size-7 items-center justify-center rounded-full bg-zinc-200 text-zinc-900 hover:bg-white">
-                    {T.playing ? <Pause className="size-3.5 fill-current" /> : <Play className="size-3.5 translate-x-px fill-current" />}
-                  </button>
-                  <button type="button" aria-label="End" title="End (End)" onClick={() => T.seek(inSource ? (srcFrames - 1) / sfps : last)} className={cn(iconBtn(false), "w-7 justify-center")}><SkipForward className="size-3.5" /></button>
-                  <button type="button" aria-label="Loop" aria-pressed={loop} title={`Loop${tip("loop")}: plays In to Out, or all of it, round and round`} onClick={toggleLoop}
-                    className={cn(iconBtn(loop), "w-7 justify-center", loop && "text-violet-300")}><Repeat className="size-3.5" /></button>
-                </>
-              } />
+            <div ref={viewerBodyRef} data-dual-viewer={dualActive || undefined} className={cn("flex min-h-0 flex-1", dualActive && "divide-x divide-black/70")}>
+              {(dualActive || inSource) && sourcePane}
+              {(dualActive || !inSource) && programPane}
+            </div>
           </Panel>
         }
         inspector={<NleInspector tl={tl} keys={sel} nameOf={nameOf} onLive={live_} onCommit={commit} notes={notes} playhead={Math.round(tln.time * fps)}
@@ -1147,8 +1292,8 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
               onDrawn={(s) => redrawn(textSrc!, s)} onOpen={() => { if (refused()) return; tln.play(false); setDesigning({ id: String(textSource.design), src: textSrc! }); }} />
           ) : null} />}
         timeline={(full) => (
-          // a click in the timeline puts the viewer back on it
-          <div data-nle-dropzone className="flex min-h-0 min-w-0 flex-1" onPointerDownCapture={() => view === "source" && show("timeline")}>
+          // a click in the timeline focuses Program (keeping Source open beside it in Dual Viewer mode)
+          <div data-nle-dropzone className="flex min-h-0 min-w-0 flex-1" onPointerDownCapture={() => view === "source" && show(activeProgramView)}>
           <Timeline compact={!full} tl={shown} time={time} clock={tln.clock} selected={shown === tl ? sel : selected.filter((k) => find(shown, k))} tool={tool} snap={snap} linkedSelection={linkSel} marks={marks} onSeek={seek} onSelect={clickPick} gap={gap} onGap={setGap}
             trans={transPick} onTrans={pickTransAt} onMarker={setMarkerEdit} cached={cachedNow}
             onLive={live_} onCommit={commit} nameOf={nameOf} zoomKeys={zoomKeys} fileOf={urlFor}
@@ -1234,7 +1379,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
               ] as MenuRow[]
               : menu.on === "lane" ? [newTextRow]
               // a catalog original is never drawn into a design: only blurred copies, his own files and designs (canGrab)
-              : menu.on === "viewer" ? [["Design on This Frame", "", () => void designOnFrame(), readOnly || !!gate || inSource || !canGrab(shown, Math.round(tln.now() * fps), urlFor), gate ?? undefined] as MenuRow]
+              : menu.on === "viewer" ? [["Design on This Frame", "", () => void designOnFrame(), readOnly || !!gate || inSource || showingRendered || !canGrab(shown, Math.round(tln.now() * fps), urlFor), showingRendered ? "Switch to Timeline to design on this frame" : gate ?? undefined] as MenuRow]
               : [
               ["Cut", kl("cut"), () => run("cut"), clipOff, lockedWhy ?? undefined],
               ["Copy", kl("copy"), () => run("copy"), false],

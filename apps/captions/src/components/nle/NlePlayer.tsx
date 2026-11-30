@@ -130,7 +130,7 @@ const chainOf = (tl: NleTimeline) => {
 const readyToPlay = (m: Media | null, d: Drawable | null) =>
   !m || m.bad || (m.el instanceof HTMLVideoElement ? m.el.readyState >= 3 && !m.el.seeking : m.kept ? !!d?.exact : !!d);
 
-export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onScopes }: {
+export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onScopes, videoActive = true }: {
   tl: NleTimeline;
   /** the playhead (seconds on the timeline) and whether it runs */
   clock: NleClock;
@@ -146,12 +146,14 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
   /** when set, the scopes of new pictures (SCOPE_W × SCOPE_H, about 10 a second while playing): the waveform and the
    *  vectorscope; nulls when the graphics card can't make them here (no WebGL 2, or a picture it may not read) */
   onScopes?: ((wave: ImageData | null, vector: ImageData | null) => void) | null;
+  /** false while NleRendered covers the frame: pauses hidden <video> decoding while keeping timeline audio synced */
+  videoActive?: boolean;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const pool = useRef(new Map<string, Media>());
-  const now = useRef({ tl, clock, rate, urlOf, nameOf, loop, onScopes });
-  now.current = { tl, clock, rate, urlOf, nameOf, loop, onScopes };
+  const now = useRef({ tl, clock, rate, urlOf, nameOf, loop, onScopes, videoActive });
+  now.current = { tl, clock, rate, urlOf, nameOf, loop, onScopes, videoActive };
   const W = tl.timeline.width || 1080;
   const H = tl.timeline.height || 1920;
 
@@ -437,8 +439,23 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     const retrySoon = () => void (retryAt = 1);
     let scopedAt = 0;
     let sized = "";
+    let wasActive = true;
     const frame = () => {
       raf = requestAnimationFrame(frame);
+      if (!now.current.videoActive) {
+        if (wasActive) {
+          wasActive = false;
+          unshow();
+          for (const m of pool.current.values()) {
+            if (m.el instanceof HTMLVideoElement && !m.el.paused) m.el.pause();
+          }
+        }
+        return;
+      }
+      if (!wasActive) {
+        wasActive = true;
+        drawn = "";
+      }
       tick++;
       claimed.clear();
       if (stage?.lost) {
@@ -728,15 +745,41 @@ function piecesNear(pieces: Piece[], t: number, ahead = 2): { p: Piece; now: boo
  * and moved to the playhead only once it rests (REST_MS), never at every step of a scrub, where each move read the same
  * file the picture's own move was waiting for.
  */
+export function samePieces(a: readonly Piece[], b: readonly Piece[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.key !== y.key || x.url !== y.url || x.at !== y.at || x.dur !== y.dur
+      || x.offset !== y.offset || x.speed !== y.speed || x.gain !== y.gain
+      || x.fadeIn !== y.fadeIn || x.fadeOut !== y.fadeOut
+      || x.owner !== y.owner || x.track !== y.track
+    ) return false;
+    if (x.env !== y.env) {
+      if (!x.env || !y.env || x.env.length !== y.env.length) return false;
+      for (let j = 0; j < x.env.length; j++) {
+        if (x.env[j]![0] !== y.env[j]![0] || x.env[j]![1] !== y.env[j]![1]) return false;
+      }
+    }
+  }
+  return true;
+}
+
 function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip?: string) => NleFile | null) {
   const pieces = useMemo(() => playedPieces(tl, urlOf), [tl, urlOf]);
   const live = useRef(pieces);
   live.current = pieces;
   const fps = tl.timeline.fps;
   const relay = useRef<() => void>(() => {});
-  const key = useMemo(() => JSON.stringify(pieces), [pieces]);
+  const prevPieces = useRef<Piece[] | null>(null);
   // an edit while it plays: the sound files' clips laid again where the clock is
-  useEffect(() => relay.current(), [key]);
+  useEffect(() => {
+    if (prevPieces.current && samePieces(prevPieces.current, pieces)) return;
+    prevPieces.current = pieces;
+    if (clock.state === "running") relay.current();
+  }, [pieces, clock]);
 
   useEffect(() => {
     clock.sound = pieces.length > 0;
@@ -866,6 +909,7 @@ function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip
       }
     };
     relay.current = lay;
+    if (clock.state === "running") lay();
     const offTick = clock.subscribe(follow);
     const offAnchor = clock.onAnchor(() => {
       anchors++;

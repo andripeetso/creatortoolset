@@ -35,6 +35,8 @@ final class Shell: NSObject, ObservableObject {
     var openWindowID: ((String) -> Void)?
     /// Screen recording (Recorder.swift): started from the page, the menu bar or the Record menu.
     let recorder = Recorder()
+    /// Native FilmCraft editor helper bridge (NativeEditorBridge.swift).
+    let nativeEditor = NativeEditorBridge()
     /// The server on this Mac (Server.swift), when this build has one; runsHere = the window uses it, not a site.
     let server: LocalServer? = LocalServer.folder == nil ? nil : LocalServer()
     @Published private(set) var runsHere = false
@@ -189,9 +191,25 @@ final class Shell: NSObject, ObservableObject {
         SpeechModels.shared.onChange = { [weak self] in self?.runners.forEach { $0.modelsChanged() } }
         Dictation.shared.start()
         recorder.openPage = { [weak self] in self?.showWindow(href: $0) }
+        nativeEditor.getSite = { [weak self] in
+            guard let self else { return Site(base: Self.noServer, cookies: []) }
+            return await self.client()
+        }
+        nativeEditor.getWorkspace = { [weak self] in await self?.pageWorkspace() }
+        nativeEditor.getBaseURL = { [weak self] in self?.base ?? Self.noServer }
+        nativeEditor.extraAllowedPaths = { [weak self, weak view] in
+            ((self?.pickedFiles ?? []) + (view?.droppedPlaces ?? [])).map(\.path)
+        }
+        nativeEditor.dispatchEvent = { [weak self] detail in self?.pushNativeEditorEvent(detail) }
+        nativeEditor.onShowMainWindow = { [weak self] in self?.showWindow() }
         view.onThisMacCommand = { [weak self] in self?.thisMacCommand($0) }
         view.onThisMacAsk = { [weak self, weak view] ask, done in
             guard let self else { return done(["aiOn": false, "paired": false]) }
+            // Native FilmCraft editor bridge (NativeEditorBridge.swift)
+            if isNativeEditorAsk(ask) {
+                Task { done(await self.nativeEditor.handleAsk(ask)) }
+                return
+            }
             // Face Blur's page (FaceBlurBridge.swift): the files it may take are the ones picked or dropped in this window
             if faceBlurAsk(ask) == .pick { return self.faceBlurPick(in: view?.window, done) }
             if isFaceBlurAsk(ask) {
@@ -382,7 +400,10 @@ final class Shell: NSObject, ObservableObject {
         Places.shared.start()
         // quitting (an update's relaunch too): every server's worker group goes, with one grace for all
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.runners.stopAll() }
+            MainActor.assumeIsolated {
+                self?.nativeEditor.terminateSynchronously()
+                self?.runners.stopAll()
+            }
         }
         // the location agents (LocationAgent.swift): one per server this Mac is paired with, AI on or off
         LocationAgents.shared.start(servers: { [unowned self] in (self.server.map { [$0.url] } ?? []) + self.servers.compactMap { URL(string: $0.url) } },
@@ -925,6 +946,9 @@ final class Shell: NSObject, ObservableObject {
     /// The notes, the switch and the menu's error follow the window's address. The runners do not: every server this Mac
     /// is switched on for keeps its own.
     private func switchTo(_ url: URL) {
+        if nativeEditor.isRunning || nativeEditor.activeEditId != nil {
+            Task { await nativeEditor.closeSession() }
+        }
         base = url
         markDevice()
         Task { await refresh() }
@@ -1502,11 +1526,43 @@ private struct RecordWorkspaces: Decodable {
     let projects: [RecordWorkspace]
 }
 
+/// Strips session `Cookie` and `X-CT-Workspace` headers whenever an HTTP redirect leaves the originating server
+/// (e.g. a 302 from `/api/library/media/.../play` to a signed S3/R2 URL).
+final class RedirectStrippingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let baseHost: String
+    let basePort: Int?
+
+    init(baseHost: String, basePort: Int? = nil) {
+        self.baseHost = baseHost.lowercased()
+        self.basePort = basePort
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let targetHost = request.url?.host?.lowercased() ?? ""
+        let sameHost = targetHost == baseHost
+        let samePort = basePort == nil || request.url?.port == basePort
+        if !sameHost || !samePort {
+            var stripped = request
+            stripped.setValue(nil, forHTTPHeaderField: "Cookie")
+            stripped.setValue(nil, forHTTPHeaderField: "X-CT-Workspace")
+            completionHandler(stripped)
+        } else {
+            completionHandler(request)
+        }
+    }
+}
+
 /// The site's API with the window's own session: cookies from WebKit, nothing stored here.
-struct Site {
+struct Site: @unchecked Sendable {
     let base: URL
     let cookies: [HTTPCookie]
-    /// The workspace a recording's upload goes to (X-CT-Workspace, api/lib/workspace-scope.ts); nil: the person's stored one.
+    /// The workspace a request goes to (X-CT-Workspace, api/lib/workspace-scope.ts); nil: the person's stored one.
     var workspace: String? = nil
 
     /// `timeout`: the longest wait for the server (a server that doesn't answer is a URLError); the system's 60 s by default.
@@ -1524,8 +1580,41 @@ struct Site {
         try await send("GET", path, body: nil).0
     }
 
+    func getData(_ path: String) async throws -> Data {
+        try await data(path)
+    }
+
     func postData(_ path: String, _ body: [String: Any]) async throws -> Data {
         try await send("POST", path, body: body).0
+    }
+
+    func putData(_ path: String, _ body: [String: Any]) async throws -> Data {
+        try await send("PUT", path, body: body).0
+    }
+
+    /// Downloads a server path to a temporary file using the window's session cookies.
+    func download(_ path: String, timeout: TimeInterval = 300) async throws -> (URL, HTTPURLResponse) {
+        var request = URLRequest(url: URL(string: path, relativeTo: base) ?? base)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        request.httpShouldHandleCookies = false
+        request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+        if let workspace, !workspace.isEmpty {
+            request.setValue(workspace, forHTTPHeaderField: "X-CT-Workspace")
+        }
+        let delegate = RedirectStrippingDelegate(baseHost: base.host ?? "", basePort: base.port)
+        let (tempURL, response) = try await URLSession.shared.download(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw SiteError.status(0)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let body = try? Data(contentsOf: tempURL)
+            try? FileManager.default.removeItem(at: tempURL)
+            let serverError = body.flatMap { ((try? JSONSerialization.jsonObject(with: $0)) as? [String: Any])?["error"] as? String }
+            throw SiteError.status(http.statusCode, serverError)
+        }
+        return (tempURL, http)
     }
 
     /// A POST whose answer sets the session cookie (sign-in, a new password): the cookies it set.
@@ -1545,13 +1634,20 @@ struct Site {
         if let timeout { request.timeoutInterval = timeout }
         request.httpShouldHandleCookies = false
         request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+        if let workspace, !workspace.isEmpty {
+            request.setValue(workspace, forHTTPHeaderField: "X-CT-Workspace")
+        }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let delegate = RedirectStrippingDelegate(baseHost: base.host ?? "", basePort: base.port)
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else { throw SiteError.status(code) }
+        guard (200..<300).contains(code) else {
+            let serverError = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+            throw SiteError.status(code, serverError)
+        }
         return (data, response)
     }
 }
@@ -1562,12 +1658,15 @@ struct AuthCheck: Decodable {
 }
 
 enum SiteError: LocalizedError {
-    case status(Int)
+    case status(Int, String? = nil)
     case keychain
 
     var errorDescription: String? {
         switch self {
-        case .status(let code): return code == 401 || code == 403 ? "sign in in the window first" : "the site answered \(code)"
+        case .status(let code, let message):
+            if code == 401 { return "sign in in the window first" }
+            if let message, !message.isEmpty { return message }
+            return code == 403 ? "sign in in the window first" : "the site answered \(code)"
         case .keychain: return "the Keychain did not keep this Mac's token"
         }
     }

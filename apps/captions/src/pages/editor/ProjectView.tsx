@@ -24,6 +24,7 @@ import {
 import { useCachedLoad } from "@/lib/local-cache";
 import { confirmHeavy } from "@/lib/setup";
 import { useWorkPrefs } from "@/lib/setup";
+import { hasNativeEditor, prefersWebEditor } from "@/lib/native-editor";
 import { editorsOnMac, openInEditor, takeBackFromEditor, type MacEditor } from "@/lib/thisMac";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
@@ -432,6 +433,7 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
   });
 
   const timeline = `/editor/${e.id}/${n}`;
+  const nativeTimeline = hasNativeEditor() && !prefersWebEditor();
   const idle = !!d && !job;
   // nothing lies on any track: there is no video to make for Review
   const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
@@ -506,9 +508,14 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
             <span className="min-w-0 truncate text-red-500" title={failed.error ?? ""}>
               {STEP_NAME[failed.kind] ?? failed.kind}: {failed.error ?? "Failed"}
             </span>
-            {failed.state === "needs_key" && failed.error && /Settings →/.test(failed.error)
-              ? <Link to={settingFor(failed.error)} className="shrink-0 font-medium text-zinc-200 underline">Open Settings</Link>
-              : editable && <button type="button" className="shrink-0 font-medium text-zinc-200 underline" onClick={() => void run(async () => onEdit(await retryJob(e.id, failed.id)))}>Retry</button>}
+            {failed.state === "needs_key" && failed.error && /Settings →/.test(failed.error) && (
+              <Link to={settingFor(failed.error)} className="shrink-0 font-medium text-foreground underline">Open Settings</Link>
+            )}
+            {editable && (
+              <button type="button" className="shrink-0 font-medium text-foreground underline" onClick={() => void run(async () => onEdit(await retryJob(e.id, failed.id)))}>
+                Retry
+              </button>
+            )}
           </>
         ) : hasLocals && !job ? (
           <span className="truncate text-amber-500" title={localWhy}>Local clips — open timeline to process</span>
@@ -525,7 +532,16 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
       </div>
       {/* each button on a line it fits: a name is never cut short */}
       <div className="grid gap-1.5">
-        <Button asChild size="sm"><Link to={timeline}><Rows3 /> Open timeline</Link></Button>
+        <Button asChild size="sm">
+          <Link to={timeline} title={nativeTimeline ? "Opens in the Native Metal Editor on this Mac" : undefined}>
+            <Rows3 /> Open timeline
+            {nativeTimeline && (
+              <span className="ml-1 rounded border border-current/25 bg-current/10 px-1 py-0 text-[10px] font-normal leading-4">
+                Metal
+              </span>
+            )}
+          </Link>
+        </Button>
         <div className="flex gap-1.5">
           {pv ? (
             <Link to={`/review/${pv.assetId}?v=${pv.n}`} className={cn(cardButton, "flex-1")}><Eye /> Open in Review</Link>
@@ -593,7 +609,9 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
     <ContextMenu>
       <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
       <ContextMenuContent>
-        <ContextMenuItem onSelect={() => navigate(timeline)}><Rows3 /> Open timeline</ContextMenuItem>
+        <ContextMenuItem onSelect={() => navigate(timeline)} title={nativeTimeline ? "Opens in the Native Metal Editor on this Mac" : undefined}>
+          <Rows3 /> Open timeline
+        </ContextMenuItem>
         <ContextMenuSeparator />
         {menu(ContextMenuItem, ContextMenuSeparator)}
       </ContextMenuContent>

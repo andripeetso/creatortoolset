@@ -315,6 +315,52 @@ export function readFiled(id: string, assetId: string, n: number): FiledCut | nu
   }
 }
 
+/** The Review version whose cut is exactly `tl`; null when the draft changed since, or was never filed. */
+export function filedAs(id: string, name: string, tl: Timeline, reviewStep: Record<string, ReviewPreview> | null = readStep(id, "review")): ReviewPreview | null {
+  const at = reviewStep?.[name];
+  const filed = at && readFiled(id, at.assetId, at.n);
+  return at && filed && filed.variant === name && JSON.stringify(filed.timeline) === JSON.stringify(tl) ? at : null;
+}
+
+const LOCAL_CACHE_PATH_KEYS = ["file_path", "filePath", "proxy_path", "proxyPath", "thumb_path", "thumbPath"] as const;
+
+/** Strips transient Mac-local cache paths from a timeline source (used on both save and read). */
+export function stripSourceCachePaths<T extends Record<string, unknown>>(s: T): T {
+  let dirty = false;
+  for (const key of LOCAL_CACHE_PATH_KEYS) {
+    if (key in s) {
+      dirty = true;
+      break;
+    }
+  }
+  if (!dirty) return s;
+  const out = { ...s };
+  for (const key of LOCAL_CACHE_PATH_KEYS) delete out[key];
+  return out;
+}
+
+/**
+ * Sanitizes timeline sources on read: ALWAYS strips transient Mac-local cache paths (`file_path`, `filePath`,
+ * `proxy_path`, `proxyPath`, `thumb_path`, `thumbPath`) from every source, and strips `localPath` when another
+ * workspace member (`!isOwner`) opens the draft.
+ */
+export function redactLocalPaths(tl: Timeline, isOwner: boolean): Timeline {
+  let changed = false;
+  const nextSources: Timeline["sources"] = {};
+  for (const [k, s] of Object.entries(tl.sources)) {
+    const raw = s as unknown as Record<string, unknown>;
+    let clean = stripSourceCachePaths(raw);
+    if (!isOwner && "localPath" in clean) {
+      const { localPath: _, ...rest } = clean;
+      clean = rest;
+    }
+    if (clean !== raw) changed = true;
+    nextSources[k] = clean as unknown as Timeline["sources"][string];
+  }
+  return changed ? { ...tl, sources: nextSources } : tl;
+}
+
+
 /** The names of the edit's drafts, in order. */
 export function draftNames(id: string): string[] {
   try {
@@ -812,9 +858,9 @@ export function jobsOf(id: string): EditJob[] {
 
 export function summaryOf(e: EditMeta, drafts?: string[]): EditSummary {
   // a step the person stopped is saved as failed with "Stopped" (worker.ts): `stopped` keeps it off Home's failed list
-  const row = libraryDb().prepare("SELECT kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY id DESC LIMIT 1").get(e.id) as
-    { kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
-  const last = row ? { kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
+  const row = libraryDb().prepare("SELECT id, kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY id DESC LIMIT 1").get(e.id) as
+    { id: number; kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
+  const last = row ? { id: row.id, kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);
   // every run starts with analyze: a version with none was cut by hand on an empty timeline
   const analyzed = row?.kind === "analyze" || (!!row && !!libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id));

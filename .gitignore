@@ -8,3 +8,4 @@ node_modules/
 *.db-shm
 .claude/worktrees/
 __pycache__/
+apps/editor-native/target/

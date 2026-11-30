@@ -1,0 +1,605 @@
+// Media resolution for the native FilmCraft editor (NativeEditorBridge.swift).
+// Resolves each TimelineSource (and take/library clip) to a real local file path:
+// 1. Local sources (`local == true`) with an existing `localPath` that passes MediaFiles.gate and blurredElsewhere.
+// 2. Confirmed local originals on this Mac (Places / hinted paths) gated by MediaFiles.gate and blurredElsewhere,
+//    or this account's ProxyCache file for the open server.
+// 3. Authenticated download of `/api/library/media/<versionId>/play` (or `/thumb`) using Site cookies into a
+//    deterministic cache folder (`~/Library/Caches/Creator Toolset/NativeEditorMedia/<serverHash>/`), written
+//    atomically via temp-rename with bounded concurrency.
+import CryptoKit
+import Darwin
+import Foundation
+
+private actor NativeEditorDownloadCoordinator {
+    static let shared = NativeEditorDownloadCoordinator()
+
+    private var inFlight: [String: Task<String?, Never>] = [:]
+    private var lastEvictionByRoot: [String: Date] = [:]
+
+    func run(key: String, operation: @escaping @Sendable () async -> String?) async -> String? {
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = Task<String?, Never> {
+            await operation()
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    func shouldEvict(rootPath: String, minInterval: TimeInterval = 60, now: Date = Date()) -> Bool {
+        if let last = lastEvictionByRoot[rootPath], now.timeIntervalSince(last) < minInterval {
+            return false
+        }
+        lastEvictionByRoot[rootPath] = now
+        return true
+    }
+}
+
+enum NativeEditorMedia {
+    static let defaultMaxConcurrency = 4
+    static let defaultMaxCacheBytes: Int64 = 4 * 1024 * 1024 * 1024 // 4 GiB
+    static let stalePartAgeSeconds: TimeInterval = 3600 // 1 hour
+
+    /// Safe library version id: ASCII letters, digits, `_`, `-`, no path separators or dots.
+    static func isValidVersionID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 128 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    }
+
+    /// Safe single-segment filename for edit-owned server card files (`/api/editor/<editId>/files/<file>`).
+    static func isValidEditFileName(_ file: String) -> Bool {
+        !file.isEmpty && file.count <= 255 && !file.hasPrefix(".")
+            && !file.contains("/") && !file.contains("\\") && !file.contains("..")
+    }
+
+    /// Deterministic cache key for an edit-owned card file.
+    static func editCardCacheKey(editId: String, file: String) -> String {
+        let digest = SHA256.hash(data: Data("\(editId)\0\(file)".utf8))
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "card_\(hex)"
+    }
+
+    /// Deterministic 16-hex directory name for a server, keeping two servers' version ids apart.
+    static func serverHash(for server: URL) -> String {
+        let key = MediaFiles.serverKey(server).lowercased()
+        let input = key.isEmpty ? server.absoluteString.lowercased() : key
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// `~/Library/Caches/Creator Toolset/NativeEditorMedia/<serverHash>/` (or under `cacheRoot` in tests).
+    static func cacheDirectory(for server: URL, cacheRoot: URL? = nil) -> URL {
+        let root = cacheRoot ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Creator Toolset\(AppIdentity.tag())", isDirectory: true)
+            .appendingPathComponent("NativeEditorMedia", isDirectory: true)
+        return root.appendingPathComponent(serverHash(for: server), isDirectory: true)
+    }
+
+    /// Picks a file extension from the HTTP Content-Type header (falling back to filename / mediaKind / default).
+    static func fileExtension(
+        forContentType contentType: String?,
+        mediaKind: String? = nil,
+        isThumb: Bool = false,
+        fallbackExt: String? = nil
+    ) -> String {
+        let mime = contentType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+        switch mime {
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/x-m4v": return "m4v"
+        case "video/webm": return "webm"
+        case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/flac": return "flac"
+        case "audio/aiff", "audio/x-aiff": return "aif"
+        case "image/png": return "png"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        case "image/heic": return "heic"
+        default:
+            if let ext = fallbackExt?.lowercased(), !ext.isEmpty, ext.count <= 10,
+               ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return ext
+            }
+            if isThumb { return "jpg" }
+            switch mediaKind?.lowercased() {
+            case "image": return "png"
+            case "audio": return "m4a"
+            default: return "mp4"
+            }
+        }
+    }
+
+    /// Looks for a completed cached file for `cacheKey` in `cacheDir` (never `.part` temp files).
+    static func cachedFile(versionId cacheKey: String, in cacheDir: URL, isThumb: Bool = false) -> URL? {
+        guard isValidVersionID(cacheKey) else { return nil }
+        let fm = FileManager.default
+        let exts = isThumb ? ["jpg", "png", "webp"] : ["mp4", "mov", "m4a", "wav", "mp3", "flac", "aif", "png", "jpg", "webp", "m4v", "webm", "gif", "heic"]
+        let prefix = isThumb ? "\(cacheKey).thumb." : "\(cacheKey)."
+        for ext in exts {
+            let candidate = cacheDir.appendingPathComponent(prefix + ext)
+            if let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, (values.fileSize ?? 0) > 0 {
+                touchCachedFile(candidate)
+                return candidate
+            }
+        }
+        // Check directory listing in case a different extension was cached
+        guard let entries = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return nil }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(prefix), !name.hasSuffix(".part") else { continue }
+            if !isThumb && name.hasPrefix("\(cacheKey).thumb.") { continue }
+            if let values = try? entry.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, (values.fileSize ?? 0) > 0 {
+                touchCachedFile(entry)
+                return entry
+            }
+        }
+        return nil
+    }
+
+    private static func touchCachedFile(_ url: URL) {
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+    }
+
+    /// Evicts stale `.part` temp files (older than `stalePartAge`) and oldest-accessed cached files
+    /// across all server folders under `mediaRoot` when total size exceeds `maxBytes`.
+    static func evictCache(
+        in mediaRoot: URL,
+        maxBytes: Int64 = defaultMaxCacheBytes,
+        stalePartAge: TimeInterval = stalePartAgeSeconds,
+        now: Date = Date()
+    ) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentAccessDateKey, .contentModificationDateKey]
+        guard let enumerator = fm.enumerator(
+            at: mediaRoot,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        struct Entry {
+            let url: URL
+            let size: Int64
+            let lastUsed: Date
+        }
+
+        var entries: [Entry] = []
+        var totalBytes: Int64 = 0
+
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { continue }
+            let modDate = values.contentModificationDate ?? .distantPast
+            if fileURL.lastPathComponent.hasSuffix(".part") {
+                if now.timeIntervalSince(modDate) >= stalePartAge {
+                    try? fm.removeItem(at: fileURL)
+                }
+                continue
+            }
+            let size = Int64(values.fileSize ?? 0)
+            let accessDate = values.contentAccessDate ?? .distantPast
+            let lastUsed = max(accessDate, modDate)
+            entries.append(Entry(url: fileURL, size: size, lastUsed: lastUsed))
+            totalBytes += size
+        }
+
+        guard totalBytes > maxBytes else { return }
+        entries.sort { $0.lastUsed < $1.lastUsed }
+        for entry in entries {
+            guard totalBytes > maxBytes else { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
+        }
+    }
+
+    /// Validates a local file path against MediaFiles security boundaries (blurredElsewhere + per-server grants + gate).
+    static func resolveLocalOriginal(
+        _ path: String,
+        server: URL,
+        workspace: String? = nil,
+        extraGranted: [String] = [],
+        proxyCacheFolder: String? = nil,
+        places: Places = .shared,
+        signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil },
+        reachable: (String) -> Bool = { Places.shared.reachable($0) }
+    ) -> String? {
+        let serverKey = MediaFiles.serverKey(server)
+        guard MediaFiles.isPlain(path) else { return nil }
+        guard MediaFiles.blurredElsewhere([path], server: serverKey, signedIn: signedIn, reachable: reachable) == nil else {
+            return nil
+        }
+        let granted = MediaFiles.granted(server: serverKey, workspace: workspace) + extraGranted
+        guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places) else {
+            return nil
+        }
+        return real
+    }
+
+    struct ResolvedMedia: Sendable, Equatable {
+        let filePath: String
+        let proxyPath: String?
+
+        var mediaBinding: [String: Any] {
+            var dict: [String: Any] = ["file_path": filePath]
+            if let proxyPath { dict["proxy_path"] = proxyPath }
+            return dict
+        }
+    }
+
+    /// Resolves one timeline source dictionary to a real local file path (and optional proxy path).
+    static func resolveSourceMedia(
+        key: String,
+        source: [String: Any],
+        site: Site,
+        workspace: String? = nil,
+        libraryId: String? = nil,
+        editId: String? = nil,
+        hintedOriginalPath: String? = nil,
+        extraGranted: [String] = [],
+        cacheRoot: URL? = nil,
+        places: Places = .shared,
+        proxyFolder: String? = nil
+    ) async -> ResolvedMedia? {
+        // 1. Local source edited directly on this Mac before Media Library ingest
+        if source["local"] as? Bool == true {
+            guard let localPath = source["localPath"] as? String, !localPath.isEmpty else { return nil }
+            guard let real = resolveLocalOriginal(
+                localPath,
+                server: site.base,
+                workspace: workspace,
+                extraGranted: extraGranted,
+                proxyCacheFolder: proxyFolder,
+                places: places
+            ) else { return nil }
+            return ResolvedMedia(filePath: real, proxyPath: nil)
+        }
+
+        // 2. Edit-owned server card file (not a Media Library version)
+        let explicitVersionId = (source["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if explicitVersionId == nil, let file = source["file"] as? String, !file.isEmpty {
+            if let existing = source["file_path"] as? String,
+               let real = resolveLocalOriginal(existing, server: site.base, workspace: workspace, extraGranted: extraGranted, proxyCacheFolder: proxyFolder, places: places) {
+                return ResolvedMedia(filePath: real, proxyPath: nil)
+            }
+            guard let editId, isValidNativeEditorID(editId), isValidEditFileName(file) else { return nil }
+            let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
+            let cacheKey = editCardCacheKey(editId: editId, file: file)
+            if let cached = cachedFile(versionId: cacheKey, in: cacheDir, isThumb: false) {
+                return ResolvedMedia(filePath: cached.path, proxyPath: nil)
+            }
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "/?#")
+            guard let encodedFile = file.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+            let fallbackExt = URL(fileURLWithPath: file).pathExtension
+            guard let downloaded = await downloadToCache(
+                remotePath: "/api/editor/\(editId)/files/\(encodedFile)",
+                cacheKey: cacheKey,
+                mediaKind: source["mediaKind"] as? String,
+                isThumb: false,
+                fallbackExt: fallbackExt.isEmpty ? nil : fallbackExt,
+                site: site,
+                cacheDir: cacheDir
+            ) else { return nil }
+            return ResolvedMedia(filePath: downloaded, proxyPath: nil)
+        }
+
+        let rawVersion = explicitVersionId ?? key
+        guard isValidVersionID(rawVersion) else { return nil }
+
+        let activeProxyFolder: String?
+        if let proxyFolder {
+            activeProxyFolder = proxyFolder
+        } else if let known = ProxyCache.allowed(page: site.base) {
+            activeProxyFolder = known
+        } else {
+            activeProxyFolder = await ProxyCache.allowed(page: site.base, site: { site })
+        }
+        let cachedProxy = activeProxyFolder.flatMap {
+            ProxyCache.file(rawVersion, in: URL(fileURLWithPath: $0))
+        }
+
+        // 3. Check confirmed local original path or ProxyCache for this server/account
+        let candidates = [
+            hintedOriginalPath,
+            libraryId.flatMap { places.confirmed(server: site.base, library: $0, version: rawVersion) },
+        ].compactMap { $0 }
+        for candidate in candidates {
+            if let real = resolveLocalOriginal(
+                candidate,
+                server: site.base,
+                workspace: workspace,
+                extraGranted: extraGranted,
+                proxyCacheFolder: activeProxyFolder,
+                places: places
+            ) {
+                return ResolvedMedia(filePath: real, proxyPath: cachedProxy)
+            }
+        }
+
+        if let cachedProxy {
+            return ResolvedMedia(filePath: cachedProxy, proxyPath: cachedProxy)
+        }
+
+        // 4. NativeEditorMedia deterministic disk cache or authenticated download
+        let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
+        if let cached = cachedFile(versionId: rawVersion, in: cacheDir, isThumb: false) {
+            return ResolvedMedia(filePath: cached.path, proxyPath: nil)
+        }
+
+        guard let downloaded = await downloadMedia(
+            versionId: rawVersion,
+            kind: "play",
+            mediaKind: source["mediaKind"] as? String,
+            isThumb: false,
+            site: site,
+            cacheDir: cacheDir
+        ) else { return nil }
+        return ResolvedMedia(filePath: downloaded, proxyPath: nil)
+    }
+
+    /// Resolves one timeline source dictionary to a real local file path.
+    static func resolveSource(
+        key: String,
+        source: [String: Any],
+        site: Site,
+        workspace: String? = nil,
+        libraryId: String? = nil,
+        editId: String? = nil,
+        hintedOriginalPath: String? = nil,
+        extraGranted: [String] = [],
+        cacheRoot: URL? = nil,
+        places: Places = .shared,
+        proxyFolder: String? = nil
+    ) async -> String? {
+        await resolveSourceMedia(
+            key: key,
+            source: source,
+            site: site,
+            workspace: workspace,
+            libraryId: libraryId,
+            editId: editId,
+            hintedOriginalPath: hintedOriginalPath,
+            extraGranted: extraGranted,
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyFolder
+        )?.filePath
+    }
+
+    /// Resolves (or downloads) a thumbnail for `versionId` into the deterministic cache folder.
+    static func resolveThumb(
+        versionId: String,
+        site: Site,
+        cacheRoot: URL? = nil
+    ) async -> String? {
+        guard isValidVersionID(versionId) else { return nil }
+        let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
+        if let cached = cachedFile(versionId: versionId, in: cacheDir, isThumb: true) {
+            return cached.path
+        }
+        return await downloadMedia(
+            versionId: versionId,
+            kind: "thumb",
+            mediaKind: "image",
+            isThumb: true,
+            site: site,
+            cacheDir: cacheDir
+        )
+    }
+
+    /// Resolves a map of timeline sources concurrently with bounded concurrency, including optional proxy paths.
+    static func resolveSourcesMedia(
+        _ sources: [String: [String: Any]],
+        site: Site,
+        workspace: String? = nil,
+        libraryId: String? = nil,
+        editId: String? = nil,
+        hintedPaths: [String: String] = [:],
+        extraGranted: [String] = [],
+        cacheRoot: URL? = nil,
+        maxConcurrency: Int = defaultMaxConcurrency,
+        places: Places = .shared,
+        proxyFolder: String? = nil
+    ) async -> [String: ResolvedMedia] {
+        guard !sources.isEmpty else { return [:] }
+        // Resolve the account's ProxyCache folder once before fanning out concurrent tasks
+        let resolvedProxyFolder: String?
+        if let proxyFolder {
+            resolvedProxyFolder = proxyFolder
+        } else if let known = ProxyCache.allowed(page: site.base) {
+            resolvedProxyFolder = known
+        } else {
+            resolvedProxyFolder = await ProxyCache.allowed(page: site.base, site: { site })
+        }
+
+        // Serialize source dictionaries to Sendable Data blobs so Swift 5.10 / strict concurrency stays clean
+        let entries: [(key: String, data: Data, hint: String?)] = sources.compactMap { key, dict in
+            guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+            let ver = (dict["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
+            return (key, data, hintedPaths[ver] ?? hintedPaths[key])
+        }
+
+        let limit = max(1, maxConcurrency)
+        var resolved: [String: ResolvedMedia] = [:]
+        await withTaskGroup(of: (String, ResolvedMedia?).self) { group in
+            var index = 0
+            func enqueueNext() {
+                guard index < entries.count else { return }
+                let item = entries[index]
+                index += 1
+                group.addTask {
+                    let dict = (try? JSONSerialization.jsonObject(with: item.data)) as? [String: Any] ?? [:]
+                    let media = await resolveSourceMedia(
+                        key: item.key,
+                        source: dict,
+                        site: site,
+                        workspace: workspace,
+                        libraryId: libraryId,
+                        editId: editId,
+                        hintedOriginalPath: item.hint,
+                        extraGranted: extraGranted,
+                        cacheRoot: cacheRoot,
+                        places: places,
+                        proxyFolder: resolvedProxyFolder
+                    )
+                    return (item.key, media)
+                }
+            }
+
+            for _ in 0..<min(limit, entries.count) { enqueueNext() }
+            for await (key, media) in group {
+                if let media { resolved[key] = media }
+                enqueueNext()
+            }
+        }
+        return resolved
+    }
+
+    /// Resolves a map of timeline sources concurrently with bounded concurrency.
+    static func resolveSources(
+        _ sources: [String: [String: Any]],
+        site: Site,
+        workspace: String? = nil,
+        libraryId: String? = nil,
+        editId: String? = nil,
+        hintedPaths: [String: String] = [:],
+        extraGranted: [String] = [],
+        cacheRoot: URL? = nil,
+        maxConcurrency: Int = defaultMaxConcurrency,
+        places: Places = .shared,
+        proxyFolder: String? = nil
+    ) async -> [String: String] {
+        let media = await resolveSourcesMedia(
+            sources,
+            site: site,
+            workspace: workspace,
+            libraryId: libraryId,
+            editId: editId,
+            hintedPaths: hintedPaths,
+            extraGranted: extraGranted,
+            cacheRoot: cacheRoot,
+            maxConcurrency: maxConcurrency,
+            places: places,
+            proxyFolder: proxyFolder
+        )
+        return media.mapValues(\.filePath)
+    }
+
+    /// Resolves thumbnails for a list of version ids concurrently with bounded concurrency.
+    static func resolveThumbs(
+        versionIds: [String],
+        site: Site,
+        cacheRoot: URL? = nil,
+        maxConcurrency: Int = defaultMaxConcurrency
+    ) async -> [String: String] {
+        let unique = Array(Set(versionIds.filter(isValidVersionID)))
+        guard !unique.isEmpty else { return [:] }
+        let limit = max(1, maxConcurrency)
+        var resolved: [String: String] = [:]
+        await withTaskGroup(of: (String, String?).self) { group in
+            var index = 0
+            func enqueueNext() {
+                guard index < unique.count else { return }
+                let versionId = unique[index]
+                index += 1
+                group.addTask {
+                    let path = await resolveThumb(versionId: versionId, site: site, cacheRoot: cacheRoot)
+                    return (versionId, path)
+                }
+            }
+            for _ in 0..<min(limit, unique.count) { enqueueNext() }
+            for await (versionId, path) in group {
+                if let path { resolved[versionId] = path }
+                enqueueNext()
+            }
+        }
+        return resolved
+    }
+
+    /// Downloads `/api/library/media/<versionId>/<kind>` using authenticated Site cookies and atomically renames it.
+    private static func downloadMedia(
+        versionId: String,
+        kind: String,
+        mediaKind: String?,
+        isThumb: Bool,
+        site: Site,
+        cacheDir: URL
+    ) async -> String? {
+        await downloadToCache(
+            remotePath: "/api/library/media/\(versionId)/\(kind)",
+            cacheKey: versionId,
+            mediaKind: mediaKind,
+            isThumb: isThumb,
+            fallbackExt: nil,
+            site: site,
+            cacheDir: cacheDir
+        )
+    }
+
+    /// Deduplicates in-flight downloads per `(cacheDir, cacheKey, isThumb)` and writes atomically via POSIX `rename(2)`.
+    private static func downloadToCache(
+        remotePath: String,
+        cacheKey: String,
+        mediaKind: String?,
+        isThumb: Bool,
+        fallbackExt: String?,
+        site: Site,
+        cacheDir: URL
+    ) async -> String? {
+        let dedupKey = "\(cacheDir.path)::\(cacheKey)::\(isThumb ? "thumb" : "media")"
+        return await NativeEditorDownloadCoordinator.shared.run(key: dedupKey) {
+            // Re-check cache in case an earlier download finished while we waited
+            if let cached = cachedFile(versionId: cacheKey, in: cacheDir, isThumb: isThumb) {
+                return cached.path
+            }
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let (tempURL, response) = try await site.download(remotePath)
+                let ext = fileExtension(
+                    forContentType: response.value(forHTTPHeaderField: "Content-Type"),
+                    mediaKind: mediaKind,
+                    isThumb: isThumb,
+                    fallbackExt: fallbackExt
+                )
+                let fileName = isThumb ? "\(cacheKey).thumb.\(ext)" : "\(cacheKey).\(ext)"
+                let finalURL = cacheDir.appendingPathComponent(fileName)
+                let stagingURL = cacheDir.appendingPathComponent("\(cacheKey).\(UUID().uuidString).part")
+                defer {
+                    try? fm.removeItem(at: tempURL)
+                    try? fm.removeItem(at: stagingURL)
+                }
+                // Move into cacheDir first so the final POSIX rename(2) is atomic on the same filesystem
+                try fm.moveItem(at: tempURL, to: stagingURL)
+                let size = (try? stagingURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                guard size > 0 else { return nil }
+                if Darwin.rename(stagingURL.path, finalURL.path) != 0 {
+                    let err = errno
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(err),
+                        userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
+                    )
+                }
+                // Trigger lazy LRU + stale `.part` eviction across the NativeEditorMedia root
+                let mediaRoot = cacheDir.deletingLastPathComponent()
+                if await NativeEditorDownloadCoordinator.shared.shouldEvict(rootPath: mediaRoot.path) {
+                    Task.detached(priority: .background) {
+                        evictCache(in: mediaRoot)
+                    }
+                }
+                return finalURL.path
+            } catch {
+                AppLog.write("[native-editor] media download failed for \(remotePath): \(error.localizedDescription)")
+                return nil
+            }
+        }
+    }
+}

@@ -1,0 +1,933 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import CreatorToolsetMac
+
+/// Lightweight loopback JSON-lines TCP server mimicking FilmCraft's `control_server.rs`
+/// (`craft-control-protocol`) for deterministic unit & integration tests.
+private final class MockControlServer: @unchecked Sendable {
+    struct ReceivedCall {
+        let token: String
+        let method: String
+        let params: [String: Any]
+    }
+
+    let port: UInt16
+    let expectedToken: String
+    private let fd: Int32
+    private let lock = NSLock()
+    private var recorded: [ReceivedCall] = []
+    private var handler: (ReceivedCall) -> [String: Any]
+
+    init(token: String, handler: @escaping (ReceivedCall) -> [String: Any] = { _ in ["ok": true, "result": [:]] }) {
+        self.expectedToken = token
+        self.handler = handler
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        self.fd = fd
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
+        }
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+        }
+        self.port = UInt16(bigEndian: addr.sin_port)
+        listen(fd, 32)
+        Thread { [self] in
+            while true {
+                let c = accept(fd, nil, nil)
+                if c < 0 { break }
+                Thread { [self] in serve(c) }.start()
+            }
+        }.start()
+    }
+
+    deinit { close(fd) }
+
+    var calls: [ReceivedCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func setHandler(_ next: @escaping (ReceivedCall) -> [String: Any]) {
+        lock.lock()
+        handler = next
+        lock.unlock()
+    }
+
+    private func serve(_ c: Int32) {
+        defer { close(c) }
+        var yes: Int32 = 1
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var wait = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while data.count < 4 * 1024 * 1024 {
+            let n = recv(c, &buf, buf.count, 0)
+            if n <= 0 { break }
+            data.append(buf, count: n)
+            if data.contains(UInt8(ascii: "\n")) { break }
+        }
+        guard let nl = data.firstIndex(of: UInt8(ascii: "\n")),
+              let obj = (try? JSONSerialization.jsonObject(with: Data(data[..<nl]))) as? [String: Any] else {
+            return
+        }
+        let token = obj["token"] as? String ?? ""
+        let method = obj["method"] as? String ?? ""
+        let params = obj["params"] as? [String: Any] ?? [:]
+        let call = ReceivedCall(token: token, method: method, params: params)
+
+        lock.lock()
+        recorded.append(call)
+        let respond = handler
+        lock.unlock()
+
+        let replyObj: [String: Any]
+        if token != expectedToken {
+            replyObj = ["ok": false, "error": "unauthorized"]
+        } else {
+            replyObj = respond(call)
+        }
+        guard var replyData = try? JSONSerialization.data(withJSONObject: replyObj) else { return }
+        replyData.append(UInt8(ascii: "\n"))
+        replyData.withUnsafeBytes { _ = send(c, $0.baseAddress, replyData.count, 0) }
+    }
+}
+
+final class NativeEditorBridgeTests: XCTestCase {
+
+    // MARK: - 1. Token generation & validation
+
+    func testTokenGenerationProducesUnique64LowercaseHex() throws {
+        let t1 = try NativeEditorRPC.generateToken()
+        let t2 = try NativeEditorRPC.generateToken()
+        XCTAssertEqual(t1.count, 64)
+        XCTAssertEqual(t2.count, 64)
+        XCTAssertNotEqual(t1, t2)
+        XCTAssertTrue(NativeEditorRPC.isValidToken(t1))
+        XCTAssertTrue(t1.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") })
+
+        XCTAssertFalse(NativeEditorRPC.isValidToken(""))
+        XCTAssertFalse(NativeEditorRPC.isValidToken(String(repeating: "a", count: 63)))
+        XCTAssertFalse(NativeEditorRPC.isValidToken(String(repeating: "a", count: 65)))
+        XCTAssertFalse(NativeEditorRPC.isValidToken(String(repeating: "g", count: 64)))
+    }
+
+    // MARK: - 2. Ask recognition & parsing
+
+    func testAskRecognitionAndPayloadValidation() throws {
+        XCTAssertTrue(isNativeEditorAsk("native-editor:status"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:focus"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:close"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:nle-state"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:save"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:prune-unused"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:open:{}"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:relink:{}"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:nle-run:{}"))
+
+        XCTAssertFalse(isNativeEditorAsk("state"))
+        XCTAssertFalse(isNativeEditorAsk("native-editor:open"))
+        XCTAssertFalse(isNativeEditorAsk("native-editor:delete"))
+
+        if case .pruneUnused = nativeEditorAsk("native-editor:prune-unused") {
+            // ok
+        } else {
+            XCTFail("Expected valid .pruneUnused ask")
+        }
+
+        // Valid open
+        if case .open(let editId, let draftName, let serverUrl, _) = nativeEditorAsk(
+            #"native-editor:open:{"editId":"edit_01","draftName":"draft-2","serverUrl":"http://127.0.0.1:4100"}"#
+        ) {
+            XCTAssertEqual(editId, "edit_01")
+            XCTAssertEqual(draftName, "draft-2")
+            XCTAssertEqual(serverUrl, "http://127.0.0.1:4100")
+        } else {
+            XCTFail("Expected valid .open ask")
+        }
+
+        // Reject path traversal / bad IDs
+        XCTAssertNil(nativeEditorAsk(#"native-editor:open:{"editId":"../etc","draftName":"v1"}"#))
+        XCTAssertNil(nativeEditorAsk(#"native-editor:open:{"editId":"edit_1","draftName":"a/b"}"#))
+        XCTAssertNil(nativeEditorAsk(#"native-editor:open:not-json"#))
+
+        // Valid relink
+        if case .relink(let localKey, let versionId, _) = nativeEditorAsk(
+            #"native-editor:relink:{"localKey":"loc_1","versionId":"ver_99","source":{"name":"A.mp4"}}"#
+        ) {
+            XCTAssertEqual(localKey, "loc_1")
+            XCTAssertEqual(versionId, "ver_99")
+        } else {
+            XCTFail("Expected valid .relink ask")
+        }
+        XCTAssertNil(nativeEditorAsk(#"native-editor:relink:{"localKey":"loc_1","versionId":"../bad","source":{}}"#))
+
+        // Valid nle-run
+        if case .nleRun(let commands) = nativeEditorAsk(
+            #"native-editor:nle-run:{"commands":[{"op":"cut","at":1.5}]}"#
+        ) {
+            XCTAssertEqual(commands.count, 1)
+        } else {
+            XCTFail("Expected valid .nleRun ask")
+        }
+        XCTAssertNil(nativeEditorAsk(#"native-editor:nle-run:{"commands":"not-array"}"#))
+    }
+
+    // MARK: - 3. JSON-lines framing, auth, timeout math, & startup retry
+
+    func testSocketTimeoutMath() {
+        let half = NativeEditorRPC.socketTimeoutValue(0.25)
+        XCTAssertEqual(half.tv_sec, 0)
+        XCTAssertEqual(half.tv_usec, 250_000)
+
+        let fractional = NativeEditorRPC.socketTimeoutValue(1.5)
+        XCTAssertEqual(fractional.tv_sec, 1)
+        XCTAssertEqual(fractional.tv_usec, 500_000)
+
+        let clamped = NativeEditorRPC.socketTimeoutValue(0.0)
+        XCTAssertEqual(clamped.tv_sec, 0)
+        XCTAssertEqual(clamped.tv_usec, 50_000)
+
+        let negative = NativeEditorRPC.socketTimeoutValue(-5.0)
+        XCTAssertEqual(negative.tv_sec, 0)
+        XCTAssertEqual(negative.tv_usec, 50_000)
+
+        let whole = NativeEditorRPC.socketTimeoutValue(30.0)
+        XCTAssertEqual(whole.tv_sec, 30)
+        XCTAssertEqual(whole.tv_usec, 0)
+
+        let carry = NativeEditorRPC.socketTimeoutValue(1.999_999_9)
+        XCTAssertEqual(carry.tv_sec, 2)
+        XCTAssertEqual(carry.tv_usec, 0)
+    }
+
+    func testLibraryQueryEscapingAndHelperEnvHygiene() {
+        let path = NativeEditorBridge.libraryAssetsPath(libraryId: "lib_1", query: "Q&A=1+2;3", cursor: "cur+a&b=c;d")
+        XCTAssertTrue(path.hasPrefix("/api/library/lib_1/assets?"))
+        XCTAssertTrue(path.contains("q=Q%26A%3D1%2B2%3B3"), "Unexpected escaped path: \(path)")
+        XCTAssertTrue(path.contains("cursor=cur%2Ba%26b%3Dc%3Bd"), "Unexpected escaped path: \(path)")
+
+        let env = NativeEditorBridge.helperEnvironment(
+            parent: [
+                "HOME": "/Users/test",
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": "en_US.UTF-8",
+                "FILMCRAFT_DEBUG": "1",
+                "FILMCRAFT_CONTROL_TOKEN": "stale-token",
+                "AWS_SECRET_ACCESS_KEY": "super-secret",
+            ],
+            token: "fresh-token",
+            runtimePath: "/app/runtime"
+        )
+        XCTAssertEqual(env["HOME"], "/Users/test")
+        XCTAssertEqual(env["LC_ALL"], "en_US.UTF-8")
+        XCTAssertEqual(env["FILMCRAFT_CONTROL_TOKEN"], "fresh-token")
+        XCTAssertEqual(env["PATH"], "/app/runtime:/usr/bin:/bin")
+        XCTAssertNil(env["FILMCRAFT_DEBUG"])
+        XCTAssertNil(env["AWS_SECRET_ACCESS_KEY"])
+    }
+
+    func testRedirectStrippingDelegateStripsHeadersCrossOriginOnly() throws {
+        let delegate = RedirectStrippingDelegate(baseHost: "app.example.com", basePort: 443)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyResponse = try XCTUnwrap(HTTPURLResponse(
+            url: URL(string: "https://app.example.com:443/api/library/media/v1/play")!,
+            statusCode: 302,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        ))
+        let dummyTask = session.dataTask(with: URL(string: "https://app.example.com:443/")!)
+
+        // Cross-origin redirect to signed S3 URL strips Cookie & X-CT-Workspace
+        var crossReq = URLRequest(url: URL(string: "https://bucket.s3.amazonaws.com/video.mp4?sig=abc")!)
+        crossReq.setValue("ct_session=secret", forHTTPHeaderField: "Cookie")
+        crossReq.setValue("ws_1", forHTTPHeaderField: "X-CT-Workspace")
+        crossReq.setValue("bytes=0-10", forHTTPHeaderField: "Range")
+
+        var crossOut: URLRequest?
+        delegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: crossReq) {
+            crossOut = $0
+        }
+        XCTAssertNil(crossOut?.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(crossOut?.value(forHTTPHeaderField: "X-CT-Workspace"))
+        XCTAssertEqual(crossOut?.value(forHTTPHeaderField: "Range"), "bytes=0-10")
+
+        // Same-origin redirect preserves Cookie & X-CT-Workspace
+        var sameReq = URLRequest(url: URL(string: "https://app.example.com:443/api/library/media/v1/stream")!)
+        sameReq.setValue("ct_session=secret", forHTTPHeaderField: "Cookie")
+        sameReq.setValue("ws_1", forHTTPHeaderField: "X-CT-Workspace")
+
+        var sameOut: URLRequest?
+        delegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: sameReq) {
+            sameOut = $0
+        }
+        XCTAssertEqual(sameOut?.value(forHTTPHeaderField: "Cookie"), "ct_session=secret")
+        XCTAssertEqual(sameOut?.value(forHTTPHeaderField: "X-CT-Workspace"), "ws_1")
+    }
+
+    func testJSONLinesFramingAndStartupRetry() async throws {
+        let token = try NativeEditorRPC.generateToken()
+        let encoded = try NativeEditorRPC.encodeRequest(token: token, method: "ct.nle.state", params: ["a": 1])
+        XCTAssertEqual(encoded.last, UInt8(ascii: "\n"))
+        let body = Data(encoded.dropLast())
+        XCTAssertFalse(body.contains(UInt8(ascii: "\n")))
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(parsed["token"] as? String, token)
+        XCTAssertEqual(parsed["method"] as? String, "ct.nle.state")
+
+        let okResult = try NativeEditorRPC.decodeReply(Data(#"{"ok":true,"result":{"fps":30}}"#.utf8))
+        XCTAssertEqual((okResult as? [String: Any])?["fps"] as? Int, 30)
+
+        XCTAssertThrowsError(try NativeEditorRPC.decodeReply(Data(#"{"ok":false,"error":"bad params"}"#.utf8))) { err in
+            XCTAssertEqual(err as? NativeEditorRPCError, .remoteError("bad params"))
+        }
+
+        // Mock server rejects wrong token
+        var attempts = 0
+        let attemptLock = NSLock()
+        let server = MockControlServer(token: token) { call in
+            if call.method == "ct.session.open" {
+                attemptLock.lock()
+                attempts += 1
+                let count = attempts
+                attemptLock.unlock()
+                if count < 3 {
+                    return ["ok": false, "error": "FilmCraft is still starting; send the request again"]
+                }
+                return ["ok": true, "result": ["opened": true, "attempt": count]]
+            }
+            return ["ok": true, "result": ["echo": call.method]]
+        }
+
+        do {
+            _ = try await NativeEditorRPC.call(port: server.port, token: String(repeating: "0", count: 64), method: "ui.focus")
+            XCTFail("Expected unauthorized error")
+        } catch let err as NativeEditorRPCError {
+            XCTAssertEqual(err, .remoteError("unauthorized"))
+        }
+
+        // Startup retry succeeds on 3rd attempt
+        let result = try await NativeEditorRPC.callWithStartupRetry(
+            port: server.port,
+            token: token,
+            method: "ct.session.open",
+            params: ["editId": "ed1"],
+            startupBudget: 5,
+            backoff: 0.02
+        )
+        XCTAssertEqual((result as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertEqual((result as? [String: Any])?["attempt"] as? Int, 3)
+
+        // Exited process stops startup retry immediately
+        do {
+            _ = try await NativeEditorRPC.callWithStartupRetry(
+                port: server.port,
+                token: token,
+                method: "ct.session.open",
+                startupBudget: 5,
+                backoff: 0.02,
+                isAlive: { false }
+            )
+            XCTFail("Expected exited error")
+        } catch let err as NativeEditorRPCError {
+            if case .connectionFailed(let msg) = err {
+                XCTAssertTrue(msg.contains("exited"))
+            } else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        }
+    }
+
+    // MARK: - 4. Binary discovery precedence
+
+    func testBinaryDiscoveryPrecedence() {
+        let fakeBundle = URL(fileURLWithPath: "/Applications/Creator Toolset.app")
+        let bundled = "/Applications/Creator Toolset.app/Contents/Helpers/CreatorToolsetEditor"
+        let envBin = "/tmp/custom/filmcraft"
+        let devRoot = URL(fileURLWithPath: "/repo")
+        let devRelease = "/repo/apps/editor-native/target/release/filmcraft"
+        let devDebug = "/repo/apps/editor-native/target/debug/filmcraft"
+
+        // 1. Bundled beats env & dev
+        XCTAssertEqual(
+            NativeEditorBridge.binaryURL(
+                bundleURL: fakeBundle,
+                environment: ["CT_NATIVE_EDITOR_BIN": envBin],
+                devSearchRoots: [devRoot],
+                isExecutable: { [bundled, envBin, devRelease, devDebug].contains($0) }
+            )?.path,
+            bundled
+        )
+
+        // 2. Env beats dev
+        XCTAssertEqual(
+            NativeEditorBridge.binaryURL(
+                bundleURL: fakeBundle,
+                environment: ["CT_NATIVE_EDITOR_BIN": envBin],
+                devSearchRoots: [devRoot],
+                isExecutable: { [envBin, devRelease, devDebug].contains($0) }
+            )?.path,
+            envBin
+        )
+
+        // 3. Dev release beats dev debug
+        XCTAssertEqual(
+            NativeEditorBridge.binaryURL(
+                bundleURL: fakeBundle,
+                environment: [:],
+                devSearchRoots: [devRoot],
+                isExecutable: { [devRelease, devDebug].contains($0) }
+            )?.path,
+            devRelease
+        )
+
+        // 4. Dev debug when release absent
+        XCTAssertEqual(
+            NativeEditorBridge.binaryURL(
+                bundleURL: fakeBundle,
+                environment: [:],
+                devSearchRoots: [devRoot],
+                isExecutable: { $0 == devDebug }
+            )?.path,
+            devDebug
+        )
+
+        // 5. Nil when nothing exists
+        XCTAssertNil(
+            NativeEditorBridge.binaryURL(
+                bundleURL: fakeBundle,
+                environment: [:],
+                devSearchRoots: [devRoot],
+                isExecutable: { _ in false }
+            )
+        )
+    }
+
+    // MARK: - 5. NativeEditorMedia security, ProxyCache, edit-owned card files, cache eviction, & authenticated download
+
+    func testMediaResolutionSecurityGateProxyCardFilesAndCacheEviction() async throws {
+        let dir = testFolder("native-editor-media")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let serverA = URL(string: "http://127.0.0.1:4100")!
+        let serverB = URL(string: "http://127.0.0.1:4200")!
+        XCTAssertEqual(NativeEditorMedia.serverHash(for: serverA).count, 16)
+        XCTAssertEqual(NativeEditorMedia.serverHash(for: serverA), NativeEditorMedia.serverHash(for: serverA))
+        XCTAssertNotEqual(NativeEditorMedia.serverHash(for: serverA), NativeEditorMedia.serverHash(for: serverB))
+
+        XCTAssertTrue(NativeEditorMedia.isValidVersionID("ver_abc-123"))
+        XCTAssertFalse(NativeEditorMedia.isValidVersionID("../escape"))
+        XCTAssertFalse(NativeEditorMedia.isValidVersionID("a/b"))
+        XCTAssertFalse(NativeEditorMedia.isValidVersionID("a.mp4"))
+
+        XCTAssertEqual(NativeEditorMedia.fileExtension(forContentType: "video/quicktime; charset=utf-8"), "mov")
+        XCTAssertEqual(NativeEditorMedia.fileExtension(forContentType: "audio/wav"), "wav")
+        XCTAssertEqual(NativeEditorMedia.fileExtension(forContentType: "application/octet-stream", mediaKind: "audio"), "m4a")
+        XCTAssertEqual(NativeEditorMedia.fileExtension(forContentType: nil, isThumb: true), "jpg")
+
+        // Local file gate: ungranted path rejected, granted path accepted
+        let grantedDir = dir.appendingPathComponent("granted", isDirectory: true)
+        let secretDir = dir.appendingPathComponent("secret", isDirectory: true)
+        try FileManager.default.createDirectory(at: grantedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+        let allowedClip = grantedDir.appendingPathComponent("take1.mp4")
+        let secretClip = secretDir.appendingPathComponent("private.mp4")
+        try Data("fake-mp4".utf8).write(to: allowedClip)
+        try Data("secret".utf8).write(to: secretClip)
+
+        let parts = dir.path.split(separator: "/")
+        let drive = parts.first == "Volumes" && parts.count > 1
+            ? [PlaceDisk(path: "/Volumes/\(parts[1])", key: "drive", name: String(parts[1]))]
+            : []
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] + drive }, lookup: { _ in true })
+        XCTAssertNil(NativeEditorMedia.resolveLocalOriginal(secretClip.path, server: serverA, extraGranted: [grantedDir.path], places: places))
+        let resolvedLocal = NativeEditorMedia.resolveLocalOriginal(allowedClip.path, server: serverA, extraGranted: [grantedDir.path], places: places)
+        XCTAssertEqual(resolvedLocal, allowedClip.resolvingSymlinksInPath().path)
+
+        // ProxyCache hit skips HTTP download
+        let fake = FakeSite()
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "ct_session",
+            .value: "sess_test_123",
+        ]))
+        let site = Site(base: fake.url, cookies: [cookie])
+        let proxyDir = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        let proxyFile = proxyDir.appendingPathComponent("ver_proxy.mp4")
+        try Data("proxy-bytes".utf8).write(to: proxyFile)
+
+        let cacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let proxyHit = await NativeEditorMedia.resolveSource(
+            key: "ver_proxy",
+            source: ["versionId": "ver_proxy", "mediaKind": "video"],
+            site: site,
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        XCTAssertEqual(proxyHit, proxyFile.path)
+        XCTAssertTrue(fake.requests.isEmpty)
+
+        // Authenticated download fallback + atomic POSIX rename + cache reuse + edit-owned card file
+        let videoBytes = Data(repeating: 0x42, count: 512)
+        let thumbBytes = Data(repeating: 0xFF, count: 128)
+        let cardBytes = Data(repeating: 0x89, count: 256)
+        fake.bytes = { req in
+            if req.path == "/api/library/media/ver_dl/play" { return videoBytes }
+            if req.path == "/api/library/media/ver_dl/thumb" { return thumbBytes }
+            if req.path == "/api/editor/ed_1/files/title-card.png" { return cardBytes }
+            return nil
+        }
+
+        let downloaded = await NativeEditorMedia.resolveSource(
+            key: "ver_dl",
+            source: ["versionId": "ver_dl", "mediaKind": "video"],
+            site: site,
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let downloadedPath = try XCTUnwrap(downloaded)
+        XCTAssertTrue(downloadedPath.hasSuffix("ver_dl.mp4"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: downloadedPath)), videoBytes)
+        XCTAssertEqual(fake.requests.count, 1)
+        XCTAssertEqual(fake.requests[0].headers["cookie"], "ct_session=sess_test_123")
+
+        // No leftover .part files
+        let cacheDir = NativeEditorMedia.cacheDirectory(for: fake.url, cacheRoot: cacheRoot)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertFalse(entries.contains { $0.hasSuffix(".part") })
+
+        // Second resolve hits disk cache with zero new HTTP requests
+        let cachedAgain = await NativeEditorMedia.resolveSource(
+            key: "ver_dl",
+            source: ["versionId": "ver_dl", "mediaKind": "video"],
+            site: site,
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        XCTAssertEqual(cachedAgain, downloadedPath)
+        XCTAssertEqual(fake.requests.count, 1)
+
+        // Edit-owned card file (`source["file"]` without `versionId`) downloads from `/api/editor/<editId>/files/<file>`
+        let cardPath = await NativeEditorMedia.resolveSource(
+            key: "card_1",
+            source: ["file": "title-card.png", "mediaKind": "image"],
+            site: site,
+            editId: "ed_1",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let resolvedCardPath = try XCTUnwrap(cardPath)
+        XCTAssertTrue(resolvedCardPath.hasSuffix(".png"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: resolvedCardPath)), cardBytes)
+
+        // Thumbnail download
+        let thumbs = await NativeEditorMedia.resolveThumbs(versionIds: ["ver_dl"], site: site, cacheRoot: cacheRoot)
+        let thumbPath = try XCTUnwrap(thumbs["ver_dl"])
+        XCTAssertTrue(thumbPath.hasSuffix("ver_dl.thumb.jpg"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: thumbPath)), thumbBytes)
+
+        // Cache eviction removes stale .part files (>1h) and oldest-accessed files over byte budget
+        let evictRoot = dir.appendingPathComponent("evict", isDirectory: true)
+        let srvDir = evictRoot.appendingPathComponent("abcd1234", isDirectory: true)
+        try FileManager.default.createDirectory(at: srvDir, withIntermediateDirectories: true)
+        let stalePart = srvDir.appendingPathComponent("stale.123.part")
+        let freshPart = srvDir.appendingPathComponent("fresh.456.part")
+        let oldest = srvDir.appendingPathComponent("old.mp4")
+        let newest = srvDir.appendingPathComponent("new.mp4")
+        try Data(repeating: 1, count: 100).write(to: stalePart)
+        try Data(repeating: 2, count: 100).write(to: freshPart)
+        try Data(repeating: 3, count: 600).write(to: oldest)
+        try Data(repeating: 4, count: 600).write(to: newest)
+        let now = Date()
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-7200)], ofItemAtPath: stalePart.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: freshPart.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: oldest.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: newest.path)
+
+        NativeEditorMedia.evictCache(in: evictRoot, maxBytes: 800, stalePartAge: 3600, now: now)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePart.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshPart.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldest.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path))
+    }
+
+    // MARK: - 6. End-to-end NativeEditorBridge routing, save, relink, prune, library_drop, & event poll
+
+    @MainActor
+    func testBridgeSessionOpenSaveRelinkNlePruneAndEventPoll() async throws {
+        let dir = testFolder("native-editor-bridge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = FakeSite()
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "ct_session",
+            .value: "bridge_cookie",
+        ]))
+        var activeSite = Site(base: fake.url, cookies: [cookie])
+
+        let clipBytes = Data(repeating: 0x2A, count: 256)
+        let takeBytes = Data(repeating: 0x3B, count: 256)
+        let dropBytes = Data(repeating: 0x5C, count: 256)
+        var failNextSave = false
+        var failNextLibrarySearch = false
+        var failNextFetchTakes = false
+
+        fake.bytes = { req in
+            if req.path == "/api/library/media/ver_1/play" { return clipBytes }
+            if req.path == "/api/library/media/ver_2/play" { return takeBytes }
+            if req.path == "/api/library/media/ver_drop/play" { return dropBytes }
+            if req.path == "/api/library/media/ver_relinked/play" { return takeBytes }
+            return nil
+        }
+        fake.answer = { req in
+            if req.method == "GET", req.path == "/api/editor/ed_1/drafts/v1/native-bundle" {
+                return (200, #"""
+                {
+                  "editId": "ed_1",
+                  "editName": "Demo Edit",
+                  "draftName": "v1",
+                  "title": "Draft 1",
+                  "workspaceId": "ws_1",
+                  "readOnly": false,
+                  "draft": {
+                    "timeline": {
+                      "version": 1,
+                      "sources": {
+                        "ver_1": { "versionId": "ver_1", "mediaKind": "video", "name": "Intro.mp4" },
+                        "loc_1": { "local": true, "mediaKind": "video", "name": "Local.mp4" }
+                      },
+                      "tracks": []
+                    }
+                  },
+                  "versions": [{ "name": "v1", "title": "Draft 1", "active": true }],
+                  "takesIndex": [],
+                  "chatId": null,
+                  "libraries": [{ "id": "lib_1", "name": "Main Library" }]
+                }
+                """#)
+            }
+            if req.method == "PUT", req.path == "/api/editor/ed_1/drafts/v1/timeline" {
+                if failNextSave { return (409, #"{"error":"Draft was modified on another computer"}"#) }
+                return (200, #"{"id":"ed_1","updatedAt":"2026-11-29T00:00:00Z"}"#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_1/takes/line_1" {
+                if failNextFetchTakes { return (500, #"{"error":"takes unavailable"}"#) }
+                return (200, #"""
+                {
+                  "line": "line_1",
+                  "text": "Welcome back",
+                  "takes": [{ "versionId": "ver_2", "in": 0, "out": 2.5 }],
+                  "sources": {
+                    "ver_2": { "versionId": "ver_2", "mediaKind": "video", "name": "Take2.mp4" }
+                  }
+                }
+                """#)
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/assets") {
+                if failNextLibrarySearch { return (503, #"{"error":"library indexing"}"#) }
+                return (200, #"""
+                {
+                  "items": [{
+                    "id": "asset_2",
+                    "versionId": "ver_2",
+                    "title": "Intro B-Roll.mp4",
+                    "kind": "video",
+                    "durationS": 14.25,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 29.97
+                  }],
+                  "next": null
+                }
+                """#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_1/clips/ver_drop" {
+                return (200, #"""
+                {
+                  "source": {
+                    "versionId": "ver_drop",
+                    "mediaKind": "video",
+                    "name": "B-Roll.mp4",
+                    "file_path": "/should/be/stripped.mp4",
+                    "proxy_path": "/should/be/stripped_proxy.mp4"
+                  },
+                  "sound": false
+                }
+                """#)
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        var queuedEvents: [[String: Any]] = []
+        let eventLock = NSLock()
+        var failNextNleState = false
+
+        let control = MockControlServer(token: token) { call in
+            switch call.method {
+            case "ct.session.open":
+                return ["ok": true, "result": ["opened": true]]
+            case "ui.focus":
+                return ["ok": true, "result": [:]]
+            case "ct.nle.state":
+                if failNextNleState {
+                    return ["ok": false, "error": "no active sequence"]
+                }
+                return ["ok": true, "result": ["duration": 42.5, "playhead": 10.0]]
+            case "ct.nle.run":
+                let cmds = call.params["commands"] as? [Any] ?? []
+                return ["ok": true, "result": ["applied": cmds.count]]
+            case "ct.relink":
+                return ["ok": true, "result": ["relinked": true, "localCount": 0]]
+            case "ct.sources.prune_unused":
+                return ["ok": true, "result": ["pruned": 1, "localCount": 0]]
+            case "ct.session.export_edj":
+                return [
+                    "ok": true,
+                    "result": [
+                        "edj": [
+                            "version": 1,
+                            "sources": ["ver_1": ["versionId": "ver_1", "name": "Intro.mp4"]],
+                            "tracks": [],
+                        ],
+                        "localCount": 3,
+                    ],
+                ]
+            case "ct.session.mark_saved":
+                return ["ok": true, "result": ["dirty": false, "localCount": 3]]
+            case "ct.events.poll":
+                eventLock.lock()
+                let batch = queuedEvents
+                queuedEvents = []
+                eventLock.unlock()
+                return ["ok": true, "result": ["events": batch]]
+            case "ct.takes.set", "ct.library.set", "ct.library.insert", "ct.session.close":
+                return ["ok": true, "result": [:]]
+            default:
+                return ["ok": false, "error": "unknown method \(call.method)"]
+            }
+        }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        bridge.getSite = { activeSite }
+        bridge.getBaseURL = { activeSite.base }
+
+        var dispatchedEvents: [[String: Any]] = []
+        var showedMainWindow = 0
+        bridge.dispatchEvent = { dispatchedEvents.append($0) }
+        bridge.onShowMainWindow = { showedMainWindow += 1 }
+        bridge.attachForTesting(port: control.port, token: token)
+
+        // 1. Open session: ignores JS-supplied serverUrl, enriches mediaMap ONLY (no mutation of draft.timeline.sources)
+        let openReply = await bridge.handleAsk(
+            #"native-editor:open:{"editId":"ed_1","draftName":"v1","serverUrl":"https://evil.example"}"#
+        )
+        XCTAssertEqual(openReply["ok"] as? Bool, true)
+        XCTAssertEqual(bridge.activeEditId, "ed_1")
+        XCTAssertEqual(bridge.activeDraftName, "v1")
+        XCTAssertEqual(bridge.activeLibraryId, "lib_1")
+        XCTAssertEqual(bridge.localCount, 1)
+        bridge.stopPolling() // test pollOnce deterministically
+
+        let openCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+        XCTAssertEqual(openCall.params["serverUrl"] as? String, fake.url.absoluteString)
+        let edjParam = try XCTUnwrap(openCall.params["edj"] as? [String: Any])
+        XCTAssertEqual(edjParam["version"] as? Int, 1)
+        let edjSources = try XCTUnwrap(edjParam["sources"] as? [String: [String: Any]])
+        XCTAssertNil(edjSources["ver_1"]?["file_path"], "file_path must not be mutated into timeline sources")
+        XCTAssertNil(edjSources["ver_1"]?["proxy_path"], "proxy_path must not be mutated into timeline sources")
+        let mediaMap = try XCTUnwrap(openCall.params["mediaMap"] as? [String: [String: Any]])
+        let ver1Binding = try XCTUnwrap(mediaMap["ver_1"])
+        let ver1Path = try XCTUnwrap(ver1Binding["file_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ver1Path))
+        XCTAssertNil(openCall.params["media_paths"])
+
+        // 2. Status reflects running session
+        let status = await bridge.handleAsk("native-editor:status")
+        XCTAssertEqual(status["running"] as? Bool, true)
+        XCTAssertEqual(status["open"] as? Bool, true)
+        XCTAssertEqual(status["editId"] as? String, "ed_1")
+        XCTAssertEqual(status["draftName"] as? String, "v1")
+        XCTAssertEqual(status["dirty"] as? Bool, false)
+        XCTAssertEqual(status["localCount"] as? Int, 1)
+
+        // 3. NLE state & run wrap replies in { ok: true, result } and { ok: false, error }
+        let nleState = await bridge.handleAsk("native-editor:nle-state")
+        XCTAssertEqual(nleState["ok"] as? Bool, true)
+        let nleStateResult = try XCTUnwrap(nleState["result"] as? [String: Any])
+        XCTAssertEqual(nleStateResult["duration"] as? Double, 42.5)
+
+        failNextNleState = true
+        let nleStateErr = await bridge.handleAsk("native-editor:nle-state")
+        XCTAssertEqual(nleStateErr["ok"] as? Bool, false)
+        XCTAssertEqual(nleStateErr["error"] as? String, "no active sequence")
+        failNextNleState = false
+
+        let nleRun = await bridge.handleAsk(#"native-editor:nle-run:{"commands":[{"op":"cut","at":3.0},{"op":"trim"}]}"#)
+        XCTAssertEqual(nleRun["ok"] as? Bool, true)
+        let nleRunResult = try XCTUnwrap(nleRun["result"] as? [String: Any])
+        XCTAssertEqual(nleRunResult["applied"] as? Int, 2)
+
+        // 4. Relink resolves new media & passes file_path ONLY at top level (not inside source)
+        let relink = await bridge.handleAsk(
+            #"native-editor:relink:{"localKey":"local_1","versionId":"ver_relinked","source":{"mediaKind":"video","file_path":"/stale"}}"#
+        )
+        XCTAssertEqual(relink["ok"] as? Bool, true)
+        let relinkCall = try XCTUnwrap(control.calls.first { $0.method == "ct.relink" })
+        XCTAssertEqual(relinkCall.params["localKey"] as? String, "local_1")
+        XCTAssertEqual(relinkCall.params["versionId"] as? String, "ver_relinked")
+        let relinkSource = try XCTUnwrap(relinkCall.params["source"] as? [String: Any])
+        XCTAssertNil(relinkSource["file_path"])
+        XCTAssertNil(relinkSource["proxy_path"])
+        let relinkedPath = try XCTUnwrap(relinkCall.params["file_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: relinkedPath))
+
+        // 5. Prune unused sources calls ct.sources.prune_unused and updates localCount
+        let pruneReply = await bridge.handleAsk("native-editor:prune-unused")
+        XCTAssertEqual(pruneReply["ok"] as? Bool, true)
+        XCTAssertEqual(pruneReply["pruned"] as? Int, 1)
+        XCTAssertEqual(bridge.localCount, 0)
+        XCTAssertTrue(control.calls.contains { $0.method == "ct.sources.prune_unused" })
+
+        // 6. Event polling: dirty, point_chat, fetch_takes, library_search (with Q&A escaping + AssetCard mapping), library_drop
+        eventLock.withLock {
+            queuedEvents = [
+                ["type": "dirty", "dirty": true, "localCount": 2],
+                ["type": "point_chat", "t": 12.5],
+                ["type": "fetch_takes", "line": "line_1"],
+                ["type": "library_search", "query": "Q&A"],
+                ["type": "library_drop", "versionId": "ver_drop"],
+            ]
+        }
+
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+
+        XCTAssertTrue(bridge.isDirty)
+        XCTAssertEqual(bridge.localCount, 2)
+        XCTAssertEqual(showedMainWindow, 1)
+        XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "dirty" && ($0["dirty"] as? Bool) == true })
+        XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "point_chat" && ($0["t"] as? Double) == 12.5 })
+
+        // Verify X-CT-Workspace header is sent on library/editor HTTP calls and NO /thumb downloads occurred
+        let libReq = try XCTUnwrap(fake.requests.first { $0.path.hasPrefix("/api/library/lib_1/assets") })
+        XCTAssertTrue(libReq.path.contains("q=Q%26A"), "Expected properly escaped Q&A query, got \(libReq.path)")
+        XCTAssertEqual(libReq.headers["x-ct-workspace"], "ws_1")
+        XCTAssertFalse(fake.requests.contains { $0.path.hasSuffix("/thumb") }, "Unused thumbnails must not be downloaded")
+
+        // Verify ct.takes.set uses top-level mediaMap and does NOT mutate takes.sources
+        let takesSet = try XCTUnwrap(control.calls.first { $0.method == "ct.takes.set" })
+        let takesMediaMap = try XCTUnwrap(takesSet.params["mediaMap"] as? [String: [String: Any]])
+        XCTAssertNotNil(takesMediaMap["ver_2"]?["file_path"] as? String)
+        let takesSources = try XCTUnwrap(takesSet.params["sources"] as? [String: [String: Any]])
+        XCTAssertNil(takesSources["ver_2"]?["file_path"])
+        XCTAssertNil(takesSet.params["media_paths"])
+
+        // Verify ct.library.set maps real AssetCard fields (title->name, kind->mediaKind, durationS->duration, width->w, height->h, fps, id->assetId)
+        let libSet = try XCTUnwrap(control.calls.first { $0.method == "ct.library.set" })
+        let libItems = try XCTUnwrap(libSet.params["items"] as? [[String: Any]])
+        XCTAssertEqual(libItems.count, 1)
+        XCTAssertEqual(libItems[0]["versionId"] as? String, "ver_2")
+        XCTAssertEqual(libItems[0]["assetId"] as? String, "asset_2")
+        XCTAssertEqual(libItems[0]["name"] as? String, "Intro B-Roll.mp4")
+        XCTAssertEqual(libItems[0]["mediaKind"] as? String, "video")
+        XCTAssertEqual(libItems[0]["duration"] as? Double, 14.25)
+        XCTAssertEqual(libItems[0]["w"] as? Int, 1920)
+        XCTAssertEqual(libItems[0]["h"] as? Int, 1080)
+        XCTAssertEqual(libItems[0]["fps"] as? Double, 29.97)
+        XCTAssertNil(libItems[0]["thumb_path"])
+
+        // Verify library_drop fetched /clips/ver_drop, stripped source file_path/proxy_path, and called ct.library.insert
+        let insertCall = try XCTUnwrap(control.calls.first { $0.method == "ct.library.insert" })
+        XCTAssertEqual(insertCall.params["versionId"] as? String, "ver_drop")
+        XCTAssertEqual(insertCall.params["hasAudio"] as? Bool, false)
+        let insertSource = try XCTUnwrap(insertCall.params["source"] as? [String: Any])
+        XCTAssertEqual(insertSource["name"] as? String, "B-Roll.mp4")
+        XCTAssertNil(insertSource["file_path"])
+        XCTAssertNil(insertSource["proxy_path"])
+        let insertFilePath = try XCTUnwrap(insertCall.params["file_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: insertFilePath))
+
+        // 7. Error paths STILL call ct.library.set / ct.takes.set with error so Rust clears loading spinners
+        failNextLibrarySearch = true
+        failNextFetchTakes = true
+        eventLock.withLock {
+            queuedEvents = [
+                ["type": "library_search", "query": "broken"],
+                ["type": "fetch_takes", "line": "line_1"],
+            ]
+        }
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+
+        let libErrorSet = try XCTUnwrap(control.calls.last { $0.method == "ct.library.set" })
+        XCTAssertEqual((libErrorSet.params["items"] as? [Any])?.count, 0)
+        XCTAssertEqual(libErrorSet.params["error"] as? String, "library indexing")
+
+        let takesErrorSet = try XCTUnwrap(control.calls.last { $0.method == "ct.takes.set" })
+        XCTAssertEqual(takesErrorSet.params["line"] as? String, "line_1")
+        XCTAssertEqual((takesErrorSet.params["takes"] as? [Any])?.count, 0)
+        XCTAssertEqual(takesErrorSet.params["error"] as? String, "takes unavailable")
+
+        // 8. Save succeeds -> PUTs timeline with NO file_path/proxy_path, calls ct.session.mark_saved, syncs localCount, emits `saved` with filed: null
+        let saveReply = await bridge.handleAsk("native-editor:save")
+        XCTAssertEqual(saveReply["ok"] as? Bool, true)
+        XCTAssertFalse(bridge.isDirty)
+        XCTAssertEqual(bridge.localCount, 3)
+
+        let putReq = try XCTUnwrap(fake.requests.first { $0.method == "PUT" && $0.path == "/api/editor/ed_1/drafts/v1/timeline" })
+        let putBodyString = String(decoding: putReq.body, as: UTF8.self)
+        XCTAssertFalse(putBodyString.contains("file_path"))
+        XCTAssertFalse(putBodyString.contains("proxy_path"))
+
+        let markSavedCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.mark_saved" })
+        XCTAssertTrue(markSavedCall.params["filed"] is NSNull)
+
+        let savedEvent = try XCTUnwrap(dispatchedEvents.last { ($0["type"] as? String) == "saved" })
+        XCTAssertEqual(savedEvent["editId"] as? String, "ed_1")
+        XCTAssertEqual(savedEvent["localCount"] as? Int, 3)
+        XCTAssertTrue(savedEvent["filed"] is NSNull)
+
+        // 9. Save failure surfaces the server's JSON error message (not generic "the site answered 409")
+        failNextSave = true
+        let failedSave = await bridge.handleAsk("native-editor:save")
+        XCTAssertEqual(failedSave["ok"] as? Bool, false)
+        XCTAssertEqual(failedSave["error"] as? String, "Draft was modified on another computer")
+        let saveErrEvent = try XCTUnwrap(dispatchedEvents.last { ($0["type"] as? String) == "save_error" })
+        XCTAssertEqual(saveErrEvent["error"] as? String, "Draft was modified on another computer")
+        failNextSave = false
+
+        // 10. Server switch mismatch refuses save
+        activeSite = Site(base: URL(string: "http://127.0.0.1:9999")!, cookies: [])
+        let wrongServerSave = await bridge.handleAsk("native-editor:save")
+        XCTAssertEqual(wrongServerSave["ok"] as? Bool, false)
+        activeSite = Site(base: fake.url, cookies: [cookie])
+
+        // 11. Close sends ct.session.close, clears session, emits `closed`
+        let closeReply = await bridge.handleAsk("native-editor:close")
+        XCTAssertEqual(closeReply["ok"] as? Bool, true)
+        XCTAssertFalse(bridge.isRunning)
+        XCTAssertNil(bridge.activeEditId)
+        XCTAssertNil(bridge.sessionServerBase)
+        XCTAssertTrue(control.calls.contains { $0.method == "ct.session.close" })
+        XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "closed" && ($0["editId"] as? String) == "ed_1" })
+    }
+}

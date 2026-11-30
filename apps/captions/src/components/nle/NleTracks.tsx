@@ -1,4 +1,4 @@
-import { Fragment, memo, useContext, useEffect, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Eye, EyeOff, Lock, LockOpen, Rows3, SlidersHorizontal, Volume2, VolumeX, X, ZoomIn } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger } from "@/components/ui/dropdown-menu";
 import { PointMenu, WHY } from "@/components/ui/point-menu";
@@ -142,6 +142,53 @@ function volLine(it: NleItem, fps: number, sfps: number): string {
   }).join("");
 }
 
+export interface LaneRect {
+  id: string;
+  top: number;
+  bottom: number;
+}
+
+/** Capture all track lanes' vertical bounding rects once at pointerdown (no elementFromPoint on every pixel). */
+export function captureLaneRects(root: ParentNode | null): LaneRect[] {
+  if (!root) return [];
+  const lanes: LaneRect[] = [];
+  for (const el of root.querySelectorAll<HTMLElement>("[data-lane]")) {
+    const id = el.dataset.lane;
+    if (!id) continue;
+    const r = el.getBoundingClientRect();
+    lanes.push({ id, top: r.top, bottom: r.bottom });
+  }
+  return lanes;
+}
+
+/** Find which track lane contains clientY (adjusted for scroll delta since pointerdown). */
+export function laneAtY(lanes: readonly LaneRect[], clientY: number, scrollDeltaY = 0, preferTrack?: string): string | null {
+  const y = clientY + scrollDeltaY;
+  if (preferTrack) {
+    const cur = lanes.find((l) => l.id === preferTrack);
+    if (cur && y >= cur.top && y <= cur.bottom) return cur.id;
+  }
+  for (let i = 0; i < lanes.length; i++) {
+    const l = lanes[i]!;
+    if (y >= l.top && y <= l.bottom) return l.id;
+  }
+  return null;
+}
+
+export interface DragSnapKey {
+  deltaFrame: number;
+  targetTrack: string | null;
+  copy: boolean;
+  roll?: boolean;
+}
+
+/** Skip drag preview recomputation & setLive when the snapped target hasn't changed since the previous frame. */
+export function sameDragSnap(a: DragSnapKey | null, b: DragSnapKey): boolean {
+  return !!a && a.deltaFrame === b.deltaFrame && a.targetTrack === b.targetTrack && a.copy === b.copy && !!a.roll === !!b.roll;
+}
+
+type DragSample = { clientX: number; clientY: number; altKey: boolean };
+
 type Drag = {
   key: string;
   track: string;
@@ -152,6 +199,23 @@ type Drag = {
   clamped?: boolean;
   /** an ⌥-drag: the copy's clips, picked when let go */
   copy?: string[];
+  /** stable keys reused across ⌥-drag preview frames so copied <Clip> nodes don't unmount/remount */
+  copyKeys?: string[];
+  /** cached clipboard payload and earliest rec frame for ⌥-drag */
+  baseCopy?: { track: string; item: NleItem }[];
+  baseMinRec: number;
+  /** cached clip item from base timeline */
+  it: NleItem;
+  /** cached snap targets computed lazily the first time snap is true during the drag */
+  targets: number[] | null;
+  /** cached track lane rects captured once at pointerdown */
+  lanes: LaneRect[];
+  /** visible vertical lane band inside the scroller (below sticky ruler) captured at pointerdown */
+  laneBand: [number, number] | null;
+  /** scroller.scrollTop at pointerdown so vertical scroll during drag stays accurate */
+  scrollTop0: number;
+  /** last applied snapped drag target for deduplication */
+  lastSnap: DragSnapKey | null;
   x0: number;
   base: NleTimeline;
   moved: boolean;
@@ -289,19 +353,54 @@ export const NleTracks = memo(function NleTracks({
   useEffect(() => keep(HEIGHTS_KEY, heights), [heights]);
   // the middle button drags the view, left and right and up and down
   const pan = useRef<{ x0: number; y0: number; left0: number; top0: number } | null>(null);
-  const every = trackOrder(tl);
+  const every = useMemo(() => trackOrder(tl), [tl]);
   // a track a drag is emptying stays until the drop: the rows under the pointer never move mid-drag
   const held = drag.current?.base ?? tl;
   const used = every.filter((id) => tl.tracks[id].items.length || held.tracks[id]?.items.length);
   const order = compact && used.length ? used : every;
-  const picked = new Set(selected);
+  const picked = useMemo(() => new Set(selected), [selected]);
 
   const frameAt = (clientX: number) => {
     const r = inner.current!.getBoundingClientRect();
     return Math.max(0, Math.round(((clientX - r.left - LABEL_W) / pps) * fps));
   };
-  const laneAt = (clientX: number, clientY: number) =>
-    (document.elementFromPoint(clientX, clientY)?.closest("[data-lane]") as HTMLElement | null)?.dataset.lane ?? null;
+
+  /** Capture drag-invariant data (lane rects, snap targets, base item) once at pointerdown instead of per mousemove pixel. */
+  const makeDrag = (params: {
+    key: string;
+    track: string;
+    grip: Drag["grip"];
+    x0: number;
+    keys: string[];
+    f0?: number;
+  }): Drag | null => {
+    const it = tl.tracks[params.track]?.items.find((i) => i._k === params.key);
+    if (!it) return null;
+    const linked = new Set(withLinked(tl, params.keys));
+    const baseMinRec = linked.size
+      ? Math.min(...[...linked].map((k) => find(tl, k)?.item.rec ?? it.rec))
+      : it.rec;
+    const sr = scroller.current?.getBoundingClientRect();
+    const laneBand: [number, number] | null = sr ? [sr.top + RULER_H, sr.bottom] : null;
+    return {
+      key: params.key,
+      track: params.track,
+      grip: params.grip,
+      f0: params.f0,
+      x0: params.x0,
+      base: tl,
+      moved: false,
+      next: tl,
+      keys: params.keys,
+      it,
+      targets: null,
+      baseMinRec,
+      lanes: captureLaneRects(inner.current),
+      laneBand,
+      scrollTop0: scroller.current?.scrollTop ?? 0,
+      lastSnap: null,
+    };
+  };
 
   const down = (e: ReactPointerEvent, key: string, track: string) => {
     if (e.button !== 0) return;
@@ -325,7 +424,7 @@ export const NleTracks = memo(function NleTracks({
     const keys = selected.includes(key) && !e.altKey ? selected : group;
     if (keys !== selected) onSelect(keys);
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    drag.current = { key, track, grip, x0: e.clientX, base: tl, moved: false, next: tl, keys };
+    drag.current = makeDrag({ key, track, grip, x0: e.clientX, keys });
   };
   // a clip's top corner: its fade in (head) or out (tail), this clip alone
   const fade = (e: ReactPointerEvent, key: string, track: string, edge: Edge) => {
@@ -335,7 +434,14 @@ export const NleTracks = memo(function NleTracks({
     if (!it) return;
     if (!selected.includes(key)) onSelect([key]);
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    drag.current = { key, track, grip: edge === "head" ? "fade-head" : "fade-tail", f0: (edge === "head" ? it.fade_in : it.fade_out) ?? 0, x0: e.clientX, base: tl, moved: false, next: tl, keys: [key] };
+    drag.current = makeDrag({
+      key,
+      track,
+      grip: edge === "head" ? "fade-head" : "fade-tail",
+      f0: (edge === "head" ? it.fade_in : it.fade_out) ?? 0,
+      x0: e.clientX,
+      keys: [key],
+    });
   };
   const menu = (e: ReactMouseEvent, key: string) => {
     e.preventDefault();
@@ -358,7 +464,14 @@ export const NleTracks = memo(function NleTracks({
     e.stopPropagation();
     if (!edge || tl.tracks[track].locked) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    drag.current = { key: it._k!, track, grip: edge === "head" ? "trans-head" : "trans-tail", f0: it.trans!.len, x0: e.clientX, base: tl, moved: false, next: tl, keys: [] };
+    drag.current = makeDrag({
+      key: it._k!,
+      track,
+      grip: edge === "head" ? "trans-head" : "trans-tail",
+      f0: it.trans!.len,
+      x0: e.clientX,
+      keys: [],
+    });
   };
   // a marker on the ruler: a click puts the playhead on it, a drag moves it (one step when let go)
   const mdrag = useRef<{ frame: number; x0: number; base: NleTimeline; next: NleTimeline; moved: boolean } | null>(null);
@@ -493,26 +606,58 @@ export const NleTracks = memo(function NleTracks({
     b.last = id;
   };
 
-  const moveTo = (e: ReactPointerEvent) => {
-    const p = pan.current;
-    const el = scroller.current;
-    if (p && el) {
-      el.scrollLeft = p.left0 - (e.clientX - p.x0);
-      el.scrollTop = p.top0 - (e.clientY - p.y0);
-      return;
+  const dragRaf = useRef(0);
+  const pendingMove = useRef<DragSample | null>(null);
+  const applyDragMoveRef = useRef<(sample: DragSample) => void>(() => {});
+
+  useEffect(() => () => {
+    if (dragRaf.current) {
+      cancelAnimationFrame(dragRaf.current);
+      dragRaf.current = 0;
     }
-    if (boxing.current) return drawBox(e);
+  }, []);
+
+  const applyDragMove = (sample: DragSample) => {
     const d = drag.current;
     if (!d) return;
-    const px = e.clientX - d.x0;
-    const to = laneAt(e.clientX, e.clientY);
+    const px = sample.clientX - d.x0;
+    const scrollDeltaY = (scroller.current?.scrollTop ?? d.scrollTop0) - d.scrollTop0;
+    const inBand = !d.laneBand || (sample.clientY >= d.laneBand[0] && sample.clientY <= d.laneBand[1]);
+    const to = inBand ? laneAtY(d.lanes, sample.clientY, scrollDeltaY, d.track) : null;
     if (!d.moved && Math.abs(px) < 3 && (d.grip !== "body" || !to || to === d.track)) return;
     let df = Math.round((px / pps) * fps);
-    const it = d.base.tracks[d.track].items.find((i) => i._k === d.key)!;
-    const linked = new Set(withLinked(d.base, d.keys));
-    const targets = snap ? [...edgesOf(d.base, linked), Math.round(clock.now() * fps), ...marks.filter((m): m is number => m !== null)] : [];
+    const it = d.it;
+    const getTargets = () => {
+      if (d.targets === null) {
+        const linked = new Set(withLinked(d.base, d.keys));
+        d.targets = [...edgesOf(d.base, linked), Math.round(clock.now() * fps), ...marks.filter((m): m is number => m !== null)];
+      }
+      return d.targets;
+    };
     const tol = (SNAP_PX / pps) * fps;
-    const roll_ = e.altKey && d.grip !== "body";
+    const roll_ = sample.altKey && d.grip !== "body";
+
+    // Compute snapped delta and normalized target track before cloning so identical snapped frames are skipped
+    let snapKey: DragSnapKey;
+    if (d.grip === "fade-head" || d.grip === "fade-tail" || d.grip === "trans-head" || d.grip === "trans-tail") {
+      snapKey = { deltaFrame: df, targetTrack: d.track, copy: false };
+    } else if (d.grip === "body" && tool === "slide") {
+      if (snap) df = snapDelta([it.rec, endOf(it)], df, getTargets(), tol);
+      snapKey = { deltaFrame: df, targetTrack: d.track, copy: false };
+    } else if (d.grip === "body" && tool !== "trim") {
+      if (snap) df = snapDelta([it.rec, endOf(it)], df, getTargets(), tol);
+      const lane = to && to !== d.track && isVideo(to) === isVideo(d.track) && !d.base.tracks[to]?.locked ? to : d.track;
+      snapKey = { deltaFrame: df, targetTrack: lane, copy: sample.altKey };
+    } else if (d.grip === "body") {
+      snapKey = { deltaFrame: df, targetTrack: d.track, copy: false };
+    } else {
+      if (snap) df = snapDelta([d.grip === "head" ? it.rec : endOf(it)], df, getTargets(), tol);
+      snapKey = { deltaFrame: df, targetTrack: d.track, copy: false, roll: roll_ };
+    }
+
+    if (sameDragSnap(d.lastSnap, snapKey)) return;
+    d.lastSnap = snapKey;
+
     let next = d.base;
     d.copy = undefined;
     if (d.grip === "fade-head" || d.grip === "fade-tail") {
@@ -526,33 +671,75 @@ export const NleTracks = memo(function NleTracks({
       if (clamped !== !!d.clamped) setClampedKey(clamped ? d.key : null);
       d.clamped = clamped;
     } else if (d.grip === "body" && tool === "slide") {
-      if (snap) df = snapDelta([it.rec, endOf(it)], df, targets, tol);
       next = slide(d.base, d.key, df);
     } else if (d.grip === "body" && tool !== "trim") {
-      if (snap) df = snapDelta([it.rec, endOf(it)], df, targets, tol);
-      if (e.altKey) {
+      if (sample.altKey) {
         // ⌥: a copy moves, the clips stay (onto the track it is over when it is one of its kind and open)
-        const lane = to && to !== d.track && isVideo(to) === isVideo(d.track) && !d.base.tracks[to]?.locked ? to : d.track;
+        const lane = snapKey.targetTrack ?? d.track;
+        const baseCopy = d.baseCopy ?? (d.baseCopy = copyOf(d.base, d.keys));
         // the copy looks as the clip does, on whichever track it lands (lookOn)
-        const clip = copyOf(d.base, d.keys).map((c) => (c.track === d.track ? { track: lane, item: lookOn(d.base, c.item, c.track, lane) } : c));
-        const got = paste(d.base, clip, Math.max(0, Math.min(...[...linked].map((k) => find(d.base, k)!.item.rec)) + df));
+        const clip = baseCopy.map((c) => (c.track === d.track ? { track: lane, item: lookOn(d.base, c.item, c.track, lane) } : c));
+        const got = paste(d.base, clip, Math.max(0, d.baseMinRec + df));
+        // Keep stable React keys across drag preview frames so copied <Clip> nodes never unmount/remount mid-drag
+        if (!d.copyKeys || d.copyKeys.length !== got.keys.length) {
+          d.copyKeys = got.keys;
+        } else {
+          const remap = new Map(got.keys.map((k, idx) => [k, d.copyKeys![idx]!]));
+          for (const tr of Object.values(got.tl.tracks)) {
+            for (const item of tr.items) {
+              const stable = item._k ? remap.get(item._k) : undefined;
+              if (stable) item._k = stable;
+            }
+          }
+        }
         next = got.tl;
-        d.copy = got.keys;
+        d.copy = d.copyKeys;
       } else next = keepLooks(d.base, move(d.base, d.keys, df, to ? { from: d.track, to } : undefined));
     } else if (d.grip === "body") {
       next = slip(d.base, d.key, -df);
+    } else if (roll_) {
+      // the cut at the clip's start is the end of the clip before it
+      const prev = d.grip === "head" ? d.base.tracks[d.track].items.find((x) => endOf(x) === it.rec) : it;
+      next = prev ? roll(d.base, prev._k!, df) : d.base;
+    } else if (tool === "stretch") {
+      next = rateStretch(d.base, d.key, d.grip, df);
     } else {
-      if (snap) df = snapDelta([d.grip === "head" ? it.rec : endOf(it)], df, targets, tol);
-      if (roll_) {
-        // the cut at the clip's start is the end of the clip before it
-        const prev = d.grip === "head" ? d.base.tracks[d.track].items.find((x) => endOf(x) === it.rec) : it;
-        next = prev ? roll(d.base, prev._k!, df) : d.base;
-      } else if (tool === "stretch") next = rateStretch(d.base, d.key, d.grip, df);
-      else next = trim(d.base, d.key, d.grip, df, tool === "trim");
+      next = trim(d.base, d.key, d.grip, df, tool === "trim");
     }
     d.moved = true;
     d.next = next;
     onLive(next);
+  };
+  applyDragMoveRef.current = applyDragMove;
+
+  const flushDragRaf = () => {
+    dragRaf.current = 0;
+    const sample = pendingMove.current;
+    pendingMove.current = null;
+    if (sample && drag.current) {
+      applyDragMoveRef.current(sample);
+      dragRaf.current = requestAnimationFrame(flushDragRaf);
+    }
+  };
+
+  const moveTo = (e: ReactPointerEvent) => {
+    const p = pan.current;
+    const el = scroller.current;
+    if (p && el) {
+      el.scrollLeft = p.left0 - (e.clientX - p.x0);
+      el.scrollTop = p.top0 - (e.clientY - p.y0);
+      return;
+    }
+    if (boxing.current) return drawBox(e);
+    if (!drag.current) return;
+    const sample: DragSample = { clientX: e.clientX, clientY: e.clientY, altKey: e.altKey };
+    if (dragRaf.current === 0) {
+      pendingMove.current = null;
+      applyDragMoveRef.current(sample);
+      dragRaf.current = requestAnimationFrame(flushDragRaf);
+    } else {
+      pendingMove.current = sample;
+    }
   };
 
   const up = () => {
@@ -564,6 +751,17 @@ export const NleTracks = memo(function NleTracks({
       onGap?.(lane ? gapAt(tl, lane, frameAt(b.cx)) : null);
       boxing.current = null;
       if (boxEl.current) boxEl.current.style.display = "none";
+    }
+    if (dragRaf.current) {
+      cancelAnimationFrame(dragRaf.current);
+      dragRaf.current = 0;
+    }
+    if (pendingMove.current && drag.current) {
+      const sample = pendingMove.current;
+      pendingMove.current = null;
+      applyDragMoveRef.current(sample);
+    } else {
+      pendingMove.current = null;
     }
     const d = drag.current;
     drag.current = null;

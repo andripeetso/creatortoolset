@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type MutableRefOb
 import { Link } from "react-router";
 import { AlertCircle, Check, CheckCircle2, Film, Image as ImageIcon, Loader2, Music, Paperclip, RefreshCw, Trash2 } from "lucide-react";
 import { LIBRARY_WORDS, type LibrarySummary } from "@contracts/library";
-import { hasLocalSources } from "@contracts/editor";
+import { hasLocalSources, type TimelineSource } from "@contracts/editor";
 import type { NleControl } from "@/components/nle/NleEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -31,6 +31,10 @@ export interface LocalIngestFunnelProps {
   queueIngest: (entries: LocalEntry[], prepared: PreparedIngest, choice: ImportChoice) => Promise<Map<string, number> | null>;
   retryIngestKey: (queueKey: number) => void;
   onRelinkedVersions: (versionIds: string[]) => void;
+  /** Optional explicit relink hook (used by Native Companion mode so duplicate versionIds work without diff guessing). */
+  onRelinkSource?: (localKey: string, versionId: string, source: TimelineSource) => void;
+  /** Optional explicit unused-local prune hook (used by Native Companion mode). */
+  onPruneUnused?: () => void;
   onClose: () => void;
   onComplete?: () => void;
 }
@@ -93,7 +97,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   const {
     reason, editId, timeline, library, control,
     getLocalEntry, reattachFile, prepareIngest, queueIngest, retryIngestKey,
-    onRelinkedVersions, onClose, onComplete,
+    onRelinkedVersions, onRelinkSource, onPruneUnused, onClose, onComplete,
   } = props;
 
   const summary = useMemo(() => localSourcesSummary(timeline), [timeline]);
@@ -184,11 +188,14 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   };
 
   const pruneUnusedLocals = () => {
+    let prunedCount = 0;
     // Keep entries in LocalClipRegistry until draft switch/unmount so Undo (⌘Z) keeps them playable
     control.current?.transform((tl) => {
       const unused = localSourcesSummary(tl).unused.map((u) => u.key);
+      prunedCount = unused.length;
       return removeUnusedSources(tl, unused);
     }, "Remove unused local files");
+    if (prunedCount > 0) onPruneUnused?.();
   };
 
   const handlePruneOnly = async () => {
@@ -281,6 +288,7 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
         (tl) => relinkTimelineSource(tl, localKey, versionId, dropped.source),
         "Process & ingest",
       );
+      onRelinkSource?.(localKey, versionId, dropped.source);
       onRelinkedVersions([versionId]);
       patchRow(localKey, { stage: "done", versionId });
     } catch {

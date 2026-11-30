@@ -35,10 +35,17 @@ final class QuitGuard {
         }
     }
 
+    private func terminateApp() {
+        warnedAt = nil
+        held = false
+        hide()
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+
     private func press(_ event: NSEvent) {
         switch quitPress(warnedAt: warnedAt, now: Date(), isRepeat: event.isARepeat) {
         case .ignore: return
-        case .quit: NSApp.terminate(nil)
+        case .quit: terminateApp()
         case .warn:
             let at = Date()
             warnedAt = at
@@ -47,7 +54,7 @@ final class QuitGuard {
             show()
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.hold) { [weak self] in
                 guard let self, self.warnedAt == at, self.held, NSApp.isActive else { return }
-                NSApp.terminate(nil)
+                self.terminateApp()
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.window) { [weak self] in
                 guard let self, self.warnedAt == at else { return }

@@ -1503,7 +1503,7 @@ extension Site {
                     throw SiteError.status(code)
                 }
                 return (index, etag)
-            } catch SiteError.status(let code) where code >= 400 && code < 500 && code != 408 && code != 429 {
+            } catch SiteError.status(let code, _) where code >= 400 && code < 500 && code != 408 && code != 429 {
                 throw SiteError.status(code)
             } catch where attempt < 3 {
                 try await Task.sleep(for: .seconds(2 << attempt))
@@ -1525,7 +1525,7 @@ extension Site {
             do {
                 _ = try await checked(URLSession.shared.upload(for: req, from: data))
                 return
-            } catch SiteError.status(let code) where code >= 400 && code < 500 && code != 408 && code != 429 {
+            } catch SiteError.status(let code, _) where code >= 400 && code < 500 && code != 408 && code != 429 {
                 throw SiteError.status(code)
             } catch where attempt < 3 {
                 try await Task.sleep(for: .seconds(2 << attempt))   // the server restarting, the line dropping

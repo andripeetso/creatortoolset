@@ -15,7 +15,7 @@ import { LINK_TTL_S, mediaPaths } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, cleanVoice, cutByHand, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, restoreRevision, serial, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, redactLocalPaths, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
@@ -45,6 +45,7 @@ import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
 import { editorChatApp } from "./chat";
 import { cardsApp } from "./cards/routes";
+import { nativeSessionApp } from "./native-session";
 import { clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile } from "./cards/state";
 import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } from "./todo";
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
@@ -488,6 +489,8 @@ editorApp.route("/voice", voiceApp);
 editorApp.route("/chat", editorChatApp);
 // a version's cards on the edit page: a still, the 👍, Make cards again (cards/routes.ts)
 editorApp.route("/", cardsApp);
+// native Metal editor single round-trip hydration bundle (native-session.ts)
+editorApp.route("/", nativeSessionApp);
 
 /** Carry on, for an edit in passes: every drafted version's next pass is queued (and recorded as done); 409 while it is being made, or when no pass is left. */
 editorApp.post("/:id/pass", async (c) => {
@@ -871,13 +874,6 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   return c.json(viewFor(r));
 });
 
-/** The Review version whose cut is exactly the draft as it is now; null when the draft changed since, or was never filed. */
-function filedAs(id: string, name: string, tl: Timeline) {
-  const at = readStep(id, "review")?.[name];
-  const filed = at && readFiled(id, at.assetId, at.n);
-  return at && filed && filed.variant === name && JSON.stringify(filed.timeline) === JSON.stringify(tl) ? at : null;
-}
-
 /**
  * Timeline edits cut into the draft with no AI: the edits as made, or none of them (edits.ts). With `asset` and `n`: made
  * in Review on that version of the draft's video, which must be the newest. Without: made on the draft as it is now (its
@@ -969,7 +965,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     const raw = nle.sources[k];
     if (!raw) continue;
     const prev = d.timeline.sources[k];
-    const { file: _droppedFile, ...rest } = raw;
+    const { file: _droppedFile, ...rest } = stripSourceCachePaths(raw);
     sources[k] = !isLocalSource(raw) && prev?.file ? { ...rest, file: prev.file } : rest;
   }
   const probeReady = (row: { kind?: string } | undefined, probe: ProbeSummary | null) =>
@@ -1116,20 +1112,8 @@ editorApp.get("/:id/drafts/:name", async (c) => {
         return o ? [[n, o.timeline]] : [];
       }),
   );
-  // Don't expose the author's local Mac filesystem paths to other workspace members.
-  const timeline =
-    r.user === ownerOf(r.e) || !hasLocalSources(d.timeline)
-      ? d.timeline
-      : {
-          ...d.timeline,
-          sources: Object.fromEntries(
-            Object.entries(d.timeline.sources).map(([k, s]) => {
-              if (!s.localPath) return [k, s];
-              const { localPath: _, ...rest } = s;
-              return [k, rest];
-            }),
-          ),
-        };
+  // Strip transient Mac cache paths for all users and author localPath for other workspace members.
+  const timeline = redactLocalPaths(d.timeline, r.user === ownerOf(r.e));
   return c.json({ ...d, timeline, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, wordsFor(d.timeline)), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
 });
 

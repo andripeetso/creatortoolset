@@ -277,7 +277,7 @@ enum ProxyCache {
             return (check.account, false)
         } catch is URLError {
             return (lock.withLock { accounts[key(site.base)] }, true)
-        } catch SiteError.status(let code) where code != 401 && code != 403 {
+        } catch SiteError.status(let code, _) where code != 401 && code != 403 {
             // the server is there but can't answer now (a restart's 502): the same as no answer
             return (lock.withLock { accounts[key(site.base)] }, true)
         } catch {
