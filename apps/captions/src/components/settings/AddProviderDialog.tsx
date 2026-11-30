@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { DRIVERS, isDefaultHome, type Driver, type DriverCatalog, type MacReport, type PresetView, type ProviderInstance } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
@@ -178,10 +178,13 @@ export function AddProviderDialog({
   canInstall?: (d: Driver) => boolean;
   /** installs it: true, or the sentence that says why not */
   onInstall?: (d: Driver) => Promise<true | string>;
-  /** the install's progress while it runs ("Installing…", "Downloading 42%") */
-  installing?: string;
+  /** a tool's install progress while it runs ("Installing…", "Downloading 42%") */
+  installing?: (d: Driver) => string | undefined;
 }) {
   const [driver, setDriver] = useState<Driver | null>(initialDriver ?? null);
+  // the tool picked now: an install that ends after the person picked another one doesn't close the dialog
+  const picked = useRef(driver);
+  picked.current = driver;
   const [showMore, setShowMore] = useState(false);
   const [home, setHome] = useState("");
   const [nameDraft, setNameDraft] = useState<string | null>(null);
@@ -214,6 +217,7 @@ export function AddProviderDialog({
   const toolLabel = DRIVERS.find((d) => d.id === driver)?.label ?? entry?.label ?? "";
   const signIn = driver ? SIGN_IN[driver] : undefined;
   const missing = !!driver && !!found && !found.installed && !!report;
+  const installLabel = driver ? installing?.(driver) : undefined;
   const installFirst = missing && !!onInstall && !!canInstall?.(driver!);
 
   const pick = (d: Driver) => {
@@ -239,7 +243,7 @@ export function AddProviderDialog({
     try {
       // the page sets the computer it adds to
       await onAdd(buildInstance({ driver, home: chosenHome, name: label, device: "", takenIds: instances.map((i) => i.id), command }));
-      onClose();
+      if (picked.current === driver) onClose();
     } catch (e) {
       setError(msg(e));
     } finally {
@@ -252,10 +256,10 @@ export function AddProviderDialog({
       open
       onOpenChange={(open) => !open && onClose()}
       title="Add provider"
-      submitLabel={installing ?? "Add provider"}
+      submitLabel={installLabel ?? "Add provider"}
       onSubmit={submit}
       busy={busy}
-      submitDisabled={!!installing}
+      submitDisabled={!!installLabel}
       error={error ?? catalogError}
     >
       <ToolGrid

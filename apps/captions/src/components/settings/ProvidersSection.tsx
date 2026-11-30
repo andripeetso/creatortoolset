@@ -80,9 +80,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   }, [params, setParams, view, me, isAdmin]);
   const [checking, setChecking] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState<string | null>(null);
-  const [installing, setInstalling] = useState<string | null>(null);
-  /** Antigravity's download so far, in percent, while its Install runs */
-  const [installPct, setInstallPct] = useState<number | null>(null);
+  /** each install that runs, by its button's key: Antigravity's download so far in percent, else null */
+  const [installs, setInstalls] = useState<Record<string, number | null>>({});
   // the Mac app installs an AI on this Mac for a window on any server (a Mac app from before it could, or a browser: no)
   const [macInstall, setMacInstall] = useState(false);
   useEffect(() => {
@@ -285,18 +284,17 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   /** Runs one install (`key` marks its button busy); true, or the sentence that says why not. */
   const runInstall = async (driver: Driver, key: string): Promise<true | string> => {
     const id = driver as CliId | "antigravity";
-    setInstalling(key);
+    setInstalls((s) => ({ ...s, [key]: null }));
     // Antigravity downloads about 100 MB from Google: the button counts it
     const progress = localHere ? localInstallProgress : aiInstallProgressOnMac;
-    const poll = driver === "antigravity" ? window.setInterval(() => void progress().then((p) => setInstallPct(p?.total ? Math.floor((p.done / p.total) * 100) : null), () => {}), 1000) : 0;
+    const poll = driver === "antigravity" ? window.setInterval(() => void progress().then((p) => setInstalls((s) => (key in s ? { ...s, [key]: p?.total ? Math.floor((p.done / p.total) * 100) : null } : s)), () => {}), 1000) : 0;
     try {
       return localHere ? await localInstall(id).then((r) => r.ok || (r.message ?? "Could not install it.")) : await installAiOnMac(id);
     } catch (e) {
       return msg(e);
     } finally {
       window.clearInterval(poll);
-      setInstallPct(null);
-      setInstalling(null);
+      setInstalls(({ [key]: _, ...rest }) => rest);
       refreshAll();
     }
   };
@@ -306,9 +304,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     if (r !== true) saveFailed(r);
     else if (!inst.enabled) patchLatest.current(inst, { enabled: true });
   };
-  const installLabel = (key: string) => (installing === key ? (installPct !== null ? `Downloading ${installPct}%` : "Installing…") : undefined);
+  const installLabel = (key: string) => (key in installs ? (installs[key] != null ? `Downloading ${installs[key]}%` : "Installing…") : undefined);
   const installButton = (inst: ProviderInstance) => (
-    <Button size="sm" variant="outline" disabled={installing !== null} onClick={() => void installHere(inst)}>
+    <Button size="sm" variant="outline" disabled={inst.id in installs} onClick={() => void installHere(inst)}>
       {installLabel(inst.id) ?? "Install"}
     </Button>
   );
@@ -573,7 +571,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           // the tab is this Mac when one of its records is (a Mac paired twice is one tab)
           canInstall={(d) => canInstall(d, tabGroup?.records.some((r) => r.id === thisMacDevice()) ? thisMacDevice() : tabDevice.id)}
           onInstall={(d) => runInstall(d, `add:${d}`)}
-          installing={installing?.startsWith("add:") ? installLabel(installing) : undefined}
+          installing={(d) => installLabel(`add:${d}`)}
         />
       )}
     </>
