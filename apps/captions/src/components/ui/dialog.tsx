@@ -44,6 +44,10 @@ function DialogOverlay({
   )
 }
 
+/** A press the Mac app turns into a window drag: its top bar's 56px strip (titleBarHeight in TitleBar.swift). */
+export const onWindowBar = (e: PointerEvent) =>
+  document.documentElement.classList.contains("mac-app") && e.button === 0 && e.clientY < 56
+
 function DialogContent({
   className,
   children,
@@ -64,6 +68,11 @@ function DialogContent({
           className
         )}
         {...props}
+        onPointerDownOutside={(e) => {
+          // the Mac app drags the window from a press on its top bar's strip (TitleBar.swift onBar): moving it is no close
+          if (onWindowBar(e.detail.originalEvent)) e.preventDefault()
+          props.onPointerDownOutside?.(e)
+        }}
       >
         {children}
         {showCloseButton && (
