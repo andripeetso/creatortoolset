@@ -199,9 +199,10 @@ if [ "${CT_SKIP_NATIVE_EDITOR:-0}" != "1" ]; then
     echo "Rust target aarch64-apple-darwin is not installed (run: rustup target add aarch64-apple-darwin)" >&2
     exit 1
   fi
+  cargo_target="${CARGO_TARGET_DIR:-$repo/apps/editor-native/target}"
   cargo build --release --target aarch64-apple-darwin --manifest-path "$repo/apps/editor-native/Cargo.toml" --bin filmcraft
   mkdir -p "$app/Contents/Helpers"
-  cp "$repo/apps/editor-native/target/aarch64-apple-darwin/release/filmcraft" "$native_editor"
+  cp "$cargo_target/aarch64-apple-darwin/release/filmcraft" "$native_editor"
   chmod +x "$native_editor"
   file -b "$native_editor" | grep -q 'arm64' || { echo "native editor helper is not arm64: $(file -b "$native_editor")" >&2; exit 1; }
 fi
