@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CreatorToolsetShared
 import Foundation
 import ImageIO
 
@@ -25,15 +26,27 @@ import ImageIO
 //   (kept here by path, size and time), and the listing again with them. The files the server answered get their
 //   card picture, hover strip and stills made here, then are indexed where they are. No file is uploaded.
 
-/// This Mac's own id, the same across pairings and servers: a UUID in the Keychain, made once.
+/// This Mac's own id, the same across pairings and servers: a UUID made once, kept in the app's defaults and the Keychain.
+/// A Keychain read that fails (after an update re-signs the app) is not "none": minting a new id there made the server
+/// see a new computer and left its providers on the old one (2026-11-30).
 enum MachineID {
     static let service = AppIdentity.keychain("machine")
-    static let value: String = {
-        if let id = DeviceVault.token(for: "machine-id", service: service) { return id }
+    static let value: String = resolve(defaults: .standard, keychain: KeychainItem.readResult(service: service, account: "machine-id")) {
+        DeviceVault.save($0, for: "machine-id", service: service)
+    }
+
+    static func resolve(defaults: UserDefaults, keychain: KeychainItem.ReadResult, save: (String) -> Void) -> String {
+        let key = "machineID"
+        if let id = defaults.string(forKey: key), !id.isEmpty { return id }
+        if case .found(let data) = keychain, let id = String(data: data, encoding: .utf8), !id.isEmpty {
+            defaults.set(id, forKey: key)
+            return id
+        }
         let id = UUID().uuidString.lowercased()
-        DeviceVault.save(id, for: "machine-id", service: service)
+        defaults.set(id, forKey: key)
+        if case .notFound = keychain { save(id) } // a failed read leaves the Keychain item as it is
         return id
-    }()
+    }
 }
 
 /// The agents, one per server with a device token here. Shell gives the servers (This Mac and the added ones).
