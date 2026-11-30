@@ -23,8 +23,9 @@ const RAMP_STEP_S = 0.1;
 /** The face text is drawn in when the plan names none of a design system's (Anton ships in public/fonts). */
 const TEXT_FONT = "Anton-Regular.ttf";
 
+const tailOf = (format: string) => `scale=out_color_matrix=bt709:out_range=tv,format=${format},setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709`;
 /** The end of every shot's filter: converted to and marked as HD colour. */
-export const TAIL = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+export const TAIL = tailOf("yuv420p");
 
 /** One stretch of steady speed of a shot: from `off` seconds into the shot, `frames` long. */
 export interface Stretch {
@@ -254,6 +255,35 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
 }
 
 /**
+ * The B-roll on V2 that shows (the track not hidden, a clip switched on with a picture and a file here) as ffmpeg inputs
+ * (from input `first` on) and a filter that lays each over `[0:v]` for exactly its own frames, into `[v]`. Ungraded, as
+ * a draft's cutaways are (preview.ts). Null when V2 draws nothing: the joined picture is then copied as it is.
+ */
+export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, first: number): { inputs: string[]; filter: string } | null {
+  if (tl.tracks.V2?.hidden) return null;
+  const items = (tl.tracks.V2?.items ?? []).filter((it) => it.enabled !== false && !!files[it.src] && !!tl.sources[it.src]?.w).sort((a, b) => a.rec - b.rec);
+  if (!items.length) return null;
+  const [num, den] = frameDuration(tl.fps);
+  const secs = (frames: number) => ((frames * num) / den).toFixed(6);
+  const inputs: string[] = [];
+  // the joined shots on the timeline's own frame grid: at 23.976 their 90 kHz stamps fall a tick off it, and a cutaway lost its last frame
+  const chains = [`[0:v]fps=${den}/${num}[v2b]`];
+  items.forEach((it, k) => {
+    const src = tl.sources[it.src]!;
+    const still = isStillSource(src);
+    // a frame more than the clip is read, then cut to the frame (trim): a source at another rate never ends one short
+    inputs.push(...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(it.len + 1)]), "-i", files[it.src]!);
+    // smaller than the frame it sits over the shot; any other takes the shot's place, as in a draft's render
+    const clear = (it.zoom ?? 1) < 1;
+    const hold = still ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
+    // it has frames only where it lies on the timeline (round: setpts cuts a fraction off, a frame early), and the overlay passes the shot elsewhere
+    chains.push(`[${first + k}:v]${hold}${shotFilter(tl, it, undefined, undefined, 0, clear)},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")},setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2_${k}]`);
+    chains.push(`${k ? `[v2m_${k - 1}]` : "[v2b]"}[v2_${k}]overlay=eof_action=pass${k === items.length - 1 ? `,${TAIL}[v]` : `[v2m_${k}]`}`);
+  });
+  return { inputs, filter: chains.join(";") };
+}
+
+/**
  * The sources on the sound tracks whose file has no sound (a screen recording made with no microphone): ffmpeg fails on
  * a map of a stream that is not there, so their clips are silence.
  */
@@ -265,8 +295,9 @@ export async function soundless(tl: Timeline, files: Record<string, string>): Pr
 }
 
 /**
- * Renders a planned timeline into `out` (.mp4): V1's shots with their effects, the linked A1 sound where a shot plays
- * its own, the song on A2 at its level under all of it, and the sound effects on A3, brought to -14 LUFS as every preview is.
+ * Renders a planned timeline into `out` (.mp4): V1's shots with their effects, the B-roll on V2 over them (the picture
+ * is encoded again only then), the linked A1 sound where a shot plays its own, the song on A2 at its level under all of
+ * it, and the sound effects on A3, brought to -14 LUFS as every preview is.
  */
 export async function renderPlanPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   const [num, den] = frameDuration(tl.fps);
@@ -348,13 +379,17 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     const mix = sfx
       ? `${songMix ? `${songMix}[m];` : ""}${sfx.filter};[sfxm]${norm}[a]`
       : songMix ? `${songMix},${norm}[a]` : `[0:a]${norm}[a]`;
+    // the B-roll's inputs come after the joined shots (0), the song (1) and the sound effects
+    const v2First = (songSrc ? 2 : 1) + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
+    const v2 = v2OverlayFilter(tl, files, v2First);
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
       ...(song && songSrc ? ["-ss", (song.in / songSrc.fps).toFixed(6), "-i", files[song.src]!] : []),
       ...(sfx?.inputs ?? []),
-      "-filter_complex", mix,
-      "-map", "0:v", "-map", "[a]",
-      "-c:v", "copy",
+      ...(v2?.inputs ?? []),
+      "-filter_complex", v2 ? `${mix};${v2.filter}` : mix,
+      "-map", v2 ? "[v]" : "0:v", "-map", "[a]",
+      ...(v2 ? ["-fps_mode", "cfr", "-video_track_timescale", "90000", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"] : ["-c:v", "copy"]),
       "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);

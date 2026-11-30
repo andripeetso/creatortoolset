@@ -12,9 +12,11 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-plan-render-"));
 process.env.DATA_DIR = dir;
 
-const { atempo, renderPlanPreview, stretchesOf, stretchFilter, TAIL } = await import("./plan-render");
-const { renderPreview } = await import("./preview");
+const { atempo, renderPlanPreview, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
+const { renderPreview, rendersOf } = await import("./preview");
 const { emptyTracks } = await import("./timeline");
+const { handCheck, NOT_RENDERED } = await import("../../src/lib/nle/check");
+const { toNle } = await import("../../src/lib/nle/draft");
 
 const tl = (items: Item[] = []): Timeline => {
   const t: Timeline = {
@@ -228,6 +230,70 @@ describe("a planned edit drawn", () => {
     expect(diff(frame(await run("zoomblur", [{ type: "zoomblur", at: 0, dur: 0.5, amount: 1 }]), 2), frame(plain, 2))).toBeGreaterThan(2);
   }, 120_000);
 
+  it("draws the B-roll on V2 over the shots, to the frame at 23.976 fps, in a file like the one with no B-roll", async () => {
+    const [black, moving, card] = ["black24.mp4", "moving24.mp4", "card.png"].map((f) => path.join(dir, f));
+    ff("-f", "lavfi", "-i", "color=c=black:s=320x180:r=24000/1001:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", black);
+    ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=24000/1001:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", moving);
+    ff("-f", "lavfi", "-i", "color=c=white:s=320x180", "-frames:v", "1", card);
+    const src = (id: string, dur = 72) => ({ versionId: id, name: id, fps: 23.976, tc: 0, dur, w: 320, h: 180 });
+    const t: Timeline = { name: "Rolls v1", fps: 23.976, width: 320, height: 180, sources: { black: src("black"), moving: src("moving"), card: src("card", 0), song: tl().sources.song! }, tracks: emptyTracks(), markers: [], plan: { kind: "hard edit" } };
+    // shots of 5, 6 and 37 frames: joined, their stamps fall a tick off the frame grid, and a cutaway lost its last frame
+    t.tracks.V1.items = [{ src: "black", in: 0, len: 5, rec: 0 }, { src: "black", in: 5, len: 6, rec: 5 }, { src: "black", in: 11, len: 37, rec: 11 }];
+    // a clip that fills the frame over frames 12-23, then a still at half size over frames 30-35
+    t.tracks.V2.items = [{ src: "moving", in: 6, len: 12, rec: 12 }, { src: "card", in: 0, len: 6, rec: 30, zoom: 0.5 }];
+    t.tracks.A2.items = [{ src: "song", in: 0, len: 48, rec: 0 }];
+    t.tracks.A3.items = [{ src: "song", in: 0, len: 6, rec: 24 }];
+    const files = { black, moving, card, song };
+    const SIZE = 320 * 180;
+    const frames = (file: string) => {
+      const b = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-f", "rawvideo", "-pix_fmt", "gray", "-"], { maxBuffer: 1 << 26 });
+      return Array.from({ length: b.length / SIZE }, (_, n) => b.subarray(n * SIZE, (n + 1) * SIZE));
+    };
+    const diff = (a: Buffer, b: Buffer) => a.reduce((n, x, i) => n + Math.abs(x - b[i]!), 0) / a.length;
+    const shape = (file: string) => probe(file, "-select_streams", "v:0", "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate,time_base,color_space,color_range", "-of", "csv=p=0");
+
+    // with the song and a sound effect before them, the B-roll's files are inputs 3 and 4
+    const out = path.join(dir, "v2.mp4");
+    await renderPreview(t, files, out);
+    const got = frames(out);
+    const from = frames(moving);
+    expect(got).toHaveLength(48);
+    expect(Math.abs(Number(probe(out, "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0")) - (48 * 1001) / 24000)).toBeLessThan(0.02);
+    // the shot shows up to the frame before the clip and from the frame after it; each frame between is the clip's own
+    expect(mean(got[11]!)).toBeLessThan(30);
+    expect(mean(got[24]!)).toBeLessThan(30);
+    for (let j = 0; j < 12; j++) {
+      const near = [5 + j, 6 + j, 7 + j].map((n) => diff(got[12 + j]!, from[n]!));
+      expect(near.indexOf(Math.min(...near)), `frame ${12 + j}`).toBe(1);
+    }
+    // the still sits in the middle of the shot for its six frames, and the shot shows around it
+    const px = (b: Buffer, x: number, y: number) => b[y * 320 + x]!;
+    for (const n of [30, 35]) {
+      expect(px(got[n]!, 160, 90)).toBeGreaterThan(220);
+      expect(px(got[n]!, 20, 20)).toBeLessThan(30);
+    }
+    expect(px(got[29]!, 160, 90)).toBeLessThan(30);
+    expect(px(got[36]!, 160, 90)).toBeLessThan(30);
+
+    // the track hidden: the joined picture is copied, and the file has the same shape
+    const hidden = structuredClone(t);
+    hidden.tracks.V2.hidden = true;
+    const copied = path.join(dir, "v2-hidden.mp4");
+    await renderPlanPreview(hidden, files, copied);
+    expect(mean(frames(copied)[12]!)).toBeLessThan(30);
+    expect(shape(out)).toBe(shape(copied));
+
+    // no song and no sound effect: the B-roll's file is input 1
+    const bare = structuredClone(t);
+    bare.tracks.A2.items = [];
+    bare.tracks.A3.items = [];
+    const alone = path.join(dir, "v2-alone.mp4");
+    await renderPlanPreview(bare, files, alone);
+    const lone = frames(alone);
+    expect(lone).toHaveLength(48);
+    expect(diff(lone[12]!, from[6]!)).toBeLessThan(diff(lone[12]!, lone[11]!) / 3);
+  }, 120_000);
+
   it("keeps exact frame count and duration for stutter/freeze at 29.97 fps", async () => {
     const ntsc = path.join(dir, "ntsc.mp4");
     ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", ntsc);
@@ -248,6 +314,49 @@ describe("a planned edit drawn", () => {
     const dur = Number(probe(out, "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0"));
     expect(Math.abs(dur - (60 * 1001) / 30000)).toBeLessThan(0.02);
   }, 120_000);
+});
+
+describe("the B-roll on V2 of a planned edit", () => {
+  const broll = (over: Partial<Item> = {}): Item => ({ src: "game", in: 30, len: 15, rec: 15, ...over });
+  const withV2 = (items: Item[]): Timeline => {
+    const t = tl([shot([], { len: 90 })]);
+    t.sources.card = { versionId: "card", name: "Card", fps: 30, tc: 0, dur: 0, w: 320, h: 180 };
+    t.tracks.V2.items = items;
+    return t;
+  };
+  const files = { game: "/f/game.mp4", card: "/f/card.png" };
+
+  it("is nothing to draw when V2 is hidden, empty, all switched off or has no file here", () => {
+    const hidden = withV2([broll()]);
+    hidden.tracks.V2.hidden = true;
+    expect(v2OverlayFilter(hidden, files, 1)).toBeNull();
+    expect(v2OverlayFilter(withV2([]), files, 1)).toBeNull();
+    expect(v2OverlayFilter(withV2([broll({ enabled: false })]), files, 1)).toBeNull();
+    expect(v2OverlayFilter(withV2([broll()]), {}, 1)).toBeNull();
+  });
+
+  it("lays two clips over the joined shots, each for exactly its own frames, ungraded, from the input it is told", () => {
+    // a still at half size after a clip that fills the frame, given out of order
+    const v2 = v2OverlayFilter(withV2([broll({ src: "card", in: 0, rec: 45, zoom: 0.5 }), broll()]), files, 3)!;
+    // the clip from its in point, a frame over its length; the still as it is, held by the filter
+    expect(v2.inputs).toEqual(["-ss", "1.000000", "-t", "0.533333", "-i", "/f/game.mp4", "-i", "/f/card.png"]);
+    expect(v2.filter.split(";")).toEqual([
+      "[0:v]fps=30/1[v2b]",
+      `[3:v]scale=320:180,crop=320:180:0:0,pad=320:180:0:0:black,setsar=1,fps=30/1,format=yuv420p,trim=end_frame=15,${TAIL},setpts=PTS-STARTPTS+round(0.500000/TB)[v2_0]`,
+      "[v2b][v2_0]overlay=eof_action=pass[v2m_0]",
+      `[4:v]trim=end_frame=1,tpad=stop=-1:stop_mode=clone,scale=160:90,crop=160:90:0:0,format=yuva420p,pad=320:180:80:45:black@0,setsar=1,fps=30/1,format=yuva420p,trim=end_frame=15,${TAIL.replace("yuv420p", "yuva420p")},setpts=PTS-STARTPTS+round(1.500000/TB)[v2_1]`,
+      `[v2m_0][v2_1]overlay=eof_action=pass,${TAIL}[v]`,
+    ]);
+  });
+
+  it("is in what a planned edit's render draws, so the save takes a clip dragged onto V2", () => {
+    const t = withV2([broll()]);
+    expect(rendersOf(t).tracks.V2).toEqual(["zoom", "tilt", "pan", "enabled", "hidden"]);
+    expect(handCheck(toNle(t), rendersOf(t))).toEqual([]);
+    // a server that draws no V2 for it refuses the same timeline
+    const { V2: _, ...rest } = rendersOf(t).tracks;
+    expect(handCheck(toNle(t), { ...rendersOf(t), tracks: rest })).toEqual([`${NOT_RENDERED}: V2`]);
+  });
 });
 
 describe("the sound effects on A3 are heard in the preview", () => {

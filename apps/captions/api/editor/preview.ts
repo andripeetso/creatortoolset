@@ -61,7 +61,7 @@ export function rendersOf(tl: Timeline): Renders {
   return {
     edj_version: RENDERS_EDJ,
     tracks: tl.plan
-      ? { V1: ["zoom", "speed"], A1: ["gain_db"], A2: ["gain_db"], A3: SOUND }
+      ? { V1: ["zoom", "speed"], V2: ["zoom", "tilt", "pan", "enabled", "hidden"], A1: ["gain_db"], A2: ["gain_db"], A3: SOUND }
       : { V1: ["zoom", "tilt", "pan", "fade_in", "fade_out", "enabled", "freeze"], V2: ["zoom", "tilt", "pan", "enabled", "hidden"], A1: SOUND, A2: SOUND, A3: SOUND },
   };
 }
