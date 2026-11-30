@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { AlertCircle, Check, ChevronRight, CornerUpLeft, Download, Eye, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
+import { AlertCircle, Check, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
 import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -43,7 +43,8 @@ import { usePageNote } from "@/lib/page-context";
 import { clientId, onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { describeChanges } from "@contracts/edit-summary";
-import { ChatFoot, RoundBar } from "./DraftChatBars";
+import { draftName } from "@/lib/editor-takes";
+import { ChatFoot, RoundBar, Versions } from "./DraftChatBars";
 import { versionTitle } from "./ProjectView";
 import { TakePicker } from "./TakePicker";
 import { dropOf, useDraftFiles } from "./DraftFiles";
@@ -768,6 +769,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     a.download = "";
     a.click();
   };
+  const downloadOtio = () => {
+    if (!localCount) triggerOtioDownload();
+    else if (editable) openIngestFunnel("export", triggerOtioDownload);
+    else toast.error("Local clips must be processed into the Media Library before exporting.");
+  };
 
   const approveDisabled = !editable || !filed || nativeDirty || !!making || nativeAction !== null;
   const approveTitle = nativeDirty
@@ -782,7 +788,18 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     // text colour is set here again, or what inherits it keeps the light look's dark text
     <div className={inNativeMode ? "dark flex h-dvh flex-col text-foreground" : "flex h-dvh flex-col"} data-fills-window={inNativeMode || undefined}>
       {/* the edit's name is the way to its page (its versions, Review, downloads); Editor goes to the list */}
-      <AppBar tool="Editor" trail={e ? <><Link to={`/editor/${id}`} className="min-w-0 truncate text-zinc-500 hover:text-foreground">{e.name}</Link><ChevronRight className="mx-1.5 h-4 w-4 shrink-0 text-zinc-500" /><span className="truncate">{title}</span></> : title}>
+      <AppBar tool="Editor" trail={e ? (
+        <>
+          <Link to={`/editor/${id}`} className="min-w-0 truncate text-zinc-500 hover:text-foreground">{e.name}</Link>
+          <ChevronRight className="mx-1.5 h-4 w-4 shrink-0 text-zinc-500" />
+          {/* the version by its short name: its plan's title is a sentence (the tooltip has it) */}
+          <span className="truncate" title={title}>{draftName(e, name)}</span>
+          {inNativeMode && (
+            <Versions e={e} name={name} className="ml-2 font-normal tracking-normal"
+              go={(v) => void confirmDiscardNativeEdits().then((ok) => ok && navigate(`/editor/${e.id}/${encodeURIComponent(v)}`))} />
+          )}
+        </>
+      ) : title}>
         {editable && localCount > 0 && (
           <Button
             type="button"
@@ -808,34 +825,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               Save
               {nativeDirty && <span role="img" aria-label="Unsaved changes" className="size-1.5 rounded-full bg-amber-400" />}
             </Button>
-          </>
-        )}
-        <a
-          href={exportUrl(id, name, "otio")}
-          download
-          onClick={(ev) => {
-            if (localCount > 0) {
-              ev.preventDefault();
-              if (editable) openIngestFunnel("export", triggerOtioDownload);
-              else toast.error("Local clips must be processed into the Media Library before exporting.");
-            }
-          }}
-          className="hidden items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:bg-zinc-500/10 hover:text-foreground sm:inline-flex"
-        >
-          <Download className="h-3.5 w-3.5" /> .otio
-        </a>
-        {filed && (
-          <Button asChild size="sm" variant="outline">
-            <Link to={`/review/${filed.assetId}?v=${filed.n}`}><Eye className="h-4 w-4" /> <span className="hidden md:inline">In Review</span></Link>
-          </Button>
-        )}
-        {showNative && editable && (
-          <>
-            <Button type="button" size="sm" variant="outline" disabled={nativeAction !== null || !!making} onClick={() => void handleNativeSendBack()}
-              title="Save your changes and open Chat to say what should change">
-              {nativeAction === "back" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CornerUpLeft className="h-4 w-4" />}
-              <span className="hidden md:inline">Send back</span>
-            </Button>
             <Button type="button" size="sm" disabled={approveDisabled} onClick={() => void handleNativeApprove()} title={approveTitle}
               className="bg-emerald-600 text-white hover:bg-emerald-500">
               {nativeAction === "approve" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
@@ -843,19 +832,27 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             </Button>
           </>
         )}
-        {editable && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="ghost" aria-label="More" className="px-2"><MoreHorizontal className="h-4 w-4" /></Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={duplicate}>Duplicate</DropdownMenuItem>
-              <DropdownMenuItem onSelect={rename}>Rename</DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem className="text-red-500" onSelect={remove}>Delete</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="ghost" aria-label="More" className="px-2"><MoreHorizontal className="h-4 w-4" /></Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {showNative && editable && (
+              <DropdownMenuItem disabled={nativeAction !== null || !!making} onSelect={() => void handleNativeSendBack()}>Send back</DropdownMenuItem>
+            )}
+            {filed && <DropdownMenuItem asChild><Link to={`/review/${filed.assetId}?v=${filed.n}`}>Open in Review</Link></DropdownMenuItem>}
+            <DropdownMenuItem onSelect={downloadOtio}>Download timeline (.otio)</DropdownMenuItem>
+            {editable && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={duplicate}>Duplicate</DropdownMenuItem>
+                <DropdownMenuItem onSelect={rename}>Rename</DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem className="text-red-500" onSelect={remove}>Delete</DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
       </AppBar>
       <div className="flex min-h-0 flex-1 flex-col">
         <LocalIngestFunnel
@@ -887,33 +884,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         />
         {inNativeMode ? (
           <>
-            {e && (
-              <div
-                className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800/80 bg-zinc-950 px-3 text-zinc-100"
-                onClickCapture={(ev) => {
-                  if (!nativeDirtyRef.current) return;
-                  const btn = (ev.target as HTMLElement | null)?.closest('span[role="group"][aria-label="Versions"] button');
-                  if (!btn || btn.getAttribute("aria-pressed") === "true" || (btn as HTMLButtonElement).disabled) return;
-                  ev.stopPropagation();
-                  ev.preventDefault();
-                  const group = btn.closest('span[role="group"][aria-label="Versions"]');
-                  const buttons = group ? Array.from(group.querySelectorAll("button")) : [];
-                  const idx = buttons.indexOf(btn as HTMLButtonElement);
-                  const visibleVersions = e.plans.filter(
-                    (p) =>
-                      !e.marks?.[p.name]?.trashedAt &&
-                      (e.drafts.includes(p.name) || e.jobs.some((j) => j.variant === p.name && (j.state === "queued" || j.state === "running"))),
-                  );
-                  const target = idx >= 0 ? visibleVersions[idx]?.name : undefined;
-                  if (!target || target === name) return;
-                  void confirmDiscardNativeEdits().then((ok) => {
-                    if (ok) navigate(`/editor/${e.id}/${encodeURIComponent(target)}`);
-                  });
-                }}
-              >
-                <RoundBar e={e} name={name} />
-              </div>
-            )}
             {/* the Mac app draws the editor under this: while it is open nothing is painted here, up to <html> (index.css) */}
             <div ref={hostSlotRef} data-editor-slot={showNative ? "open" : ""} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-3${showNative ? "" : " bg-background"}`}>
               {nativePhase === "error" ? (

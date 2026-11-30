@@ -465,10 +465,11 @@ describe("the public timeline page on the editor", () => {
       const ingestBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Process & ingest (2)"));
       expect(ingestBtn).toBeTruthy();
 
-      // Clicking .otio intercepts the download and opens the guided funnel in export mode
-      const otioLink = [...host.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent?.includes(".otio"))!;
-      expect(otioLink).toBeTruthy();
-      await act(async () => otioLink.click());
+      // Download timeline (.otio), in the bar's More menu, intercepts the download and opens the guided funnel in export mode
+      await act(async () => void host.querySelector('button[aria-label="More"]')!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+      const otioItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((a) => a.textContent?.includes(".otio"))!;
+      expect(otioItem).toBeTruthy();
+      await act(async () => otioItem.click());
       await flush();
       expect(document.body.textContent).toContain("Process & ingest to Media Library");
       expect(document.body.textContent).toContain("Exporting .otio needs every clip on this timeline");
@@ -587,6 +588,10 @@ describe("in a Mac app that draws the editor in its window", () => {
       expect(host.querySelector('[data-editor-slot="open"]')?.closest(".dark")).not.toBeNull();
       expect(host.querySelector("[data-lane]")).toBeNull();
       expect(host.textContent).not.toMatch(/Native|Web Editor/);
+      // one bar over the editor, with Save and Approve: the rest is in its More menu
+      expect(host.querySelector('[data-editor-slot="open"]')?.previousElementSibling).toBeNull();
+      expect(host.querySelector("header")?.textContent).toMatch(/Save.*Approve/);
+      expect(host.querySelector("header")?.textContent).not.toMatch(/Send back|otio|Review/);
       const shown = { visible: true, ...SLOT, interactive: true, holes: [] };
       const opened = JSON.parse(sent.find((m) => m.startsWith("native-editor:open:"))!.slice("native-editor:open:".length));
       expect(opened).toMatchObject({ editId: "e1", draftName: "v1", rect: shown });

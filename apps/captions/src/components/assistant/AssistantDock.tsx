@@ -6,6 +6,7 @@ import { isLimitLine } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { chatAddInPlace, chatWhereTheyAre } from "@/pages/library/Import";
 import { Input } from "@/components/ui/input";
 import { useMe } from "@/lib/auth";
@@ -187,8 +188,12 @@ export function AssistantDock() {
   const remind = !!setup && left.length > 0 && remindersOn(setup, reminders);
   // Hide pressed: the question, then what was answered (its reply stays until the chat is next drawn)
   const [hiding, setHiding] = useState<"ask" | RemindLater | null>(null);
+  // the bubble's own Hide (its right-click menu): off until the page is next loaded, the chat is opened another way
+  // (chat mode, Send back) or a reply needs reading
+  const [bubbleOff, setBubbleOff] = useState(false);
   useEffect(() => {
     if (collapsed) setHiding(null);
+    else setBubbleOff(false);
   }, [collapsed]);
   const welcome = useWelcome({
     open: !collapsed || chatMode,
@@ -732,45 +737,53 @@ export function AssistantDock() {
   const corner = cornerOf(place);
 
   if (collapsed && !chatMode) {
+    if (bubbleOff && !unread) return null;
     return (
-      <>
-        <button
-          ref={bubbleRef}
-          type="button"
-          onPointerDown={bubbleThrow.onPointerDown}
-          onClick={() => {
-            if (bubbleThrow.dragged.current) return;
-            setSeenId(last?.id ?? null);
-            openAssistant();
-          }}
-          aria-label={asking ? "Open the assistant: needs an answer" : unread ? "Open the assistant: a new reply" : "Open the assistant"}
-          // opening the chat keeps the clips picked in the Media Library: they are what gets dragged in next
-          data-keep-picked
-          style={tint}
-          title="Assistant · drag to move"
-          data-assistant-dock
-          // which corner it is in, for what else stands in the corners (a toast keeps clear of it, index.css)
-          data-corner={corner}
-          className={cn(
-            "group pointer-events-auto fixed z-[55] size-14 touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-            "motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-50 motion-safe:duration-300",
-            BUBBLE_AT[corner],
-          )}
-        >
-          <span
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <button
+            ref={bubbleRef}
+            type="button"
+            onPointerDown={bubbleThrow.onPointerDown}
+            onClick={() => {
+              if (bubbleThrow.dragged.current) return;
+              setSeenId(last?.id ?? null);
+              openAssistant();
+            }}
+            aria-label={asking ? "Open the assistant: needs an answer" : unread ? "Open the assistant: a new reply" : "Open the assistant"}
+            // opening the chat keeps the clips picked in the Media Library: they are what gets dragged in next
+            data-keep-picked
+            style={tint}
+            title="Assistant · drag to move, right-click to hide"
+            data-assistant-dock
+            // which corner it is in, for what else stands in the corners (a toast keeps clear of it, index.css)
+            data-corner={corner}
             className={cn(
-              "relative flex size-full items-center justify-center rounded-full bg-[var(--tint)] text-white shadow-lg shadow-black/25",
-              "transition-transform duration-300 ease-[cubic-bezier(.3,1.6,.5,1)] group-hover:scale-110 group-active:scale-95",
-              unread && "motion-safe:animate-[ct-nudge_0.9s_ease-out_2]",
+              "group pointer-events-auto fixed z-[55] size-14 touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+              "motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-50 motion-safe:duration-300",
+              BUBBLE_AT[corner],
             )}
           >
-            <MessageCircle className="size-6 transition-transform duration-300 group-hover:-rotate-12" aria-hidden />
-            {unread && <span className={cn("absolute top-0.5 right-0.5 size-3.5 rounded-full border-2 border-background", asking ? "bg-amber-400" : "bg-emerald-400")} aria-hidden />}
-          </span>
-        </button>
+            <span
+              className={cn(
+                "relative flex size-full items-center justify-center rounded-full bg-[var(--tint)] text-white shadow-lg shadow-black/25",
+                "transition-transform duration-300 ease-[cubic-bezier(.3,1.6,.5,1)] group-hover:scale-110 group-active:scale-95",
+                unread && "motion-safe:animate-[ct-nudge_0.9s_ease-out_2]",
+              )}
+            >
+              <MessageCircle className="size-6 transition-transform duration-300 group-hover:-rotate-12" aria-hidden />
+              {unread && <span className={cn("absolute top-0.5 right-0.5 size-3.5 rounded-full border-2 border-background", asking ? "bg-amber-400" : "bg-emerald-400")} aria-hidden />}
+            </span>
+          </button>
+        </ContextMenuTrigger>
+        {/* over the bubble (z-55), which it opens on */}
+        <ContextMenuContent className="z-[60]">
+          {/* read first: an unread reply would bring it straight back */}
+          <ContextMenuItem onSelect={() => { setSeenId(last?.id ?? null); setBubbleOff(true); }}>Hide until restart</ContextMenuItem>
+        </ContextMenuContent>
         {/* the one "I'm here if you need me" after the welcome, once */}
         {welcome.pillDue && <WelcomePill corner={corner} onOpen={openAssistant} onDone={welcome.pillDone} />}
-      </>
+      </ContextMenu>
     );
   }
 

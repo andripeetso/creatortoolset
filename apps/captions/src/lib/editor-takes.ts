@@ -162,3 +162,6 @@ export function swapTake(tl: NleTimeline, line: string, lines: string[], to: Tak
   const markers = tl.markers?.map((m) => (m.frame >= c ? { ...m, frame: Math.max(c, m.frame + d) } : m));
   return fixTrans(withKeys({ ...tl, sources, tracks, ...(markers ? { markers } : {}) }));
 }
+
+/** What a version is called in a bar: the name the person gave it, else `Draft 2` (its Review version). */
+export const draftName = (e: Pick<Edit, "marks" | "previews">, name: string) => e.marks?.[name]?.label || `Draft ${e.previews[name]?.n ?? 1}`;

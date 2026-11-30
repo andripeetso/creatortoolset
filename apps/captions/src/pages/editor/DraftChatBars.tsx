@@ -1,13 +1,12 @@
-import { useEffect, useState } from "react";
-import { useLocation, useNavigate } from "react-router";
+import { useState } from "react";
+import { useNavigate } from "react-router";
 import { toast } from "sonner";
-import { Check, CornerUpLeft, Loader2, MessagesSquare } from "lucide-react";
+import { Check, CornerUpLeft, Loader2 } from "lucide-react";
 import type { Draft, Edit } from "@contracts/editor";
 import type { NleFoot } from "@/components/nle/NleEditor";
 import { approveCut } from "@/components/assistant/VideoCard";
 import { askAbout } from "@/lib/assistant";
-import { getEditChat } from "@/lib/editor";
-import { letterOf } from "@/lib/editor-takes";
+import { draftName, letterOf } from "@/lib/editor-takes";
 import { cn } from "@/lib/utils";
 import { versionTitle } from "./ProjectView";
 
@@ -16,40 +15,32 @@ import { versionTitle } from "./ProjectView";
 
 const making = (e: Edit, v: string) => e.jobs.some((j) => j.variant === v && (j.state === "queued" || j.state === "running"));
 
-/** `Draft 2` (its Review version) and `Version A | Version B` (a spinner on one being made), and this edit's chat. */
-export function RoundBar({ e, name }: { e: Edit; name: string }) {
+/** `Version A | Version B` (a spinner on one being made), nothing while there is one. `go` opens one in place of the plain move. */
+export function Versions({ e, name, go, className }: { e: Edit; name: string; go?: (v: string) => void; className?: string }) {
   const navigate = useNavigate();
-  const { pathname } = useLocation();
   const versions = e.plans.filter((p) => !e.marks?.[p.name]?.trashedAt && (e.drafts.includes(p.name) || making(e, p.name)));
-  // the newest chat about this edit (one the phone or a chat made it from), to open beside it
-  const [chat, setChat] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    getEditChat(e.id).then((v) => live && setChat(v.chat ?? null), () => {});
-    return () => void (live = false);
-  }, [e.id]);
-  const open = (v: string) => v !== name && navigate(`/editor/${e.id}/${v}`);
+  if (versions.length < 2) return null;
+  const open = (v: string) => v !== name && (go ? go(v) : navigate(`/editor/${e.id}/${v}`));
+  return (
+    <span role="group" aria-label="Versions" className={cn("inline-flex min-w-0 shrink overflow-x-auto rounded-md border border-zinc-700/70 p-0.5 [scrollbar-width:none]", className)}>
+      {versions.map((p) => (
+        <button key={p.name} type="button" aria-pressed={p.name === name} disabled={!e.drafts.includes(p.name)} onClick={() => open(p.name)}
+          title={e.drafts.includes(p.name) ? versionTitle(e, p.name) : "Being made"}
+          className={cn("inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[5px] px-2.5 text-[12px] disabled:opacity-60",
+            p.name === name ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-100")}>
+          {making(e, p.name) && <Loader2 className="size-3 animate-spin" />}Version {letterOf(e, p.name)}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+/** Over the web editor's viewer: the draft and its versions. */
+export function RoundBar({ e, name }: { e: Edit; name: string }) {
   return (
     <>
-      <span className="shrink-0 px-1 text-[13px] font-semibold text-zinc-100">Draft {e.previews[name]?.n ?? 1}</span>
-      {versions.length > 1 && (
-        <span role="group" aria-label="Versions" className="inline-flex min-w-0 shrink overflow-x-auto rounded-md border border-zinc-700/70 p-0.5 [scrollbar-width:none]">
-          {versions.map((p) => (
-            <button key={p.name} type="button" aria-pressed={p.name === name} disabled={!e.drafts.includes(p.name)} onClick={() => open(p.name)}
-              title={e.drafts.includes(p.name) ? versionTitle(e, p.name) : "Being made"}
-              className={cn("inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[5px] px-2.5 text-[12px] disabled:opacity-60",
-                p.name === name ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-100")}>
-              {making(e, p.name) && <Loader2 className="size-3 animate-spin" />}Version {letterOf(e, p.name)}
-            </button>
-          ))}
-        </span>
-      )}
-      {chat && (
-        <button type="button" onClick={() => navigate(`${pathname}?chat=${encodeURIComponent(chat)}`)} title="Open the chat about this edit"
-          className="ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] text-zinc-300 hover:bg-white/[0.06]">
-          <MessagesSquare className="size-3.5" /> This edit's chat
-        </button>
-      )}
+      <span className="shrink-0 px-1 text-[13px] font-semibold text-zinc-100">{draftName(e, name)}</span>
+      <Versions e={e} name={name} />
     </>
   );
 }
