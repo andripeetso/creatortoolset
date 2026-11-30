@@ -127,7 +127,7 @@ const versionsText = (n: number) => `${n} ${n === 1 ? "version" : "versions"}`;
  * api/editor/projects.ts), shown first, then the edits in none. The folders in a sidebar, search, sort, cards or rows.
  * A project opens its own page (/editor/p/<folder>), an edit its page, and a timeline cut by hand that timeline
  * (openOf). Right-click an edit: Open timeline, Show versions, Move to, Rename, Delete (Undo); a project: Rename,
- * Delete (Undo).
+ * Delete (its edits too; Undo brings all back).
  */
 function EditorList() {
   // Read (Settings → Team → Access): edits and styles open to look at; nothing is created, moved, dropped in or changed
@@ -162,7 +162,8 @@ function EditorList() {
   }, [edits]);
   const by = makers.some((m) => m.id === madeBy) ? madeBy : "";
   // the open folder's edits (every folder's when searching); the server sends them newest change first
-  const folders = useToolFolders("editor", edits ?? [], find);
+  // deleting a project deletes its edits too; Undo brings them back with it
+  const folders = useToolFolders("editor", edits ?? [], find, true, { del: (id) => deleteEdit(id).finally(() => void list.refresh()), restore: (id) => restoreEdit(id).finally(() => void list.refresh()) });
   const shown = folders.here.filter((e) => matches(find, e.name) && (!by || e.createdBy === by)).sort((a, b) => (sort === "name" ? byName(a, b) : 0));
   const anything = !!edits?.length || folders.folders.length > 0 || !!folders.open;
   const firstPicture = (id: string) => {

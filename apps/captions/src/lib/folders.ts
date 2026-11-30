@@ -30,8 +30,17 @@ export const moveItems = (t: FolderTool, ids: string[], folderId: string | null)
 
 const EMPTY: ToolFolders = { folders: [], items: {} };
 
-/** `enabled` false: no folders asked for (a page used without an account). */
-export function useToolFolders<T extends { id: string }>(tool: FolderTool, items: T[], q: string, enabled = true) {
+/** What deleting a folder does to the items in it, for a tool whose items have a trash. */
+export interface FolderTrash {
+  del: (id: string) => Promise<unknown>;
+  restore: (id: string) => Promise<unknown>;
+}
+
+/**
+ * `enabled` false: no folders asked for (a page used without an account). `trash`: deleting a folder deletes the items
+ * in it too (the Editor's projects), and its Undo brings them back; without it they move up one level.
+ */
+export function useToolFolders<T extends { id: string }>(tool: FolderTool, items: T[], q: string, enabled = true, trash?: FolderTrash) {
   const [params] = useSearchParams();
   const { pathname } = useLocation();
   const load = useCachedLoad<ToolFolders>(enabled ? url(tool) : null, () => getFolders(tool));
@@ -88,13 +97,15 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
       set((d) => ({ ...d, folders: d.folders.map((x) => (x.id === f.id ? { ...x, name } : x)) }));
       await patchFolder(tool, f.id, { name }).finally(again);
     },
-    /** No question first: what was in it moves up one level, and ⌘Z makes the folder again with all of it back inside. */
+    /** No question first: what was in it moves up one level (or is deleted, with `trash`), and ⌘Z makes the folder again with all of it back inside. */
     remove: async (f: ToolFolder) => {
       const items = Object.keys(data.items).filter((id) => data.items[id] === f.id);
       const kids = data.folders.filter((x) => x.parentId === f.id);
       set((d) => ({ ...d, folders: d.folders.filter((x) => x.id !== f.id) }));
+      const gone = trash ? (await Promise.allSettled(inside(f.id).map((i) => trash.del(i.id).then(() => i.id)))).flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])) : [];
       await deleteFolder(tool, f.id).finally(again);
       undoable("folder deleted", async () => {
+        await Promise.all(gone.map((id) => trash!.restore(id)));
         const back = await makeFolder(tool, f.name, f.parentId);
         await Promise.all([items.length ? moveItems(tool, items, back.id) : null, ...kids.map((k) => patchFolder(tool, k.id, { parentId: back.id }))]).finally(again);
       });
