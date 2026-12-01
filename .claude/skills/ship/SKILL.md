@@ -10,9 +10,11 @@ Only when the maintainer asked for it in this conversation. AGENTS.md, "Releases
 1. **Version.** `gh release list --limit 1` gives the last one. Any new feature since: `0.<minor+1>.0`, fixes only:
    `0.<minor>.<patch+1>`. `CRITICAL=1` only when the maintainer says so, or the release fixes data loss, a broken
    link to the server, or an app that does not open.
-2. **Wait for the other agents.** `git status --short`: every change not committed is another agent's work in
-   progress. Ask the maintainer which features are done; wait until those are committed. Never commit, stash or
-   reset another agent's files.
+2. **Check branch and other agents.** Confirm `HEAD` is on `main` (never ship from a stray branch). Check
+   `git status --short` and file modification times: active edits are another agent's work in progress, while files
+   untouched for >30 minutes may be finished work a closed chat forgot to commit. List what is uncommitted and ask the
+   maintainer which groups should be committed vs left alone. Never commit, stash or reset another agent's files
+   without asking.
 3. **Pull.** `git pull --ff-only`. It leaves the other agents' changes as they are, and stops without touching
    anything when one is in the way or main has gone two ways: then ask. No stash, no rebase.
 4. **Push and wait for CI.** `git push`, then wait until `gh run list --commit "$(git rev-parse HEAD)" --workflow

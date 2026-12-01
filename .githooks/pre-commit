@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
 # Pre-commit gate. Enable once per clone: git config core.hooksPath .githooks
-# 1. scripts/check-public.sh: no private names, hosts, addresses or ids in the files git would commit, no private file names,
+# 1. When creatortoolset.lockMain=true, refuse commits off `main` in the primary checkout (linked worktrees stay free
+#    to use branches; set ALLOW_NON_MAIN=1 for an intentional one-off override).
+# 2. scripts/check-public.sh: no private names, hosts, addresses or ids in the files git would commit, no private file names,
 #    and no secrets (gitleaks is required; the guard fails without it).
-# 2. gitleaks on the staged lines: no key or token. A false positive: add `# gitleaks:allow` on that line.
+# 3. gitleaks on the staged lines: no key or token. A false positive: add `# gitleaks:allow` on that line.
+if [ "${ALLOW_NON_MAIN:-0}" != "1" ] && [ "$(git config --bool creatortoolset.lockMain 2>/dev/null)" = "true" ]; then
+  git_dir="$(git rev-parse --path-format=absolute --git-dir)"
+  common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+  if [ "$git_dir" = "$common_dir" ]; then
+    branch="$(git symbolic-ref --short -q HEAD || echo DETACHED)"
+    if [ "$branch" != "main" ]; then
+      echo "pre-commit: primary checkout is locked to 'main' (currently on '$branch')." >&2
+      echo "Switch back with 'git switch main', or use a separate git worktree for feature branches." >&2
+      exit 1
+    fi
+  fi
+fi
 root="$(git rev-parse --show-toplevel)"
 "$root/scripts/check-public.sh" || exit 1
 exec gitleaks git --pre-commit --staged --redact --no-banner -v

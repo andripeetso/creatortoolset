@@ -176,18 +176,29 @@ written in the pull request.
 Often several agents work in this one folder on `main` at once, each on its own feature. The changes in the folder
 that are not yours are another agent's unfinished work.
 
-- Commit only what you changed, by path: `git commit -- <your files>`. Never `git add -A`, `commit -a`, a stash, a
-  checkout or a reset of files you did not change. In a file another agent also changed, commit your own lines only,
-  through an index of your own, so what another agent staged stays out: `export GIT_INDEX_FILE=<scratch>/index`,
-  `git read-tree HEAD`, `git apply --cached <a patch of your lines>`, `git commit`, then `unset GIT_INDEX_FILE` and
+- **Stay on `main`.** Never create or switch branches (`git checkout -b`, `git switch`) in this shared checkout:
+  moving `HEAD` pulls every other agent in the folder off `main`. If a large multi-day rewrite truly needs a branch,
+  use a separate worktree and open a draft PR on its first commit so it stays visible. In a shared primary checkout,
+  `git config creatortoolset.lockMain true` makes `.githooks/pre-commit` refuse commits off `main` (while still
+  allowing branches in linked worktrees).
+- **Commit your finished work before stopping.** Whenever you finish a task or `fix all` and the tests for your changed
+  files pass, commit your own files by path (`git commit -- <your files>`) without asking "Want me to commit?". Never
+  leave finished edits uncommitted in the shared tree (only skip committing if tests fail or the maintainer explicitly
+  asked not to commit). End your reply with the commit SHA(s) — no SHA means not saved yet.
+- **Never touch other agents' files.** Commit only what you changed, by path: `git commit -- <your files>`. Never
+  `git add -A`, `commit -a`, `git stash`, `git checkout -- .`, or `git reset` files you did not change. In a file
+  another agent also changed, commit your own lines only, through an index of your own, so what another agent staged
+  stays out: `export GIT_INDEX_FILE=<scratch>/index`, `git read-tree HEAD`,
+  `git apply --cached <a patch of your lines>`, `git commit`, then `unset GIT_INDEX_FILE` and
   `git reset -q -- <the file>`.
 - Run the tests of the files you changed before you commit. A failure in a file you did not touch may be another
   agent halfway through: say so rather than change it.
-- After a push, check CI on your commit (`gh run list --commit <sha>`) and fix what you broke. A server that deploys
-  from `main` takes a push live without a release.
+- **Push safely.** Never `git pull --rebase` or `--autostash` while other agents' uncommitted files exist in the
+  folder. After a push, check CI on your commit (`gh run list --commit <sha>`) and fix what you broke. A server that
+  deploys from `main` takes a push live without a release.
 - Never make a release unless the maintainer asked you to. One agent makes it, by the `ship` skill
   (`.claude/skills/ship/SKILL.md`).
-- When you are done, say which commits are yours and stop.
+- When you are done, say which commit SHA(s) are yours and stop.
 
 ## Releases
 
