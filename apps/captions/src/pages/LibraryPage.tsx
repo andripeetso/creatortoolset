@@ -88,7 +88,7 @@ import { ListHeader, SORT_IDS, SortControls } from "./library/SortControls";
 import { noBrowserMenu, SpaceMenu } from "./library/SpaceMenu";
 import { InstagramAdd } from "./library/InstagramAdd";
 import { LibraryTabs, useHiddenTabs, withHidden, type Tab } from "./library/Tabs";
-import { automaticAbout, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog, type FolderChanges } from "./library/SmartFolders";
+import { automaticAbout, FilingLine, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog, type FolderChanges } from "./library/SmartFolders";
 import { TabSettingsDialog } from "./library/TabSettings";
 import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./library/views";
 
@@ -696,8 +696,8 @@ export default function LibraryPage() {
   // Blur faces is a folder's to set where the library blurs and this person may keep files as filmed
   const blurShown = (c: Collection) => !!(faceBlur && library?.mayKeepAsFilmed && holdsClips(c));
   // only where it holds more than the name (Rename is beside it): a rule, Blur faces, or Available offline on This Mac
-  const settingsItem = (c: Collection) =>
-    thisMacDevice() || (!readOnly && (sortsItself(c) || blurShown(c))) ? <ContextMenuItem onSelect={() => setSetting(c)}>Folder settings</ContextMenuItem> : null;
+  const hasSettings = (c: Collection) => !!thisMacDevice() || (!readOnly && (sortsItself(c) || blurShown(c)));
+  const settingsItem = (c: Collection) => (hasSettings(c) ? <ContextMenuItem onSelect={() => setSetting(c)}>Folder settings</ContextMenuItem> : null);
   const folderProps = (c: Collection): FolderProps => ({
     name: c.name,
     to: folderTo(c.id),
@@ -1273,6 +1273,14 @@ export default function LibraryPage() {
                     Open on timeline
                   </Button>
                 )}
+                {/* the open folder's settings in sight, not only in its right-click menu (owner, 2026-12-01) */}
+                {openFolder && hasSettings(openFolder) && (
+                  <Button size="sm" variant="ghost" className="h-8" title="Folder settings" aria-label="Folder settings" onClick={() => setSetting(openFolder)}>
+                    <FolderCog className="h-4 w-4" />
+                    {/* its words only where the bar has the room: narrower, they pushed Upload to a second row */}
+                    <span className="hidden 2xl:inline">Folder settings</span>
+                  </Button>
+                )}
                 {changing && !smart && !firstScreen && (
                   <Button size="sm" variant="ghost" className="h-8" onClick={() => setReorganizing(true)}>
                     <CtMark className="h-4 w-4" />
@@ -1316,6 +1324,7 @@ export default function LibraryPage() {
                   />
                 )}
                 {!firstScreen && sidebar && <ActiveFilters {...narrowing} />}
+                {openFolder?.rule && <FilingLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
 
                 {/* one line while a drop goes in; the library's own progress line otherwise */}
                 {lookLine && !importLine && (

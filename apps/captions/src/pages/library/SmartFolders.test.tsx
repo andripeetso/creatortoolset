@@ -4,9 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Collection } from "@contracts/library";
 import { suggestWays } from "./api";
-import { AUTOMATIC, automaticAbout, ReorganizeDialog } from "./SmartFolders";
+import { createCollection } from "@/lib/library";
+import { AUTOMATIC, automaticAbout, NewFolderDialog, ReorganizeDialog } from "./SmartFolders";
 
 vi.mock("./api", () => ({ suggestWays: vi.fn(), setFolderRule: vi.fn() }));
+vi.mock("@/lib/library", () => ({ createCollection: vi.fn(async () => ({ id: "col_new" })), deleteCollection: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const ways = [
@@ -83,5 +85,42 @@ describe("automaticAbout", () => {
       expect(automaticAbout({ id: "c", name: "x", parentId: null, kind: "smart", createdBy: "admin", query: reversed } as Collection)).toBe(a.about);
     }
     expect(automaticAbout({ id: "c", name: "x", parentId: null, kind: "manual", createdBy: "admin", rule: "Beach days" } as Collection)).toBe("Beach days");
+  });
+});
+
+describe("New folder", () => {
+  const type = async (el: HTMLInputElement | HTMLTextAreaElement, text: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, text);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  const open = () => act(async () => root.render(<NewFolderDialog libraryId="lib_1" parentId={null} folders={folders} onClose={() => {}} onCreated={() => {}} />));
+
+  it("is a plain folder, with no rule to type, until Automatic filing is checked", async () => {
+    vi.mocked(createCollection).mockClear();
+    await open();
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(button("Screen recordings")).toBeUndefined();
+    await type(document.querySelector<HTMLInputElement>('[role="dialog"] input')!, "Christmas");
+    await act(async () => button("Create")!.click());
+    expect(createCollection).toHaveBeenCalledWith("lib_1", { name: "Christmas" });
+  });
+
+  it("checked, it asks for the rule and the folder is made with it; unchecked again, plain", async () => {
+    vi.mocked(createCollection).mockClear();
+    await open();
+    const box = () => document.querySelector<HTMLElement>('[role="dialog"] [role="checkbox"]')!;
+    await act(async () => box().click());
+    expect(button("Screen recordings")).toBeDefined();
+    await type(document.querySelector<HTMLInputElement>('[role="dialog"] input')!, "Gifts");
+    await type(document.querySelector<HTMLTextAreaElement>("textarea")!, "Clips of gifts");
+    await act(async () => box().click());
+    await act(async () => box().click()); // off and on again: what was typed is still there
+    await act(async () => button("Create")!.click());
+    expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Gifts", rule: "Clips of gifts" });
+    await open();
+    await act(async () => box().click());
+    await act(async () => button("Create")!.click());
+    expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Gifts" });
   });
 });

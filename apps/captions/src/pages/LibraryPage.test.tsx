@@ -1072,6 +1072,15 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.some((c) => (c as unknown[])[0] === "rule")).toBe(false);
   });
 
+  it("an open folder has a Folder settings button, and one that files by itself says its rule", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = folders.map((f) => (f.id === "col_m" ? { ...f, rule: "Songs with singing" } : f));
+    const host = await mount("/library?f=col_m");
+    expect(host.textContent).toContain("Automatic filing · Songs with singing");
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Folder settings")!.click());
+    expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!.value).toBe("Songs with singing");
+  });
+
   it("Folder settings shows a rule only once Automatic filing is checked", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;

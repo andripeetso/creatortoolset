@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { FolderCog } from "lucide-react";
 import type { Collection, ReorganizeWay, SearchQuery } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -47,9 +48,52 @@ const sameQuery = (a: SearchQuery | undefined, b: SearchQuery | undefined) =>
 export const automaticAbout = (c: Collection): string | undefined => c.rule ?? AUTOMATIC.find((a) => sameQuery(a.query, c.query))?.about;
 
 /**
- * New folder: a plain one, or one of AUTOMATIC. Never a rule typed here (owner, 2026-12-01: an optional box made a plain
- * folder fill itself with clips nobody put there); a rule is set in Folder settings. `parentId` undefined: closed
+ * Automatic filing, the same choice in New folder and Folder settings (owner, 2026-12-01: a folder never fills itself as
+ * the side effect of a text box): off, a plain folder; on, its rule under it. `fixed`: what a saved search holds, shown
+ * in place of a rule and not typed.
  */
+function Filing({ on, onOn, rule, onRule, fixed, children }: { on: boolean; onOn: (on: boolean) => void; rule: string; onRule: (rule: string) => void; fixed?: string; children?: React.ReactNode }) {
+  return (
+    <>
+      <label className="flex items-start gap-2.5 text-sm">
+        <Checkbox className="mt-0.5" checked={on} onCheckedChange={(v) => onOn(v === true)} />
+        <span className="flex flex-col gap-0.5">
+          <span className="font-medium">Automatic filing</span>
+          <span className="text-xs text-zinc-500">Clips from the whole library that fit the rule are added to this folder, now and when new ones come in.</span>
+        </span>
+      </label>
+      {on && (
+        <label className="flex flex-col gap-1.5 text-sm font-medium">
+          Rule
+          <Textarea
+            required
+            rows={3}
+            value={fixed ?? rule}
+            disabled={fixed !== undefined}
+            maxLength={600}
+            placeholder="Describe the clips for this folder"
+            onChange={(e) => onRule(e.target.value.trimStart())}
+          />
+        </label>
+      )}
+      {on && children}
+    </>
+  );
+}
+
+/** In an open folder that files by itself: its rule in sight, and the way to Folder settings where the person may change it. */
+export function FilingLine({ folder, onOpen }: { folder: Collection; onOpen?: () => void }) {
+  return (
+    <button type="button" disabled={!onOpen} onClick={onOpen} title={folder.rule} className="flex min-w-0 max-w-full items-center gap-1.5 self-start text-left text-xs text-zinc-500 enabled:hover:text-zinc-300">
+      <FolderCog className="h-3.5 w-3.5 shrink-0" />
+      <span className="truncate">
+        Automatic filing{folder.sorting ? " · Sorting" : ""} · {folder.rule}
+      </span>
+    </button>
+  );
+}
+
+/** New folder: a plain one unless Automatic filing is checked; then its rule, or one of AUTOMATIC. `parentId` undefined: closed */
 export function NewFolderDialog({
   libraryId,
   parentId,
@@ -64,12 +108,16 @@ export function NewFolderDialog({
   onCreated: () => void;
 }) {
   const [name, setName] = useState("");
+  const [auto, setAuto] = useState(false);
+  const [rule, setRule] = useState("");
   const [preset, setPreset] = useState<(typeof AUTOMATIC)[number] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const open = parentId !== undefined;
   useEffect(() => {
     setName("");
+    setAuto(false);
+    setRule("");
     setPreset(null);
     setError(null);
   }, [open]);
@@ -81,16 +129,19 @@ export function NewFolderDialog({
     // the name follows the button only while it is the button's own (empty, or the last one's name); a typed name stays
     const ours = !name.trim() || name === preset?.name;
     if (ours) setName(off ? "" : a.name);
+    setRule(off || !a.rule ? "" : a.rule);
   };
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
     const n = name.trim();
     if (!n || busy) return;
-    const r = preset?.rule;
+    // unchecked, what was typed or picked under it makes nothing: a plain folder
+    const r = auto ? rule.trim() : "";
+    const query = auto ? preset?.query : undefined;
     const parent = parentId ? { parentId } : {};
     setBusy(true);
     try {
-      await createCollection(libraryId, preset?.query ? { name: n, kind: "smart", query: preset.query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent });
+      await createCollection(libraryId, query ? { name: n, kind: "smart", query, ...parent } : { name: n, ...(r ? { rule: r } : {}), ...parent });
       onCreated();
       onClose();
     } catch (err) {
@@ -109,26 +160,37 @@ export function NewFolderDialog({
             {/* no leading spaces: a name of spaces is empty, and `required` says so at the field */}
             <Input autoFocus required value={name} maxLength={80} onChange={(e) => setName(e.target.value.trimStart())} />
           </label>
-          <div className="flex flex-col gap-1.5">
-            <p className="text-sm font-medium">Automatic folders</p>
-            <div className="flex flex-wrap gap-1.5">
-              {offered.map((a) => (
-                <button
-                  key={a.name}
-                  type="button"
-                  aria-pressed={preset === a}
-                  onClick={() => pick(a)}
-                  className={
-                    preset === a
-                      ? "rounded-full border border-violet-500 bg-violet-500/15 px-2.5 py-1 text-xs text-violet-300"
-                      : "rounded-full border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500"
-                  }
-                >
-                  {a.name}
-                </button>
-              ))}
+          <Filing
+            on={auto}
+            onOn={setAuto}
+            rule={rule}
+            onRule={(v) => {
+              setRule(v);
+              if (preset) setPreset(null);
+            }}
+            fixed={preset?.query ? preset.about : undefined}
+          >
+            <div className="flex flex-col gap-1.5">
+              <p className="text-sm font-medium">Presets</p>
+              <div className="flex flex-wrap gap-1.5">
+                {offered.map((a) => (
+                  <button
+                    key={a.name}
+                    type="button"
+                    aria-pressed={preset === a}
+                    onClick={() => pick(a)}
+                    className={
+                      preset === a
+                        ? "rounded-full border border-violet-500 bg-violet-500/15 px-2.5 py-1 text-xs text-violet-300"
+                        : "rounded-full border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500"
+                    }
+                  >
+                    {a.name}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          </Filing>
           {error && <p className="text-sm text-red-400">{error}</p>}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={onClose}>
@@ -172,7 +234,6 @@ export function FolderSettingsDialog({
 }) {
   const [name, setName] = useState("");
   const [rule, setRule] = useState("");
-  // a rule is never a side effect of a text box (owner, 2026-12-01): filing is a choice turned on, its rule under it
   const [auto, setAuto] = useState(false);
   const [blurs, setBlurs] = useState(true);
   const [keeps, setKeeps] = useState(false);
@@ -218,21 +279,7 @@ export function FolderSettingsDialog({
               <Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} />
             </label>
           )}
-          {ruleShown && (
-            <label className="flex items-start gap-2.5 text-sm">
-              <Checkbox className="mt-0.5" checked={auto} onCheckedChange={(v) => setAuto(v === true)} />
-              <span className="flex flex-col gap-0.5">
-                <span className="font-medium">Automatic filing</span>
-                <span className="text-xs text-zinc-500">Clips from the whole library that fit the rule are added to this folder, now and when new ones come in.</span>
-              </span>
-            </label>
-          )}
-          {ruleShown && auto && (
-            <label className="flex flex-col gap-1.5 text-sm font-medium">
-              Rule
-              <Textarea required rows={3} value={rule} maxLength={600} onChange={(e) => setRule(e.target.value.trimStart())} placeholder="Describe the clips for this folder" />
-            </label>
-          )}
+          {ruleShown && <Filing on={auto} onOn={setAuto} rule={rule} onRule={setRule} />}
           {blur !== undefined && (
             <label className="flex items-start gap-2.5 text-sm">
               <Checkbox className="mt-0.5" checked={blurs} onCheckedChange={(v) => setBlurs(v === true)} />
