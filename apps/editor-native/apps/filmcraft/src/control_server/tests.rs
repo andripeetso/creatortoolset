@@ -110,7 +110,7 @@ fn extra_connections_are_refused() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, _rx) = channel::<ControlRequest>();
-    std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), Arc::new(AtomicBool::new(true))));
+    std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), Arc::new(AtomicBool::new(true)), &AtomicBool::new(false)));
     // Idle connections are accepted in order and held open.
     let held: Vec<TcpStream> = (0..16).map(|_| TcpStream::connect(addr).unwrap()).collect();
     let mut extra = TcpStream::connect(addr).unwrap();
@@ -379,4 +379,20 @@ fn authenticated_tcp_request_reaches_the_ui_queue() {
     c.read_to_string(&mut reply).unwrap();
     server.join().unwrap();
     assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), json!({"id": 7, "ok": true}));
+}
+
+#[test]
+fn a_stopped_server_gives_its_port_back() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (_rx, _ready, why, stop) = start_stoppable(port, egui::Context::default(), Some(TOKEN.into()));
+    assert!(why.is_none());
+    assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "the server holds its port");
+    drop(stop);
+    let freed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    });
+    assert!(freed, "the port is free once the server stops");
 }

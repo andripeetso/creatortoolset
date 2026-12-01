@@ -112,15 +112,18 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
         send(["t": "focus", "on": focused])
     }
 
-    /// The app quits. Not from inside a call (a panel the editor opened runs the app's loop): the process ends anyway.
-    func destroy() {
-        guard let editor, !calling else { return }
+    /// The app quits, or the editor has been closed a while. Not from inside a call (a panel the editor opened runs the
+    /// app's loop): false, and the editor stays.
+    @discardableResult
+    func destroy() -> Bool {
+        guard let editor, !calling else { return false }
         self.editor = nil
         link?.invalidate()
         late?.invalidate()
         sleeping?.invalidate()
         embed.setWake(editor, nil, nil)
         embed.destroy(editor)
+        return true
     }
 
     // MARK: Events in

@@ -620,6 +620,13 @@ impl FrameServer {
         }
     }
 
+    /// Drops every cached frame (a closed project's frames are no use to the next).
+    pub fn clear_cache(&self) {
+        let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
+        c.map = HashMap::new();
+        c.bytes = 0;
+    }
+
     /// (bytes cached, budget).
     pub fn cache_usage(&self) -> (usize, usize) {
         let c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);

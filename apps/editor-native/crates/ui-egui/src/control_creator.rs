@@ -170,6 +170,13 @@ fn handle_session_close(app: &mut FilmcraftApp) -> Outcome {
     app.creator.filed = None;
     app.creator.read_only = false;
     app.creator.last_reported_dirty = None;
+    app.creator.library_next = None;
+    // the closed draft's timeline, frames, open files and pictures go too, so a hidden editor holds no draft
+    let _ = app.session.execute("file.closeProject", json!({ "force": true }));
+    app.frames.clear_cache();
+    app.frames.pool.clear();
+    app.textures.clear();
+    app.thumb_used.clear();
     app.quit_confirmed = true;
     ok(json!({ "closed": true }))
 }
@@ -1214,6 +1221,20 @@ mod tests {
         let cleared = call(&mut app, "ct.session.mark_saved", json!({ "filed": null }));
         assert_eq!(cleared["ok"], true);
         assert!(app.creator.filed.is_none());
+    }
+
+    #[test]
+    fn session_close_lets_go_of_the_draft() {
+        let mut app = test_app();
+        open_sample(&mut app);
+        let epoch = app.session.document_epoch;
+        assert!(app.session.state.active_sequence.is_some());
+        let res = call(&mut app, "ct.session.close", json!({}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_ne!(app.session.document_epoch, epoch, "the draft's timeline is closed, not kept");
+        assert!(app.session.state.active_sequence.is_none());
+        assert_eq!(app.frames.cache_usage().0, 0);
+        assert!(!app.session.is_dirty());
     }
 
     #[test]

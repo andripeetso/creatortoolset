@@ -69,6 +69,31 @@ pub fn start(port: u16, ctx: egui::Context) -> (Receiver<ControlRequest>, Arc<At
 }
 
 pub fn start_with_token(port: u16, ctx: egui::Context, token: Option<String>) -> (Receiver<ControlRequest>, Arc<AtomicBool>, Option<DisabledWhy>) {
+    let (rx, ready, why, stop) = start_stoppable(port, ctx, token);
+    // the server lives as long as the process
+    std::mem::forget(stop);
+    (rx, ready, why)
+}
+
+/// Ends a control server when dropped: its listening port is closed and its thread ends.
+pub struct StopServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for StopServer {
+    fn drop(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            // the accept loop is blocked in `accept`: one connection wakes it to see the flag
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+}
+
+/// [`start_with_token`] for a server that ends before the process does (an editor drawn inside a host app).
+pub fn start_stoppable(port: u16, ctx: egui::Context, token: Option<String>) -> (Receiver<ControlRequest>, Arc<AtomicBool>, Option<DisabledWhy>, StopServer) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = StopServer { port, stop: Arc::clone(&stop) };
     let (tx, rx) = channel::<ControlRequest>();
     // An inherited environment variable shares the credential with the owner's bridge process
     // without exposing it in command-line arguments, logs, or a shared discovery file.
@@ -76,7 +101,8 @@ pub fn start_with_token(port: u16, ctx: egui::Context, token: Option<String>) ->
         // The reason goes to the log (a desktop launch has no stderr to read; #3436) and back to
         // the app, which shows it in the status bar.
         log::warn!("control server disabled: {}", DisabledWhy::Token.reason());
-        return (rx, Arc::new(AtomicBool::new(true)), Some(DisabledWhy::Token));
+        stop.store(true, Ordering::SeqCst);
+        return (rx, Arc::new(AtomicBool::new(true)), Some(DisabledWhy::Token), handle);
     };
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
@@ -86,8 +112,8 @@ pub fn start_with_token(port: u16, ctx: egui::Context, token: Option<String>) ->
             // client retry would then apply the same mutation twice (#3436).
             let ready = Arc::new(AtomicBool::new(false));
             let loop_ready = Arc::clone(&ready);
-            std::thread::spawn(move || accept_loop(listener, tx, ctx, token, loop_ready));
-            (rx, ready, None)
+            std::thread::spawn(move || accept_loop(listener, tx, ctx, token, loop_ready, &stop));
+            (rx, ready, None, handle)
         }
         Err(error) => {
             // A port another program already bound is named in plain words: that is the failure
@@ -99,14 +125,18 @@ pub fn start_with_token(port: u16, ctx: egui::Context, token: Option<String>) ->
             };
             let why = DisabledWhy::Bind { port, error: detail };
             log::warn!("control server disabled: {}", why.reason());
-            (rx, Arc::new(AtomicBool::new(true)), Some(why))
+            stop.store(true, Ordering::SeqCst);
+            (rx, Arc::new(AtomicBool::new(true)), Some(why), handle)
         }
     }
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context, token: String, ready: Arc<AtomicBool>) {
+fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context, token: String, ready: Arc<AtomicBool>, stop: &AtomicBool) {
     let open = Arc::new(AtomicUsize::new(0));
     for mut stream in listener.incoming().flatten() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             open.fetch_sub(1, Ordering::SeqCst);
             let _ = writeln!(stream, "{}", json!({"ok": false, "error": "too many control connections"}));

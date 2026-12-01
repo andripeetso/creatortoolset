@@ -81,7 +81,11 @@ pub struct Editor {
     last_frame: Option<Instant>,
     /// A frame is running: what it asks for later is in its answer.
     in_frame: Arc<AtomicBool>,
+    /// `!visible`, for the repaint callback on other threads.
+    hidden: Arc<AtomicBool>,
     clipboard: Option<arboard::Clipboard>,
+    /// Ends the control server with the editor, so a host can close one editor and start another.
+    _control: Option<control_server::StopServer>,
 }
 
 impl Editor {
@@ -105,8 +109,11 @@ impl Editor {
         let waker = Arc::new(wake);
         let in_frame = Arc::new(AtomicBool::new(false));
         let framing = Arc::clone(&in_frame);
+        let hidden = Arc::new(AtomicBool::new(false));
+        let hiding = Arc::clone(&hidden);
         ctx.set_request_repaint_callback(move |info| {
-            if info.delay.is_zero() {
+            // a hidden editor's own pass asking for the next: its answer (`after`) paces it instead
+            if info.delay.is_zero() && !(framing.load(Ordering::Relaxed) && hidden.load(Ordering::Relaxed)) {
                 waker();
                 return;
             }
@@ -141,13 +148,15 @@ impl Editor {
         }
         host::attach_audio_devices(&mut app);
         host::install_hooks(&mut app);
+        let mut control = None;
         if let (Some(port), Some(token)) = (config.control_port, config.control_token.clone()) {
-            let (rx, ready, disabled) = control_server::start_with_token(port, ctx.clone(), Some(token));
+            let (rx, ready, disabled, stop) = control_server::start_stoppable(port, ctx.clone(), Some(token));
             if let Some(why) = disabled {
                 return Err(why.reason());
             }
             app = app.with_control(rx);
             ready.store(true, Ordering::Relaxed);
+            control = Some(stop);
         }
         let mut editor = Self {
             ctx,
@@ -167,7 +176,9 @@ impl Editor {
             started: Instant::now(),
             last_frame: None,
             in_frame,
+            hidden: hiding,
             clipboard: arboard::Clipboard::new().ok(),
+            _control: control,
         };
         editor.configure();
         Ok(editor)
@@ -207,6 +218,7 @@ impl Editor {
             }
             HostEvent::Visible { on } => {
                 self.visible = *on;
+                self.hidden.store(!on, Ordering::Relaxed);
                 // nobody can see or stop a hidden editor: its sound would go on over the rest of the app
                 if !on {
                     self.app.stop();
@@ -284,7 +296,12 @@ impl Editor {
             self.render.queue.submit([]);
             self.free(&mut output.textures_delta);
         }
-        let delay = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+        let mut delay = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+        if !self.visible {
+            // nothing shows: at most one pass a second for its own work; a host request or a finished job still
+            // wakes it at once (the repaint callback outside a frame)
+            delay = delay.max(Duration::from_secs(1));
+        }
         let after = if delay > Duration::from_secs(3600) { -1 } else { delay.as_millis() as i64 };
         let zoom = self.ctx.zoom_factor();
         let ime = output.platform_output.ime.as_ref().map(|ime| {

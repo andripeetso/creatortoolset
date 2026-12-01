@@ -665,6 +665,31 @@ final class NativeEditorBridge {
         if let prevEdit, let prevDraft {
             emitEvent(["type": "closed", "editId": prevEdit, "draftName": prevDraft])
         }
+        scheduleUnload()
+    }
+
+    /// How long a closed editor stays loaded: reopening within it is instant, after it the memory goes back.
+    nonisolated static let unloadAfter: Duration = .seconds(300)
+    private var unloadTask: Task<Void, Never>?
+
+    /// Unloads the editor once it has been closed for `unloadAfter`; an open meanwhile (a new generation) keeps it.
+    private func scheduleUnload() {
+        unloadTask?.cancel()
+        let generation = sessionGeneration
+        unloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.unloadAfter)
+            guard let self, !Task.isCancelled, self.sessionGeneration == generation, self.activeEditId == nil else { return }
+            self.unloadEditor()
+        }
+    }
+
+    private func unloadEditor() {
+        guard let view = editorView, view.destroy() else { return }
+        webView?.editorView = nil
+        editorView = nil
+        controlPort = nil
+        controlToken = nil
+        AppLog.write("[native-editor] unloaded after \(Self.unloadAfter) closed")
     }
 
     /// The app quits (`AppDelegate.applicationShouldTerminate` / `willTerminateNotification`): the editor goes with it.
@@ -878,8 +903,11 @@ final class NativeEditorBridge {
 
     // MARK: - The editor
 
-    /// The editor's control server, making the editor at the first ask: it lives until the app quits.
+    /// The editor's control server, making the editor at the first ask: it lives until the app quits or it has been
+    /// closed for `unloadAfter`.
     private func ensureRunning() throws -> (port: UInt16, token: String) {
+        unloadTask?.cancel()
+        unloadTask = nil
         if let port = controlPort, let token = controlToken { return (port, token) }
         guard let embed = FilmcraftEmbed.shared else {
             throw NSError(
