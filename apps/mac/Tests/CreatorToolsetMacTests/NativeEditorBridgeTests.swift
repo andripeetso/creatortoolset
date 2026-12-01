@@ -729,11 +729,12 @@ final class NativeEditorBridgeTests: XCTestCase {
         XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "dirty" && ($0["dirty"] as? Bool) == true })
         XCTAssertTrue(dispatchedEvents.contains { ($0["type"] as? String) == "point_chat" && ($0["t"] as? Double) == 12.5 })
 
-        // Verify X-CT-Workspace header is sent on library/editor HTTP calls and NO /thumb downloads occurred
+        // Verify X-CT-Workspace header is sent on library/editor HTTP calls and thumbnails come only for listed library clips
         let libReq = try XCTUnwrap(fake.requests.first { $0.path.hasPrefix("/api/library/lib_1/assets") })
         XCTAssertTrue(libReq.path.contains("q=Q%26A"), "Expected properly escaped Q&A query, got \(libReq.path)")
         XCTAssertEqual(libReq.headers["x-ct-workspace"], "ws_1")
-        XCTAssertFalse(fake.requests.contains { $0.path.hasSuffix("/thumb") }, "Unused thumbnails must not be downloaded")
+        let thumbPaths = Set(fake.requests.map(\.path).filter { $0.hasSuffix("/thumb") })
+        XCTAssertTrue(thumbPaths.isSubset(of: ["/api/library/media/ver_2/thumb"]), "Only the Media Library panel's clips get thumbnails, got \(thumbPaths)")
 
         // Verify ct.takes.set uses top-level mediaMap and does NOT mutate takes.sources
         let takesSet = try XCTUnwrap(control.calls.first { $0.method == "ct.takes.set" })

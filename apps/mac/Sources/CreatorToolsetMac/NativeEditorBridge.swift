@@ -1135,11 +1135,24 @@ final class NativeEditorBridge {
                 "items": mappedItems,
             ]
             if let next = page["next"] { params["next"] = next }
+            if let cursor, !cursor.isEmpty { params["append"] = true }
             guard sessionGeneration == generation else { return }
             _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.library.set", params: params)
+            await sendLibraryThumbs(mappedItems.compactMap { $0["versionId"] as? String }, site: site, generation: generation)
         } catch {
             AppLog.write("[native-editor] library_search failed: \(error.localizedDescription)")
             await sendError(error.localizedDescription)
+        }
+    }
+
+    /// Downloads the listed clips' thumbnails and hands each batch of 12 to the editor, so the first show early.
+    private func sendLibraryThumbs(_ versionIds: [String], site: Site, generation: UInt64) async {
+        for batch in stride(from: 0, to: versionIds.count, by: 12).map({ Array(versionIds[$0..<min($0 + 12, versionIds.count)]) }) {
+            let thumbs = await NativeEditorMedia.resolveThumbs(versionIds: batch, site: site)
+            guard sessionGeneration == generation, isRunning, let port = controlPort, let token = controlToken else { return }
+            if !thumbs.isEmpty {
+                _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.library.thumbs", params: ["thumbs": thumbs])
+            }
         }
     }
 

@@ -23,7 +23,7 @@ pub enum CreatorUiEvent {
     Save,
     SwitchVersion { draft_name: String },
     FetchTakes { line_id: String },
-    LibrarySearch { query: String },
+    LibrarySearch { query: String, cursor: Option<String> },
     LibraryDrop { version_id: String },
     PointChat { prompt: String },
     SendBack { summary: String },
@@ -47,7 +47,13 @@ impl QueuedCreatorEvent {
             CreatorUiEvent::Save => Self { event_type: "save".into(), payload: json!({}) },
             CreatorUiEvent::SwitchVersion { draft_name } => Self { event_type: "switch_version".into(), payload: json!({ "draftName": draft_name }) },
             CreatorUiEvent::FetchTakes { line_id } => Self { event_type: "fetch_takes".into(), payload: json!({ "lineId": line_id }) },
-            CreatorUiEvent::LibrarySearch { query } => Self { event_type: "library_search".into(), payload: json!({ "query": query }) },
+            CreatorUiEvent::LibrarySearch { query, cursor } => {
+                let mut payload = json!({ "query": query });
+                if let Some(cursor) = cursor {
+                    payload["cursor"] = json!(cursor);
+                }
+                Self { event_type: "library_search".into(), payload }
+            }
             CreatorUiEvent::LibraryDrop { version_id } => Self { event_type: "library_drop".into(), payload: json!({ "versionId": version_id }) },
             CreatorUiEvent::PointChat { prompt } => Self { event_type: "point_chat".into(), payload: json!({ "prompt": prompt }) },
             CreatorUiEvent::SendBack { summary } => Self { event_type: "send_back".into(), payload: json!({ "summary": summary }) },
@@ -128,6 +134,10 @@ pub struct CreatorState {
     pub library_loading: bool,
     /// Last Media Library search error returned by the host bridge.
     pub library_error: Option<String>,
+    /// Cursor of the Media Library's next page (none: every page is loaded).
+    pub library_next: Option<String>,
+    /// Media Library panel shows thumbnails in a grid instead of rows.
+    pub library_grid: bool,
     /// Revision-keyed cache `(document_epoch, revision) -> (keyed EdjTimeline, local_count)` so
     /// 60fps UI panels never re-export the whole project every frame.
     pub cached_edj: Option<((u64, u64), Arc<EdjTimeline>, usize)>,

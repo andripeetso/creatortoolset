@@ -48,6 +48,7 @@ pub fn handle(app: &mut FilmcraftApp, _ctx: &egui::Context, req: &ControlRequest
         "ct.nle.run" => handle_nle_run(app, p),
         "ct.library.set" => handle_library_set(app, p),
         "ct.library.insert" => handle_library_insert(app, p),
+        "ct.library.thumbs" => handle_library_thumbs(app, p),
         "ct.sources.prune_unused" => handle_sources_prune_unused(app),
         "ct.relink" => handle_relink(app, p),
         "ct.events.poll" => handle_events_poll(app),
@@ -456,9 +457,30 @@ fn handle_library_set(app: &mut FilmcraftApp, p: &Value) -> Outcome {
             return err(msg);
         }
     };
-    let count = items.len();
-    app.creator.library_items = items;
+    // a next page (`append`) adds to the list; a new search replaces it
+    if p.get("append").and_then(Value::as_bool) == Some(true) {
+        let seen: std::collections::HashSet<String> = app.creator.library_items.iter().map(|i| i.version_id.clone()).collect();
+        app.creator.library_items.extend(items.into_iter().filter(|i| !seen.contains(&i.version_id)));
+    } else {
+        app.creator.library_items = items;
+    }
+    app.creator.library_next = str_field(p, "next").map(str::to_string);
     app.creator.library_error = None;
+    ok(json!({ "count": app.creator.library_items.len() }))
+}
+
+/// `{ thumbs: { versionId: localJpegPath } }`: thumbnails the host has downloaded for listed Media Library clips.
+fn handle_library_thumbs(app: &mut FilmcraftApp, p: &Value) -> Outcome {
+    let Some(thumbs) = p.get("thumbs").and_then(Value::as_object) else {
+        return err("missing `thumbs`");
+    };
+    let mut count = 0;
+    for item in &mut app.creator.library_items {
+        if let Some(path) = thumbs.get(&item.version_id).and_then(Value::as_str) {
+            item.extra.insert("thumbPath".to_string(), json!(path));
+            count += 1;
+        }
+    }
     ok(json!({ "count": count }))
 }
 
@@ -1192,6 +1214,23 @@ mod tests {
         let cleared = call(&mut app, "ct.session.mark_saved", json!({ "filed": null }));
         assert_eq!(cleared["ok"], true);
         assert!(app.creator.filed.is_none());
+    }
+
+    #[test]
+    fn library_set_appends_next_page_and_takes_thumbs() {
+        let mut app = test_app();
+        open_sample(&mut app);
+        call(&mut app, "ct.library.set", json!({ "items": [{ "versionId": "v1", "name": "a" }], "next": "c1" }));
+        assert_eq!(app.creator.library_next.as_deref(), Some("c1"));
+        call(&mut app, "ct.library.set", json!({ "append": true, "items": [{ "versionId": "v1", "name": "a" }, { "versionId": "v2", "name": "b" }] }));
+        assert_eq!(app.creator.library_items.len(), 2);
+        assert!(app.creator.library_next.is_none());
+        let res = call(&mut app, "ct.library.thumbs", json!({ "thumbs": { "v2": "/cache/v2.jpg" } }));
+        assert_eq!(res["result"]["count"], 1);
+        assert_eq!(app.creator.library_items[1].extra.get("thumbPath"), Some(&json!("/cache/v2.jpg")));
+        // a new search replaces the list
+        call(&mut app, "ct.library.set", json!({ "items": [{ "versionId": "v3", "name": "c" }] }));
+        assert_eq!(app.creator.library_items.len(), 1);
     }
 
     #[test]

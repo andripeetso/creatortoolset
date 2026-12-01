@@ -26,8 +26,12 @@ struct SearchDebounce {
     initialized: bool,
 }
 
+/// Grid tile width (points); the thumbnail is 16:9 above the clip's name.
+const TILE_W: f32 = 112.0;
+
 enum LibraryAction {
     Search(String),
+    LoadMore(String),
     IngestLocal,
     OpenInSource { path: String, version_id: String },
     DropClip { version_id: String },
@@ -70,7 +74,7 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     let mut state = ui.ctx().data(|d| d.get_temp::<SearchDebounce>(debounce_id())).unwrap_or_default();
 
     ui.horizontal(|ui| {
-        let edit_w = (ui.available_width() - 32.0).max(80.0);
+        let edit_w = (ui.available_width() - 62.0).max(80.0);
         let resp = ui.add_sized(
             vec2(edit_w, 24.0),
             egui::TextEdit::singleline(&mut app.creator.library_query)
@@ -99,6 +103,14 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
             state.last_dispatched = app.creator.library_query.clone();
             state.initialized = true;
             trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
+        }
+
+        let (view_icon, view_tip) = if app.creator.library_grid { (Icon::ListView, "List view") } else { (Icon::IconView, "Thumbnail view") };
+        let view = ui.add_sized(vec2(26.0, 24.0), egui::Button::new("").fill(t.control_surface)).on_hover_text(view_tip);
+        icons::paint(ui.painter(), view.rect.shrink(5.0), view_icon, if view.hovered() { t.text } else { t.text_dim });
+        app.auto.add("creator_library.view", view.rect, view_tip);
+        if view.clicked() {
+            app.creator.library_grid = !app.creator.library_grid;
         }
     });
 
@@ -195,15 +207,110 @@ fn draw_items_list(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     }
 
     let mut action = None;
+    let mut near_end = false;
     egui::ScrollArea::vertical().id_salt("creator-library-scroll").auto_shrink([false, false]).show(ui, |ui| {
-        for (idx, item) in items.iter().enumerate() {
-            if let Some(act) = draw_item_row(app, ui, t, idx, item) {
-                action = Some(act);
+        if app.creator.library_grid {
+            let cols = ((ui.available_width() + 6.0) / (TILE_W + 6.0)).floor().max(1.0) as usize;
+            for (row, chunk) in items.chunks(cols).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (col, item) in chunk.iter().enumerate() {
+                        if let Some(act) = draw_item_tile(app, ui, t, row * cols + col, item) {
+                            action = Some(act);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
             }
-            ui.add_space(4.0);
+        } else {
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(act) = draw_item_row(app, ui, t, idx, item) {
+                    action = Some(act);
+                }
+                ui.add_space(4.0);
+            }
         }
+        // the next page loads when the list is scrolled to within a screen of its end
+        let clip = ui.clip_rect();
+        near_end = ui.min_rect().bottom() <= clip.bottom() + clip.height();
     });
+    if action.is_none()
+        && near_end
+        && !app.creator.library_loading
+        && let Some(cursor) = app.creator.library_next.clone()
+    {
+        action = Some(LibraryAction::LoadMore(cursor));
+    }
     action
+}
+
+/// One grid tile: the clip's thumbnail (or its kind's icon until one is there), its name and length.
+fn draw_item_tile(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: usize, item: &LibraryClipMeta) -> Option<LibraryAction> {
+    let kind = normalized_kind(item);
+    let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_W * 9.0 / 16.0 + 30.0), Sense::click_and_drag());
+    let pic = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_W * 9.0 / 16.0));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(pic, 4.0, t.control_surface);
+    let thumb = item.extra.get("thumbPath").and_then(Value::as_str).and_then(|path| thumb_texture(ui.ctx(), path));
+    match thumb {
+        Some(tex) => {
+            // fit the picture inside the 16:9 box, keeping its own shape (vertical clips stay vertical)
+            let size = tex.size_vec2();
+            let scale = (pic.width() / size.x).min(pic.height() / size.y);
+            let shown = Rect::from_center_size(pic.center(), size * scale);
+            painter.image(tex.id(), shown, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            let icon = match kind {
+                "audio" => Icon::Audio,
+                "image" => Icon::Image,
+                _ => Icon::Film,
+            };
+            icons::paint(&painter, Rect::from_center_size(pic.center(), vec2(20.0, 20.0)), icon, t.text_dim);
+        }
+    }
+    if let Some(dur) = item_duration_seconds(item) {
+        let total = dur.round().max(0.0) as u64;
+        let label = format!("{}:{:02}", total / 60, total % 60);
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(10.0), Color32::WHITE);
+        let badge = Rect::from_min_size(pic.right_bottom() - galley.size() - vec2(8.0, 6.0), galley.size() + vec2(6.0, 2.0));
+        painter.rect_filled(badge, 3.0, Color32::from_black_alpha(170));
+        painter.galley(badge.min + vec2(3.0, 1.0), galley, Color32::WHITE);
+    }
+    let name = painter.layout(item.name.clone(), egui::FontId::proportional(11.0), t.text, TILE_W);
+    let name_rect = Rect::from_min_size(egui::pos2(rect.left(), pic.bottom() + 4.0), vec2(TILE_W, 26.0));
+    ui.painter_at(name_rect).galley(name_rect.min, name, t.text);
+    if resp.hovered() {
+        painter.rect_stroke(pic, 4.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    }
+    app.auto.add(&format!("creator_library.item.{idx}"), rect, &item.name);
+    let resp = resp.on_hover_text(format!("{}\n{}", item.name, format_item_meta(item, kind)));
+    if resp.double_clicked() && !app.creator.read_only {
+        return Some(LibraryAction::DropClip { version_id: item.version_id.clone() });
+    }
+    if resp.clicked() {
+        return Some(match resolved_local_path(app, item) {
+            Some(path) => LibraryAction::OpenInSource { path, version_id: item.version_id.clone() },
+            None if !app.creator.read_only => LibraryAction::DropClip { version_id: item.version_id.clone() },
+            None => return None,
+        });
+    }
+    None
+}
+
+/// The thumbnail at `path` as a texture, decoded once and kept for the session (`None` while unreadable).
+fn thumb_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique(("creator-library-thumb", path));
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return cached;
+    }
+    let tex = image::open(path).ok().map(|img| {
+        let img = img.thumbnail(320, 320).to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        ctx.load_texture(path, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 fn draw_item_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: usize, item: &LibraryClipMeta) -> Option<LibraryAction> {
@@ -226,8 +333,17 @@ fn draw_item_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: usi
     let out = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            icons::paint(ui.painter(), icon_rect, icon, t.text_dim);
+            match item.extra.get("thumbPath").and_then(Value::as_str).and_then(|p| thumb_texture(ui.ctx(), p)) {
+                Some(tex) => {
+                    let size = tex.size_vec2();
+                    let (pic, _) = ui.allocate_exact_size(vec2(28.0 * size.x / size.y.max(1.0), 28.0).min(vec2(50.0, 28.0)), Sense::hover());
+                    ui.painter().image(tex.id(), pic, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), icon_rect, icon, t.text_dim);
+                }
+            }
 
             ui.vertical(|ui| {
                 ui.label(RichText::new(&item.name).size(12.0).color(t.text));
@@ -326,7 +442,13 @@ fn apply_action(app: &mut FilmcraftApp, action: LibraryAction) {
         LibraryAction::Search(query) => {
             app.creator.library_loading = true;
             app.creator.library_error = None;
-            app.creator.push_event(CreatorUiEvent::LibrarySearch { query });
+            app.creator.push_event(CreatorUiEvent::LibrarySearch { query, cursor: None });
+        }
+        LibraryAction::LoadMore(cursor) => {
+            app.creator.library_loading = true;
+            app.creator.library_next = None;
+            let query = app.creator.library_query.clone();
+            app.creator.push_event(CreatorUiEvent::LibrarySearch { query, cursor: Some(cursor) });
         }
         LibraryAction::IngestLocal => {
             app.creator.push_event(CreatorUiEvent::IngestLocal { reason: "manual".to_string() });
