@@ -277,6 +277,15 @@ export const watchModelOf = (v: unknown): WatchModel => (WATCH_MODELS.some((m) =
  */
 export const PICTURE_FILE = /\.(jpe?g|png|heic|heif|webp|gif|tiff?|dng|cr2|cr3|arw|nef|raf|rw2|orf)$/i;
 
+// every kind the Mac app lists in a folder (its MediaFiles.swift) is one here too: a file it listed and this refused
+// (.mxf, .aiff, .caf) was asked for again on every pass, and never came in. The add sheet reads it too (what to ask)
+const KIND_OF: [RegExp, "video" | "image" | "audio"][] = [
+  [/\.(mp4|mov|m4v|webm|mkv|avi|mxf)$/i, "video"],
+  [/\.(mp3|m4a|wav|aac|ogg|opus|flac|aiff?|caf)$/i, "audio"],
+  [PICTURE_FILE, "image"],
+];
+export const kindOf = (filename: string) => KIND_OF.find(([re]) => re.test(filename))?.[1] ?? "doc";
+
 /**
  * Camera RAW: a photo only when a computer indexes it in place and makes its picture there (POST /:id/on-mac); an
  * upload, an add in place on the server or a save from the server is refused with RAW_FROM_COMPUTER, so a RAW file never

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { LIBRARY_WORDS } from "@contracts/library";
+import { kindOf, LIBRARY_WORDS } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -45,13 +45,11 @@ export function importOptions(c: Processing, at: { start: Processing; libraryBlu
   };
 }
 
-const VIDEO = /\.(mp4|mov|m4v|mkv|webm|avi|mts|m2ts|mxf|3gp|hevc|braw|r3d)$/i;
-const IMAGE = /\.(jpe?g|png|heic|heif|webp|gif|tiff?|dng|avif)$/i;
-/** What a file is, from its type or else its name: only a video gets a proxy, only a video or a photo has faces. */
-export const fileLooks = (f: { name: string; type: string }) => ({
-  video: f.type.startsWith("video/") || VIDEO.test(f.name),
-  visual: f.type.startsWith("video/") || f.type.startsWith("image/") || VIDEO.test(f.name) || IMAGE.test(f.name),
-});
+/** What a file gets, by the server's kind of it (contracts/library.ts): a proxy only a video, Blur faces a video or a photo. */
+export const fileLooks = (f: { name: string }) => {
+  const k = kindOf(f.name);
+  return { video: k === "video", visual: k === "video" || k === "image" };
+};
 
 /** A new add starts from its own choice (keyed by the ask), never the last one's. */
 export function ImportChoices({ ask }: { ask: ImportAsk | null }) {

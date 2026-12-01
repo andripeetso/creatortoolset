@@ -19,10 +19,12 @@ enum MediaFiles {
     static let host = "media"
     private static let key = "mediaFolders"
 
-    /// The file types served, by lowercased extension (camera files are often .MOV, .MP4, .WAV); pictures for a
+    /// The file types served, by lowercased extension: the server's kinds (contracts/library.ts KIND_OF), none fewer (camera files are often .MOV, .MP4, .WAV); pictures for a
     /// Media Library rescan's thumbnails.
     static let types: [String: String] = [
         "mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/x-m4v", "mxf": "application/mxf",
+        "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo",
+        "aac": "audio/aac", "ogg": "audio/ogg", "opus": "audio/ogg",
         "wav": "audio/wav", "aif": "audio/aiff", "aiff": "audio/aiff", "m4a": "audio/mp4", "mp3": "audio/mpeg",
         "flac": "audio/flac", "caf": "audio/x-caf",
         "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "heic": "image/heic", "webp": "image/webp",

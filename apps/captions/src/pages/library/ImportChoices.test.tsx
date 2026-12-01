@@ -84,9 +84,10 @@ describe("the sheet of one add", () => {
 
 describe("what a file is", () => {
   it("an audio file is neither a video nor has faces; a photo has faces and no proxy", () => {
-    expect(fileLooks({ name: "voice.wav", type: "audio/wav" })).toEqual({ video: false, visual: false });
-    expect(fileLooks({ name: "IMG_1.HEIC", type: "" })).toEqual({ video: false, visual: true });
-    expect(fileLooks({ name: "clip.MOV", type: "" })).toEqual({ video: true, visual: true });
+    expect(fileLooks({ name: "voice.wav" })).toEqual({ video: false, visual: false });
+    expect(fileLooks({ name: "IMG_1.HEIC" })).toEqual({ video: false, visual: true });
+    expect(fileLooks({ name: "shot.CR3" })).toEqual({ video: false, visual: true });
+    expect(fileLooks({ name: "stream.mkv" })).toEqual({ video: true, visual: true });
   });
 });
 

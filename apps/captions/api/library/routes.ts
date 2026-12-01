@@ -22,7 +22,7 @@ import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { playCopy, pushPlayCopy } from "../lib/play-copies";
 import { isFinal } from "./finals";
-import { type Blur, cantFind, LIBRARY_WORDS, flagsOf, HOSTED_DEFAULT, hostedSettings, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
+import { type Blur, cantFind, LIBRARY_WORDS, flagsOf, HOSTED_DEFAULT, hostedSettings, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, kindOf, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { fileUnfiled, organizeOf } from "./organize";
@@ -88,14 +88,7 @@ const busy = new Set<string>();
 /** Bytes as people read them: "12.4 GB", "8 GB", "300 MB". */
 const gb = (bytes: number) => (bytes >= GiB ? `${Number((bytes / GiB).toFixed(1))} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
 
-// every kind the Mac app lists in a folder (its MediaFiles.swift) is one here too: a file it listed and this refused
-// (.mxf, .aiff, .caf) was asked for again on every pass, and never came in
-const KIND_OF: [RegExp, "video" | "image" | "audio"][] = [
-  [/\.(mp4|mov|m4v|webm|mkv|avi|mxf)$/i, "video"],
-  [/\.(mp3|m4a|wav|aac|ogg|opus|flac|aiff?|caf)$/i, "audio"],
-  [PICTURE_FILE, "image"],
-];
-export const kindOf = (filename: string) => KIND_OF.find(([re]) => re.test(filename))?.[1] ?? "doc";
+export { kindOf };
 
 const MIME: [RegExp, string][] = [
   [/\.(mp4|m4v)$/i, "video/mp4"],
