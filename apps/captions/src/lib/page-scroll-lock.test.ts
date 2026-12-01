@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { takesWheel } from "./page-scroll-lock";
+import { keepChatWheelOffPage, takesWheel } from "./page-scroll-lock";
 
 function pane(scrollTop: number) {
   const el = document.createElement("div");
@@ -23,5 +23,23 @@ describe("takesWheel", () => {
     expect(takesWheel(pane(0), -40)).toBe(false);
     expect(takesWheel(document.body, 40)).toBe(false);
     expect(takesWheel(document.body.appendChild(document.createElement("div")), 40)).toBe(false);
+  });
+});
+
+describe("keepChatWheelOffPage", () => {
+  it("drops a wheel over the chats in chat mode, never one over the page", () => {
+    keepChatWheelOffPage();
+    const chats = document.body.appendChild(document.createElement("aside"));
+    const page = document.body.appendChild(document.createElement("main")).appendChild(document.createElement("div"));
+    const spin = (el: Element) => {
+      const e = new WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true });
+      el.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    expect(spin(chats)).toBe(false);
+    document.documentElement.setAttribute("data-chat-mode", "");
+    expect(spin(chats)).toBe(true);
+    expect(spin(page)).toBe(false);
+    document.documentElement.removeAttribute("data-chat-mode");
   });
 });

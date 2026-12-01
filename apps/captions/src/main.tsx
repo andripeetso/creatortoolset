@@ -16,9 +16,11 @@ import { loadFolderPlugins, reloadForFolderPlugins } from "@/lib/folder-plugins"
 import { takePairingToken } from "@/lib/pairing";
 import { PairingLanding } from "@/pages/PairingLanding";
 import { watchWheelPlaces } from "@/lib/mac-wheel";
+import { keepChatWheelOffPage } from "@/lib/page-scroll-lock";
 import App from "./App.tsx";
 
 watchWheelPlaces();
+keepChatWheelOffPage();
 
 // ⌘S / Ctrl+S never opens the browser's "Save page" dialog: everything autosaves,
 // and pages that keep pending edits (Content Workshop) flush them on the same keys.
