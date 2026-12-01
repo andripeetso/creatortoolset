@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LibrarySummary } from "@contracts/library";
 import { anyFilter } from "./Filters";
 import { DownloadsCard, hostedWords, MemberSettings, OwnerDownloads } from "./MemberSettings";
-import { savable } from "./Filters";
 import { downloadsOf, type OfflineState } from "./offline-state";
 import { listAssets } from "@/lib/library";
 
@@ -140,7 +139,7 @@ describe("Downloads", () => {
 
 describe("Available offline", () => {
   it("the filter narrows to the person's own list, and an empty list is sent as no clip", async () => {
-    expect(anyFilter({ offline: true })).toBe(true);
+    expect(anyFilter({ location: "here" })).toBe(true);
     expect(anyFilter({})).toBe(false);
     await listAssets("lib_1", { versions: ["v1", "v2"] });
     expect(vi.mocked(fetch).mock.calls.at(-1)?.[0]).toContain("versions=v1%2Cv2");
@@ -187,9 +186,3 @@ describe("the owner's Downloads", () => {
   });
 });
 
-describe("a saved search", () => {
-  it("never keeps Available offline, which names this person's list", () => {
-    expect(savable({ tags: ["a"], offline: true })).toEqual({ tags: ["a"] });
-    expect(savable({ tags: ["a"] })).toEqual({ tags: ["a"] });
-  });
-});

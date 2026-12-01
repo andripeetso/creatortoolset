@@ -3,11 +3,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssetCard } from "@contracts/library";
-import type { LibraryFilters } from "@/lib/library";
+import { listAssets } from "@/lib/library";
 import { AssetRow, AssetTile } from "./ClipCards";
-import { HereFilter } from "./Filters";
+import { anyFilter } from "./Filters";
 
-// The Mac app's own computer in the Media Library: the mark on a card, the On this computer filter.
+// The Mac app's own computer in the Media Library: the mark on a card, the Location filter.
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,22 +41,17 @@ describe("the mark on a card", () => {
   });
 });
 
-describe("On this computer", () => {
-  it("narrows to the clips here, a second click lets go; a browser has no computer of its own", () => {
-    let value: LibraryFilters = {};
-    const render = () => show(<HereFilter value={value} onChange={(here) => (value = { ...value, here })} />);
-    render();
-    const pill = () => host.querySelector("button")!;
-    expect(pill().textContent).toBe("On this computer");
-    expect(pill().getAttribute("aria-pressed")).toBe("false");
-    act(() => pill().click());
-    expect(value.here).toBe(true);
-    render();
-    expect(pill().getAttribute("aria-pressed")).toBe("true");
-    act(() => pill().click());
-    expect(value.here).toBeUndefined();
+describe("Location: This computer", () => {
+  it("sends the location with the person's kept clips; a browser has no computer of its own, so it sends no location", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    expect(anyFilter({ location: "server" })).toBe(true);
+    expect(anyFilter({})).toBe(false);
+    void listAssets("lib_1", { location: "here", versions: ["v1"] });
+    const url = String(vi.mocked(fetch).mock.calls.at(-1)?.[0]);
+    expect(url).toContain("location=here");
+    expect(url).toContain("versions=v1");
     delete document.documentElement.dataset.macDevice;
-    render();
-    expect(host.querySelector("button")).toBeNull();
+    void listAssets("lib_1", { location: "here" });
+    expect(String(vi.mocked(fetch).mock.calls.at(-1)?.[0])).not.toContain("location=");
   });
 });

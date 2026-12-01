@@ -75,7 +75,7 @@ import { CantRead, lookForNew, lookedLine, useWaitingFolders } from "./library/I
 import { repairPictures, repairStrips } from "@/lib/onMac";
 import { SourceMediaItems } from "./library/SourceMediaItems";
 import { useOrganize } from "./library/Organize";
-import { anyFilter, savable, withSaved } from "./library/Filters";
+import { anyFilter, withSaved } from "./library/Filters";
 import { canReveal } from "./library/clip";
 import type { LibraryFilters } from "@/lib/library";
 import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./library/api";
@@ -245,7 +245,7 @@ export default function LibraryPage() {
       : !(picked || view === "gallery")
         ? { unfiled: true }
         : {};
-  // Available offline (M14): the person's own list of clips, as `versions` (the filter is on this computer only)
+  // Available offline (M14): the person's own list of clips, as `versions`: This computer also takes them
   const offline = useOffline();
   const query = {
     q: term || undefined,
@@ -256,7 +256,7 @@ export default function LibraryPage() {
     roll: roll ?? undefined,
     sort,
     ...filters,
-    ...(filters.offline ? { versions: offline.versions } : {}),
+    ...(filters.location === "here" ? { versions: offline.versions } : {}),
   };
   const pageKey = libId ? `/api/library/${libId}/assets?view=${encodeURIComponent(JSON.stringify(query))}` : null;
   const first = useCachedLoad<AssetPage>(pageKey, () => listAssets(libId!, query), { own: true });
@@ -329,6 +329,7 @@ export default function LibraryPage() {
         collectionId: smart ? undefined : (open ?? undefined),
         roll: roll ?? saved?.roll,
         ...withSaved(filters, saved),
+        ...(filters.location === "here" ? { versions: offline.versions } : {}),
       })
         .then((r) => {
           if (!live) return;
@@ -341,7 +342,7 @@ export default function LibraryPage() {
       live = false;
       clearTimeout(again);
     };
-  }, [libId, words, open, smart, facets, kind, roll, searching, filters]);
+  }, [libId, words, open, smart, facets, kind, roll, searching, filters, offline.versions]);
 
   const opened = useRef("");
   const openClip = (a: AssetCard, at = 0) => {
@@ -678,7 +679,7 @@ export default function LibraryPage() {
       const c = await createCollection(libId, {
         name: term.slice(0, 80),
         kind: "smart",
-        query: { q: term, kind: kind === "all" ? undefined : [kind], roll: roll ?? undefined, ...savable(filters) },
+        query: { q: term, kind: kind === "all" ? undefined : [kind], roll: roll ?? undefined, ...filters },
       });
       reloadFolders();
       setQ("");

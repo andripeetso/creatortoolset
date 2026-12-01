@@ -110,7 +110,8 @@ export function parseSearch(p: Record<string, string | undefined>, username?: st
     ...(num(p.filmedTo) !== undefined ? { filmedTo: num(p.filmedTo) } : {}),
     ...(p.place && /^[A-Z]{2}$/.test(p.place) ? { place: p.place } : {}),
     ...(p.orientation === "vertical" || p.orientation === "horizontal" ? { orientation: p.orientation } : {}),
-    ...(device ? { device, ...(p.here === "1" ? { here: true as const } : {}), ...(p.missing === "1" ? { missing: true as const } : {}) } : {}),
+    ...(p.location === "server" || p.location === "here" || p.here === "1" ? { location: p.location === "server" ? ("server" as const) : ("here" as const) } : {}),
+    ...(device ? { device, ...(p.missing === "1" ? { missing: true as const } : {}) } : {}),
     ...(num(p.from) !== undefined ? { from: num(p.from) } : {}),
     ...(num(p.to) !== undefined ? { to: num(p.to) } : {}),
     ...(p.cursor ? { cursor: p.cursor } : {}),
@@ -206,8 +207,12 @@ const MISSING = atCurrent(GONE_ON_COMPUTER_SQL);
 
 /** The library's own filters as SQL on `a`, for the list and for search (search.ts): every tag picked, when it was filmed. */
 export function filterClauses(query: SearchQuery): { sql: string; params: (string | number)[] }[] {
+  const kept = query.versions ?? [];
   return [
-    ...(query.here && query.device ? [{ sql: HERE, params: [query.device, query.device] }] : []),
+    ...(query.location === "here" && query.device
+      ? [{ sql: `(${HERE}${kept.length ? ` OR v.id IN (${kept.map(() => "?").join(",")})` : ""})`, params: [query.device, query.device, ...kept] }]
+      : []),
+    ...(query.location === "server" ? [{ sql: "v.source_key NOT LIKE 'mac:%'", params: [] }] : []),
     ...(query.missing && query.device ? [{ sql: MISSING, params: [query.device, query.device] }] : []),
     ...(query.tags ?? []).map((t) => ({ sql: "a.id IN (SELECT asset_id FROM asset_tags WHERE tag = ?)", params: [t] })),
     ...(query.filmedFrom !== undefined ? [{ sql: `${FILMED} >= ?`, params: [query.filmedFrom] }] : []),
@@ -248,8 +253,9 @@ export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { s
   }
   // footage only (owner, 2026-11-15: "the conversions and finals I don't want to appear in the media library"),
   // except a read of named versions (Review, Finals, the AI Editor)
-  if (!query.versions?.length) where.push(`NOT ${FINISHED}`);
-  if (query.versions?.length) {
+  if (!query.versions?.length || query.location) where.push(`NOT ${FINISHED}`);
+  // a This computer pick takes the versions into its own union (filterClauses)
+  if (query.versions?.length && query.location !== "here") {
     where.push(`v.id IN (${query.versions.map(() => "?").join(",")})`);
     params.push(...query.versions);
   }

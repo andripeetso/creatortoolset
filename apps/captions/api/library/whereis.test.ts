@@ -76,9 +76,9 @@ const ids = (query: Parameters<typeof buildAssetQuery>[1]) => {
 
 describe("the Library's filters and card words read the place rows", () => {
   it("On this computer: verified or found there, or its proxy cached there; Missing: gone there; no row or not checked is neither", () => {
-    expect(ids({ here: true, device: mac })).toEqual(["proxy", "verified"]);
+    expect(ids({ location: "here", device: mac })).toEqual(["proxy", "verified"]);
     expect(ids({ missing: true, device: mac })).toEqual(["gone"]);
-    expect(ids({ here: true, device: other })).toEqual(["elsewhere"]);
+    expect(ids({ location: "here", device: other })).toEqual(["elsewhere"]);
     expect(ids({ missing: true, device: other })).toEqual([]);
   });
 

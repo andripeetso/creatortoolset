@@ -252,12 +252,14 @@ export const emptyTrash = (libraryId: string) => send<{ deleted: number }>(`/api
 export const searchLibrary = async (
   libraryId: string,
   q: string,
-  narrow: { facets?: Record<string, string[]>; kind?: AssetKind; collectionId?: string; roll?: "a" | "b" } & LibraryFilters = {},
+  narrow: { facets?: Record<string, string[]>; kind?: AssetKind; collectionId?: string; roll?: "a" | "b"; versions?: string[] } & LibraryFilters = {},
 ): Promise<{ hits: SearchHit[]; meaningGettingReady: boolean; picturesPending?: boolean }> => {
   const p = new URLSearchParams({ q });
   if (narrow.kind) p.set("kind", narrow.kind);
   if (narrow.collectionId) p.set("collectionId", narrow.collectionId);
   if (narrow.roll) p.set("roll", narrow.roll);
+  // This computer's kept clips (Location), the same union as the list
+  if (narrow.versions?.length) p.set("versions", narrow.versions.join(","));
   setFacets(p, narrow.facets);
   setFilters(p, narrow);
   const r = await fetch(`/api/library/${libraryId}/search?${p}`);
@@ -269,8 +271,8 @@ export const searchLibrary = async (
 };
 
 /** The library's own filters (src/pages/library/Filters.tsx): tags, when it was filmed, where, on this computer. */
-/** Available offline (M14) is the person's own list of clips, sent as `versions`: never saved with a search. */
-export type LibraryFilters = Pick<SearchQuery, "tags" | "filmedFrom" | "filmedTo" | "place" | "orientation" | "here" | "missing"> & { offline?: true };
+/** Location: This computer also takes the clips the person keeps offline (M14, their own list, sent as `versions`). */
+export type LibraryFilters = Pick<SearchQuery, "tags" | "filmedFrom" | "filmedTo" | "place" | "orientation" | "location" | "missing">;
 
 /**
  * Those filters as query parameters (api/library/query.ts parseSearch reads them back). In the Mac app the page also
@@ -279,7 +281,7 @@ export type LibraryFilters = Pick<SearchQuery, "tags" | "filmedFrom" | "filmedTo
 function setFilters(p: URLSearchParams, f: LibraryFilters) {
   const device = thisMacDevice();
   if (device) p.set("device", device);
-  if (device && f.here) p.set("here", "1");
+  if (f.location === "server" || (device && f.location === "here")) p.set("location", f.location);
   if (device && f.missing) p.set("missing", "1");
   if (f.tags?.length) p.set("tag", f.tags.join(","));
   if (f.filmedFrom !== undefined) p.set("filmedFrom", String(f.filmedFrom));

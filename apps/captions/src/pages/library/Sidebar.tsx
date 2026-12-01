@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Download, FileX, SlidersHorizontal, X } from "lucide-react";
+import { FileX, SlidersHorizontal, X } from "lucide-react";
 import { LibraryFacetBar, type FacetChoice } from "@/components/LibraryFacetBar";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
@@ -8,7 +8,7 @@ import { useCachedLoad } from "@/lib/local-cache";
 import { thisMacDevice } from "@/lib/providers";
 import { macPlaces } from "@/lib/thisMac";
 import { cn } from "@/lib/utils";
-import { anyFilter, countryName, HereFilter, presets, WhenPicker } from "./Filters";
+import { anyFilter, countryName, presets, WhenPicker } from "./Filters";
 import { Missing } from "./Missing";
 
 /**
@@ -21,6 +21,13 @@ import { Missing } from "./Missing";
 const ORIENTATIONS = [
   { value: "vertical", label: "Vertical" },
   { value: "horizontal", label: "Horizontal" },
+] as const;
+
+/** Location: All narrows nothing; This computer and Server are the two copies a clip can have (api/library/query.ts). */
+const LOCATIONS = [
+  { value: undefined, label: "All" },
+  { value: "here", label: "This computer" },
+  { value: "server", label: "Server" },
 ] as const;
 
 export interface SidebarProps {
@@ -121,22 +128,27 @@ export function LibrarySidebar(p: SidebarProps) {
       </Section>
 
       {thisMacDevice() && (
+        <Section title="Location">
+          <div className="flex flex-wrap gap-1.5">
+            {LOCATIONS.map((l) => (
+              <Pill key={l.label} on={f.location === l.value} onClick={() => set({ location: l.value })}>
+                {l.label}
+              </Pill>
+            ))}
+          </div>
+        </Section>
+      )}
+
+      {thisMacDevice() && macPlaces() && (!!missing.data?.items.length || !!f.missing) && (
         <Section title="Computer">
           <div className="flex flex-wrap gap-1.5">
-            <HereFilter value={f} onChange={(here) => set({ here })} />
-            <Pill on={!!f.offline} onClick={() => set({ offline: f.offline ? undefined : true })}>
-              <Download aria-hidden className="h-3.5 w-3.5" />
-              Available offline
+            <Pill on={!!f.missing} onClick={() => set({ missing: f.missing ? undefined : true })}>
+              <FileX aria-hidden className="h-3.5 w-3.5" />
+              Missing on this computer
+              {!!missing.data?.items.length && (
+                <span className="tabular-nums text-zinc-500">{missing.data.next ? "100+" : missing.data.items.length.toLocaleString()}</span>
+              )}
             </Pill>
-            {macPlaces() && (!!missing.data?.items.length || !!f.missing) && (
-              <Pill on={!!f.missing} onClick={() => set({ missing: f.missing ? undefined : true })}>
-                <FileX aria-hidden className="h-3.5 w-3.5" />
-                Missing on this computer
-                {!!missing.data?.items.length && (
-                  <span className="tabular-nums text-zinc-500">{missing.data.next ? "100+" : missing.data.items.length.toLocaleString()}</span>
-                )}
-              </Pill>
-            )}
           </div>
           {f.missing && <Missing libraryId={p.libraryId} />}
         </Section>
@@ -226,8 +238,7 @@ export function ActiveFilters(p: Picks) {
       : []),
     ...(f.place ? [{ key: "place", label: countryName(f.place), off: () => set({ place: undefined }) }] : []),
     ...(f.orientation ? [{ key: "orientation", label: ORIENTATIONS.find((o) => o.value === f.orientation)!.label, off: () => set({ orientation: undefined }) }] : []),
-    ...(f.here ? [{ key: "here", label: "On this computer", off: () => set({ here: undefined }) }] : []),
-    ...(f.offline ? [{ key: "offline", label: "Available offline", off: () => set({ offline: undefined }) }] : []),
+    ...(f.location ? [{ key: "location", label: f.location === "here" ? "This computer" : "Server", off: () => set({ location: undefined }) }] : []),
     ...(f.missing ? [{ key: "missing", label: "Missing on this computer", off: () => set({ missing: undefined }) }] : []),
     ...(f.tags ?? []).map((t) => ({ key: `tag:${t}`, label: t, off: () => set({ tags: f.tags!.filter((x) => x !== t) }) })),
     ...Object.entries(p.facetValue).flatMap(([k, vs]) =>

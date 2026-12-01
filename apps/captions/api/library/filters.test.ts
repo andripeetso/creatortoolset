@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import type { SearchQuery } from "../../contracts/library";
 import { savedQuery } from "./collections";
 import { openLibraryDb } from "./db";
 import { buildAssetQuery, filterClauses, indexAsset, pageOf, parseSearch, type CardRow } from "./query";
@@ -75,5 +76,27 @@ describe("library filters", () => {
     const q = savedQuery({ q: "x", tags: ["beach", 3], filmedFrom: 5, filmedTo: "no", place: "EE" });
     expect(q).toEqual({ q: "x", tags: ["beach"], filmedFrom: 5, place: "EE" });
     expect(savedQuery({ place: "Estonia" })).toEqual({});
+  });
+
+  it("location: This computer is its own file or proxy here, or a clip kept offline; Server is a copy the server holds", () => {
+    const db = seed();
+    const list = (q: SearchQuery) => {
+      const { sql, params, limit } = buildAssetQuery("lib_a", q);
+      return pageOf(db.prepare(sql).all(...params) as unknown as CardRow[], limit).items.map((a) => a.id);
+    };
+    // nothing of this computer's is recorded yet: only the clips kept offline on it (versions) are here
+    expect(list({ location: "here", device: "dev_mac" })).toEqual([]);
+    expect(list({ location: "here", device: "dev_mac", versions: ["v_c2"] })).toEqual(["c2"]);
+    expect(ids(db, { location: "here" })).toEqual(["c3", "c1", "c2"]); // no computer asked: no narrowing
+    // a clip whose source is a computer's ("mac:") has no copy on the server
+    db.prepare("UPDATE asset_versions SET source_key = 'mac:v_c2' WHERE id = 'v_c2'").run();
+    expect(ids(db, { location: "server" })).toEqual(["c3", "c1"]);
+    expect(ids(db, {})).toEqual(["c3", "c1", "c2"]);
+    expect(parseSearch({ location: "server" }).location).toBe("server");
+  });
+
+  it("an old saved search's here: true reads as This computer", () => {
+    expect(savedQuery({ here: true, tags: ["beach"] })).toEqual({ location: "here", tags: ["beach"] });
+    expect(savedQuery({ location: "server" })).toEqual({ location: "server" });
   });
 });
