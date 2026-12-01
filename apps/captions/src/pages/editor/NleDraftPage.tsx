@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { AlertCircle, Check, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
+import { AlertCircle, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
 import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -776,13 +776,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     else toast.error("Local clips must be processed into the Media Library before exporting.");
   };
 
-  const approveDisabled = !editable || !filed || nativeDirty || !!making || nativeAction !== null;
-  const approveTitle = nativeDirty
-    ? "Save your changes first (⌘S): their render is what gets approved"
-    : !filed
-      ? "Its render isn't in Review yet"
-      : "Approve this cut in Review";
-
   return (
     // one window high with no page scrollbar (data-fills-window): beside the slot its track would show the window behind.
     // The bars over the Mac app's editor are dark in the light look too, as the editor is (owner, 2026-11-30): the
@@ -825,11 +818,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               {nativeAction === "save" || nativeAction === "back" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               Save
               {nativeDirty && <span role="img" aria-label="Unsaved changes" className="size-1.5 rounded-full bg-amber-400" />}
-            </Button>
-            <Button type="button" size="sm" disabled={approveDisabled} onClick={() => void handleNativeApprove()} title={approveTitle}
-              className="bg-emerald-600 text-white hover:bg-emerald-500">
-              {nativeAction === "approve" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-              <span className="hidden md:inline">Approve</span>
             </Button>
           </>
         )}

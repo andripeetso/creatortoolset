@@ -588,9 +588,10 @@ describe("in a Mac app that draws the editor in its window", () => {
       expect(host.querySelector('[data-editor-slot="open"]')?.closest(".dark")).not.toBeNull();
       expect(host.querySelector("[data-lane]")).toBeNull();
       expect(host.textContent).not.toMatch(/Native|Web Editor/);
-      // one bar over the editor, with Save and Approve: the rest is in its More menu
+      // one bar over the editor, with Save: the rest is in its More menu
       expect(host.querySelector('[data-editor-slot="open"]')?.previousElementSibling).toBeNull();
-      expect(host.querySelector("header")?.textContent).toMatch(/Save.*Approve/);
+      expect(host.querySelector("header")?.textContent).toMatch(/Save/);
+      expect(host.querySelector("header")?.textContent).not.toMatch(/Approve/);
       expect(host.querySelector("header")?.textContent).not.toMatch(/Send back|otio|Review/);
       const shown = { visible: true, ...SLOT, interactive: true, holes: [] };
       const opened = JSON.parse(sent.find((m) => m.startsWith("native-editor:open:"))!.slice("native-editor:open:".length));
