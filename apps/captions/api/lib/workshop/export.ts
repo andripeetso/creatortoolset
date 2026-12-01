@@ -236,7 +236,8 @@ export function obsidianPieces(
   override?: ObsidianOverride,
 ): ObsidianPiece[] {
   const worded = (kind: Document["kind"]) => docs.find((d) => d.kind === kind && d.blocks.some((b) => b.text.trim()));
-  const pieces = OBSIDIAN_KINDS.map(worded).filter((d): d is Document => !!d);
+  // "Anything else" stays out: a draft beside a reel would rename the reel's note to <title>-Reel.md in the vault
+  const pieces = OBSIDIAN_KINDS.filter((k) => k !== "free").map(worded).filter((d): d is Document => !!d);
   const base = obsidianFilename(session.title).replace(/\.md$/, "");
   const activeFormat = override?.format ?? format;
   const activeStatuses = override?.statuses;
@@ -271,7 +272,8 @@ export function obsidianPieces(
         media,
         title: session.title,
         workspace: session.workspace ?? "",
-        hook: plain[0]?.split("\n")[0] ?? "",
+        // a reel's hook is its first hook line; a piece with none starts with its hook
+        hook: (hooks.map((h) => h.replace(PICTURE_TOKEN, "").trim()).find(Boolean) ?? plain[0] ?? "").split("\n")[0]!,
         caption,
         words: String(plain.join(" ").split(/\s+/).filter(Boolean).length),
       });

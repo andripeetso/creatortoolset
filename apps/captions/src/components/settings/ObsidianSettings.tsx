@@ -79,7 +79,7 @@ function TemplateField({ value, onChange, options }: { value: string; onChange: 
       el?.setSelectionRange(at + token.length, at + token.length);
     });
   };
-  // the same box metrics on both layers, so the marks sit under the typed text
+  // the same box metrics on both layers, so the marks sit under the typed text; the marks set the height, so a wrapped line grows the box
   const box = "px-3 py-2 font-mono text-xs md:text-xs leading-5 whitespace-pre-wrap break-words";
   return (
     <div className="space-y-1.5">
@@ -117,7 +117,7 @@ function TemplateField({ value, onChange, options }: { value: string; onChange: 
         })}
       </div>
       <div className="relative rounded-md bg-background dark:bg-input/30">
-        <div aria-hidden className={`pointer-events-none absolute inset-0 overflow-hidden rounded-md border border-transparent text-foreground ${box}`}>
+        <div aria-hidden className={`pointer-events-none min-h-16 rounded-md border border-transparent text-foreground ${box}`}>
           {value.split(TOKEN_RE).map((part, i) =>
             i % 2 ? (
               <span key={i} className="rounded-sm bg-violet-500/15 text-violet-700 dark:text-violet-300">
@@ -133,11 +133,10 @@ function TemplateField({ value, onChange, options }: { value: string; onChange: 
           ref={ref}
           value={value}
           onChange={(ev) => onChange(ev.target.value)}
-          rows={value.split("\n").length + 1}
           spellCheck={false}
           required
           aria-label="Frontmatter"
-          className={`relative resize-none overflow-hidden bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
+          className={`absolute inset-0 h-full min-h-0 resize-none overflow-hidden bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
         />
       </div>
     </div>
@@ -264,7 +263,7 @@ export function ObsidianSettings() {
                               </button>
                             ))}
                           </div>
-                          <p className="text-[11px] text-muted-foreground">YYYY year, MM month, DD day, MMMM month name, dddd weekday.</p>
+                          <p className="text-[11px] text-muted-foreground">YYYY year, MM month, DD day, MMMM month name, dddd weekday, [text] as written.</p>
                         </>
                       ),
                     },

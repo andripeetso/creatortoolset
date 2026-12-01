@@ -69,7 +69,7 @@ Code: `api/workshop.ts` (routes), `api/lib/workshop/notes.ts` (rules, templates,
   them by click or drag, and a whole value is quoted where YAML needs it, `fillFrontmatter`). A chip's arrow opens what the
   value takes: the date format (`formatDay`), the value of each status, and of each kind of piece. Obsidian Markdown,
   `{{frontmatter}}` in custom exports and plugin status sync use it. Every kind of piece with words becomes a note, not
-  only a reel, carousel or ad. Settings saved before the template become one (`legacyTemplate`).
+  only a reel, carousel or ad, apart from Anything else (beside a reel it would rename the reel's note). Settings saved before the template become one (`legacyTemplate`).
 - Exports (Export → Edit exports…, `$DATA_DIR/workshop/exports/<user>.json`): the built-in Obsidian Markdown first, then the
   account's own, each with a name, target (`download` or `plugin`), folder, file name pattern and template.
   Placeholders `{{title}} {{status}} {{media}} {{frontmatter}} {{body}} {{caption}} {{date}}`.

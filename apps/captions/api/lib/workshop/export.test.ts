@@ -299,13 +299,22 @@ describe("per-account obsidian settings", () => {
     );
   });
 
-  it("every kind of piece becomes a note, with its own media value", () => {
+  it("every kind of piece but Anything else becomes a note, with its own media value", () => {
     setObsidianStatusLabels(null);
     setObsidianFormat(null);
     const youtube = { id: "y1", kind: "youtube", title: "YouTube script", blocks: [{ id: "b1", text: "Intro.\n\nPart one.", author: "user", at: 0 }] };
-    const notes = obsidianPieces({ title: "Launch", status: "ready" }, [reel, youtube] as never, "2026-11-30");
+    const free = { id: "f1", kind: "free", title: "Draft", blocks: [{ id: "b1", text: "Loose idea.", author: "user", at: 0 }] };
+    const notes = obsidianPieces({ title: "Launch", status: "ready" }, [reel, youtube, free] as never, "2026-11-30");
     expect(notes.map((n) => n.filename)).toEqual(["Launch-Reel.md", "Launch-YouTube.md"]);
     expect(notes[1]!.markdown).toBe("---\nchange: 2026-11-30\nstatus: Ready\nmedia: youtube\n---\nIntro.\n\nPart one.\n");
+  });
+
+  it("a reel's {{hook}} is its first hook line", () => {
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const override = obsidianOverrideFrom(parseObsidianSettings({ ...defaultObsidianSettings(), template: "hook: {{hook}}" }))!;
+    const hooked = { ...reel, hooks: [{ id: "h1", text: "Wait for it", author: "ai", at: 0 }] };
+    expect(obsidianPieces({ title: "T", status: "ready" }, [hooked] as never, "2026-11-30", undefined, override)[0]!.frontmatter).toBe("---\nhook: Wait for it\n---\n");
   });
 
   it("turns settings saved as property names into a template", () => {
