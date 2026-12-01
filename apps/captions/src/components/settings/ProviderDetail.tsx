@@ -164,12 +164,15 @@ export function ProviderDetail({
         title="Model"
         description="Used unless a job sets its own."
         control={
-          selection.model ? (
+          selection.model || models.length > 0 ? (
             <SettingsSelect
               label="Model"
-              value={selection.model}
-              onValueChange={(m) => onChange({ model: m })}
-              options={modelChoices(models, selection.model).map((m) => ({ value: m, label: modelName(m) }))}
+              value={selection.model || "tool-default"}
+              onValueChange={(m) => onChange({ model: m === "tool-default" ? "" : m })}
+              options={[
+                ...(!selection.model ? [{ value: "tool-default", label: "Tool default" }] : []),
+                ...modelChoices(models, selection.model).map((m) => ({ value: m, label: modelName(m) })),
+              ]}
             />
           ) : (
             <span className="text-sm text-muted-foreground">Tool default</span>

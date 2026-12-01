@@ -39,11 +39,12 @@ describe("the rows: named by what a person knows, in order", () => {
     expect(html).toContain("<svg");
   });
 
-  it("always shows Google third, with Gemini as its small second line, installed or not", () => {
-    for (const html of [panel(view([claude, codex])), panel(view([claude, codex, gemini]))]) {
+  it("always shows Google third, with Antigravity as its small second line, installed or not", () => {
+    for (const html of [panel(view([claude, codex])), panel({ ...view([claude, codex]), others: [other("antigravity")] })]) {
       expect(html.indexOf(">Claude<")).toBeLessThan(html.indexOf(">Google<"));
-      expect(html).toContain(">Gemini<");
-      expect(html).toContain("Uses your Google AI plan (Pro or Ultra).");
+      expect(html).toContain(">Antigravity<");
+      expect(html).toContain("Uses your Google account.");
+      expect(html).not.toContain(">Gemini<");
     }
   });
 
@@ -54,8 +55,8 @@ describe("the rows: named by what a person knows, in order", () => {
     expect(none).toContain("Not on this Mac yet. Uses your Meta plan (Everyday or higher).");
     expect(none).toContain("Not on this Mac yet. Uses your ChatGPT plan (Plus or higher).");
     expect(none).toContain("Not on this Mac yet. Uses your Grok account.");
-    // installed and signed out: Sign in; installed and signed in (or not readable, Google before its sign-in file): Connect
-    const some = panel({ ...view([codex, claude, row({ id: "gemini", name: "Gemini CLI", signedIn: false })]), others: [other("grok", { signedIn: false }), other("musecode", { signedIn: true })] });
+    // installed and signed out: Sign in; installed and signed in: Connect
+    const some = panel({ ...view([codex, claude]), others: [other("antigravity", { signedIn: false }), other("grok", { signedIn: false }), other("musecode", { signedIn: true })] });
     expect(buttons(some)).toEqual(["Sign in", "Connect", "Sign in", "Sign in", "Connect", "Show more"]);
     expect(some).toContain("Not signed in yet. Uses your ChatGPT plan (Plus or higher).");
     expect(some).toContain("Uses your Claude plan (Pro or higher).");
@@ -72,23 +73,24 @@ describe("the rows: named by what a person knows, in order", () => {
   it("Antigravity installs from here and counts its download", () => {
     expect(rowView("antigravity", other("antigravity", { found: false, signedIn: false }), undefined, undefined)).toEqual({ line: "Not on this Mac yet. Uses your Google account.", button: { label: "Install" } });
     expect(rowView("antigravity", other("antigravity", { signedIn: false }), undefined, undefined)).toEqual({ line: "Not signed in yet. Uses your Google account.", button: { label: "Sign in" } });
-    expect(rowView("antigravity", undefined, undefined, "installing", undefined, 45).line).toBe("Downloading Antigravity: 45% of about 98 MB");
+    expect(rowView("antigravity", undefined, undefined, "installing", undefined, 45).line).toBe("Downloading Google: 45% of about 98 MB");
   });
 
-  it("up front: ChatGPT, Claude, Google, Grok, Meta; Cursor and any other AI found here behind Show more, open on a press", () => {
+  it("up front: ChatGPT, Claude, Google, Grok, Meta; Cursor, Gemini and any other AI found here behind Show more, open on a press", () => {
     const v = { ...view([claude]), others: [other("grok"), other("cursor", { found: false }), other("opencode")] };
     const closed = panel(v);
     expect([">ChatGPT<", ">Claude<", ">Google<", ">Grok<", ">Meta<"].map((n) => closed.indexOf(n)).every((at, i, all) => at > -1 && (i === 0 || at > all[i - 1]!))).toBe(true);
     expect(closed).toContain(">Muse Code<");
-    expect(closed).not.toMatch(/>Cursor<|>OpenCode</);
+    expect(closed).not.toMatch(/>Cursor<|>Gemini<|>OpenCode</);
     expect(closed).toContain('aria-expanded="false"');
     const open = panel(v, { showMore: true });
     expect(open.indexOf(">Grok<")).toBeLessThan(open.indexOf(">Cursor<"));
-    expect(open.indexOf(">Cursor<")).toBeLessThan(open.indexOf(">OpenCode<"));
+    expect(open.indexOf(">Cursor<")).toBeLessThan(open.indexOf(">Gemini<"));
+    expect(open.indexOf(">Gemini<")).toBeLessThan(open.indexOf(">OpenCode<"));
     expect(open).toContain("Uses OpenCode as it's set up on this Mac.");
     expect(buttons(open).at(-1)).toBe("Show less");
     // no Show more when nothing is behind it; another AI that is not on this Mac has nothing to press and is not listed
-    expect(panel({ ...v, others: [other("grok"), other("cursor", { connected: true }), other("antigravity", { connected: true })] })).not.toContain("Show more");
+    expect(panel({ ...view([claude, row({ id: "gemini", name: "Gemini CLI", connected: true })]), others: [other("grok"), other("cursor", { connected: true })] })).not.toContain("Show more");
     expect(panel({ ...view([claude]), others: [other("grok")] }, { showMore: true })).not.toMatch(/OpenCode|>Pi</);
   });
 
@@ -165,6 +167,11 @@ describe("the picker: which AI answers in the app, when two are connected", () =
     expect(html).toContain("claude-sonnet-5");
     const none = { own: null, models: {} } as unknown as ProvidersView;
     expect(renderToStaticMarkup(<AnswerPicker view={none} onPick={() => {}} />)).toBe("");
+    // a saved AI whose default model was empty before its model list existed shows "Tool default", never a blank option
+    const blankModel = settings([{ id: "local-antigravity", driver: "antigravity", name: "Antigravity", enabled: true, device: "dev_1" }], { instance: "local-antigravity", model: "", effort: "xhigh" });
+    const blankHtml = renderToStaticMarkup(<AnswerPicker view={{ own: blankModel, models: { "local-antigravity": ["gemini-3.8-flash", "gemini-3.1-pro"] } } as unknown as ProvidersView} onPick={() => {}} />);
+    expect(blankHtml).toContain(">Tool default</option>");
+    expect(blankHtml).toContain(">gemini-3.8-flash</option>");
   });
 });
 

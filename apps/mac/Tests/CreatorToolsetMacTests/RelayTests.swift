@@ -289,11 +289,75 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(row["input"] as? Int, 10)
         XCTAssertEqual(row["output"] as? Int, 5)
         XCTAssertEqual(row["cache_read"] as? Int, 7)
+        XCTAssertEqual(row["context"] as? Int, 17)
         XCTAssertEqual(row["cost_usd"] as? Double, 0.1235)
         XCTAssertEqual(row["ms"] as? Int, 900)
         XCTAssertThrowsError(try usageRow(result, model: "claude-haiku-5-5")) { error in
             XCTAssertTrue((error as? RelayError)?.message.contains("not claude-haiku-5-5") == true)
         }
+    }
+
+    func testUsageRowContextSingleTurnAndMessageStart() throws {
+        var stream = ClaudeStream(cwd: "/tmp")
+        let lines = [
+            #"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":120,"cache_read_input_tokens":4000,"cache_creation_input_tokens":500,"output_tokens":1}}}}"#,
+            #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}"#,
+            #"{"type":"assistant","message":{"id":"msg_1","usage":{},"content":[{"type":"text","text":"hi"}]}}"#,
+            #"{"type":"result","result":"hi","session_id":"s-1","modelUsage":{"claude-opus-5-5":{"inputTokens":120,"outputTokens":40,"cacheReadInputTokens":4000,"cacheCreationInputTokens":500}},"total_cost_usd":0.05,"duration_ms":300}"#,
+        ]
+        for line in lines { _ = stream.feed(line) }
+        XCTAssertEqual(stream.lastContextTokens, 4620)
+        let row = try usageRow(try XCTUnwrap(stream.result), model: "claude-opus-5-5")
+        XCTAssertEqual(row["step"] as? String, "site")
+        XCTAssertEqual(row["models"] as? [String], ["claude-opus-5-5"])
+        XCTAssertEqual(row["input"] as? Int, 120)
+        XCTAssertEqual(row["output"] as? Int, 40)
+        XCTAssertEqual(row["cache_read"] as? Int, 4000)
+        XCTAssertEqual(row["cache_write"] as? Int, 500)
+        XCTAssertEqual(row["context"] as? Int, 4620)
+        XCTAssertEqual(row["cost_usd"] as? Double, 0.05)
+        XCTAssertEqual(row["ms"] as? Int, 300)
+    }
+
+    func testUsageRowContextMultiTurnUsesFinalTurnNotSum() throws {
+        var stream = ClaudeStream(cwd: "/tmp")
+        let lines = [
+            // Turn 1 (tool call): context = 100 + 20_000 + 1_000 = 21_100
+            #"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":20000,"cache_creation_input_tokens":1000}}}}"#,
+            #"{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":20000,"cache_creation_input_tokens":1000,"output_tokens":80},"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/tmp/a.md"}}]}}"#,
+            // Turn 2 (tool call): context = 150 + 21_000 + 2_500 = 23_650
+            #"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":150,"cache_read_input_tokens":21000,"cache_creation_input_tokens":2500}}}}"#,
+            #"{"type":"assistant","message":{"id":"msg_2","usage":{"input_tokens":150,"cache_read_input_tokens":21000,"cache_creation_input_tokens":2500,"output_tokens":120},"content":[]}}"#,
+            // Subagent message with smaller context should not clobber top-level session context
+            #"{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"id":"msg_sub","usage":{"input_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":20},"content":[]}}"#,
+            // Turn 3 (final answer): context = 200 + 23_500 + 800 = 24_500
+            #"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_3","usage":{"input_tokens":200,"cache_read_input_tokens":23500,"cache_creation_input_tokens":800}}}}"#,
+            #"{"type":"assistant","message":{"id":"msg_3","usage":{"input_tokens":200,"cache_read_input_tokens":23500,"cache_creation_input_tokens":800,"output_tokens":400},"content":[{"type":"text","text":"done"}]}}"#,
+            // Result modelUsage sums all turns (450 + 64_500 + 4_300 = 69_250)
+            #"{"type":"result","result":"done","session_id":"s-2","modelUsage":{"claude-opus-5-5":{"inputTokens":450,"outputTokens":600,"cacheReadInputTokens":64500,"cacheCreationInputTokens":4300}},"total_cost_usd":0.42,"duration_ms":1500}"#,
+        ]
+        for line in lines { _ = stream.feed(line) }
+        XCTAssertEqual(stream.lastContextTokens, 24_500)
+        let row = try usageRow(try XCTUnwrap(stream.result), model: "claude-opus-5-5")
+        XCTAssertEqual(row["context"] as? Int, 24_500)   // final turn only, NOT 69_250
+        XCTAssertEqual(row["input"] as? Int, 450)
+        XCTAssertEqual(row["cache_read"] as? Int, 64_500)
+        XCTAssertEqual(row["cache_write"] as? Int, 4_300)
+        XCTAssertEqual(row["output"] as? Int, 600)
+        XCTAssertEqual(row["cost_usd"] as? Double, 0.42)
+    }
+
+    func testUsageRowContextFallbackAndZeroOmitted() throws {
+        let withFallback = object(#"{"modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"cacheReadInputTokens":70,"cacheCreationInputTokens":20}},"total_cost_usd":0.01,"duration_ms":100}"#)
+        let fallbackRow = try usageRow(withFallback, model: "claude-opus-5-5")
+        XCTAssertEqual(fallbackRow["context"] as? Int, 100)
+
+        let overriddenRow = try usageRow(withFallback, model: "claude-opus-5-5", context: 55)
+        XCTAssertEqual(overriddenRow["context"] as? Int, 55)
+
+        let zeroInput = object(#"{"modelUsage":{"claude-opus-5-5":{"inputTokens":0,"outputTokens":5}},"total_cost_usd":0,"duration_ms":10}"#)
+        let zeroRow = try usageRow(zeroInput, model: "claude-opus-5-5")
+        XCTAssertNil(zeroRow["context"])
     }
 
     func testFailedRowKeepsWhatItCanWithoutAModelCheck() {

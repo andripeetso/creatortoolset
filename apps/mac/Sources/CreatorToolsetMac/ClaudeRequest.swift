@@ -438,18 +438,34 @@ struct ClaudeStream: RunStream {
     private(set) var result: [String: Any]?
     /// message id -> its usage as it streamed (what a stopped run has used)
     private(set) var seen: [String: [String: Any]] = [:]
+    /// context window tokens of the latest assistant turn (input + cache_read + cache_creation, not summed across turns)
+    private(set) var lastContextTokens = 0
     private var afterTool = false   // thinking after a read is its own step, not minutes on the read
 
     init(cwd: String) { self.cwd = cwd }
 
+    private static func contextTokens(_ usage: [String: Any]?) -> Int {
+        guard let usage else { return 0 }
+        return Int(number(usage["input_tokens"]))
+            + Int(number(usage["cache_read_input_tokens"]))
+            + Int(number(usage["cache_creation_input_tokens"]))
+    }
+
     mutating func feed(_ line: String) -> [StreamUpdate] {
         guard line.hasPrefix("{"),
               let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return [] }
+        let isTopLevel = (obj["parent_tool_use_id"] as? String ?? "").isEmpty
         var updates: [StreamUpdate] = []
         switch obj["type"] as? String {
         case "stream_event":
             let event = obj["event"] as? [String: Any] ?? [:]
-            if event["type"] as? String == "message_start" { text = "" }   // a new message: only its text streams
+            if event["type"] as? String == "message_start" {
+                text = ""   // a new message: only its text streams
+                if isTopLevel {
+                    let ctx = Self.contextTokens((event["message"] as? [String: Any])?["usage"] as? [String: Any])
+                    if ctx > 0 { lastContextTokens = ctx }
+                }
+            }
             if afterTool, (event["content_block"] as? [String: Any])?["type"] as? String == "thinking" {
                 afterTool = false
                 updates.append(.step("Thinking"))
@@ -463,6 +479,10 @@ struct ClaudeStream: RunStream {
             let id = msg["id"] as? String ?? ""
             let usage = msg["usage"] as? [String: Any]
             seen[id] = (usage?.isEmpty == false ? usage : nil) ?? seen[id] ?? [:]
+            if isTopLevel {
+                let ctx = Self.contextTokens(usage)
+                if ctx > 0 { lastContextTokens = ctx }
+            }
             for block in msg["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
                 let label = toolStep(block, cwd: cwd)
                 if !label.isEmpty {
@@ -471,7 +491,9 @@ struct ClaudeStream: RunStream {
                 }
             }
         case "result":
-            result = obj
+            var res = obj
+            if lastContextTokens > 0 { res["_context"] = lastContextTokens }
+            result = res
             updates.append(.result)
         case "control_request":
             if let ask = permissionAsk(obj) { updates.append(.ask(ask)) }
@@ -514,7 +536,7 @@ func toolStep(_ block: [String: Any], cwd: String) -> String {
 
 /// the Mac relay usage_row: the result line's usage, summed over the models that answered. It must have come from `model`
 /// (never a quiet downgrade). The row is what the site tallies.
-func usageRow(_ result: [String: Any], model: String) throws -> [String: Any] {
+func usageRow(_ result: [String: Any], model: String, context: Int? = nil) throws -> [String: Any] {
     let models = result["modelUsage"] as? [String: [String: Any]] ?? [:]
     let usage = result["usage"] as? [String: Any] ?? [:]
     func sum(_ key: String) -> Int { Int(models.values.reduce(0.0) { $0 + number($1[key]) }) }
@@ -524,13 +546,20 @@ func usageRow(_ result: [String: Any], model: String) throws -> [String: Any] {
     }
     let total = number(result["total_cost_usd"])
     let cost = total != 0 ? total : models.values.reduce(0.0) { $0 + number($1["costUSD"]) }
-    return [
+    let input = sum("inputTokens")
+    let cacheRead = sum("cacheReadInputTokens")
+    let cacheWrite = sum("cacheCreationInputTokens")
+    let streamContext = context ?? Int(number(result["_context"]))
+    let contextTokens = streamContext > 0 ? streamContext : input + cacheRead + cacheWrite
+    var row: [String: Any] = [
         "step": "site", "models": names,
-        "input": sum("inputTokens"), "output": sum("outputTokens"),
-        "cache_read": sum("cacheReadInputTokens"), "cache_write": sum("cacheCreationInputTokens"),
+        "input": input, "output": sum("outputTokens"),
+        "cache_read": cacheRead, "cache_write": cacheWrite,
         "thinking": Int(number((usage["output_tokens_details"] as? [String: Any])?["thinking_tokens"])),
         "cost_usd": round4(cost), "ms": Int(number(result["duration_ms"])),
     ]
+    if contextTokens > 0 { row["context"] = contextTokens }
+    return row
 }
 
 /// the Mac relay failed_row: an error result's usage; the model check is skipped (an error can come before any answer).

@@ -1052,8 +1052,8 @@ export const routeOf = (username: string, admin: boolean, ai?: Selection): Route
 };
 
 const providerOf = (route: Route | null): AssistantProvider => (!route ? "none" : route.instance.driver === "claude" ? "claude" : "other");
-/** Claude Code, Codex, Gemini CLI and Grok run with this server's MCP tools (under a job token); the others answer from the message. */
-const TOOL_DRIVERS: string[] = ["claude", "codex", "gemini", "grok"];
+/** Claude Code, Codex, Gemini CLI, Grok and Antigravity run with this server's MCP tools (under a job token); the others answer from the message. */
+const TOOL_DRIVERS: string[] = ["claude", "codex", "gemini", "grok", "antigravity"];
 const hasTools = (route: Route | null) => !!route && TOOL_DRIVERS.includes(route.instance.driver);
 
 /**
@@ -1307,7 +1307,7 @@ export async function answerWithTools(
     skills?: string;
   },
 ): Promise<string> {
-  // Claude Code, Codex, Gemini CLI and Grok get Creator Toolset's MCP tools (under a job token for this answer); only Claude
+  // Claude Code, Codex, Gemini CLI, Grok and Antigravity get Creator Toolset's MCP tools (under a job token for this answer); only Claude
   // Code also gets the Mac's tools with asks. The other drivers (OpenCode…) answer with the message alone: no token, no asks.
   // ponytail: an old Codex or Gemini CLI (no per-run MCP server) answers without the tools though the prompt names them (the Mac checks).
   const claude = route.instance.driver === "claude";

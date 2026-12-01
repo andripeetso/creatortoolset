@@ -55,11 +55,24 @@ it("names an AI a computer does not have, with its install left to that computer
   expect(html).toContain('aria-label="Claude is connected on Mac Studio"');
 });
 
-it("lists Gemini on another computer only when its tool is installed there", () => {
+it("lists Antigravity on another computer, and Gemini only when its tool is installed there", () => {
   const html = render({
-    others: [{ id: "a", name: "Workshop PC", online: true, drivers: [{ driver: "gemini", installed: false }, { driver: "claude", installed: true, signedIn: true }] }],
+    others: [
+      {
+        id: "a",
+        name: "Workshop PC",
+        online: true,
+        drivers: [
+          { driver: "antigravity", installed: true, signedIn: true },
+          { driver: "gemini", installed: false },
+          { driver: "claude", installed: true, signedIn: true },
+        ],
+      },
+    ],
     picked: new Set(["a"]),
   });
+  expect(html).toContain("Antigravity");
+  expect(html).toContain('aria-label="Google is connected on Workshop PC"');
   expect(html).not.toContain("Gemini");
   expect(html).toContain("Claude Code");
 });

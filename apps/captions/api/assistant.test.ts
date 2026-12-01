@@ -143,8 +143,8 @@ describe("before an AI is connected", () => {
     }
     expect(last).toMatchObject({ role: "assistant", text: "Hi from Codex.", status: "done" });
     expect(jobTokenUser(`Bearer ${job.mcp!.token}`)).toBeNull();
-    // Gemini CLI and Grok get the app's tools the same way: a job token for the turn, no asks
-    for (const [driver, name] of [["gemini", "Gemini"], ["grok", "Grok"]]) {
+    // Gemini CLI, Grok and Antigravity get the app's tools the same way: a job token for the turn, no asks
+    for (const [driver, name] of [["gemini", "Gemini"], ["grok", "Grok"], ["antigravity", "Antigravity"]]) {
       await ai(driver, name);
       await app.request("/api/assistant/turn", { method: "POST", ...json({ text: `hello ${driver}` }, { cookie }) });
       const turn = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, device) })).json()) as Job;

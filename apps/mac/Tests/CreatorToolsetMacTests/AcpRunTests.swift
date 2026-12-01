@@ -126,4 +126,164 @@ final class AcpRunTests: XCTestCase {
             XCTAssertTrue((error as? AcpError)?.message.contains("is not installed on this Mac") ?? false)
         }
     }
+
+    /// An Antigravity-like agent: advertises HTTP MCP, returns model + thinking_level configOptions, records every
+    /// config change, emits tool_call updates, asks permission for both creator-toolset MCP and a file write, and
+    /// returns PromptResponse usage.
+    static let fullAgent = """
+    import json, sys
+    def send(o):
+        sys.stdout.write(json.dumps(o) + "\\n")
+        sys.stdout.flush()
+    model = "gemini-3.8-flash"
+    level = "medium"
+    seen_mcp = []
+    prompt_id = None
+    outcomes = {}
+    def config_options():
+        levels = [{"value": "high", "name": "High"}, {"value": "low", "name": "Low"}] if model == "gemini-3.1-pro" else [
+            {"value": "high", "name": "High"}, {"value": "medium", "name": "Medium"}, {"value": "low", "name": "Low"}
+        ]
+        return [
+            {"id": "model", "category": "model", "currentValue": model, "options": [
+                {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+                {"value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"},
+            ]},
+            {"id": "thinking_level", "category": "thought_level", "currentValue": level, "options": levels},
+        ]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}
+            }})
+        elif method == "session/new":
+            seen_mcp = msg["params"].get("mcpServers", [])
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1", "configOptions": config_options()}})
+        elif method == "session/set_config_option":
+            cid = msg["params"]["configId"]
+            val = msg["params"]["value"]
+            if cid == "model":
+                model = val
+                if model == "gemini-3.1-pro" and level == "medium":
+                    level = "low"
+            elif cid == "thinking_level":
+                level = val
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": config_options()}})
+        elif method == "session/prompt":
+            prompt_id = msg["id"]
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                  "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Read notes.md"}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                  "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Read notes.md"}}})
+            send({"jsonrpc": "2.0", "id": 901, "method": "session/request_permission", "params": {"sessionId": "s1",
+                  "toolCall": {"toolCallId": "tc2", "title": "creator-toolset/list", "_meta": {"mcp": {"server": "creator-toolset", "tool": "list"}}},
+                  "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+            send({"jsonrpc": "2.0", "id": 902, "method": "session/request_permission", "params": {"sessionId": "s1",
+                  "toolCall": {"toolCallId": "tc3", "title": "Write secret.txt"},
+                  "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+        elif method is None and msg.get("id") in (901, 902):
+            outcomes[msg["id"]] = msg["result"]["outcome"].get("optionId")
+            if len(outcomes) == 2:
+                summary = json.dumps({"model": model, "level": level, "mcp": seen_mcp, "mcpPerm": outcomes[901], "writePerm": outcomes[902]}, sort_keys=True)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}}})
+                send({"jsonrpc": "2.0", "id": prompt_id, "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"totalTokens": 150, "inputTokens": 100, "cachedReadTokens": 40, "outputTokens": 30, "thoughtTokens": 20}
+                }})
+    """
+
+    func testAcpAnswerForwardsMcpSelectsModelAndEffortStreamsStepsAndReportsUsage() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-full-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("full_agent.py")
+        try Self.fullAgent.write(to: script, atomically: true, encoding: .utf8)
+
+        let token = "ctj_" + String(repeating: "a", count: 48)
+        let raw = #"{"id":"r1","system":"S","user":"U","driver":"antigravity","model":"gemini-3.1-pro","effort":"xhigh","mcp":{"url":"http://127.0.0.1:3773/api/mcp","token":"\#(token)"}}"#
+        let req = RelayRequest(json: Data(raw.utf8))!
+        let opts = RelayOptions(model: "gemini-3.1-pro", effort: "xhigh", home: "", resume: "", driver: "antigravity",
+                                acp: AcpLaunch(command: "/usr/bin/python3", args: [script.path]))
+        var steps: [String] = []
+        let answer = try acpAnswer(req, opts, work: dir, send: { _ in true }, step: { steps.append($0) })
+
+        let summary = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(answer.text.utf8)) as? [String: Any])
+        XCTAssertEqual(summary["model"] as? String, "gemini-3.1-pro")
+        // xhigh maps down to high (the highest level advertised by gemini-3.1-pro)
+        XCTAssertEqual(summary["level"] as? String, "high")
+        XCTAssertEqual(summary["mcpPerm"] as? String, "allow")
+        XCTAssertEqual(summary["writePerm"] as? String, "deny")
+        let mcpList = try XCTUnwrap(summary["mcp"] as? [[String: Any]])
+        XCTAssertEqual(mcpList.count, 1)
+        XCTAssertEqual(mcpList[0]["type"] as? String, "http")
+        XCTAssertEqual(mcpList[0]["name"] as? String, "creator-toolset")
+        XCTAssertEqual(mcpList[0]["url"] as? String, "http://127.0.0.1:3773/api/mcp")
+        let headers = try XCTUnwrap(mcpList[0]["headers"] as? [[String: Any]])
+        XCTAssertEqual(headers.first?["name"] as? String, "Authorization")
+        XCTAssertEqual(headers.first?["value"] as? String, "Bearer " + token)
+
+        // duplicate tool_call with same toolCallId is only emitted once
+        XCTAssertEqual(steps, ["Read notes.md"])
+        // usage: inputTokens(100) - cachedReadTokens(40) = 60 uncached input
+        XCTAssertEqual(answer.usage["models"] as? [String], ["gemini-3.1-pro"])
+        XCTAssertEqual(answer.usage["input"] as? Int, 60)
+        XCTAssertEqual(answer.usage["cache_read"] as? Int, 40)
+        XCTAssertEqual(answer.usage["output"] as? Int, 30)
+        XCTAssertEqual(answer.usage["thinking"] as? Int, 20)
+    }
+
+    func testEffortAndModelMatchingHelpers() {
+        XCTAssertEqual(acpMatchEffort("xhigh", in: ["high", "medium", "low"]), "high")
+        XCTAssertEqual(acpMatchEffort("max", in: ["high", "low"]), "high")
+        XCTAssertEqual(acpMatchEffort("medium", in: ["high", "low"]), "low")
+        XCTAssertEqual(acpMatchEffort("low", in: ["medium", "high"]), "medium")
+        XCTAssertEqual(acpMatchModel("gemini-3.1-pro-preview", in: ["gemini-3.8-flash", "gemini-3.1-pro"]), "gemini-3.1-pro")
+        XCTAssertEqual(acpMatchModel("gemini-3.8-flash", in: ["gemini-3.8-flash-high", "gemini-3.8-flash-low"]), "gemini-3.8-flash-high")
+        XCTAssertNil(acpMatchModel("unknown-model", in: ["gemini-3.8-flash"]))
+        XCTAssertEqual(acpToolStep(["title": "Read /tmp/work/notes.md?"], cwd: "/tmp/work"), "Read notes.md")
+        XCTAssertEqual(acpToolStep(["title": "Read /a/b.txt"], cwd: ""), "Read /a/b.txt")
+        XCTAssertEqual(acpToolStep(["title": "Read /a/b.txt"], cwd: "/"), "Read /a/b.txt")
+    }
+
+    func testConfigureSessionFallsBackWhenAgentRejectsModelOrEffort() throws {
+        let scriptText = """
+        import json, sys
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "sessionId": "s1",
+                    "models": {"currentModelId": "default-model", "availableModels": [{"modelId": "default-model"}, {"modelId": "other-model"}]},
+                    "configOptions": [{"id": "thinking_level", "category": "thought_level", "currentValue": "low", "options": [{"value": "low"}, {"value": "high"}]}],
+                }})
+            elif m in ("session/set_model", "session/set_config_option"):
+                send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+            elif m == "session/prompt":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "still answered"}}}})
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+        """
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-fallback-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("fallback_agent.py")
+        try scriptText.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir),
+                             model: "other-model", effort: "xhigh")
+        defer { run.close() }
+        let answer = try run.prompt("hello")
+        XCTAssertEqual(answer.text, "still answered")
+        // rejected model keeps the session's currentModelId rather than the unapplied request
+        XCTAssertEqual(answer.model, "default-model")
+    }
 }

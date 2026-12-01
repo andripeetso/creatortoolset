@@ -365,7 +365,8 @@ export function ConnectStepView({
  * code, and the folded Add another computer row. `picked` is the set the next stages work on.
  */
 export function ConnectStep({ picked, onPick }: { picked: ReadonlySet<string>; onPick: (id: string, on: boolean) => void }) {
-  const hosted = useAuth((s) => s.kind === "cloud");
+  // only a personal Mac server runs /api/setup/join or acts as "this computer" (api/setup.ts ownComputer)
+  const hosted = useAuth((s) => s.kind !== "mac");
   const { data: view, error, refresh } = useComputers();
   const [expanded, setExpanded] = useState(false);
   const [server, setServer] = useState("");

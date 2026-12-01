@@ -72,7 +72,7 @@ func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL
     case "codex": return try codexAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "grok": return try grokAnswer(req, opts, cli: cli, work: work, send: send, step: step)
     case "musecode": return try museAnswer(req, opts, cli: cli, work: work, send: send, step: step)
-    case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send)
+    case "cursor", "opencode", "antigravity", "pi", "acp": return try acpAnswer(req, opts, work: work, send: send, step: step)
     default: return try claudeAnswer(req, opts, cli: cli, work: work, send: send, step: step, ask: ask)
     }
 }
@@ -88,14 +88,16 @@ private final class AcpSpeech {
     var run: AcpRun?
 }
 
-/// the Mac relay answer() for an ACP agent (Cursor, OpenCode, Antigravity, Pi, or a local command): one session in a fresh folder
-/// or the Workshop session's, one prompt. Its text goes out through `send` at most every 0.4 s; a `send` that returns false stops
-/// the prompt. The prompt has no system slot, so the instructions go in front of the request text, as for Gemini. Permission
-/// questions are denied (AcpRun's default). No session is kept (state ""). The text so far also goes out every
-/// `aliveEvery` seconds while nothing new arrives: the site gives up after 60 s of silence, and an agent can read a file and
-/// think for minutes before it writes (measured: Antigravity on a 3-minute video, 62 s with nothing; longer on 10 minutes).
+/// the Mac relay answer() for an ACP agent (Cursor, OpenCode, Antigravity, Pi, or a local command): one session in a fresh folder,
+/// one prompt. Its text goes out through `send` at most every 0.4 s; a `send` that returns false stops the prompt, and `step`
+/// hears each tool call. The prompt has no system slot, so the instructions go in front of the request text, as for Gemini.
+/// When the request brings the app's own MCP server (the assistant) and the agent advertises HTTP MCP, it is passed in
+/// session/new and only calls to that `"creator-toolset"` server are approved; every other permission question is denied.
+/// No session is kept (state ""). The text so far also goes out every `aliveEvery` seconds while nothing new arrives: the site
+/// gives up after 60 s of silence, and an agent can read a file and think for minutes before it writes (measured: Antigravity
+/// on a 3-minute video, 62 s with nothing; longer on 10 minutes).
 func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @escaping (String) -> Bool,
-               aliveEvery: TimeInterval = aliveEverySeconds) throws -> ClaudeAnswer {
+               step: @escaping (String) -> Void = { _ in }, aliveEvery: TimeInterval = aliveEverySeconds) throws -> ClaudeAnswer {
     guard let launch = opts.acp else { throw RelayError(message: "\(driverLabel(opts.driver)) has no command to start") }
     guard let program = which(launch.command) else {
         throw RelayError(message: "\(launch.command) is not installed on this Mac")
@@ -113,26 +115,38 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let environment = driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
         .merging(acpRules(driver: opts.driver, web: req.web)) { _, rule in rule }
+    let mcp = req.mcp.map { AcpMcpServer(name: "creator-toolset", url: $0.url, token: $0.token) }
     let speech = AcpSpeech()
     let run: AcpRun
     do {
-        run = try AcpRun(command: AcpCommand(executable: program, arguments: launch.args, cwd: cwd, environment: environment), onText: { chunk in
-            speech.lock.lock()
-            defer { speech.lock.unlock() }
-            speech.text += chunk
-            guard Date().timeIntervalSince(speech.lastSend) >= sendEverySeconds else { return }
-            speech.lastSend = Date()
-            if !send(speech.text) {
-                speech.stopped = true
-                speech.run?.cancel()
+        run = try AcpRun(
+            command: AcpCommand(executable: program, arguments: launch.args, cwd: cwd, environment: environment),
+            mcp: mcp,
+            model: opts.model,
+            effort: opts.effort,
+            onText: { chunk in
+                speech.lock.lock()
+                defer { speech.lock.unlock() }
+                speech.text += chunk
+                guard Date().timeIntervalSince(speech.lastSend) >= sendEverySeconds else { return }
+                speech.lastSend = Date()
+                if !send(speech.text) {
+                    speech.stopped = true
+                    speech.run?.cancel()
+                }
+            },
+            onStep: step,
+            onPermission: { ask in
+                mcp != nil && ask.mcpServer == "creator-toolset" ? .allow : .deny
             }
-        })
+        )
     } catch let error as AcpError {
         throw ClaudeFailure(message: error.message)
     }
     speech.run = run
     defer { run.close() }
-    speech.lastSend = Date()
+    let started = Date()
+    speech.lastSend = started
     let alive = Thread {
         while true {
             Thread.sleep(forTimeInterval: min(1, aliveEvery / 2))
@@ -168,7 +182,10 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     if speech.stopped {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow([:]), stopped: true)
     }
-    return ClaudeAnswer(text: answer.text, usage: genericUsageRow([:], model: ""), session: "", state: "")
+    let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+    let row = genericUsageRow(["usage": answer.usage, "duration_ms": elapsedMs],
+                              model: answer.model.isEmpty ? opts.model : answer.model)
+    return ClaudeAnswer(text: answer.text, usage: row, session: "", state: "")
 }
 
 /// the Mac relay answer() for Claude: one `claude -p` run for a request. `send(text)` returns false when the site no longer

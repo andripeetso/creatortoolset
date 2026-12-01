@@ -1,9 +1,9 @@
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import type { LocalAiView } from "@contracts/local-ai";
-import { APPS, LocalAppRow, RemoteAppRow, connectableRows, remoteApps, useOwnAi, type AiKeyInfo } from "@/components/settings/OwnAiSection";
+import { APPS, LocalAppRow, REMOTE_APPS, RemoteAppRow, connectableRows, useOwnAi, type AiKeyInfo } from "@/components/settings/OwnAiSection";
 import { Card, ErrorRow, LoadingRow } from "@/components/settings/ui";
-import { useAuth, useMe } from "@/lib/auth";
+import { useMe } from "@/lib/auth";
 import { putCached, readCached } from "@/lib/local-cache";
 
 /** This screen's saved copy (lib/local-cache.ts): the AI apps found on this computer and which of them have Creator Toolset (names and dates, nothing of a key). */
@@ -42,22 +42,17 @@ export function OwnAiStep({ into }: { into?: HTMLElement | null }) {
 }
 
 function OwnAiRows({ keys, local, error, load, disconnect }: ReturnType<typeof useOwnAiSaved>) {
-  const kind = useAuth((s) => s.kind);
   if (!local || !keys)
     return <Card>{error ? <ErrorRow title="Could not load AI apps" detail={error} retry={load} /> : <LoadingRow />}</Card>;
-  const elsewhere = remoteApps(local, kind);
-  const rows = connectableRows(local);
-  if (elsewhere.length)
+  if (!local.local)
     return (
       <Card>
-        {rows.map((r) => (
-          <LocalAppRow key={r.id} row={r} aiKey={keys.find((k) => k.name === r.name)} onDone={load} onDisconnect={disconnect} />
-        ))}
-        {elsewhere.map((a) => (
+        {REMOTE_APPS.map((a) => (
           <RemoteAppRow key={a} app={a} aiKey={keys.find((k) => k.name === APPS[a].name)} onDone={load} onDisconnect={disconnect} commands={false} />
         ))}
       </Card>
     );
+  const rows = connectableRows(local);
   if (!rows.length)
     return <p className="text-sm text-muted-foreground">No Claude Code or Codex was found on this computer. You can install Creator Toolset in one later, in Settings → Headless access.</p>;
   return (

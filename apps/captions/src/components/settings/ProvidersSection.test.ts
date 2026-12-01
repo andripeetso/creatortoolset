@@ -78,4 +78,86 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(dialog()).toBe("");
     expect(search).toBe("");
   });
+
+  it("merges a slow install's add into the latest provider set instead of overwriting a provider added meanwhile", async () => {
+    const dev = {
+      ...mac,
+      report: {
+        at: 1,
+        drivers: [
+          { driver: "antigravity", installed: false },
+          { driver: "codex", installed: true },
+        ],
+        homes: [],
+      },
+    };
+    let saved = { instances: [] as Array<{ id: string; driver: string }>, default: { instance: "", model: "", effort: "xhigh" }, jobs: {} };
+    const view = () =>
+      ({ workspace: { settings: saved, editable: true }, own: null, using: "workspace", devices: [dev], checks: {}, models: {}, usage: [], limits: [] }) as unknown as ProvidersView;
+    const puts: Array<Array<{ id: string; driver: string }>> = [];
+    let finishInstall!: () => void;
+    const installDone = new Promise<void>((r) => (finishInstall = r));
+
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] }, kind: "mac" });
+    putCached("sam", "/api/providers", view());
+    putCached("sam", "/api/setup/ai", { local: true, rows: [] });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === "/api/setup/ai/install") {
+        await installDone;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u === "/api/providers/workspace" && init?.method === "PUT") {
+        saved = JSON.parse(String(init.body));
+        puts.push(saved.instances);
+        return new Response(JSON.stringify(saved), { status: 200 });
+      }
+      const catalog = {
+        drivers: [
+          { id: "antigravity", label: "Antigravity", featured: true, runs: true, devices: [] },
+          { id: "codex", label: "Codex", featured: true, runs: true, devices: [] },
+        ],
+      };
+      const setup = { tools: null, plan: null, detected: null, done: true, have: [], mcpTo: [] };
+      const body = u === "/api/providers" ? view() : u === "/api/setup/ai" ? { local: true, rows: [] } : u === "/api/setup/ai/progress" ? { done: 50, total: 100 } : u === "/api/setup" ? setup : catalog;
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () => {
+      root!.render(createElement(MemoryRouter, { initialEntries: ["/settings/providers?add=1"] }, createElement(ProvidersSection, {})));
+      await new Promise((done) => setTimeout(done, 0));
+    });
+
+    const dlg = () => document.body.querySelector('[role="dialog"]')!;
+    const button = (text: string) => Array.from(dlg().querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
+    const tile = (text: string) => Array.from(dlg().querySelectorAll("button")).find((b) => b.textContent?.includes(text));
+
+    // start installing Antigravity (held open)
+    await act(async () => {
+      tile("Antigravity")!.click();
+    });
+    await act(async () => {
+      button("Add provider")!.click();
+    });
+
+    // while Antigravity is installing, switch to Codex and add it
+    await act(async () => {
+      tile("Codex")!.click();
+    });
+    await act(async () => {
+      button("Add provider")!.click();
+      await new Promise((done) => setTimeout(done, 0));
+    });
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.map((i) => i.driver)).toEqual(["codex"]);
+
+    // now Antigravity finishes installing and saves: both Codex and Antigravity must remain
+    await act(async () => {
+      finishInstall();
+      await new Promise((done) => setTimeout(done, 0));
+    });
+    expect(puts).toHaveLength(2);
+    expect(puts[1]!.map((i) => i.driver)).toEqual(["codex", "antigravity"]);
+  });
 });

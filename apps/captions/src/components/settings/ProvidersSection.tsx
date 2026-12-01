@@ -24,7 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { msg } from "./helpers";
-import { AddProviderDialog } from "./AddProviderDialog";
+import { AddProviderDialog, instanceId } from "./AddProviderDialog";
 import { ProviderDetail } from "./ProviderDetail";
 import { DriverMark, PROVIDER_ROW, ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
@@ -87,8 +87,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   useEffect(() => {
     void aiInstallProgressOnMac().then((p) => setMacInstall(!!p));
   }, []);
-  // an install can take an hour: what it switches on afterwards goes through the page's latest set, not the one it started with
+  // an install can take an hour: what it switches on or adds afterwards goes through the page's latest set, not the one it started with
   const patchLatest = useRef<(inst: ProviderInstance, p: Partial<ProviderInstance>) => void>(() => {});
+  const addLatest = useRef<(deviceId: string, inst: ProviderInstance) => Promise<void>>(async () => {});
+  const editingRef = useRef<ProviderSettings | null>(null);
   // the report each AI was last tested for (the page tests an AI once per report)
   const tried = useRef(new Map<string, number>());
 
@@ -227,8 +229,11 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const usedBy = (id: string): string[] =>
     shown ? [shown.default.instance === id ? "Default" : null, ...JOBS.filter((j) => shown.jobs[j.id]?.instance === id).map((j) => j.label)].filter((x): x is string => !!x) : [];
 
+  if (saves.current === 0) editingRef.current = editing;
+
   // Saves the whole set and shows the change at once. Throws a sentence when it can't save; reverts first.
   const saveSet = async (next: ProviderSettings) => {
+    editingRef.current = next;
     setPending(toOwn ? { ...view, own: next } : view.workspace ? { ...view, workspace: { ...view.workspace, settings: next } } : view);
     saves.current++;
     try {
@@ -247,9 +252,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
 
   // Changes one AI's fields and saves. The Default shows the AI's model and thinking level while it is the Default.
   const patch = (inst: ProviderInstance, p: Partial<ProviderInstance>) => {
-    if (!editing) return;
-    let next = withInstance(editing, inst.id, p);
-    if (editing.default.instance === inst.id && (p.model !== undefined || p.effort !== undefined)) {
+    const base = editingRef.current;
+    if (!base) return;
+    let next = withInstance(base, inst.id, p);
+    if (base.default.instance === inst.id && (p.model !== undefined || p.effort !== undefined)) {
       next = { ...next, default: { ...next.default, ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}) } };
     }
     void save(next);
@@ -320,10 +326,16 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     }
   };
 
-  const addAi = async (inst: ProviderInstance) => {
-    if (!tabDevice) throw new Error("Needs a computer");
-    await saveSet(addInstanceTo(editing, { ...inst, device: tabDevice.id }));
+  const addAi = async (deviceId: string, inst: ProviderInstance) => {
+    if (!deviceId) throw new Error("Needs a computer");
+    const base = editingRef.current;
+    const home = (inst.home ?? "").trim();
+    if (base?.instances.some((i) => i.device === deviceId && i.driver === inst.driver && (i.home ?? "") === home)) return;
+    const taken = (base?.instances ?? []).map((i) => i.id);
+    const id = taken.includes(inst.id) ? instanceId(inst.driver, home, taken) : inst.id;
+    await saveSet(addInstanceTo(base, { ...inst, id, device: deviceId }));
   };
+  addLatest.current = addAi;
 
   const openAdd = (driver?: Driver) => {
     if (!tabDevice) navigate("/settings/devices?add=1");
@@ -567,7 +579,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           instances={(editing?.instances ?? []).filter((i) => i.device === tabDevice.id)}
           initialDriver={adding.driver}
           onClose={() => setAdding(null)}
-          onAdd={addAi}
+          onAdd={(inst) => addLatest.current(tabDevice.id, inst)}
+          onBackgroundError={saveFailed}
           // the tab is this Mac when one of its records is (a Mac paired twice is one tab)
           canInstall={(d) => canInstall(d, tabGroup?.records.some((r) => r.id === thisMacDevice()) ? thisMacDevice() : tabDevice.id)}
           onInstall={(d) => runInstall(d, `add:${d}`)}
@@ -692,8 +705,16 @@ function PickRow({
             className={under}
             title="Model"
             control={
-              cur.model && options.length ? (
-                <SettingsSelect label={`${title}: model`} value={cur.model} onValueChange={(m) => onChange({ ...cur, model: m })} options={options.map((m) => ({ value: m, label: modelName(m) }))} />
+              options.length > 0 ? (
+                <SettingsSelect
+                  label={`${title}: model`}
+                  value={cur.model || "tool-default"}
+                  onValueChange={(m) => onChange({ ...cur, model: m === "tool-default" ? "" : m })}
+                  options={[
+                    ...(!cur.model ? [{ value: "tool-default", label: "Tool default" }] : []),
+                    ...options.map((m) => ({ value: m, label: modelName(m) })),
+                  ]}
+                />
               ) : (
                 <span className="text-sm text-muted-foreground">Tool default</span>
               )

@@ -1,18 +1,17 @@
 import type { ReactNode } from "react";
 import { Check } from "lucide-react";
-import type { CliId } from "@contracts/local-ai";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
 import { useAuth } from "@/lib/auth";
 import { AiPanel, ROW_NAME, ROW_SUB } from "@/components/setup/AiPanel";
 import { HERE } from "@/components/setup/ConnectStep";
 import { useComputers, type ComputerInfo } from "./computers";
 
-const AGENTS = ["codex", "claude", "gemini"] as const;
+const AGENTS = ["codex", "claude", "antigravity", "gemini"] as const;
 const ROW = "flex items-start gap-3 rounded-xl border border-border/60 bg-card/40 px-4 py-3";
 
 /**
  * One other computer's AIs, as it reports them. Install and sign-in run on that computer's own app, so a missing
- * AI is only named here: its Agents step installs it. Gemini is listed only where its tool is installed.
+ * AI is only named here: its Agents step installs it. Gemini CLI is listed only where its tool is installed.
  */
 function remoteRows(c: ComputerInfo) {
   const agents = c.drivers.filter(
@@ -22,7 +21,7 @@ function remoteRows(c: ComputerInfo) {
   return (
     <ul className="space-y-2">
       {agents.map((d) => {
-        const id = d.driver as CliId;
+        const id = d.driver;
         return (
           <li key={d.driver} className={ROW}>
             <ProviderLogo driver={d.driver} className="mt-0.5 size-5" />
@@ -54,7 +53,7 @@ export function AgentsStepView({
   here: string;
   others: ComputerInfo[];
   picked: ReadonlySet<string>;
-  /** on a hosted server this server is not a computer of the person: its own section is left out */
+  /** on a server that is not this computer (hosted or self-hosted Server), its own section is left out */
   hosted?: boolean;
   mine: ReactNode;
 }) {
@@ -93,7 +92,8 @@ export function AgentsStepView({
 /** Stage 2 container: the computers (their saved copy first), with this computer's AI panel passed in as its section. */
 export function AgentsStep({ picked, onConnectedChange }: { picked: ReadonlySet<string>; onConnectedChange?: (on: boolean) => void }) {
   const { data: view, error } = useComputers();
-  const hosted = useAuth((s) => s.kind === "cloud");
+  // only a personal Mac server runs local AIs (api/setup.ts ownComputer)
+  const hosted = useAuth((s) => s.kind !== "mac");
   // hosted: the computers are the whole screen, so nothing is said about them ("No computer is connected yet") until they are known
   if (hosted && !view && !error) return null;
   return (

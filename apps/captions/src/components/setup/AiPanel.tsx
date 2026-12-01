@@ -46,12 +46,12 @@ const PROVIDERS = "/api/providers";
 export const AIS: Array<{ id: string; name: string; sub: string; uses: string; size?: string; more?: boolean }> = [
   { id: "codex", name: "ChatGPT", sub: "Codex", uses: "Uses your ChatGPT plan (Plus or higher).", size: "about 110 MB" },
   { id: "claude", name: "Claude", sub: "Claude Code", uses: "Uses your Claude plan (Pro or higher)." },
-  { id: "gemini", name: "Google", sub: "Gemini", uses: "Uses your Google AI plan (Pro or Ultra)." },
+  // Google's agent server, downloaded by the app itself from Google's pinned release (api/lib/antigravity.ts)
+  { id: "antigravity", name: "Google", sub: "Antigravity", uses: "Uses your Google account.", size: "about 98 MB" },
   { id: "grok", name: "Grok", sub: "Grok Build", uses: "Uses your Grok account.", size: "about 185 MB" },
   { id: "musecode", name: "Meta", sub: "Muse Code", uses: "Uses your Meta plan (Everyday or higher).", size: "about 470 MB" },
   { id: "cursor", name: "Cursor", sub: "Cursor Agent", uses: "Uses your Cursor account.", size: "about 175 MB", more: true },
-  // Google's agent server, downloaded by the app itself from Google's pinned release (api/lib/antigravity.ts)
-  { id: "antigravity", name: "Antigravity", sub: "Google", uses: "Uses your Google account.", size: "about 98 MB", more: true },
+  { id: "gemini", name: "Gemini", sub: "Google", uses: "Uses your Google AI plan (Pro or Ultra).", more: true },
 ];
 const aiOf = (id: string) => AIS.find((a) => a.id === id);
 /** What a person knows each AI by, and its small second line (setup's other screens name them the same way). */
@@ -169,7 +169,7 @@ export function AnswerPicker({ view, onPick }: { view: ProvidersView; onPick: (s
         <select aria-label="Model" className={selectCls} value={cur.model} onChange={(e) => pick(cur.instance, e.target.value)}>
           {(models.includes(cur.model) ? models : [cur.model, ...models]).map((m) => (
             <option key={m} value={m}>
-              {m}
+              {m || "Tool default"}
             </option>
           ))}
         </select>
@@ -322,7 +322,7 @@ export function nextStep(state: ConnectResult["state"], did: { installed: boolea
 export function AiPanel({ onConnectedChange }: { onConnectedChange?: (on: boolean) => void }) {
   const user = useAuth((s) => s.me?.username ?? null);
   // what the server decides the rows by (api/setup.ts ownComputer), known here before it answers
-  const own = useAuth((s) => s.kind !== "cloud" && s.me?.role === "admin");
+  const own = useAuth((s) => s.kind === "mac" && s.me?.role === "admin");
   // the list and the answering AI open with what they showed last (the same saved copies Settings reads)
   const [view, setView] = useState<LocalAiView | null>(() => readCached<LocalAiView>(user, LOCAL_AI));
   const [results, setResults] = useState<Results>({});

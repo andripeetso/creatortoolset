@@ -162,6 +162,7 @@ export function AddProviderDialog({
   initialDriver,
   onClose,
   onAdd,
+  onBackgroundError,
   canInstall,
   onInstall,
   installing,
@@ -174,6 +175,8 @@ export function AddProviderDialog({
   onClose: () => void;
   /** Adds the AI to the page's set (the page sets its computer). Throws a sentence when it can't. */
   onAdd: (inst: ProviderInstance) => Promise<void>;
+  /** called when an install or save fails after the user switched to another tool or closed the dialog */
+  onBackgroundError?: (message: string) => void;
   /** whether the app can install this tool on the computer (this Mac) */
   canInstall?: (d: Driver) => boolean;
   /** installs it: true, or the sentence that says why not */
@@ -182,14 +185,21 @@ export function AddProviderDialog({
   installing?: (d: Driver) => string | undefined;
 }) {
   const [driver, setDriver] = useState<Driver | null>(initialDriver ?? null);
-  // the tool picked now: an install that ends after the person picked another one doesn't close the dialog
+  // the tool picked now, and whether the dialog is still open: a slow install that ends later never blames another tool or closes it
   const picked = useRef(driver);
   picked.current = driver;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [showMore, setShowMore] = useState(false);
   const [home, setHome] = useState("");
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [command, setCommand] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState<Record<string, true>>({});
   const [error, setError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<DriverCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -219,6 +229,8 @@ export function AddProviderDialog({
   const missing = !!driver && !!found && !found.installed && !!report;
   const installLabel = driver ? installing?.(driver) : undefined;
   const installFirst = missing && !!onInstall && !!canInstall?.(driver!);
+  const antigravityRuns = !!catalog?.drivers.find((d) => d.id === "antigravity")?.runs;
+  const antigravityAdded = instances.some((i) => i.driver === "antigravity");
 
   const pick = (d: Driver) => {
     setDriver(d);
@@ -228,26 +240,33 @@ export function AddProviderDialog({
     setError(null);
   };
 
+  const failFor = (d: Driver, message: string) => {
+    if (mounted.current && picked.current === d) setError(message);
+    else onBackgroundError?.(message);
+  };
+
   const submit = async () => {
     if (!driver) return setError("Needs a tool");
     if (!runs) return setError(entry?.reason ?? "Not supported by the Mac app");
     if (!label.trim()) return setError("Needs a name");
     if (duplicate) return setError("This account is already added on this computer.");
     if (driver === "acp" && !command.trim()) return setError("Needs a command");
+    const target = driver;
+    const inst = buildInstance({ driver: target, home: chosenHome, name: label, device: "", takenIds: instances.map((i) => i.id), command });
     setError(null);
     if (installFirst) {
-      const r = await onInstall!(driver);
-      if (r !== true) return setError(r);
+      const r = await onInstall!(target);
+      if (r !== true) return failFor(target, r);
     }
-    setBusy(true);
+    if (mounted.current) setSaving((s) => ({ ...s, [target]: true }));
     try {
-      // the page sets the computer it adds to
-      await onAdd(buildInstance({ driver, home: chosenHome, name: label, device: "", takenIds: instances.map((i) => i.id), command }));
-      if (picked.current === driver) onClose();
+      // the page sets the computer it adds to and merges into its latest provider set
+      await onAdd(inst);
+      if (mounted.current && picked.current === target) onClose();
     } catch (e) {
-      setError(msg(e));
+      failFor(target, msg(e));
     } finally {
-      setBusy(false);
+      if (mounted.current) setSaving(({ [target]: _, ...rest }) => rest);
     }
   };
 
@@ -258,7 +277,7 @@ export function AddProviderDialog({
       title="Add provider"
       submitLabel={installLabel ?? "Add provider"}
       onSubmit={submit}
-      busy={busy}
+      busy={!!(driver && saving[driver])}
       submitDisabled={!!installLabel}
       error={error ?? catalogError}
     >
@@ -271,6 +290,21 @@ export function AddProviderDialog({
         onPick={pick}
         onToggleMore={() => setShowMore((s) => !s)}
       />
+
+      {driver === "gemini" && antigravityRuns && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          <span>
+            {antigravityAdded
+              ? "Antigravity is already added on this computer and works better for Google models than Gemini."
+              : "Use Antigravity for Google models instead — it's Google's newer harness and handles tools and thinking levels better than Gemini."}
+          </span>
+          {!antigravityAdded && (
+            <Button type="button" size="sm" variant="outline" onClick={() => pick("antigravity")}>
+              Use Antigravity
+            </Button>
+          )}
+        </div>
+      )}
 
       {driver && homes.length > 1 && (
         <Row
