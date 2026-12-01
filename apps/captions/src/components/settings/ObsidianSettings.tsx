@@ -78,7 +78,7 @@ function TemplateField({ value, onChange }: { value: string; onChange: (v: strin
             onDragStart={(ev) => ev.dataTransfer.setData("text/plain", t.token)}
             onClick={() => insert(t.token)}
             title={`Insert ${t.token}`}
-            className="cursor-grab rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/20 active:cursor-grabbing"
+            className="cursor-grab rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300 active:cursor-grabbing"
           >
             {t.label}
           </button>
@@ -88,7 +88,7 @@ function TemplateField({ value, onChange }: { value: string; onChange: (v: strin
         <div aria-hidden className={`pointer-events-none absolute inset-0 overflow-hidden rounded-md border border-transparent text-foreground ${box}`}>
           {value.split(TOKEN_RE).map((part, i) =>
             i % 2 ? (
-              <span key={i} className="rounded-sm bg-primary/15 text-primary">
+              <span key={i} className="rounded-sm bg-violet-500/15 text-violet-700 dark:text-violet-300">
                 {part}
               </span>
             ) : (
@@ -101,10 +101,11 @@ function TemplateField({ value, onChange }: { value: string; onChange: (v: strin
           ref={ref}
           value={value}
           onChange={(ev) => onChange(ev.target.value)}
+          rows={value.split("\n").length + 1}
           spellCheck={false}
           required
           aria-label="Frontmatter"
-          className={`relative resize-none bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
+          className={`relative resize-none overflow-hidden bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
         />
       </div>
     </div>
