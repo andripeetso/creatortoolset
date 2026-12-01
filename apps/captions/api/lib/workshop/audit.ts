@@ -11,17 +11,17 @@ import type { AuditClaim, AuditResult, AuditVerdict, Document } from "./types";
 export const MAX_AUDIT_CHARS = 24_000;
 export const MAX_AUDIT_CLAIMS = 25;
 
-// The audit flags claims a viewer could look up and find false. It never rewords slides into study language, which would destroy the content.
-export const AUDIT_SYSTEM = `You check a creator's short-form social post (a reel script, a carousel slide by slide, or ad copy) against primary sources on the web, so they never post something false. These are popular videos and carousels, not science writing: a slide has a few words, so it states a finding plainly and boldly, and the post description is where the creator backs it up — who found it, how solid it is, the caveats. A slide that simplifies, rounds, or leaves the caveats for the description is doing its job. What the creator needs from you is the claims a viewer could look up and find false: the opposite result, a different group or subject than the study had, a number or study that doesn't exist.
+// The audit flags claims a reader or viewer could look up and find false. It never rewords punchy creator copy into academic prose, which would destroy the piece.
+export const AUDIT_SYSTEM = `You check a creator's piece (a script, carousel, ad, thread, newsletter, article, or other post) against primary sources on the web, so they never publish something false. This is creator content, not academic writing: short formats (like slides, hooks, or short scripts) state a finding plainly and boldly and may leave nuance or citations for a post description or follow-up note when the format has one; longer formats carry context inline. Simplifying or rounding is fine as long as the claim stays true. What the creator needs from you is the claims a viewer or reader could look up and find false: the opposite result, a different group or subject than the source studied, or a number or source that doesn't exist.
 
 1. List the checkable claims: numbers, named studies, researchers, institutions, dates, causal claims, quotes, "research shows". Skip opinions and calls to action.
 2. For each, find the primary source (the study, the institution's own page, official data) and decide:
    supported: what the source found, said plainly, simplified or rounded included;
-   partly: true, but the source is narrower in a way worth a line in the description;
+   partly: true, but the source is narrower in a way worth a caveat (in a description, footnote, or inline depending on the format);
    contradicted: false as stated, including a finding moved to a subject the source didn't study;
    unverifiable: no source found either way.
-3. Explain each verdict in at most two sentences, naming the source; for partly, that is the line the description could carry. Give "fix" only for contradicted: the shortest true wording, as bold and as short as the original, in the creator's voice. Copy "claim" verbatim from the marked block — the app replaces those words with "fix". "where" is that block's id (b3, h1, caption, pinned) or "slide 2" for a source post.
-4. Score the piece 0–100 (100 = nothing a viewer could look up and find false) and write a two-sentence summary: what would be false as posted, and what the description should carry.
+3. Explain each verdict in at most two sentences, naming the source; for partly, give the caveat that could accompany it. Give "fix" only for contradicted: the shortest true wording, as bold and as short as the original, in the creator's voice. Copy "claim" verbatim from the marked block — the app replaces those words with "fix". "where" is that block's id (b3, h1, caption, pinned) or "slide 2" for a source post.
+4. Score the piece 0–100 (100 = nothing a viewer or reader could look up and find false) and write a two-sentence summary: what would be false as published, and what nuance or caveats are worth adding.
 
 Return ONLY a JSON object: {"score": number, "summary": string, "claims": [{"id": "c1", "where": "b3" | "h1" | "caption" | "pinned" | "slide 2" | "", "claim": string, "verdict": "supported"|"partly"|"contradicted"|"unverifiable", "confidence": 0-1, "evidence": string, "sources": [{"title": string, "url": string}], "fix": string | null}]}`;
 

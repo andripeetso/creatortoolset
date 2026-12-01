@@ -494,7 +494,7 @@ describe("a version of their own given in the Workshop's chat", () => {
     const piece = String((s.pieces as Row[])[0]!.id);
     await tool(key, "workshop_edit_piece", { session: s.id, piece, blocks: [{ text: "Wind in, kite up. Zero stress." }, { text: "Fly it. Love it. Repeat." }], theirs: true });
 
-    // his line and his version of it: kept, "wanna" spelled out
+    // their line and their version of it: kept verbatim without mutating contractions
     answer({ reply: "Changed it.", edits: [], theirs: [{ from: "Wind in, kite up. Zero stress.", to: "you just wanna wait for a gust and then you let the kite go up" }] });
     let sent = await page<{ reply: Row }>(cookie, `/api/workshop/sessions/${String(s.id)}/chat`, "POST", { docId: piece, text: '"Wind in, kite up. Zero stress." nobody talks like that, you just wanna wait for a gust and then you let the kite go up' });
     await done(cookie, String(s.id), String(sent.reply.id));
@@ -506,7 +506,7 @@ describe("a version of their own given in the Workshop's chat", () => {
     const next = (await tool(key, "workshop_new_session", { title: "Gusts", project })).value!;
     const asked = (await tool(key, "workshop_chat", { session: next.id, piece: (next.pieces as Row[])[0]!.id, message: "A reel about waiting for a gust before the kite goes up" })).value!;
     const rewrites = String((asked.material as Row).their_rewrites);
-    expect(rewrites).toContain("AI wrote:\nWind in, kite up. Zero stress.\n--- The author made it:\nyou just want to wait for a gust and then you let the kite go up");
+    expect(rewrites).toContain("AI wrote:\nWind in, kite up. Zero stress.\n--- The author made it:\nyou just wanna wait for a gust and then you let the kite go up");
     expect(rewrites).not.toContain("all afternoon");
   });
 });

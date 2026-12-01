@@ -38,14 +38,12 @@ const str = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\r\
 const BLOCK_ID = /^b\d{1,5}$/;
 const HOOK_ID = /^h\d{1,5}$/;
 
-/** A ? that is not inside a URL — an audience question, not a query string. */
-export function isAudienceQuestion(text: string): boolean {
-  return /\?/.test(text.replace(/https?:\/\/\S+/gi, ""));
-}
+/** This turn asked to write or change the post description / caption, not just the piece. */
+const CAPTION_ASK =
+  /\bcaptions?\b|\b(?:post|instagram|ig)\s+descriptions?\b|\b(?:write|draft|rewrite|redo|shorten|tighten|edit|update|generate|revise|trim|tweak|polish)\s+(?:the |a |my |this |our |another |new )?descriptions?\b(?!\s+of\b)|\banother\s+(?:take\s+(?:of|on|for)\s+(?:the |a |my )?)?descriptions?\b(?!\s+of\b)|\b(?:add|put)\b[^.\n]{0,40}\b(?:to|in)\s+(?:the |my |this )?descriptions?\b(?!\s+of\b)|^\s*descriptions?\b(?:\s+(?:start|begin|should|need|can|goes?)\b|\s*[:—-])/i;
 
-/** This turn asked to write or change the post description, not just the piece. */
 export function askedForCaption(message: string): boolean {
-  return /\b(post descriptions?|descriptions?|write (?:the |a )?captions?|generate (?:the |a )?captions?|(?:the |a |in the |this |my |your )captions?|(?:instagram|normal|short) captions?)\b/i.test(message);
+  return CAPTION_ASK.test(message);
 }
 
 /** This turn asked to write or change the pinned comment, not just the piece. */
@@ -64,16 +62,20 @@ function quotesField(message: string, current: string): boolean {
   return message.replace(/\s+/g, " ").includes(text.slice(0, Math.min(80, text.length)));
 }
 
-/** Asked for the caption and nothing about the slides or the pin. */
+/** Phrases that merely name the piece a caption is written for, not a request to edit that piece. */
+const CAPTION_TARGET_REF =
+  /\b(?:(?:for|about|matching|to\s+(?:go\s+with|match|accompany)|based\s+on)\s+(?:this|the|a|my|our|these|that)|(?:captions?|post\s+descriptions?)\s+of\s+(?:this|the|a|my|our|these|that))\s+(?:current\s+|whole\s+|entire\s+|full\s+)?(?:carousel|reels?|videos?|pieces?|drafts?|scripts?|slides?|posts?|threads?|articles?|newsletters?)\b/gi;
+
+/** Asked for the caption and nothing about the slides/piece or the pin. */
 export function askedOnlyForCaption(message: string): boolean {
-  return askedForCaption(message) && !/\b(slides?|blocks?|hooks?|script|pieces?|carousel|reels?|beats?|draft)\b/i.test(message);
+  if (!askedForCaption(message) || askedForPinned(message)) return false;
+  const withoutTargetRef = message.replace(CAPTION_TARGET_REF, " ");
+  return !/\b(slides?|blocks?|hooks?|script|pieces?|carousel|reels?|beats?|draft)\b/i.test(withoutTargetRef);
 }
 
 /**
- * Description and pin are opt-in and never a question. Drafting the piece
- * does not fill them. A question replacing a question is cleared; a
- * question against real text is ignored so a good caption or sell link
- * is not wiped.
+ * Description and pin are opt-in: drafting the piece does not fill them,
+ * and a caption-only turn does not touch the piece or pin.
  */
 export function gateCompanionEdits(
   edits: EditOp[],
@@ -90,11 +92,6 @@ export function gateCompanionEdits(
     const next = e.text.trim();
     if (!next) {
       out.push(e);
-      continue;
-    }
-    const current = e.op === "set_caption" ? ctx.caption : ctx.pinned;
-    if (isAudienceQuestion(next)) {
-      if (isAudienceQuestion(current)) out.push({ op: e.op, text: "" });
       continue;
     }
     const asked =

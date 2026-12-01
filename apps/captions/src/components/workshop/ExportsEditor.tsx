@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -34,9 +35,9 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 /**
  * The account's Workshop exports: each one's name, target, where its note goes and the template. Shown in the
- * Workshop's Export menu ("Edit exports…"). The built-in Obsidian Markdown stays as it is.
+ * Workshop's Export menu ("Edit exports…"). Frontmatter format lives in Settings → Content Workshop.
  */
-export function ExportsEditor({ onSaved }: { onSaved?: () => void }) {
+export function ExportsEditor({ onSaved, onOpenSettings }: { onSaved?: () => void; onOpenSettings?: () => void }) {
   const [list, setList] = useState<WorkshopExport[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -62,9 +63,16 @@ export function ExportsEditor({ onSaved }: { onSaved?: () => void }) {
     <div className="space-y-3">
       {list.map((e, i) =>
         e.id === BUILTIN_ID ? (
-          <Card key={e.id} className="px-3 py-3 text-sm">
-            <span className="font-medium">{e.name}</span>
-            <span className="ml-2 text-xs text-muted-foreground">Built in: downloads the note</span>
+          <Card key={e.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-3 text-sm">
+            <div>
+              <span className="font-medium">{e.name}</span>
+              <span className="ml-2 text-xs text-muted-foreground">Built in: downloads the note</span>
+            </div>
+            <Button asChild variant="ghost" size="sm">
+              <Link to="/settings/tools/workshop#obsidian-custom-frontmatter" onClick={onOpenSettings}>
+                Frontmatter settings
+              </Link>
+            </Button>
           </Card>
         ) : (
           <Card key={e.id} className="space-y-3 p-3">

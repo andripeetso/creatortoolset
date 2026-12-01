@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sessionsIndex, type OwnPost } from "./folder";
-import { linkCandidates, matchPosted, postedFromUrl } from "./posted";
+import { linkCandidates, matchPosted, postedFromUrl, postText, postWords, tfidf, tokenizeWords } from "./posted";
 
 const DAY = 86_400_000;
 const post = (shortcode: string, takenAt: number, caption: string, extra: Partial<OwnPost> = {}): OwnPost =>
@@ -10,6 +10,96 @@ const session = (id: string, createdAt: number, postedNot?: string[]) => ({ id, 
 const BEANS = "Coffee tastes sweeter next to the window. Most roasters have left the light out. Morning sun at the counter was linked to fewer rushed cups and fewer burnt batches.";
 const TOOLS = "Our kitchen has its own knives and peelers, and it has used both since day one. Kitchen tools can be sharpened.";
 const STALE = "Why bread goes stale fast: a cold fridge dries the crumb, and a warm counter moulds it.";
+
+describe("tokenizeWords & tfidf", () => {
+  it("handles unicode, curly apostrophes, meaningful 2-char tokens, stopwords, and light suffix stemming", () => {
+    const toks = tokenizeWords("Baker’s café routine: AI & IG ad tips while kneading, walked slowly, boxes and stories!");
+    expect(toks).toContain("baker");
+    expect(toks).toContain("café");
+    expect(toks).toContain("ai");
+    expect(toks).toContain("ig");
+    expect(toks).toContain("ad");
+    expect(toks).toContain("knead");
+    expect(toks).toContain("walk");
+    expect(toks).toContain("slow");
+    expect(toks).toContain("box");
+    expect(toks).toContain("story");
+    expect(toks).not.toContain("and");
+    expect(toks).not.toContain("while");
+  });
+
+  it("computes smooth OOV-safe TF-IDF strictly over the corpus without crashing on unseen terms", () => {
+    const { vec, cos } = tfidf(["sourdough starter hydration"]);
+    const docVec = vec("sourdough starter hydration");
+    const qVec = vec("sourdough unseenxyz");
+    expect(docVec.size).toBeGreaterThan(0);
+    expect(Number.isFinite(cos(docVec, qVec))).toBe(true);
+    expect(cos(docVec, qVec)).toBeGreaterThan(0);
+    expect(cos(docVec, vec("completely unseenxyz"))).toBe(0);
+  });
+});
+
+describe("postWords", () => {
+  it("indexes reel transcripts from p.markdown while stripping timestamps, URLs, boilerplate, and audience comments", () => {
+    const reel = post("REEL1", 10 * DAY, "Short caption", {
+      markdown: [
+        "# @creator — Instagram reel",
+        "",
+        "Source: https://www.instagram.com/reel/REEL1/",
+        "Published: 2026-01-10",
+        "Numbers: 50K plays · 1K likes",
+        "",
+        "## Caption",
+        "",
+        "Short caption",
+        "",
+        "## Slides",
+        "",
+        "### Slide 1 (video, 0:42)",
+        "Transcript:",
+        "",
+        "[0:00] Most home cooks buy ten gadgets before sharpening their chef knife.",
+        "",
+        "## Comments",
+        "",
+        "- **@fan** (5 likes): Totally unrelated trampoline comment",
+      ].join("\n"),
+    });
+    const words = postWords(reel);
+    expect(words).toContain("Most home cooks buy ten gadgets before sharpening their chef knife.");
+    expect(words).not.toContain("https://");
+    expect(words).not.toContain("[0:00]");
+    expect(words).not.toContain("trampoline");
+
+    const text = postText(reel);
+    expect(text.split("\n")[0]).toBe("Most home cooks buy ten gadgets before sharpening their chef knife.");
+    expect(text).not.toContain("# @creator");
+    expect(text).not.toContain("trampoline");
+  });
+
+  it("postText strips AI Idea/Takeaway summary lines and falls back to caption when a reel has no transcript", () => {
+    const withSummary = post("REEL2", 10 * DAY, "Short caption", {
+      markdown: [
+        "# @creator — Instagram reel",
+        "Source: https://www.instagram.com/reel/REEL2/",
+        "Idea: Knife maintenance",
+        "Takeaway: Sharp blades cut cleanly",
+        "## Slides",
+        "### Slide 1 (video, 0:30)",
+        "Hook: Stop buying dull knives",
+        "Transcript:",
+        "[0:00] Most home cooks never hone their blade.",
+      ].join("\n"),
+    });
+    expect(postText(withSummary).split("\n")[0]).toBe("Stop buying dull knives");
+    expect(postText(withSummary)).not.toContain("Knife maintenance");
+
+    const captionOnly = post("REEL3", 10 * DAY, "Plain caption opening", {
+      markdown: "# @creator — Instagram reel\n\n## Caption\n\nPlain caption opening",
+    });
+    expect(postText(captionOnly)).toBe("Plain caption opening");
+  });
+});
 
 describe("matchPosted", () => {
   const posts = [
@@ -22,6 +112,14 @@ describe("matchPosted", () => {
     const got = matchPosted([{ meta: session("a", 5 * DAY), text: BEANS }, { meta: session("b", 5 * DAY), text: TOOLS }], posts);
     expect(got.get("a")?.item.shortcode).toBe("BEANS1");
     expect(got.get("b")?.item.shortcode).toBe("TOOLS1");
+  });
+
+  it("links a reel from its p.markdown transcript even when slides are missing and caption is minimal", () => {
+    const reelPost = post("REEL9", 10 * DAY, "Save this", {
+      markdown: "## Slides\n\n### Slide 1 (video, 0:30)\n\nTranscript:\n\n[0:00] Coffee tastes sweeter next to the window. Morning sun at the counter was linked to fewer rushed cups and fewer burnt batches.",
+    });
+    const got = matchPosted([{ meta: session("a", 5 * DAY), text: BEANS }], [reelPost, post("TOOLS1", 10 * DAY, TOOLS)]);
+    expect(got.get("a")?.item.shortcode).toBe("REEL9");
   });
 
   it("never links a post older than the session, a post the author marked as not this session's, or one another session holds", () => {

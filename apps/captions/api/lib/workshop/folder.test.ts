@@ -42,13 +42,34 @@ describe("ownPostFiles", () => {
     expect(files["my-posts/2026-10-01-NEW.md"]).toContain("Numbers: 10,000 views");
   });
 
-  it("opens a carousel on its first slide, and writes no file for a post with no words", () => {
+  it("opens a carousel on its first slide, extracts a reel's opening from markdown, and writes no file for a post with no words", () => {
     const files = ownPostFiles("tinyacrobatics", [
       { item: item("CARO", Date.UTC(2026, 6, 2), 4_000, 40, 0, "Carousel caption"), slides: ["Stop buying the big toy | first slide text", "second"] },
+      {
+        item: item("REEL", Date.UTC(2026, 6, 10), 8_000, 80, 0, "Reel caption"),
+        markdown: [
+          "# @tinyacrobatics — Instagram reel",
+          "",
+          "Source: https://www.instagram.com/reel/REEL/",
+          "",
+          "## Caption",
+          "",
+          "Reel caption",
+          "",
+          "## Slides",
+          "",
+          "### Slide 1 (video, 0:30)",
+          "",
+          "Transcript:",
+          "",
+          "[0:00] Most loaves rise higher in a preheated cast-iron dutch oven than a sheet pan.",
+        ].join("\n"),
+      },
       { item: { ...item("SILENT", Date.UTC(2026, 7, 2), 900), caption: undefined } },
     ]);
     const index = files["my-posts/INDEX.md"]!;
     expect(index).toContain("| 2026-07-02 | reel | 4,000 | 10.0 | Stop buying the big toy / first slide text | Carousel caption | 2026-07-02-CARO.md |");
+    expect(index).toContain("| 2026-07-10 | reel | 8,000 | 10.0 | Most loaves rise higher in a preheated cast-iron dutch oven than a | Reel caption | 2026-07-10-REEL.md |");
     expect(index).toContain("| 2026-08-02 | reel | 900 |  |  |  |  |");
     expect(files["my-posts/2026-08-02-SILENT.md"]).toBeUndefined();
     const machine = JSON.parse(files["my-posts/posts.json"]!);
@@ -91,7 +112,10 @@ describe("sessionText", () => {
 
   it("carries the pieces as they stand, the author's edits and the whole conversation", () => {
     const doc = newDocument("d1", "s1", "carousel", "Carousel", { text: "Slide one", now: 1 });
-    doc.userEdits = [{ blockId: "b1", from: "This is why", fromAuthor: "ai", to: "Slide one", at: 2 }];
+    doc.userEdits = [
+      { blockId: "b1", from: "This is why", fromAuthor: "ai", to: "Slide one", at: 2 },
+      { blockId: "b2", from: "My cut line", fromAuthor: "user", at: 3 },
+    ];
     const long = "z".repeat(5000);
     const text = sessionText({ title: "Strength Training", createdAt: Date.UTC(2026, 10, 3), updatedAt: Date.UTC(2026, 10, 4) }, "Tiny Acrobatics", [doc], [
       { id: "m1", role: "user", text: `the hook sucks ${long}`, at: Date.UTC(2026, 10, 3), docId: "d1" },
@@ -100,6 +124,9 @@ describe("sessionText", () => {
     ], true);
     expect(text).toContain("# THIS PROJECT: Strength Training (workspace Tiny Acrobatics)");
     expect(text).toContain("Slide one");
+    expect(text).toContain("The author's edits to the text:");
+    expect(text).toContain("- deleted (the author's): «My cut line»");
+    expect(text).not.toContain("His edits");
     expect(text).toContain("«This is why» → «Slide one»");
     expect(text).toContain(`the hook sucks ${long}`);
     expect(text).toContain("**AI** (2026-11-03, on Carousel):\nAgreed.");

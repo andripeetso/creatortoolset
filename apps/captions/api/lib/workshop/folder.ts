@@ -1,6 +1,6 @@
 import { SESSION_WAITING, type ChatMessage, type Document, type Framework, type SessionMeta, type UserEdit } from "./types";
 import type { CatalogItem } from "../instagram/types";
-import { postingsOf } from "./posted";
+import { markdownOpening, postingsOf } from "./posted";
 
 /**
  * The Workshop's working folder:
@@ -54,7 +54,7 @@ export interface OwnPost {
   slides?: string[];
 }
 
-const viewsOf = (i: CatalogItem) => i.insights?.views ?? i.counts.plays ?? 0;
+export const viewsOf = (i: CatalogItem) => i.insights?.views ?? i.counts?.plays ?? 0;
 /** Saves + shares per 1,000 views: what people kept and sent on. */
 export const keptPer1k = (i: CatalogItem) => {
   const v = viewsOf(i);
@@ -65,9 +65,12 @@ export const keptPer1k = (i: CatalogItem) => {
 export const postFile = (i: CatalogItem) => `my-posts/${day(i.takenAt)}-${i.shortcode}.md`;
 /** A post has a file when it has words to read; numbers alone are the index row and posts.json. */
 const hasFile = (p: OwnPost) => !!(p.item.caption?.trim() || p.item.captionPreview || p.markdown);
-/** How the post opened: the first twelve words of a carousel's first slide. */
-const opening = (p: OwnPost) =>
-  (p.slides?.[0] ?? "").trim().split(/\s+/).slice(0, 12).join(" ").replace(/\|/g, "/");
+
+/** How the post opened: the first twelve words of a carousel's first slide, or a reel's opening transcript/spoken line. */
+const opening = (p: OwnPost) => {
+  const raw = p.slides?.[0]?.trim() || (p.markdown ? markdownOpening(p.markdown) : "");
+  return raw.split(/\s+/).filter(Boolean).slice(0, 12).join(" ").replace(/\|/g, "/");
+};
 
 function numbers(i: CatalogItem): string {
   const v = viewsOf(i);
@@ -226,7 +229,7 @@ const quote = (s: string) => s.replace(/\s+/g, " ").trim();
 
 function editLine(e: UserEdit): string {
   if (e.from === undefined) return `- added: «${quote(e.to ?? "")}»`;
-  if (e.to === undefined) return `- deleted (${e.fromAuthor === "user" ? "his" : "the AI's"}): «${quote(e.from)}»`;
+  if (e.to === undefined) return `- deleted (${e.fromAuthor === "user" ? "the author's" : "the AI's"}): «${quote(e.from)}»`;
   return `- «${quote(e.from)}» → «${quote(e.to)}»`;
 }
 
@@ -239,7 +242,7 @@ function docText(d: Document): string {
   if (d.caption?.text) out.push("", `Description: ${d.caption.text}`);
   if (d.pinned?.text) out.push("", `Pinned comment: ${d.pinned.text}`);
   const edits = d.userEdits ?? [];
-  if (edits.length) out.push("", "His edits to the text:", ...edits.map(editLine));
+  if (edits.length) out.push("", "The author's edits to the text:", ...edits.map(editLine));
   return out.join("\n");
 }
 

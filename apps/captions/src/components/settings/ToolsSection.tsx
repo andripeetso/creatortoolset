@@ -18,6 +18,7 @@ import { ToolPlugins, stepsFor, useSteps, type Steps } from "@/components/commun
 import { hasThisMac, useMacRecorder } from "./ThisMacSection";
 import { RecorderSettings } from "./RecorderSettings";
 import { EditorDefaultsSection } from "./EditorDefaultsDialog";
+import { ObsidianSettings } from "./ObsidianSettings";
 import { toolSectionsFor } from "@/lib/plugin";
 import { webPlugins } from "@/plugins.gen";
 import { PublishButton } from "@/components/community/PublishDialog";
@@ -191,6 +192,7 @@ function ToolPage({ tile, steps, recorder }: { tile: HomeTile; steps: Steps; rec
       )}
       {/* the grade is the one slot this editor reads (as its own Defaults button, EditorPage) */}
       {tile === "editor" && <EditorDefaultsSection slots={["grade"]} />}
+      {tile === "workshop" && <ObsidianSettings />}
       {toolSectionsFor(me, webPlugins, tile).map((s) => (
         <Section key={s.id} title={s.title}>
           {s.body}

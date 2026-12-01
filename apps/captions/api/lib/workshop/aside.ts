@@ -1,5 +1,6 @@
 import type { Document } from "./types";
 import type { ReviewPost } from "./review";
+import { KEEP_PRIVATE } from "./prompt";
 
 /**
  * "Ask about this": a small side chat about one
@@ -35,7 +36,7 @@ export function buildAsidePrompt(input: AsideInput): { system: string; user: str
   const where = at >= 0 ? `${unit} ${at + 1} of ${input.doc.blocks.length}` : `one ${unit}`;
   const picked = input.start !== undefined && input.end !== undefined && input.end > input.start;
   const shown = picked ? `${input.text.slice(0, input.start)}«${input.text.slice(input.start, input.end)}»${input.text.slice(input.end)}` : input.text;
-  const system = `The author is asking about one part of their piece, ${MEDIUM[input.doc.kind] ?? "a post"}. You see only that part${picked ? " (the words they selected are marked «like this»)" : ""}, where it sits, and the account's most saved posts. Answer what they ask, plainly and briefly, the way you'd tell a friend who makes content. You can't change the piece: if a different line would help, show one or two as examples in your answer. Plain text.`;
+  const system = `The author is asking about one part of their piece, ${MEDIUM[input.doc.kind] ?? "a post"}. You see only that part${picked ? " (the words they selected are marked «like this»)" : ""}, where it sits, and the account's most saved posts. Answer what they ask, plainly and briefly, the way you'd tell a friend who makes content. You can't change the piece: if a different line would help, show one or two as examples in your answer. ${KEEP_PRIVATE} Plain text.`;
   const best = input.best.length
     ? `\n\nThe account's posts people saved and sent the most, how each one opens:\n${input.best
         .map((p) => `- ${p.views.toLocaleString("en-US")} views, ${p.keptPer1k.toFixed(1)} saves+shares per 1,000: ${(p.text.trim().split(/\n/, 1)[0] ?? "").slice(0, 200)}`)

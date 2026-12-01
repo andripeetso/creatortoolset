@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Comment } from "../instagram/types";
 import { buildAnswerPrompt, CHAT_BUDGET, listComments } from "./answers";
+import { KEEP_PRIVATE } from "./prompt";
 
 const c = (id: string, user: string, text: string, extra: Partial<Comment> = {}): Comment => ({ id, text, createdAt: 1, user: { username: user, id: user }, likeCount: 0, replyCount: 0, replies: [], ...extra });
 
@@ -24,9 +25,9 @@ describe("listComments", () => {
 });
 
 describe("buildAnswerPrompt", () => {
-  it("has the post, the chat's newest messages within the budget, the comments, and the clicked comment", () => {
+  it("has the post, the chat's newest messages within the budget, the comments, KEEP_PRIVATE, and the clicked comment", () => {
     const old = { role: "user" as const, text: "x".repeat(CHAT_BUDGET) };
-    const { user } = buildAnswerPrompt({
+    const { system, user } = buildAnswerPrompt({
       pieces: ["## Carousel (carousel)\n\nSlide one"],
       notes: "",
       chat: [old, { role: "assistant", text: "The report can't show causation (p. 56)." }],
@@ -37,6 +38,7 @@ describe("buildAnswerPrompt", () => {
       question: "",
       comment: c("9", "dan", "Was causality clear?"),
     });
+    expect(system).toContain(KEEP_PRIVATE);
     expect(user).toContain("Slide one");
     expect(user).toContain("can't show causation");
     expect(user).toContain("1 earlier message is not shown");

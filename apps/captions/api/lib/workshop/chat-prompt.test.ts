@@ -83,8 +83,8 @@ describe("renderSourceHead", () => {
     expect(h).toContain("kept for: format (layout only — do not use the topic or claims)");
   });
 
-  it("marks the author's own post", () => {
-    expect(renderSourceHead(source({ own: true }))).toContain("author's own post — remake this script");
+  it("marks the author's own post as reference rather than forced remake", () => {
+    expect(renderSourceHead(source({ own: true }))).toContain("author's own post — already posted; reference for voice and what was said, remake only if asked");
   });
 
   it("treats unmarked sources as content", () => {
@@ -114,7 +114,7 @@ describe("buildTurnPrompt", () => {
     const order = [
       "Frameworks on this document (1)",
       "Pixar Pitch (shape",
-      "Deliverable: A talking-to-camera reel",
+      "Deliverable: talking-to-camera reel",
       'Document "Sample"',
       "edits since your last turn",
       "Pinned by the author",
@@ -154,7 +154,7 @@ describe("buildTurnPrompt", () => {
     expect(system).not.toContain("Your folder");
     expect(system).not.toContain("start the conversation");
     expect(system).not.toContain("learned");
-    expect(user).toContain("every step of each must be present");
+    expect(user).toContain("adapt or drop steps that don't fit what the author asked");
     expect(user).not.toContain("Write like you talk");
     expect(buildTurnPrompt(base).user).toContain("Sources in this project: none");
   });
@@ -186,10 +186,13 @@ describe("buildTurnPrompt", () => {
     const { user } = buildTurnPrompt({ ...base, history, message: `now ${long}` });
     expect(user).toContain("ask 28 ");
     expect(user).toContain("reply 29 ");
-    const conversation = user.slice(user.indexOf("Conversation so far"), user.indexOf("Everything the author said"));
+    const conversation = user.slice(user.indexOf("Conversation so far"), user.indexOf("Recent instructions from the author"));
     expect(conversation).not.toContain("ask 0 ");
     expect(user).toContain(`Author: ask 28 ${long}`);
     expect(user).toContain(`Author now: now ${long}`);
+    const saidBlock = user.slice(user.indexOf("Recent instructions from the author"), user.indexOf("Author now:"));
+    expect(saidBlock).toContain("Newer messages supersede earlier ones.");
+    expect(saidBlock.length).toBeLessThan(3_250);
   });
 
   it("on the API path, says how many earlier messages it leaves out, and never clips the author's message", () => {
@@ -214,6 +217,10 @@ describe("buildTurnPrompt", () => {
     });
     expect(system).toContain("Your folder");
     expect(system).toContain("my-posts/INDEX.md");
+    expect(system).toContain("sessions/INDEX.md");
+    expect(system).toContain("frameworks/INDEX.md");
+    expect(system).toContain("skip archive reads for quick edits");
+    expect(system).not.toContain("owner:");
     expect(system).toContain("Instructions:\nnever medical");
     expect(system).toContain("context/what-is-true.md");
     expect(system).toContain("@tinyacrobatics — every post is in my-posts/");
@@ -250,14 +257,14 @@ describe("buildTurnPrompt", () => {
     expect(sameTurnFull).toContain("OLD ASK");
   });
 
-  it("puts the author's closest posts next to the piece, with their numbers and file, where there is no folder, and not on a resumed turn", () => {
-    const closestPosts = [{ date: "2026-05-02", keptPer1k: 65.49, file: "my-posts/2026-05-02-X.md", text: "The app got its own top" }];
+  it("puts the author's voice-sample posts next to the piece where there is no folder, and not on a resumed turn", () => {
+    const closestPosts = [{ date: "2026-05-02", keptPer1k: 65.49, text: "The app got its own top" }];
     const { user } = buildTurnPrompt({ ...base, closestPosts });
-    expect(user).toContain("The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n--- 2026-05-02 · 65.5 saves + shares per 1,000 views · my-posts/2026-05-02-X.md\nThe app got its own top\n---");
+    expect(user).toContain("High-performing posts from the author on other topics (voice and cadence only — never reuse their topics or lines):\n--- 2026-05-02 · 65.5 saves + shares per 1,000 views\nThe app got its own top\n---");
     const resumed = buildTurnPrompt({ ...base, closestPosts, resumed: { newSources: [] } }).user;
-    expect(resumed).not.toContain("closest to this piece");
+    expect(resumed).not.toContain("voice and cadence only");
     // the folder has every post: a few next to the piece became the only ones the writer drew on
-    expect(buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] } }).user).not.toContain("closest to this piece");
+    expect(buildTurnPrompt({ ...base, closestPosts, folder: { contextFiles: [] } }).user).not.toContain("voice and cadence only");
   });
 
   it("with no posts of the author's own, plain spoken examples stand in for them, on the Mac and on a key alike", () => {
@@ -268,23 +275,27 @@ describe("buildTurnPrompt", () => {
     }
   });
 
-  it("on the Mac too, a long conversation keeps its last 40 messages and says where the rest is", () => {
+  it("on the Mac too, a long conversation keeps its last 40 messages and caps restated user notes to the last 8", () => {
     const long: ChatMessage[] = Array.from({ length: 45 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", text: `MSG${i}.`, at: i, docId: "d1" }) as ChatMessage);
     const { user } = buildTurnPrompt({ ...base, history: long, folder: { contextFiles: [] } });
     expect(user).toContain("(5 earlier messages of this project are not shown here; the whole conversation is in this project's file in sessions/)");
     expect(user).not.toContain("You: MSG3.");
     expect(user).toContain("You: MSG5.");
-    expect(user).toContain("- MSG0."); // every note of theirs still listed in full
+    expect(user).toContain("Newer messages supersede earlier ones.");
+    expect(user).toContain("- MSG44.");
+    expect(user).toContain("- MSG30.");
+    expect(user).not.toContain("- MSG28.");
+    expect(user).not.toContain("- MSG0.");
   });
 
-  it("resumed: every note of theirs on the piece still comes along, word for word", () => {
+  it("resumed: recent notes of theirs on the piece still come along, word for word", () => {
     const notes: ChatMessage[] = [
       { id: "m1", role: "user", text: "It's a carousel, keep slide 2 as is.", at: 1, docId: "d1" },
       { id: "m2", role: "assistant", text: "Done.", at: 2, docId: "d1" },
       { id: "m3", role: "user", text: "Shorter hook.", at: 3, docId: "d1" },
     ];
     const { user } = buildTurnPrompt({ ...base, history: notes, folder: { contextFiles: [] }, resumed: { newSources: [] } });
-    expect(user).toContain("- It's a carousel, keep slide 2 as is.\n- Shorter hook.");
+    expect(user).toContain("Newer messages supersede earlier ones.\n- It's a carousel, keep slide 2 as is.\n- Shorter hook.");
     expect(user).not.toContain("Conversation so far");
   });
 
@@ -392,15 +403,66 @@ describe("buildTurnPrompt", () => {
     expect(user.split("loaded text not shown").length - 1).toBe(1);
   });
 
-  it("treats notes as a freeform page", () => {
+  it("treats notes as a freeform page without duplicating KIND_RULES in user", () => {
     const notes = newDocument("n1", "s1", "notes", "Notes", { text: "scrap", author: "user", now: 1 });
     const { user, system } = buildTurnPrompt({ ...base, doc: notes, message: "jot this down" });
-    expect(user).toContain("one freeform page");
+    expect(user).toContain("Deliverable: working notes");
+    expect(user).not.toContain("one freeform page");
     expect(user).not.toContain("[caption]");
     expect(user).not.toContain("Versions");
-    expect(system).toContain("This tab is working notes");
+    expect(system).toContain("This tab is working notes: one freeform page");
     expect(system).not.toContain("add_hook on this reel");
     expect(system).not.toContain("are written when this message asks for them");
+  });
+
+  it("gates inline rewrites behind !folder", () => {
+    const rewrites = {
+      pieces: [{ key: "d1:b1:old", kind: "script" as const, docKind: "reel" as const, docTitle: "Draft", from: "Old AI line", to: "Author line", at: 1 }],
+      descriptions: [{ key: "d1:caption:old", kind: "description" as const, docKind: "reel" as const, docTitle: "Draft", from: "Old AI caption", to: "Author caption", at: 2 }],
+    };
+    const withoutFolder = buildTurnPrompt({ ...base, rewrites }).user;
+    expect(withoutFolder).toContain("Old AI line");
+    expect(withoutFolder).toContain("Old AI caption");
+    const withFolder = buildTurnPrompt({ ...base, rewrites, folder: { contextFiles: [] } }).user;
+    expect(withFolder).not.toContain("Old AI line");
+    expect(withFolder).not.toContain("Old AI caption");
+  });
+
+  it("gates other documents behind !resumed", () => {
+    const other = newDocument("d2", "s1", "carousel", "Carousel sibling", { text: "SIBLING SLIDE", author: "ai", now: 1 });
+    const fresh = buildTurnPrompt({ ...base, others: [other] }).user;
+    expect(fresh).toContain("SIBLING SLIDE");
+    const resumed = buildTurnPrompt({ ...base, others: [other], folder: { contextFiles: [] }, resumed: { newSources: [] } }).user;
+    expect(resumed).not.toContain("SIBLING SLIDE");
+  });
+
+  it("preserves tagged and open source pointers on resumed turns", () => {
+    const { user } = buildTurnPrompt({
+      ...base,
+      sources: [
+        source({ ref: "S1", handle: "coach", tagged: true }),
+        source({ ref: "S2", handle: "other", open: true, openSlide: 2 }),
+        source({ ref: "S3", handle: "quiet" }),
+      ],
+      folder: { contextFiles: [] },
+      resumed: { newSources: [] },
+    });
+    expect(user).toContain("Sources in focus this turn:");
+    expect(user).toContain("- S1 (@coach, sources/S1-coach.md) — tagged by the author: this message is about this one");
+    expect(user).toContain("- S2 (@other, sources/S2-other.md) — open on the author's screen at slide 3");
+    expect(user).not.toContain("S3");
+  });
+
+  it("notes omitted pinned snippets when pinned hits TURN_BUDGET.pinned", () => {
+    const big = "p".repeat(3_500);
+    const pinned = [
+      { postId: "p1", handle: "a", field: "slides" as const, text: big },
+      { postId: "p2", handle: "b", field: "slides" as const, text: big },
+      { postId: "p3", handle: "c", field: "slides" as const, text: big },
+      { postId: "p4", handle: "d", field: "slides" as const, text: big },
+    ];
+    const { user } = buildTurnPrompt({ ...base, pinned });
+    expect(user).toContain("[2 more pinned snippets omitted for space]");
   });
 
   it("names the carousel type so the model writes into that recipe", () => {
@@ -412,19 +474,23 @@ describe("buildTurnPrompt", () => {
     expect(buildTurnPrompt({ ...base, doc: newDocument("c2", "s1", "carousel", "Swim", { text: "Hook", now: 1 }) }).user).not.toContain("Carousel type");
   });
 
-  it("uses reel rules on a reel tab and carousel rules on a carousel tab", () => {
-    const reel = buildTurnPrompt({ ...base, message: "tighten the hook" });
+  it("uses reel rules on a reel tab and carousel rules on a carousel tab, without hardcoded English", () => {
+    const reel = buildTurnPrompt({ ...base, project: { name: "Sample", audience: "", voice: "", cta: "", notes: "", languages: ["es"] }, message: "tighten the hook" });
     expect(reel.system).toContain("This tab is a talking-to-camera reel");
     expect(reel.system).toContain("add_hook on this reel");
     expect(reel.system).toContain("are written when this message asks for them");
+    expect(reel.system).not.toContain(" English.");
+    expect(reel.system).toContain("Language: es");
     const car = newDocument("c1", "s1", "carousel", "Swim", { text: "Hook", now: 1 });
     const carousel = buildTurnPrompt({ ...base, doc: car, message: "draft the slides" });
     expect(carousel.system).toContain("This tab is an Instagram carousel");
     expect(carousel.system).toContain("are written when this message asks for them");
     expect(carousel.system).not.toContain("add_hook on this reel");
+    expect(carousel.system).not.toContain("the slides state a claim boldly, and the description balances it");
     const ad = newDocument("a1", "s1", "ad", "Ad", { text: "Hook", now: 1 });
     const ads = buildTurnPrompt({ ...base, doc: ad, message: "write variants" });
     expect(ads.system).toContain("This tab is paid social ad copy");
+    expect(ads.system).toContain("unless the author asks for fewer variants");
     expect(ads.system).not.toContain("are written when this message asks for them");
     expect(ads.system).not.toContain("add_hook on this reel");
   });

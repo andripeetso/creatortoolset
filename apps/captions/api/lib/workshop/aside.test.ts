@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildAsidePrompt } from "./aside";
 import { buildTurnPrompt } from "./chat-prompt";
+import { KEEP_PRIVATE } from "./prompt";
 import { parseQuotes } from "./validate";
 
 const doc = {
@@ -33,6 +34,7 @@ describe("ask about this", () => {
     });
     expect(system).toContain("designed slides people read on their phone and swipe, not something said out loud");
     expect(system).toContain("You can't change the piece");
+    expect(system).toContain(KEEP_PRIVATE);
     expect(user).toContain("Slide 1 of 2:\nThis is why your sample needs a clear plan");
     expect(user).not.toContain("BUT before");
     expect(user).toContain("- 1,234,567 views, 92.0 saves+shares per 1,000: Sample review of the app. Very happy, 10/10.");

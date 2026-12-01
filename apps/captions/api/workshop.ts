@@ -21,9 +21,9 @@ import type { SessionUser, UserRecord } from "./users";
 import { findOwnPost, findPostsForUser, libraryCountFor, libraryForWorkshop, mineAccountId, scopeOldAnalyzer, ownAccountContextFor, ownPostComments, ownPostsForWorkshop, storedOwnComments, loadGraphStats, packPostsForUser, postsForUser, sourceIndexForUser, transcribeForUser } from "./instagram";
 import { liveEnd, listen, liveText } from "./lib/workshop/live";
 import { type Folder, type OwnPost, frameworkFiles, libraryFiles, outsideWords, keptPer1k, ownPostFiles, pastedFile, postFile, pastedWords, sessionFile, sessionsIndex, sessionText, slug, sourceFile } from "./lib/workshop/folder";
-import { linkCandidates, matchPosted, postingsOf, postWords, postedFromUrl, setPostings, tfidf } from "./lib/workshop/posted";
+import { linkCandidates, matchPosted, postingsOf, postText, postWords, postedFromUrl, setPostings, tfidf } from "./lib/workshop/posted";
 import { finished, keptByWeek, keptShare } from "./lib/workshop/kept";
-import { closestPairs, closestPosts } from "./lib/workshop/closest";
+import { closestPairs, splitPosts } from "./lib/workshop/closest";
 import { PLAIN_VOICE } from "./lib/workshop/plain-voice";
 import { providerSettings, routeFor } from "./lib/providers";
 import { isOnline, isThisMachine } from "./lib/devices";
@@ -73,7 +73,7 @@ import { CONTEXT_MAX, renderContext, wholeFiles, workspaceContext, workspaceKnow
 import { memoryFor } from "./lib/memory";
 import { ORIGINAL_SEED_KEYS, RETIRED_SEED_KEYS, SEED_FRAMEWORKS, extraFrameworkCopyIds, missingSeeds, planRuleSeedSync, ruleSeedAt } from "./lib/workshop/seeds";
 import { allIn, asIn, sharedAgainIn, type AsIn, type Scoped } from "./lib/workshop/rule-workspaces";
-import { attachment, buildExportMarkdown, demoteHeadings, KIND_TITLE, obsidianExports, obsidianPieces, obsidianStatus, sessionStatusOf, type ObsidianPiece } from "./lib/workshop/export";
+import { attachment, buildExportMarkdown, defaultObsidianSettings, demoteHeadings, KIND_TITLE, normalizeObsidianConfig, obsidianExports, obsidianOverrideFrom, obsidianPieces, obsidianStatus, parseObsidianSettings, sessionStatusOf, type ObsidianAccountConfig, type ObsidianPiece, type ObsidianSettings } from "./lib/workshop/export";
 import { BUILTIN_EXPORT, exportFile, listExports, parseExports, pieceFromNote, renderTemplate, SYNCED_STATUSES, type PendingExport, type WorkshopExport } from "./lib/workshop/notes";
 import { cardsFrontmatter, exportFilename, exportStem, pictureIds, PICTURE_TOKEN, pieceMarkdown } from "../src/lib/workshop-markdown";
 import { PICTURE_EXT, PICTURE_TYPES, parsePictureUpload } from "./lib/workshop/pictures";
@@ -1254,7 +1254,8 @@ function resumableClaude(session: SessionMeta, before: string | undefined, sourc
 }
 /** The Instagram account a project's work reads: its linked one; a project with none reads none (never another brand's "my account"); no project = "my account". */
 const projectAccount = (project: Project | null | undefined): string | null | undefined => (project ? (project.accountId ?? null) : undefined);
-const contextKey = (project: Project | null, frameworks: Framework[]) => createHash("sha1").update(JSON.stringify([project, frameworks])).digest("hex");
+const contextKey = (project: Project | null, frameworks: Framework[], rules: Array<{ id: string; text: string }> = []) =>
+  createHash("sha1").update(JSON.stringify([project, frameworks, rules.map((r) => [r.id, r.text])])).digest("hex");
 
 /**
  * A reply of the writer's has ended. When the assistant asked for it (workshop_chat; the card is api/mcp.ts workFor's)
@@ -1451,16 +1452,8 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     // a turn for one Finals version: every version of the piece with its facts, the one this description is for marked
     const captionVersion = ask.captionFor ? await captionVersionFor(session.id, doc.id, ask.captionFor) : undefined;
     const captionExamples = askedForCaption(ask.text)
-      ? captionExamplesFor(own?.posts ?? [], (await listDocs(session.id)).filter((d) => d.id !== doc.id && d.caption?.text.trim()).map((d) => d.caption!.text))
+      ? captionExamplesFor(own?.posts ?? [], (await listDocs(session.id)).filter((d) => d.id !== doc.id && d.caption?.text.trim()).map((d) => d.caption!.text), doc.kind)
       : undefined;
-    const near = [...doc.blocks, ...(doc.hooks ?? [])].map((b) => b.text).concat(history.filter((m) => m.role === "user").map((m) => m.text), ask.text).join("\n");
-    // a caption turn reads its piece, the author's captions and the last few messages: no nearby posts, no folder
-    const nearPosts = own && !captionOnly ? closestPosts(near, own.posts) : [];
-    const editLog = await readEditLog(session.owner);
-    const rewrites = {
-      descriptions: closestRewrites(near, editLog.filter((p) => p.kind === "description"), session.projectId, 3),
-      pieces: closestRewrites(near, editLog.filter((p) => p.kind !== "description" && p.kind !== "pinned"), session.projectId, 4),
-    };
     // On the Mac the turn reads a folder with everything; on the API key, the packed prompt below. A caption turn
     // needs none of it: the Mac answers from the prompt (a folder can be megabytes of tokens per turn).
     let folder: Folder | null = null;
@@ -1497,6 +1490,17 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         console.log(`[workshop] folder: ${Object.keys(folder).length} files, ${(chars / 1e6).toFixed(1)} MB of text, ${Date.now() - t} ms`);
       }
     }
+    // Only compute inline voice samples / rewrites when there is no folder (folder turns already have my-posts/ and my-edits/INDEX.md,
+    // and buildTurnPrompt gates both blocks behind !folder).
+    const near = !folder ? [...doc.blocks, ...(doc.hooks ?? [])].map((b) => b.text).concat(history.filter((m) => m.role === "user").map((m) => m.text), ask.text).join("\n") : "";
+    const nearPosts = !folder && own && !captionOnly ? splitPosts(near, own.posts, 5).voiceSamples : [];
+    const editLog = !folder ? await readEditLog(session.owner) : [];
+    const rewrites = !folder
+      ? {
+          descriptions: closestRewrites(near, editLog.filter((p) => p.kind === "description"), session.projectId, 3),
+          pieces: closestRewrites(near, editLog.filter((p) => p.kind !== "description" && p.kind !== "pinned"), session.projectId, 4),
+        }
+      : { descriptions: [], pieces: [] };
 
     // The Mac's Claude session for this conversation, when it holds the reply before this message (see the Mac relay).
     const askAt = chat.messages.findIndex((m) => m.id === ask.id);
@@ -1504,11 +1508,11 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     // a change to them starts the Mac's session over. Not for Grok, whose prompt gets the folder's files whole.
     const skills = folder && !grok ? await skillsFor(user.username, session.projectId) : [];
     Object.assign(folder ?? {}, skillFiles(skills));
-    const context = contextKey(project, frameworks) + skills.map((s) => `:${s.id}@${s.updatedAt}`).join("");
+    const context = contextKey(project, frameworks, rules) + skills.map((s) => `:${s.id}@${s.updatedAt}`).join("");
     const claude = folder ? resumableClaude(session, askAt > 0 ? chat.messages[askAt - 1]!.id : undefined, ids, context, providerKey(user, session.ai)) : undefined;
-    // say what sits next to the piece, before the thinking step (a resumed session has it from its first turn)
-    if (!captionOnly && !(claude && folder) && (nearPosts.length || rewrites.pieces.length)) {
-      step(`Next to this piece: ${nearPosts.length} of your posts${nearPosts.length ? ` (${nearPosts.map((p) => new Date(p.item.takenAt).toISOString().slice(0, 10)).join(", ")})` : ""} and ${rewrites.pieces.length} of your rewrites, the closest to it`);
+    // Only announce inline posts/rewrites when they are actually attached (non-folder turns)
+    if (!folder && !captionOnly && (nearPosts.length || rewrites.pieces.length)) {
+      step(`Next to this piece: ${nearPosts.length} voice-sample posts${nearPosts.length ? ` (${nearPosts.map((p) => new Date(p.item.takenAt).toISOString().slice(0, 10)).join(", ")})` : ""} and ${rewrites.pieces.length} of your rewrites`);
     }
     let macSeconds = 0;
     let macLast: { session?: MacSession; promptChars: number } | undefined;
@@ -1572,8 +1576,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         closestPosts: nearPosts.map((p) => ({
           date: new Date(p.item.takenAt).toISOString().slice(0, 10),
           keptPer1k: keptPer1k(p.item),
-          file: folder ? postFile(p.item) : undefined,
-          text: p.slides?.join("\n") || p.item.caption || "",
+          text: postText(p),
         })),
         web: folder && onWebMac(user, session.ai) ? approvedWeb || undefined : undefined,
         quotes: ask.quotes,
@@ -1902,10 +1905,12 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
 async function bestPosts(user: SessionUser, project: Project | null, n: number): Promise<{ handle?: string; best: ReviewPost[] }> {
   const own = await ownPostsForWorkshop(user, projectAccount(project));
   const best = (own?.posts ?? [])
-    .map(({ item: i }) => {
+    .map((p) => {
+      const i = p.item;
       const views = i.insights?.views ?? i.counts.plays ?? 0;
       const kept = (i.insights?.saved ?? 0) + (i.insights?.shares ?? 0);
-      return { date: new Date(i.takenAt).toISOString().slice(0, 10), views, keptPer1k: views ? (kept * 1000) / views : 0, text: i.caption || "" };
+      const text = postText(p);
+      return { date: new Date(i.takenAt).toISOString().slice(0, 10), views, keptPer1k: views ? (kept * 1000) / views : 0, text };
     })
     .filter((p) => p.views >= 1000 && p.keptPer1k > 0 && p.text.trim())
     .sort((a, b) => b.keptPer1k - a.keptPer1k)
@@ -3259,11 +3264,24 @@ function closestRewrites(near: string, log: EditPair[], projectId: string | unde
 async function keepRewrites(username: string, doc: Document, projectId?: string): Promise<void> {
   await keepPairs(username, pairsOf(doc), projectId);
 }
+const editLogLocks = new Map<string, Promise<void>>();
 /** Pairs into the author's edit log, from a rewrite on the page or a version of theirs given in the chat (chatPairs). */
 async function keepPairs(username: string, found: EditPair[], projectId?: string): Promise<void> {
   const pairs = found.map((p) => (projectId ? { ...p, projectId } : p));
   if (!pairs.length) return;
-  await writeJsonAtomic(editLogPath(username), mergeLog(await readEditLog(username), pairs)).catch((e: unknown) => console.warn(`[workshop] edit log: ${errorMessage(e)}`));
+  const prev = editLogLocks.get(username) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      await writeJsonAtomic(editLogPath(username), mergeLog(await readEditLog(username), pairs));
+    })
+    .catch((e: unknown) => console.warn(`[workshop] edit log: ${errorMessage(e)}`));
+  editLogLocks.set(username, next);
+  try {
+    await next;
+  } finally {
+    if (editLogLocks.get(username) === next) editLogLocks.delete(username);
+  }
 }
 
 workshopApp.patch("/sessions/:id/docs/:docId", async (c) => {
@@ -3881,17 +3899,22 @@ workshopApp.post("/sessions/:id/docs/:docId/material", async (c) => {
   ].filter(Boolean);
   const notes = docs.find((d) => d.kind === "notes")?.blocks.filter((b) => b.text.trim()).map((b) => `${b.author === "ai" ? "(written by an AI, not the author)\n" : ""}${b.text}`).join("\n\n");
   const frameworks = (await Promise.all(doc.frameworkIds.map((id) => frameworkIn(id, user, meta.projectId)))).filter((f): f is Framework => !!f);
-  const captions = caption ? captionExamplesFor(own?.posts ?? [], docs.filter((d) => d.id !== doc.id && d.caption?.text.trim()).map((d) => d.caption!.text)) : undefined;
+  const captions = caption ? captionExamplesFor(own?.posts ?? [], docs.filter((d) => d.id !== doc.id && d.caption?.text.trim()).map((d) => d.caption!.text), doc.kind) : undefined;
+  const formatPost = (p: OwnPost) => ({
+    date: new Date(p.item.takenAt).toISOString().slice(0, 10),
+    ...(keptPer1k(p.item) !== undefined ? { saves_and_shares_per_1000_views: keptPer1k(p.item) } : {}),
+    text: postText(p),
+  });
+  const { voiceSamples, alreadyPosted } = own ? splitPosts(near, own.posts, 5) : { voiceSamples: [], alreadyPosted: [] };
   return c.json({
     // ponytail: workspace_files reads the caller's current workspace; a piece in another one lists files it reads only after workshop_set_project
     project: project ? renderContext(project, project.knowledge ?? [], MATERIAL_WORKSPACE_MAX) : null,
     piece: renderDocument(doc),
     ...(notes ? { session_notes: notes } : {}),
-    their_posts: (own ? closestPosts(near, own.posts, 6) : []).map((p) => ({
-      date: new Date(p.item.takenAt).toISOString().slice(0, 10),
-      ...(keptPer1k(p.item) !== undefined ? { saves_and_shares_per_1000_views: keptPer1k(p.item) } : {}),
-      text: p.slides?.join("\n") || p.item.caption || "",
-    })),
+    // off-topic high-performing posts for voice/cadence only (avoiding topic recycling)
+    their_posts: voiceSamples.map(formatPost),
+    // topically overlapping posts already made — reference so the writer doesn't repeat them
+    ...(alreadyPosted.length ? { already_posted: alreadyPosted.map(formatPost) } : {}),
     their_rewrites: rewrites.join("\n\n") || null,
     ...(own?.posts.length ? {} : { plain_voice: PLAIN_VOICE }),
     ...(frameworks.length ? { frameworks: frameworks.map((f) => ({ name: f.name, steps: f.steps, when: f.whenToUse })) } : {}),
@@ -4337,21 +4360,41 @@ workshopApp.get("/sessions/:id/export.md", async (c) => {
   });
 });
 
-/** The reel as an Obsidian script note (`day` = the owner's local date, YYYY-MM-DD). */
+/* ---- Obsidian notes (the plugin's sync), Obsidian format settings and custom exports: the pure parts are in lib/workshop/notes.ts & export.ts ---- */
+
+const EXPORTS_DIR = path.join(WS_ROOT, "exports");
+const PENDING_DIR = path.join(WS_ROOT, "exports-pending");
+const exportsFile = (username: string) => path.join(EXPORTS_DIR, `${username}.json`);
+const obsidianFormatFile = (username: string) => path.join(EXPORTS_DIR, `${username}.obsidian.json`);
+const pendingFile = (username: string) => path.join(PENDING_DIR, `${username}.json`);
+const storedObsidianConfig = async (username: string): Promise<ObsidianAccountConfig> => {
+  const raw = await readJson<unknown>(obsidianFormatFile(username));
+  if (raw !== null) return normalizeObsidianConfig(raw);
+  const existing = (await readJson<WorkshopExport[]>(exportsFile(username))) ?? [];
+  return normalizeObsidianConfig(null, existing.length > 0);
+};
+const obsidianOverrideFor = async (username: string) => {
+  const cfg = await storedObsidianConfig(username);
+  return cfg.enabled && cfg.customFrontmatter && cfg.format ? obsidianOverrideFrom(cfg.format) : undefined;
+};
+
+/** The pieces (reel, carousel, ad) as Obsidian notes (`day` = the owner's local date, YYYY-MM-DD). */
 workshopApp.get("/sessions/:id/obsidian.md", async (c) => {
-  const meta = await ownedSession(c.req.param("id"), c.get("user"));
+  const user = c.get("user");
+  const meta = await ownedSession(c.req.param("id"), user);
   if (!meta) return c.json({ error: "Not found" }, 404);
   const q = c.req.query("day") ?? "";
   const day = /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : new Date().toISOString().slice(0, 10);
   const docs = await listDocs(meta.id);
-  // one note per piece (reel, carousel): `part` picks one; without it, a session with several says how many
+  // one note per piece (reel, carousel, ad): `part` picks one; without it, a session with several says how many
   const types = await pieceTypes(meta.id, docs);
-  if (!obsidianExports(meta, docs, day, types).length) return c.json({ error: "This project has no reel or carousel with words" }, 400);
+  const override = await obsidianOverrideFor(user.username);
+  if (!obsidianExports(meta, docs, day, types, override).length) return c.json({ error: "This project has no reel, carousel or ad with words" }, 400);
   // the note says what a share would make it (In Production, not the Ready it had in the Workshop); this read shows
   // that without moving the session: the share route does the move
   const stored = meta.status ?? "draft";
   const status: SessionStatus = ["draft", "writing", "ready"].includes(stored) ? "production" : stored;
-  const notes = obsidianExports({ ...meta, status }, docs, day, types);
+  const notes = obsidianExports({ ...meta, status }, docs, day, types, override);
   const part = Number(c.req.query("part") ?? (notes.length > 1 ? NaN : 0));
   if (!Number.isInteger(part)) return c.json({ parts: notes.map((n) => n.filename) });
   const out = notes[part];
@@ -4371,13 +4414,6 @@ workshopApp.get("/sessions/:id/obsidian.md", async (c) => {
   const name = out.filename.replace(/\.md$/, ".zip");
   return new Response(new Uint8Array(Buffer.concat(chunks)), { headers: { ...headers, "Content-Type": "application/zip", "Content-Disposition": attachment(name) } });
 });
-
-/* ---- Obsidian notes (the plugin's sync) and custom exports: the pure parts are in lib/workshop/notes.ts ---- */
-
-const EXPORTS_DIR = path.join(WS_ROOT, "exports");
-const PENDING_DIR = path.join(WS_ROOT, "exports-pending");
-const exportsFile = (username: string) => path.join(EXPORTS_DIR, `${username}.json`);
-const pendingFile = (username: string) => path.join(PENDING_DIR, `${username}.json`);
 
 /** The account's own sessions: a note belongs to its owner, admins included. ponytail: each note's PUT reads every session, add a path index when a vault gets big. */
 async function ownSessions(username: string): Promise<SessionMeta[]> {
@@ -4399,10 +4435,10 @@ const storedExports = async (username: string): Promise<WorkshopExport[]> => (aw
 const pendingList = async (username: string): Promise<PendingExport[]> => (await readJson<PendingExport[]>(pendingFile(username))) ?? [];
 
 /** The placeholders a custom export's name and template can use; `title` is the note's name, as the built-in names it. */
-function exportVars(piece: ObsidianPiece, status: SessionStatus, day: string): Record<string, string> {
+function exportVars(piece: ObsidianPiece, status: SessionStatus, day: string, statuses?: Map<string, string>): Record<string, string> {
   return {
     title: piece.filename.replace(/\.md$/, ""),
-    status: obsidianStatus(status),
+    status: obsidianStatus(status, statuses),
     media: piece.media,
     body: piece.body.trim(),
     frontmatter: piece.frontmatter,
@@ -4412,7 +4448,14 @@ function exportVars(piece: ObsidianPiece, status: SessionStatus, day: string): R
 }
 
 /** A session made from a note: its piece is the note's body, from then on the Workshop's own text (a sync never rewrites it). */
-async function sessionFromNote(user: SessionUser, body: Record<string, unknown>, notePath: string, mtime: number, status: SessionStatus | undefined): Promise<SessionMeta> {
+async function sessionFromNote(
+  user: SessionUser,
+  body: Record<string, unknown>,
+  notePath: string,
+  mtime: number,
+  status: SessionStatus | undefined,
+  mediaLabels?: Partial<Record<"reel" | "carousel" | "ad", string>>,
+): Promise<SessionMeta> {
   const now = Date.now();
   const id = randomUUID();
   const projectId = await resolveProjectId(user, typeof body.projectId === "string" ? body.projectId : null);
@@ -4431,7 +4474,7 @@ async function sessionFromNote(user: SessionUser, body: Record<string, unknown>,
     updatedAt: now,
   };
   await writeJsonAtomic(sessionMetaPath(id), meta);
-  const piece = pieceFromNote(typeof body.markdown === "string" ? body.markdown : "", typeof body.media === "string" ? body.media : "");
+  const piece = pieceFromNote(typeof body.markdown === "string" ? body.markdown : "", typeof body.media === "string" ? body.media : "", mediaLabels);
   const doc = newDocument(randomUUID(), id, piece.kind, KIND_TITLE[piece.kind], { now });
   doc.blocks = piece.blocks.map((text, i) => ({ id: `b${i + 1}`, text, author: "user", at: now }));
   doc.nextBlock = piece.blocks.length + 1;
@@ -4453,7 +4496,8 @@ workshopApp.put("/notes", async (c) => {
   const notePath = typeof body?.path === "string" ? body.path.trim() : "";
   const mtime = typeof body?.mtime === "number" ? body.mtime : NaN;
   if (!notePath || !Number.isFinite(mtime)) return c.json({ error: "A note needs its path and mtime" }, 400);
-  const status = typeof body?.status === "string" ? sessionStatusOf(body.status) : undefined;
+  const override = await obsidianOverrideFor(user.username);
+  const status = typeof body?.status === "string" ? sessionStatusOf(body.status, override?.statuses) : undefined;
   const own = await ownSessions(user.username);
   // linked by path; else an unlinked session of the same name (letters and digits) takes the link, so notes written
   // before the link existed don't come in twice
@@ -4472,20 +4516,66 @@ workshopApp.put("/notes", async (c) => {
       { touch: false },
     );
   } else if (body?.create === "send" || (status && SYNCED_STATUSES.includes(status))) {
-    meta = await sessionFromNote(user, body!, notePath, mtime, status);
+    meta = await sessionFromNote(user, body!, notePath, mtime, status, override?.format.media);
   }
   // no session for this note (it is not one of the synced statuses, and nobody pressed send): nothing made
   if (!meta) return c.json({ id: null, url: null });
   return c.json({ id: meta.id, status: meta.status ?? "draft", updatedAt: meta.updatedAt, statusAt: meta.statusAt ?? null, url: `/workshop/sessions/${meta.id}` });
 });
 
-/** Status changes since `since` (ms) on the account's linked sessions, in the notes' status values (setObsidianStatusLabels), for the plugin to write back. */
+/** Status changes since `since` (ms) on the account's linked sessions, in the notes' status values (per-account format or setObsidianStatusLabels), for the plugin to write back. */
 workshopApp.get("/notes", async (c) => {
   const since = Number(c.req.query("since")) || 0;
-  const rows = (await ownSessions(c.get("user").username))
+  const username = c.get("user").username;
+  const override = await obsidianOverrideFor(username);
+  const rows = (await ownSessions(username))
     .filter((s) => s.note && (s.statusAt ?? 0) > since)
-    .map((s) => ({ id: s.id, path: s.note!.path, status: obsidianStatus(s.status), statusAt: s.statusAt ?? 0 }));
+    .map((s) => ({ id: s.id, path: s.note!.path, status: obsidianStatus(s.status, override?.statuses), statusAt: s.statusAt ?? 0 }));
   return c.json(rows);
+});
+
+const obsidianResponse = (cfg: ObsidianAccountConfig) => ({
+  enabled: cfg.enabled,
+  customFrontmatter: cfg.customFrontmatter,
+  format: cfg.format ?? defaultObsidianSettings(),
+});
+
+/** The account's Obsidian export switches and frontmatter format (Settings → Content Workshop). */
+workshopApp.get("/obsidian-format", async (c) => {
+  return c.json(obsidianResponse(await storedObsidianConfig(c.get("user").username)));
+});
+
+workshopApp.put("/obsidian-format", async (c) => {
+  const username = c.get("user").username;
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ error: "Obsidian settings must be an object" }, 400);
+  }
+  return chained(`obsidian-format:${username}`, async () => {
+    try {
+      const current = await storedObsidianConfig(username);
+      const enabled = typeof body.enabled === "boolean" ? body.enabled : current.enabled;
+      const customFrontmatter = typeof body.customFrontmatter === "boolean" ? body.customFrontmatter : current.customFrontmatter;
+      let format: ObsidianSettings | undefined = current.format;
+      if ("format" in body && body.format !== undefined) format = parseObsidianSettings(body.format);
+      if (customFrontmatter && !format) format = defaultObsidianSettings();
+      const next: ObsidianAccountConfig = { enabled, customFrontmatter, ...(format ? { format } : {}) };
+      await writeJsonAtomic(obsidianFormatFile(username), next);
+      return c.json(obsidianResponse(next));
+    } catch (e) {
+      return c.json({ error: errorMessage(e) }, 400);
+    }
+  });
+});
+
+workshopApp.delete("/obsidian-format", async (c) => {
+  const username = c.get("user").username;
+  return chained(`obsidian-format:${username}`, async () => {
+    const current = await storedObsidianConfig(username);
+    const next: ObsidianAccountConfig = { enabled: current.enabled, customFrontmatter: false };
+    await writeJsonAtomic(obsidianFormatFile(username), next);
+    return c.json(obsidianResponse(next));
+  });
 });
 
 /** The account's exports: the built-in Obsidian Markdown first, then its own. */
@@ -4531,10 +4621,11 @@ workshopApp.post("/sessions/:id/export/:exportId", async (c) => {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : new Date().toISOString().slice(0, 10);
   const docs = await listDocs(meta.id);
   const types = await pieceTypes(meta.id, docs);
-  if (!obsidianPieces(meta, docs, day, types).length) return c.json({ error: "This project has no reel or carousel with words" }, 400);
+  const override = await obsidianOverrideFor(user.username);
+  if (!obsidianPieces(meta, docs, day, types, override).length) return c.json({ error: "This project has no reel, carousel or ad with words" }, 400);
   const status = await sharedForProduction(meta);
-  const files = obsidianPieces({ ...meta, status }, docs, day, types).map((piece) => {
-    const vars = exportVars(piece, status, day);
+  const files = obsidianPieces({ ...meta, status }, docs, day, types, override).map((piece) => {
+    const vars = exportVars(piece, status, day, override?.statuses);
     const name = exportFile(exp, vars);
     // the built-in is the note itself (its frontmatter comes from the vault's format); a custom export fills its template
     const markdown = exp.id === BUILTIN_EXPORT.id ? piece.markdown : `${renderTemplate(exp.template, vars).replace(/\n*$/, "")}\n`;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { askedForCaption, askedForPinned, askedOnlyForCaption, editsForNewDocument, gateCompanionEdits, isAudienceQuestion, parseTurn } from "./chat-plans";
+import { askedForCaption, askedForPinned, askedOnlyForCaption, editsForNewDocument, gateCompanionEdits, parseTurn } from "./chat-plans";
 
 describe("parseTurn", () => {
   it("parses reply and every op shape, dropping malformed ones", () => {
@@ -81,35 +81,76 @@ describe("gateCompanionEdits", () => {
     ...over,
   });
 
-  it("spots audience questions and which field this turn asked for", () => {
-    expect(isAudienceQuestion("How old was yours?")).toBe(true);
-    expect(isAudienceQuestion("Book: https://x.test/a?ref=1")).toBe(false);
+  it("detects which field this turn asked for without false positives or false negatives", () => {
     expect(askedForPinned("put that in the pinned comment")).toBe(true);
     expect(askedForPinned("tighten the hook")).toBe(false);
     expect(askedForCaption("write the description")).toBe(true);
+    expect(askedForCaption("shorten the description")).toBe(true);
     expect(askedForCaption("write the carousel")).toBe(false);
     expect(askedForCaption("descriptions start with Most families")).toBe(true);
     expect(askedForCaption("add that to my caption")).toBe(true);
+    expect(askedForCaption("Fix the description of the morning routine in paragraph 2")).toBe(false);
+    expect(askedForCaption("the description of the product")).toBe(false);
+    expect(askedForCaption("Rewrite the description of step 2")).toBe(false);
+
     expect(askedOnlyForCaption("Write the post description")).toBe(true);
     expect(askedOnlyForCaption("Another take of the post description")).toBe(true);
     expect(askedOnlyForCaption("descriptions start with Most families and then add the income split")).toBe(true);
-    expect(askedOnlyForCaption("write the description and tighten the hook")).toBe(false);
     expect(askedOnlyForCaption("rewrite as a normal Instagram caption like the ones I usually post")).toBe(true);
+    expect(askedOnlyForCaption("Write a caption for this reel")).toBe(true);
+    expect(askedOnlyForCaption("Write the post description for this carousel")).toBe(true);
+    expect(askedOnlyForCaption("Write a caption for this video")).toBe(true);
+
+    expect(askedOnlyForCaption("Fix the description of the morning routine in paragraph 2")).toBe(false);
+    expect(askedOnlyForCaption("write the description and tighten the hook")).toBe(false);
+    expect(askedOnlyForCaption("Write the caption and tighten slide 2")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption for this reel and tighten slide 2")).toBe(false);
+    expect(askedOnlyForCaption("Write a new carousel and the post description for it.")).toBe(false);
+    expect(askedOnlyForCaption("Write the caption and the pinned comment")).toBe(false);
   });
 
-  it("clears a question that was replacing a question, even when they did not ask for a pin", () => {
+  it("preserves captions and pinned comments containing question marks instead of dropping or wiping them", () => {
+    expect(
+      gateCompanionEdits([slide, cap("How old was yours when they first got in the water?")], ctx({
+        message: "Write a caption for this reel",
+      })),
+    ).toEqual([cap("How old was yours when they first got in the water?")]);
+
+    expect(
+      gateCompanionEdits([pin("How old was yours when they first got in the water?")], ctx({
+        message: "put that in the pinned comment",
+      })),
+    ).toEqual([pin("How old was yours when they first got in the water?")]);
+
+    // An unsolicited pin edit is simply dropped — it never silently wipes an existing question pin
     expect(
       gateCompanionEdits([slide, pin("How old was yours when they first got in the water?")], ctx({
-        message: "that question is tryhard, nobody will answer",
-        pinned: "What age did your dog first get in the water — and did you notice anything change outside the pool?",
+        message: "tighten slide 1",
+        pinned: "What age did your dog first get in the water?",
       })),
-    ).toEqual([slide, pin("")]);
+    ).toEqual([slide]);
+  });
+
+  it("does not drop piece edits on prose mentioning 'description of ...'", () => {
+    expect(
+      gateCompanionEdits([slide], ctx({
+        message: "Fix the description of the morning routine in paragraph 2",
+      })),
+    ).toEqual([slide]);
+  });
+
+  it("keeps both slide and caption edits when asked for both", () => {
+    expect(
+      gateCompanionEdits([slide, cap("Short caption for the post.")], ctx({
+        message: "Write the caption and tighten slide 2",
+      })),
+    ).toEqual([slide, cap("Short caption for the post.")]);
   });
 
   it("drops slide edits when the turn is caption-only", () => {
     expect(
       gateCompanionEdits([slide, cap("The swimmers were ahead in all four socio-economic groups."), pin("How old was yours?")], ctx({
-        message: "Write the post description",
+        message: "Write the post description for this carousel",
       })),
     ).toEqual([cap("The swimmers were ahead in all four socio-economic groups.")]);
   });
@@ -147,7 +188,7 @@ describe("gateCompanionEdits", () => {
     ).toEqual([cap(next)]);
   });
 
-  it("drops an unsolicited pin and leaves a real pin alone when the model asks a question", () => {
+  it("drops an unsolicited pin without touching an existing pin", () => {
     expect(gateCompanionEdits([pin("The study also split by income.")], ctx())).toEqual([]);
     expect(
       gateCompanionEdits([pin("How old was yours?")], ctx({
@@ -157,7 +198,7 @@ describe("gateCompanionEdits", () => {
     ).toEqual([]);
   });
 
-  it("keeps a statement pin when this turn asked for one, and always allows a clear", () => {
+  it("keeps a pin when this turn asked for one, and always allows an explicit clear", () => {
     expect(
       gateCompanionEdits([pin("The swimmers were ahead in all four socio-economic groups.")], ctx({
         message: "put the breakdown in the pinned comment",

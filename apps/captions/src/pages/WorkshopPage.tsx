@@ -264,7 +264,7 @@ export default function WorkshopPage() {
     run("export", async () => {
       const { saved, skipped } = await saveObsidianMany([...picked]);
       setPicked(new Set());
-      say(`Exported ${saved}${skipped ? `, skipped ${skipped} with no reel or carousel words` : ""}`);
+      say(`Exported ${saved}${skipped ? `, skipped ${skipped} with no reel, carousel or ad words` : ""}`);
     });
   // a share link for each (the same link a session's own Share makes), all of them copied as "title: link" lines.
   // The copy starts inside the click with the links still coming (a ClipboardItem holding a promise): Safari and

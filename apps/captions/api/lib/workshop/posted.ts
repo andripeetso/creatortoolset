@@ -3,6 +3,7 @@
  * older than its session, and one post belongs to one session. Only a clear match links; a pasted link
  * (`postedFromUrl`) covers the rest.
  */
+import { FIND_STOP } from "../instagram/find";
 import type { OwnPost } from "./folder";
 import type { Posting, SessionMeta } from "./types";
 
@@ -10,10 +11,127 @@ const MATCH = 0.4; // cosine of the pieces' words against the post's, as the Mac
 const MARGIN = 0.08; // ahead of the next post by this much, or it's a tie
 const DAY = 86_400_000;
 
-const words = (s: string) => s.toLowerCase().match(/[a-z']{3,}/g) ?? [];
+const STOP = new Set([
+  ...FIND_STOP,
+  "cant", "wont", "didnt", "doesnt", "isnt", "arent", "wasnt", "werent",
+  "youre", "theyre", "were", "youve", "weve", "theyve", "thats", "theres",
+  "whats", "whos", "youll", "ill", "youd", "been", "being", "very", "much",
+  "into", "onto", "here", "where", "while", "because", "through", "between",
+]);
 
-/** A post's words: what was said, the slide text, the caption. */
-export const postWords = (p: OwnPost) => [...(p.slides ?? []), p.item.caption ?? p.item.captionPreview].filter(Boolean).join("\n");
+function collapseDouble(s: string): string {
+  const last = s[s.length - 1];
+  if (s.length >= 3 && last === s[s.length - 2] && last !== "l" && last !== "s") {
+    return s.slice(0, -1);
+  }
+  return s;
+}
+
+/** Light English suffix stemmer (stem >= 3 chars): -ing, -ed, -ly, -ies, -es, -s. */
+function stemWord(word: string): string {
+  let s = word;
+  if (s.length >= 6 && s.endsWith("ing")) s = collapseDouble(s.slice(0, -3));
+  else if (s.length >= 5 && s.endsWith("ed") && !s.endsWith("eed")) s = collapseDouble(s.slice(0, -2));
+  else if (s.length >= 6 && s.endsWith("ily")) s = `${s.slice(0, -3)}y`;
+  else if (s.length >= 5 && s.endsWith("ly")) s = collapseDouble(s.slice(0, -2));
+  if (s.length >= 5 && s.endsWith("ies")) s = `${s.slice(0, -3)}y`;
+  else if (s.length >= 5 && s.endsWith("sses")) s = s.slice(0, -2);
+  else if (s.length >= 5 && /(s|x|z|ch|sh)es$/.test(s)) s = s.slice(0, -2);
+  else if (s.length >= 4 && s.endsWith("s") && !s.endsWith("ss") && !s.endsWith("us") && !s.endsWith("is")) s = s.slice(0, -1);
+  return s;
+}
+
+/** Unicode-aware tokenization: normalizes curly apostrophes, strips stopwords, keeps >= 2-char tokens, lightly stems. */
+export function tokenizeWords(s: string): string[] {
+  const normalized = s
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/'s\b/g, "")
+    .replace(/(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}])/gu, "");
+  const raw = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const out: string[] = [];
+  for (const tok of raw) {
+    if (tok.length < 2 || STOP.has(tok)) continue;
+    const stemmed = stemWord(tok);
+    if (stemmed.length < 2 || STOP.has(stemmed)) continue;
+    out.push(stemmed);
+  }
+  return out;
+}
+
+const stripComments = (md: string) => md.replace(/(?:^|\n)## Comments\b[\s\S]*$/i, "");
+const stripTimestamp = (s: string) => s.replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/g, "").trim();
+
+/** Strip markdown boilerplate, URLs, timestamps, and audience comments from a library post pack. */
+export function cleanPostMarkdown(md: string, opts?: { skipCaption?: boolean; skipSummary?: boolean }): string {
+  const out: string[] = [];
+  let inCaption = false;
+  for (const raw of stripComments(md).split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^##\s+Caption\b/i.test(line)) {
+      inCaption = true;
+      continue;
+    }
+    if (/^#{1,6}\s/.test(line)) {
+      inCaption = false;
+      continue;
+    }
+    if (inCaption && opts?.skipCaption) continue;
+    if (/^(?:Source|Published|Numbers):/i.test(line)) continue;
+    if (opts?.skipSummary && /^(?:Idea|Takeaway|Description|Slide caption):/i.test(line)) continue;
+    if (/^(?:Transcript|On-screen text(?:\s*\([^)]*\))?):\s*$/i.test(line)) continue;
+    if (/^_No caption\._$/i.test(line) || /^_\[Source shortened/.test(line)) continue;
+    const cleaned = stripTimestamp(
+      line
+        .replace(/^(?:Idea|Takeaway|Hook|Slide caption|Description):\s*/i, "")
+        .replace(/https?:\/\/\S+/gi, ""),
+    );
+    if (cleaned) out.push(cleaned);
+  }
+  return out.join("\n");
+}
+
+/** First non-header spoken/transcript line from a library post's markdown (for reels without carousel slides). */
+export function markdownOpening(md: string): string {
+  const lines = stripComments(md).split("\n").map((l) => l.trim());
+  const firstAfter = (marker: RegExp): string | undefined => {
+    for (let i = 0; i < lines.length; i++) {
+      if (!marker.test(lines[i]!)) continue;
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j]!;
+        if (!next) continue;
+        if (/^#{1,6}\s/.test(next)) break;
+        const cleaned = stripTimestamp(next);
+        if (cleaned) return cleaned;
+      }
+    }
+    return undefined;
+  };
+  const transcript = firstAfter(/^Transcript:\s*$/i);
+  if (transcript) return transcript;
+  const hook = lines.find((l) => /^Hook:\s*\S/i.test(l));
+  if (hook) return hook.replace(/^Hook:\s*/i, "").trim();
+  const onScreen = firstAfter(/^On-screen text(?:\s*\([^)]*\))?:\s*$/i);
+  if (onScreen) return onScreen;
+  return cleanPostMarkdown(md, { skipCaption: true, skipSummary: true }).split("\n", 1)[0] ?? "";
+}
+
+/** Clean author-written text of a post (slides, reel transcript/hook, or caption — no pack headers, summaries, or comments). */
+export const postText = (p: OwnPost) => {
+  const caption = (p.item.caption ?? p.item.captionPreview ?? "").trim();
+  const slides = p.slides?.join("\n").trim();
+  if (slides) return slides;
+  const md = p.markdown ? cleanPostMarkdown(p.markdown, { skipCaption: Boolean(caption), skipSummary: true }) : "";
+  return md || caption;
+};
+
+/** A post's words for search indexing: slide text, reel transcript / library pack markdown, and caption. */
+export const postWords = (p: OwnPost) => {
+  const caption = (p.item.caption ?? p.item.captionPreview ?? "").trim();
+  const md = p.markdown ? cleanPostMarkdown(p.markdown, { skipCaption: Boolean(caption) }) : "";
+  return [...(p.slides ?? []), md, caption].filter((s) => s && s.trim()).join("\n");
+};
 
 export interface Candidate {
   meta: Pick<SessionMeta, "id" | "createdAt" | "postedNot">;
@@ -21,32 +139,48 @@ export interface Candidate {
   text: string;
 }
 
-/** Each candidate's post when the match is clear, newest sessions first so a remake doesn't take its original's post. */
-/** tf-idf over these texts: a unit vector per text (only for texts in the list), and the cosine of two. */
-export function tfidf(texts: string[]) {
+/** Smooth TF-IDF over `corpus`: `df` is computed strictly over `corpus`, and `vec(s)` is OOV-safe for external queries. */
+export function tfidf(corpus: string[]) {
+  const N = corpus.length;
   const df = new Map<string, number>();
-  for (const t of texts) for (const w of new Set(words(t))) df.set(w, (df.get(w) ?? 0) + 1);
+  for (const t of corpus) {
+    for (const w of new Set(tokenizeWords(t))) df.set(w, (df.get(w) ?? 0) + 1);
+  }
   const vec = (s: string) => {
     const tf = new Map<string, number>();
-    for (const w of words(s)) tf.set(w, (tf.get(w) ?? 0) + 1);
+    for (const w of tokenizeWords(s)) tf.set(w, (tf.get(w) ?? 0) + 1);
     const v = new Map<string, number>();
-    for (const [w, n] of tf) v.set(w, (1 + Math.log(n)) * Math.log(texts.length / df.get(w)!));
+    for (const [w, n] of tf) {
+      const idf = Math.log((N + 1) / ((df.get(w) ?? 0) + 1)) + 1;
+      v.set(w, (1 + Math.log(n)) * idf);
+    }
     const z = Math.sqrt([...v.values()].reduce((a, x) => a + x * x, 0)) || 1;
     for (const [w, x] of v) v.set(w, x / z);
     return v;
   };
-  const cos = (a: Map<string, number>, b: Map<string, number>) => [...a].reduce((n, [w, x]) => n + x * (b.get(w) ?? 0), 0);
+  const cos = (a: Map<string, number>, b: Map<string, number>) => {
+    if (!a.size || !b.size) return 0;
+    const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+    let dot = 0;
+    for (const [w, x] of small) {
+      const y = big.get(w);
+      if (y) dot += x * y;
+    }
+    return dot;
+  };
   return { vec, cos };
 }
 
+/** Each candidate's post when the match is clear, newest sessions first so a remake doesn't take its original's post. */
 export function matchPosted(candidates: Candidate[], posts: OwnPost[], taken = new Set<string>()): Map<string, OwnPost> {
-  const { vec, cos } = tfidf([...candidates.map((c) => c.text), ...posts.map(postWords)]);
-  const pv = posts.map((p) => vec(postWords(p)));
+  const words = posts.map(postWords);
+  const { vec, cos } = tfidf(words);
+  const pv = words.map(vec);
   const out = new Map<string, OwnPost>();
   for (const c of [...candidates].sort((a, b) => b.meta.createdAt - a.meta.createdAt)) {
     const v = vec(c.text);
     const scored = posts
-      .map((p, i) => ({ p, s: cos(v, pv[i]) }))
+      .map((p, i) => ({ p, s: cos(v, pv[i]!) }))
       .filter(({ p }) => p.item.takenAt >= c.meta.createdAt - DAY && !taken.has(p.item.shortcode) && !c.meta.postedNot?.includes(p.item.shortcode))
       .sort((a, b) => b.s - a.s);
     const [best, next] = scored;

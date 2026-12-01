@@ -26,12 +26,18 @@ vi.mock("./lib/devices", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./lib/devices")>()),
   isOnline: () => true,
 }));
+vi.mock("./instagram", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("./instagram")>();
+  return { ...orig, ownPostsForWorkshop: vi.fn(orig.ownPostsForWorkshop) };
+});
 
 const { Hono } = await import("hono");
 const { workshopApp } = await import("./workshop");
 const { streamWithFallback, AiProviderError } = await import("./ai-complete");
 const { MacClaudeError } = await import("./lib/mac-claude");
+const { ownPostsForWorkshop } = await import("./instagram");
 const mocked = vi.mocked(streamWithFallback);
+const mockedOwnPosts = vi.mocked(ownPostsForWorkshop);
 const heard = vi.mocked((await import("./lib/sync")).announce);
 const { createUser } = await import("./users");
 const { pairDevice } = await import("./lib/devices");
@@ -584,3 +590,102 @@ describe("a session with a reply running is not deleted", () => {
     expect(existsSync(path.join(dataDir, "workshop", "sessions", id))).toBe(false);
   });
 });
+
+describe("material split and concurrent edit-log writes", () => {
+  it("POST /material splits off-topic voice samples from already_posted and strips pack headers and comments", async () => {
+    const { id, docId } = seed(["Sourdough starter hydration and bulk fermentation guide"]);
+    mockedOwnPosts.mockResolvedValueOnce({
+      handle: "baker",
+      posts: [
+        {
+          item: {
+            shortcode: "ON1",
+            url: "https://www.instagram.com/reel/ON1/",
+            kind: "reel",
+            takenAt: Date.UTC(2026, 2, 10),
+            caption: "Sourdough basics",
+            counts: { plays: 20_000 },
+            insights: { views: 20_000, saved: 300, shares: 200 },
+          },
+          markdown: [
+            "# @baker — Instagram reel",
+            "Source: https://www.instagram.com/reel/ON1/",
+            "Idea: Sourdough fermentation",
+            "## Slides",
+            "### Slide 1 (video, 0:45)",
+            "Transcript:",
+            "[0:00] Sourdough starter hydration controls open crumb fermentation.",
+            "## Comments",
+            "- **@fan**: Random comment that must stay out",
+          ].join("\n"),
+        },
+        {
+          item: {
+            shortcode: "OFF1",
+            url: "https://www.instagram.com/reel/OFF1/",
+            kind: "reel",
+            takenAt: Date.UTC(2026, 2, 12),
+            caption: "Morning espresso",
+            counts: { plays: 30_000 },
+            insights: { views: 30_000, saved: 600, shares: 300 },
+          },
+          markdown: [
+            "# @baker — Instagram reel",
+            "Source: https://www.instagram.com/reel/OFF1/",
+            "## Slides",
+            "### Slide 1 (video, 0:30)",
+            "Transcript:",
+            "[0:00] Dialing in espresso grind size changes every cup.",
+            "## Comments",
+            "- **@fan**: Stray viewer comment",
+          ].join("\n"),
+        },
+      ],
+    } as never);
+
+    const res = await call("POST", `/api/workshop/sessions/${id}/docs/${docId}/material`, {});
+    expect(res.status).toBe(200);
+    const mat = (await res.json()) as {
+      their_posts: Array<{ text: string }>;
+      already_posted?: Array<{ text: string }>;
+    };
+    expect(mat.their_posts).toHaveLength(1);
+    expect(mat.their_posts[0]!.text).toBe("Dialing in espresso grind size changes every cup.");
+    expect(mat.their_posts[0]!.text).not.toContain("# @baker");
+    expect(mat.their_posts[0]!.text).not.toContain("Stray viewer comment");
+
+    expect(mat.already_posted).toHaveLength(1);
+    expect(mat.already_posted![0]!.text).toBe("Sourdough starter hydration controls open crumb fermentation.");
+    expect(mat.already_posted![0]!.text).not.toContain("Random comment");
+  });
+
+  it("serializes concurrent PATCH saves into the edit log without losing pairs", async () => {
+    const sessions = [
+      seed(["First AI draft sentence about morning espresso extraction."]),
+      seed(["Second AI draft sentence about cast iron seasoning heat."]),
+      seed(["Third AI draft sentence about trail running pacing."]),
+      seed(["Fourth AI draft sentence about wooden cutting boards."]),
+    ];
+    const rewrites = [
+      "Rewritten version covering pour over kettle temperature and blooming.",
+      "Rewritten version covering carbon steel pan oil polymerization.",
+      "Rewritten version covering steep downhill stride cadence and recovery.",
+      "Rewritten version covering end grain maple sanding and mineral oil.",
+    ];
+
+    const responses = await Promise.all(
+      sessions.map((s, i) =>
+        call("PATCH", `/api/workshop/sessions/${s.id}/docs/${s.docId}`, {
+          blocks: [{ id: "b1", text: rewrites[i]! }],
+        }),
+      ),
+    );
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+
+    const saved = JSON.parse(readFileSync(path.join(dataDir, "workshop", "users", "alex.edits.json"), "utf8")) as Array<{ to: string }>;
+    for (const text of rewrites) {
+      expect(saved.some((p) => p.to === text)).toBe(true);
+    }
+  });
+});
+

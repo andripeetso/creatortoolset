@@ -17,7 +17,7 @@ export const TEST_PLUGIN_STATUS_LABELS: Record<string, string> = {
 };
 
 export const TEST_PLUGIN_FORMAT: ObsidianFormat = {
-  media: { reel: "🎞️ Reel", carousel: "🎪 Carousel" },
+  media: { reel: "🎞️ Reel", carousel: "🎪 Carousel", ad: "📢 Ad" },
   frontmatter: ({ kind, day, status, media }) => [
     ["change", day],
     ["details", kind === "carousel" ? "CAROUSEL" : ""],

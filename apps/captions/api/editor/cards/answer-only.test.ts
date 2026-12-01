@@ -191,7 +191,8 @@ describe("what the questions are made of", () => {
   it("the plan, make and look questions are the ones origin/main asked before the fix call came, character for character", () => {
     const [plan, make, withPictures, look] = CALLS;
     const sent = [plan, make, withPictures, look].map((c) => c.prompt);
-    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("fe99b8ec95790ac59aa9878feed2ddab543eb782573f998040746f2a8233db01");
+    // re-pinned 2026-11-30 after broadening shared KEEP_PRIVATE in api/lib/workshop/prompt.ts
+    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("35c31887eb9b6da4e9bc4a151f01308d3fa6a546d146db144cdf0679766b9320");
   });
 
   it("installed packs' text reaches the plan alone: the make, the look and the fix call take no text but the app's and the person's", () => {

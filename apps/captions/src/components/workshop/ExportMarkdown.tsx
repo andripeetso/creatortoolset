@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, ChevronDown, Copy, Download, Pencil } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { fetchExportMarkdown, listExports, runExport, type WorkshopExport } from "@/lib/workshop";
+import { exportUrl, fetchExportMarkdown, getObsidianFormat, listExports, OBSIDIAN_CHANGE_EVENT, runExport, type ObsidianFormatResponse, type WorkshopExport } from "@/lib/workshop";
 import { ExportsEditor } from "./ExportsEditor";
 
 /** Today in the owner's time zone, for the note's frontmatter. */
@@ -20,11 +20,13 @@ async function okOrThrow(r: Response): Promise<Response> {
 
 /** Save a response as a file under the server's name. */
 async function save(r: Response): Promise<void> {
-  const name = /filename\*=UTF-8''([^;]+)/.exec(r.headers.get("Content-Disposition") ?? "")?.[1];
+  const disp = r.headers.get("Content-Disposition") ?? "";
+  const utf8 = /filename\*=UTF-8''([^;]+)/.exec(disp)?.[1];
+  const plain = /filename="([^"]+)"/.exec(disp)?.[1];
   const url = URL.createObjectURL(await r.blob());
   const a = document.createElement("a");
   a.href = url;
-  a.download = name ? decodeURIComponent(name) : "Untitled.md";
+  a.download = utf8 ? decodeURIComponent(utf8) : plain || "Untitled.md";
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -32,14 +34,15 @@ async function save(r: Response): Promise<void> {
 }
 
 /**
- * The list's bulk export: each session saved the way its own Export saves it, one after the other.
- * Sessions with no reel or carousel words are skipped; returns how many were saved.
+ * The list's bulk export: each session saved the way its own Export saves it (Obsidian note when Obsidian exports is on,
+ * plain Markdown otherwise), one after the other. Sessions with no exportable words are skipped; returns how many were saved.
  */
 export async function saveObsidianMany(ids: string[]): Promise<{ saved: number; skipped: number }> {
+  const obsidian = await getObsidianFormat().then((r) => r.enabled, () => false);
   let saved = 0;
   for (const id of ids) {
     try {
-      await saveObsidian(id);
+      await (obsidian ? saveObsidian(id) : savePlainMarkdown(id));
       saved++;
     } catch {
       continue;
@@ -68,7 +71,10 @@ async function saveFiles(route: string, init?: RequestInit): Promise<void> {
   await save(first);
 }
 
-/** The reel as an Obsidian note (the built-in export). */
+/** Plain Markdown download (when Obsidian exports is off). */
+const savePlainMarkdown = (sessionId: string) => saveFiles(exportUrl(sessionId));
+
+/** The piece as an Obsidian note (when Obsidian exports is on). */
 const saveObsidian = (sessionId: string) => saveFiles(`/api/workshop/sessions/${sessionId}/obsidian.md?day=${localDay()}`);
 
 /** One of the account's Workshop exports (Edit exports…): a download is saved; a plugin export is queued for the Obsidian plugin to write. */
@@ -91,11 +97,28 @@ export function ExportMarkdown({
   onExported?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  // the account's own exports (Edit exports…); the built-in one is the "Save as Markdown" item below
+  const [obsidianOn, setObsidianOn] = useState(false);
+  // the account's own exports (Edit exports…); shown only when Obsidian exports is turned on in Settings
   const [exports, setExports] = useState<WorkshopExport[]>([]);
   const [editing, setEditing] = useState(false);
   const reload = () => listExports().then((list) => setExports(list.filter((e) => e.id !== "obsidian")), () => {});
-  useEffect(() => void reload(), []);
+  useEffect(() => {
+    void getObsidianFormat().then(
+      (res) => {
+        setObsidianOn(res.enabled);
+        if (res.enabled) void reload();
+      },
+      () => {},
+    );
+    const onChange = (ev: Event) => {
+      const next = (ev as CustomEvent<ObsidianFormatResponse>).detail;
+      if (!next) return;
+      setObsidianOn(next.enabled);
+      if (next.enabled) void reload();
+    };
+    window.addEventListener(OBSIDIAN_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(OBSIDIAN_CHANGE_EVENT, onChange);
+  }, []);
   return (
     <>
     <DropdownMenu>
@@ -125,19 +148,26 @@ export function ExportMarkdown({
         >
           <Copy className="h-3.5 w-3.5" /> Copy as Markdown
         </DropdownMenuItem>
-        {/* one way to save: the author's Obsidian note, named after the session */}
-        <DropdownMenuItem onSelect={() => void saveObsidian(sessionId).then(() => onExported?.(), (e) => onError?.(e))}>
-          <Download className="h-3.5 w-3.5" /> Download as Markdown
+        <DropdownMenuItem
+          onSelect={() =>
+            void (obsidianOn ? saveObsidian(sessionId) : savePlainMarkdown(sessionId)).then(() => onExported?.(), (e) => onError?.(e))
+          }
+        >
+          <Download className="h-3.5 w-3.5" /> {obsidianOn ? "Obsidian Markdown" : "Download as Markdown"}
         </DropdownMenuItem>
-        {exports.map((exp) => (
-          <DropdownMenuItem key={exp.id} onSelect={() => void runCustom(sessionId, exp).then(() => onExported?.(), (e) => onError?.(e))}>
-            <Download className="h-3.5 w-3.5" /> {exp.target === "plugin" ? `Export to ${exp.name}` : exp.name}
-          </DropdownMenuItem>
-        ))}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => setEditing(true)}>
-          <Pencil className="h-3.5 w-3.5" /> Edit exports…
-        </DropdownMenuItem>
+        {obsidianOn && (
+          <>
+            {exports.map((exp) => (
+              <DropdownMenuItem key={exp.id} onSelect={() => void runCustom(sessionId, exp).then(() => onExported?.(), (e) => onError?.(e))}>
+                <Download className="h-3.5 w-3.5" /> {exp.target === "plugin" ? `Export to ${exp.name}` : exp.name}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => setEditing(true)}>
+              <Pencil className="h-3.5 w-3.5" /> Edit exports…
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
     {/* outside the menu so it stays open when the menu closes */}
@@ -151,7 +181,7 @@ export function ExportMarkdown({
       <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
         <DialogTitle>Content Workshop exports</DialogTitle>
         <DialogDescription>Where a project's note goes on export: a download or the Obsidian vault.</DialogDescription>
-        <ExportsEditor onSaved={() => void reload()} />
+        <ExportsEditor onSaved={() => void reload()} onOpenSettings={() => setEditing(false)} />
       </DialogContent>
     </Dialog>
     </>

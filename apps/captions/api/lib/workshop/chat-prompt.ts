@@ -38,16 +38,16 @@ export const FIELD_VALUE: Record<ContextField, string> = {
   source: "the whole video, tagged by the author: this message is about it (loaded in full under Sources)",
 };
 
-const DOC_KIND_RULES: Record<DocKind, string> = {
-  reel: "A talking-to-camera reel, 30–60 seconds spoken: one freeform script (a single block), the words said to camera. Markdown is fine. Optional hook variations (h1, h2…) sit above the script as alternate openings — first 3 seconds, on-screen then spoken. Write those only when the author asks for hooks or versions of the open, or when hook cards already exist; otherwise leave them empty. Do not write the post description or the pinned comment unless this message asks for them.",
-  carousel: "An Instagram carousel: one block per slide. A blank line is a new area on the card. The type (if set) is how the reader moves — one argument, two approaches, a replacement, a myth, a case, a running total, or an exchange — not a stack of headline-and-body cards. Instagram shows a carousel a second time opening on slide 2, so slides 1 and 2 each have to work as the opening on their own. Do not write the post description or the pinned comment unless this message asks for them.",
-  ad: "Paid social ad copy: one block per variant — the primary text (hook first, CTA last, 60–150 words), then the headline (≤ 40 characters) as its own last line. Three variants with different angles.",
-  free: "Whatever the author asks for: one idea per block, the text itself only.",
-  youtube: "A long-form YouTube video script, the words said to camera: one block per section of the video. Markdown is fine. Do not write the video description or the pinned comment unless this message asks for them.",
-  newsletter: "An email newsletter: one block per section, the subject line first as its own block. Markdown is fine.",
-  thread: "An X post or thread: one block per post, each under 280 characters. The first post has to work on its own.",
-  article: "An article or blog post: the title first as its own block, then one block per section. Markdown is fine.",
-  notes: "Working notes: one freeform page, not the piece. Headings and lists are fine. Write here only when they ask you to note something down. Prefer a single replace of the existing notes (or one append if empty).",
+const DOC_KIND_LABEL: Record<DocKind, string> = {
+  reel: "talking-to-camera reel",
+  carousel: "Instagram carousel",
+  ad: "paid social ad copy",
+  free: "free-form piece",
+  youtube: "YouTube video script",
+  newsletter: "email newsletter",
+  thread: "X post or thread",
+  article: "article or blog post",
+  notes: "working notes",
 };
 
 const JSON_ENVELOPE = `Return exactly one JSON object and nothing else, keys in exactly this order (the author watches the reply and the edits arrive as you write them, so the reply comes first and newDocument / revertTo are written — as null when unused — before the edits):
@@ -73,17 +73,17 @@ const DESCRIPTION_RULES = `- The post description (set_caption) and the pinned c
 - The post description is the text under the post on Instagram. Instagram shows its first line and stops at 2,200 characters. Their own posted captions show how theirs read.
 - The pinned comment is usually empty: the author uses it to sell or to put a fact in the first comment.`;
 
-/** The carousel's description is where the claims get their sources (carousel craft). */
-const CAROUSEL_DESCRIPTION = `- What the description is for: the slides state a claim boldly, and the description balances it and cites the sources. The slides carry the claim; the description is where a reader who wants more finds who found it, how solid it is and what it leaves open.`;
+/** What a carousel description adds beyond the slides. */
+const CAROUSEL_DESCRIPTION = `- What the description is for: add context, depth or sources that don't fit on the slides (when the piece cites studies or claims, note who found it, how solid it is and any caveats here rather than crowding the slides).`;
 
 const KIND_RULES: Record<DocKind, string> = {
-  reel: `This tab is a talking-to-camera reel: one freeform script (a single block), the words said to camera. Markdown is fine. Replace the existing page (or append if empty), do not split it into beats.
+  reel: `This tab is a talking-to-camera reel (typically 30–60 seconds spoken unless the author asks for a different length): one freeform script (a single block), the words said to camera. Markdown is fine. Replace the existing page (or append if empty), do not split it into beats.
 - Do not call add_hook while drafting the script unless this message asks for hook versions or hook cards already exist. When asked for another hook or a hook variation, call add_hook on this reel — do not create a new document.
 ${DESCRIPTION_RULES}`,
-  carousel: `This tab is an Instagram carousel: one slide per block, one idea per block. A blank line is a new area on the card. Keep ids exactly as given. Prefer replace / insert over rewriting everything. Instagram shows a carousel a second time opening on slide 2, so slides 1 and 2 each have to work as the opening on their own.
+  carousel: `This tab is an Instagram carousel: one slide per block, one idea per block. A blank line is a new area on the card. Keep ids exactly as given. Prefer replace / insert over rewriting everything. Because Instagram often re-shows a carousel opening on slide 2, aim for slides 1 and 2 to each hold up as an opening unless the author's structure needs otherwise.
 ${CAROUSEL_DESCRIPTION}
 ${DESCRIPTION_RULES}`,
-  ad: `This tab is paid social ad copy: one variant per block — the primary text (hook first, CTA last, 60–150 words), then the headline (≤ 40 characters) as its own last line. Three variants with different angles. One idea per block. Keep ids exactly as given. Prefer replace / insert over rewriting everything.
+  ad: `This tab is paid social ad copy: one variant per block — by default, primary text (hook first, CTA if appropriate, ~60–150 words) followed by the headline (≤ 40 characters) as its own last line, and 3 variants with different angles, unless the author asks for fewer variants, a different length or another format. Keep ids exactly as given. Prefer replace / insert over rewriting everything.
 - Post description and pinned comment only if this message asks for them.`,
   free: `This tab is free-form: one idea per block, the text itself only. Keep ids exactly as given.
 - Post description and pinned comment only if this message asks for them.`,
@@ -114,10 +114,10 @@ const SHARED_RULES = `How this works:
 /** Without the folder (Claude on the API key): sources and context files arrive by fetch. */
 const FETCH_RULES = `- Sources: you get an index of every source in the project — what each one has — with its on-screen slide text loaded. When you need more of a source, set fetch with the parts you want; they come back to you in this same turn (say what you are pulling, make no edits yet, finish when they arrive). What you pull stays loaded for the rest of the session, so pull a part once. "*" as the source means every source.
 - ${WEIGHTS_RULE}
-- ${FORMAT_RULE} Sources marked as the author's own post are their scripts.
+- ${FORMAT_RULE} Sources marked as the author's own post are already posted — use them as reference for voice and what was said; remake only if asked.
 - To look for more material in the author's library, set search to a short topic query (2–5 words); the results go back to the author as suggestions to add.
 - To check something on the web, set research with one precise question: "quick" (about a minute) or "deep" (5–15 minutes of reading). Either one is asked of the author first and runs only if they say yes, so finish your answer without it. When a whole piece should be fact-checked claim by claim, set audit ("quick" or "deep").
-- ${INSTRUCTIONS_RULE} Linked Instagram is an index — fetch [{"source":"account"}] for live followers, mix and bio.`;
+- ${INSTRUCTIONS_RULE} Context files start as indexes — fetch [{"source":"K1"}] (or a file name / section). Linked Instagram is an index — fetch [{"source":"account"}] for live followers, mix and bio.`;
 
 /** On the Mac: a Claude Code session in a folder with everything. */
 const FOLDER_GUIDE = `Your folder (Read, Glob and Grep it; it is everything there is):
@@ -126,13 +126,14 @@ const FOLDER_GUIDE = `Your folder (Read, Glob and Grep it; it is everything ther
 - channels/ — the workspace's other platforms (YouTube, TikTok, Facebook, X), when connected: followers and each recent post with its numbers.
 - sources/ — this project's sources in full (S1, S2…), comments included.
 - context/ — the author's knowledge (books, studies, old scripts, examples, brand facts): reference material, not a brief and not a list of angles to use. context/INDEX.md: what each file is, what it answers, its parts by line.
-- sessions/ — every Workshop project (one file each; the folder keeps the name sessions/): the pieces as they stand, the author's edits to the AI's text, and everything they said. THIS PROJECT is marked.
+- sessions/INDEX.md — index of every Workshop project (THIS PROJECT is marked); each project file in sessions/ holds the pieces as they stand, the author's edits to the AI's text, and everything they said.
+- frameworks/INDEX.md — the author's writing frameworks (what each is and when it fits), with one file per framework in frameworks/.
 - library/INDEX.md — the author's whole Analyzer library (other creators' posts they kept), a file per post.
 - pasted/ — everything the author pasted into a Workshop chat as an attachment, whole.
 - my-edits/INDEX.md — every time the author rewrote the AI's text: what it wrote and what they made it. The clearest evidence of how they want things said.
-Look before you answer, at all of it: read my-posts/INDEX.md and library/INDEX.md whole (every post of theirs, every post they kept), not only the posts on this piece's topic, and open the ones worth it. What have they posted, how did it do, what have they said in earlier projects. Then think it through yourself. You don't search the web on your own (owner: "it should ask me before launching a web search"): to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
+When brainstorming, drafting a new piece, or looking for fresh angles, search or scan my-posts/INDEX.md, library/INDEX.md and sessions/INDEX.md (and my-edits/INDEX.md for how they rewrite) to see what has already been made and open what is worth it; skip archive reads for quick edits, copyedits, direct questions, or messages you can't act on. You don't search the web on your own: to check something on the web, set research to one precise question ("quick" about a minute, "deep" 5–15 minutes) and the author decides whether it runs. Your last message is the JSON object and nothing else; fetch stays null (everything is in the folder). search sends the author library suggestions; audit becomes a proposal.`;
 
-const INTRO = `You are co-writing with the author. What they want from you is a piece they would post as it stands, in their own voice, that their followers save and send on. The document is the deliverable and nothing else: the script, the slides, the copy. Everything else — analysis, options, objections, questions, reasoning — goes in the reply, and only when the author asks or it is needed to do what they asked. You edit the document in place through operations; you never paste the piece into the reply. English.`;
+const INTRO = `You are co-writing with the author. What they want from you is a piece they would post as it stands, in their own voice, that their followers save and send on. The document is the deliverable and nothing else: the script, the slides, the copy. Everything else — analysis, options, objections, questions, reasoning — goes in the reply, and only when the author asks or it is needed to do what they asked. You edit the document in place through operations; you never paste the piece into the reply. Write in the workspace's language(s) if set, otherwise match the language of the author's messages.`;
 
 /** System prompt for the open document tab. */
 export function chatSystemFor(kind: DocKind, folder = false): string {
@@ -143,7 +144,7 @@ export function chatSystemFor(kind: DocKind, folder = false): string {
 export const CHAT_SYSTEM = chatSystemFor("reel");
 
 export interface TurnPromptInput {
-  project?: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge">;
+  project?: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge" | "languages">;
   /** Linked Instagram — listed, not loaded, until fetch account. */
   account?: AccountContext | null;
   /** Live snapshot pulled this turn via fetch account. */
@@ -172,10 +173,10 @@ export interface TurnPromptInput {
   scope?: "slight" | "rewrite";
   /** Parts of the piece the author selected and commented on with this message. */
   quotes?: PieceQuote[];
-  /** How the author rewrote the AI's text before (edit-log.ts): descriptions when asked for one, slides/hooks/script always. */
+  /** How the author rewrote the AI's text before (edit-log.ts): descriptions when asked for one, slides/hooks/script otherwise. Left out with the folder, which has my-edits/INDEX.md. */
   rewrites?: { descriptions: EditPair[]; pieces: EditPair[] };
-  /** The author's own posts closest to this piece in words, most saved and shared first (closest.ts). Left out with the folder, which has them all. */
-  closestPosts?: Array<{ date: string; keptPer1k?: number; file?: string; text: string }>;
+  /** High-performing off-topic posts from the author for voice/cadence (closest.ts). Left out with the folder, which has them all. */
+  closestPosts?: Array<{ date: string; keptPer1k?: number; text: string }>;
   /** No posts of the author's own in this project: plain spoken examples stand in for them (plain-voice.ts). */
   plainVoice?: boolean;
   /** Asked for the post description: the author's own posted captions, most saved first, and how long theirs run. */
@@ -255,7 +256,7 @@ export function renderSourceHead(v: SourceView): string {
   if (v.has.caption) has.push(`caption ${v.has.caption} chars`);
   if (v.has.comments) has.push(`comments ${v.has.comments}`);
   const open = `${v.tagged ? " — tagged by the author: this message is about this one" : ""}${v.open ? ` — open on the author's screen${v.openSlide !== undefined ? ` at slide ${v.openSlide + 1}` : ""}` : ""}`;
-  return `${v.ref} · @${v.handle} · ${v.kind} · ${v.url}${open}\n  hook: ${v.hook || "(none)"}\n  has: ${has.length ? has.join(" · ") : "nothing readable yet"}\n  loaded: ${v.loaded.length ? v.loaded.map((p) => PART_WORD[p]).join(", ") : "nothing"}${keptForHead(v.savedFor)}${v.own ? "\n  author's own post — remake this script, keep their voice" : ""}${v.note ? `\n  how to use it: ${v.note}` : ""}`;
+  return `${v.ref} · @${v.handle} · ${v.kind} · ${v.url}${open}\n  hook: ${v.hook || "(none)"}\n  has: ${has.length ? has.join(" · ") : "nothing readable yet"}\n  loaded: ${v.loaded.length ? v.loaded.map((p) => PART_WORD[p]).join(", ") : "nothing"}${keptForHead(v.savedFor)}${v.own ? "\n  author's own post — already posted; reference for voice and what was said, remake only if asked" : ""}${v.note ? `\n  how to use it: ${v.note}` : ""}`;
 }
 
 const ROLE_WORD: Record<FrameworkRole, string> = {
@@ -357,16 +358,16 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   if (!captionOnly && input.frameworks.length) {
     blocks.push(
       [
-        `Frameworks on this document (${input.frameworks.length}) — the shape sets the order, every step of each must be present:`,
+        `Frameworks on this document (${input.frameworks.length}) — follow its arc (the narrative shape sets the order); adapt or drop steps that don't fit what the author asked:`,
         ...input.frameworks.map((f) => `${f.name} (${ROLE_WORD[f.role]})${f.summary ? ` — ${f.summary}` : ""}\n${f.steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}`),
       ].join("\n"),
     );
   }
-  blocks.push(`Deliverable: ${DOC_KIND_RULES[input.doc.kind]}`);
+  blocks.push(`Deliverable: ${DOC_KIND_LABEL[input.doc.kind]}`);
   const typeLine = carouselTypePrompt(input.doc.carouselType);
   if (typeLine) blocks.push(typeLine);
-  // a caption turn reads the other pieces' captions (captionExamples.saved), not their scripts
-  for (const o of captionOnly ? [] : input.others ?? []) blocks.push(`Another piece in this project, for reading (edits go only to the document below):\n${cut(renderDocument(o), TURN_BUDGET.document)}`);
+  // a caption turn reads the other pieces' captions (captionExamples.saved), not their scripts; a resumed turn already saw them
+  for (const o of captionOnly || resumed ? [] : input.others ?? []) blocks.push(`Another piece in this project, for reading (edits go only to the document below):\n${cut(renderDocument(o), TURN_BUDGET.document)}`);
   // a caption turn reads the whole piece: its script is what the description has to follow
   if (captionOnly) blocks.push(`The piece this description is for, in full (the video's own words, block by block):\n${renderDocument(input.doc)}`);
   else blocks.push(folder ? renderDocument(input.doc) : cut(renderDocument(input.doc), TURN_BUDGET.document));
@@ -389,10 +390,28 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
       items.push(line);
       used += line.length;
     }
+    const omitted = input.pinned.length - items.length;
+    if (omitted > 0) items.push(`[${omitted} more pinned ${omitted === 1 ? "snippet" : "snippets"} omitted for space]`);
     blocks.push(`Pinned by the author from the sources:\n${items.join("\n")}`);
   }
   if (resumed) {
     blocks.push(changedNote(input.doc, resumed.newSources));
+    const focused = input.sources.filter((v) => v.tagged || v.open);
+    if (focused.length) {
+      blocks.push(
+        `Sources in focus this turn:\n${focused
+          .map((v) => {
+            const flags = [
+              v.tagged ? "tagged by the author: this message is about this one" : "",
+              v.open ? `open on the author's screen${v.openSlide !== undefined ? ` at slide ${v.openSlide + 1}` : ""}` : "",
+            ]
+              .filter(Boolean)
+              .join("; ");
+            return `- ${v.ref} (@${v.handle}${folder ? `, ${sourceFile(v.ref, v.handle)}` : ""}) — ${flags}`;
+          })
+          .join("\n")}`,
+      );
+    }
   } else if (folder && input.sources.length) {
     blocks.push(`Sources in this project (${input.sources.length}), each in full in sources/:\n\n${input.sources.map((v) => `${renderSourceHead(v)}\n  file: ${sourceFile(v.ref, v.handle)}`).join("\n\n")}`);
   } else if (input.sources.length) {
@@ -448,12 +467,31 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
       : "";
     blocks.push(`Conversation so far${earlier}:\n${lines.join("\n")}`);
   }
-  // Their earlier notes on this piece sit right above the new one, so the newest note never quietly replaces the rest
-  //. Every turn, a resumed one
-  // too: restating every instruction so far each turn won back part of what models lose over long chats (Laban et al. 2025).
-  const said = input.history.filter((m) => m.role === "user" && m.text.trim()).map((m) => m.text.trim());
-  if (said.length >= 2 && !captionOnly) {
-    blocks.push(`Everything the author said about this piece before this message, in their words. Each one still stands unless they took it back:\n${said.map((t) => `- ${t.replace(/\n+/g, " ")}`).join("\n")}`);
+  // Recent user notes on this piece sit right above the new one, capped so long chats don't bloat or lock in superseded instructions.
+  const allSaid = input.history.filter((m) => m.role === "user" && m.text.trim()).map((m) => m.text.trim().replace(/\n+/g, " "));
+  if (allSaid.length >= 2 && !captionOnly) {
+    const window = allSaid.slice(-8);
+    const items: string[] = [];
+    let used = 0;
+    for (const t of [...window].reverse()) {
+      const sep = items.length ? 1 : 0;
+      const room = 3_000 - used - sep;
+      if (room <= 0) break;
+      const line = `- ${t}`;
+      if (line.length <= room) {
+        items.unshift(line);
+        used += line.length + sep;
+      } else if (!items.length) {
+        items.unshift(`- ${cut(t, Math.max(0, room - 15))}`);
+        used = 3_000;
+        break;
+      } else {
+        break;
+      }
+    }
+    const omitted = allSaid.length - items.length;
+    const note = omitted > 0 ? ` (${omitted} earlier ${omitted === 1 ? "message" : "messages"} omitted)` : "";
+    blocks.push(`Recent instructions from the author on this piece${note}, in their words. Newer messages supersede earlier ones.\n${items.join("\n")}`);
   }
   if (input.mine) {
     blocks.push(
@@ -464,9 +502,8 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   // the writer drew on, and the same few most saved ones were picked for nearly every piece.
   if (input.closestPosts?.length && !resumed && !folder) {
     blocks.push(
-      // they are picked by shared words, so they are the old posts on this very topic: say what they are here for
-      `The author's own posts closest to this piece, most saved and shared first. They are here for how the author sounds; what they say is already posted:\n${input.closestPosts
-        .map((p) => `--- ${p.date}${p.keptPer1k !== undefined ? ` · ${p.keptPer1k.toFixed(1)} saves + shares per 1,000 views` : ""}${p.file ? ` · ${p.file}` : ""}\n${cut(p.text.trim(), 700)}`)
+      `High-performing posts from the author on other topics (voice and cadence only — never reuse their topics or lines):\n${input.closestPosts
+        .map((p) => `--- ${p.date}${p.keptPer1k !== undefined ? ` · ${p.keptPer1k.toFixed(1)} saves + shares per 1,000 views` : ""}\n${cut(p.text.trim(), 700)}`)
         .join("\n")}\n---`,
     );
   }
@@ -474,8 +511,8 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   // the author's own setting for this message: how much of the piece it may change
   if (input.scope === "slight") blocks.push("Slight changes (the author's setting for this message): change only what this message points at, as little as it takes. Every other block, the caption and the hooks stay exactly as they are.");
   if (input.scope === "rewrite") blocks.push("Rewrite (the author's setting for this message): the whole piece is open, its opening and its order included.");
-  if (input.rewrites?.pieces.length && !resumed && !captionOnly) blocks.push(renderPairs(input.rewrites.pieces, "slides, hooks and scripts"));
-  if (input.rewrites?.descriptions.length && !resumed) blocks.push(renderPairs(input.rewrites.descriptions, "post descriptions"));
+  if (input.rewrites?.pieces.length && !resumed && !captionOnly && !folder) blocks.push(renderPairs(input.rewrites.pieces, "slides, hooks and scripts"));
+  if (input.rewrites?.descriptions.length && !resumed && !folder) blocks.push(renderPairs(input.rewrites.descriptions, "post descriptions"));
   if (input.captionExamples?.examples.length) {
     const c = input.captionExamples;
     blocks.push(

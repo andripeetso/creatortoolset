@@ -84,3 +84,11 @@ describe("splitBundle", () => {
     expect(splitBundle("other", text)).toBeNull();
   });
 });
+
+describe("DRAFT_SYSTEM", () => {
+  it("keeps internal business reasons separate from public copy and frames facts as truth boundaries", async () => {
+    const { DRAFT_SYSTEM } = await import("./sources");
+    expect(DRAFT_SYSTEM).toContain("background for the writer only, not for public copy");
+    expect(DRAFT_SYSTEM).toContain("truth boundaries");
+  });
+});

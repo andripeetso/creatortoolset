@@ -14,7 +14,7 @@ export interface PromptPack {
 
 export interface PromptInput {
   kind: DraftKind;
-  project?: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge">;
+  project?: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge" | "languages">;
   /** Live Analyzer snapshot of the brand/author Instagram account. */
   account?: AccountContext | null;
   /** The context files whose whole text goes in (wholeFiles, lib/workshop/context.ts); the rest are listed only. */
@@ -39,23 +39,23 @@ export const CONTEXT_FILE_MAX = 80_000;
 export const CONTEXT_FETCH_MAX = 160_000;
 export const CONTEXT_FETCH_FILES = 24;
 
-/** Said once in what posts are written from: the Content Workshop's draft and chat, the Designer's guide, the AI Editor's cards. */
-export const KEEP_PRIVATE = "Never copy people's names, emails, phone numbers, addresses or customer details from the files, footage or notes into what will be posted, unless the author wrote them into the piece.";
+/** Said once in what posts are written from: the Content Workshop's draft, chat, answers and asides, the Designer's guide, the AI Editor's cards. */
+export const KEEP_PRIVATE = "Never copy people's names, emails, phone numbers, addresses or customer details from the files, footage or notes into what will be posted, unless the author wrote them into the piece. Never put internal strategy, private business/brand reasons, or why-we-do-this notes from the workspace instructions, context files or chat into public copy unless the author asks to say them publicly.";
 
 /** The rules both Content Workshop prompts (the draft here, the chat in chat-prompt.ts) give, each said once in either. */
 export const FORMAT_RULE = "Sources kept for format are layout examples: their structure, pacing, slide map and hook device, not their topic, claims, examples or wording.";
-export const INSTRUCTIONS_RULE = "Workspace instructions are short and always-on. Context files are reference material, not a brief, and not loaded until you fetch one (K1 or the file name). Do not dump them into the piece.";
+export const INSTRUCTIONS_RULE = "Workspace instructions are short and always-on. Context files are reference material, not a brief; use only what is relevant and do not dump them into the piece.";
 export const WEIGHTS_RULE = "Slide text and transcript are the creator's own words and carry the most weight; the caption is secondary; comments are the audience talking — objections and their language, never facts.";
 
-const SYSTEM_BASE = `You write scripts, slides and copy with the author, from their research, in English.
+const SYSTEM_BASE = `You write scripts, slides and copy with the author, from their research. Write in the workspace's language(s) if set, otherwise match the author's language.
 Rules:
 - Return exactly one JSON object and nothing else: no prose before or after, no markdown fence.
-- When a framework is given, follow its steps in order and make that structure visible in the piece.
+- When a framework is given, follow its steps in order and make that structure visible in the piece, adapting steps where the brief requires it.
 - Use the sources for facts, angles, objections and the audience's own words (the comments show what people actually ask and push back on). Do not copy sentences from the sources. Do not invent numbers, studies or quotes.
 - ${FORMAT_RULE} Sources kept for content (or unmarked) are for facts, angles and the audience's language. A source can be both.
-- Write in the workspace's voice, for the workspace's audience, and end on the workspace's call to action unless the brief says otherwise.
+- Write in the workspace's voice and for the workspace's audience. End on the workspace's call to action only if one is set and the brief or framework doesn't say otherwise.
 - ${INSTRUCTIONS_RULE}
-- Sources from the author's own Instagram handle are their scripts: remake them, keep their voice.
+- Sources from the author's own Instagram handle are their own posted pieces: use them as reference for voice and what has already been said; only remake one when the author asks.
 - ${KEEP_PRIVATE}
 - The brief overrides everything else.
 - ${WEIGHTS_RULE}`;
@@ -63,23 +63,24 @@ Rules:
 const KIND_SPEC: Record<DraftKind, string> = {
   reel: `Deliverable: a talking-to-camera reel script.
 Return: {"title": string, "hook": {"spoken": string, "onScreen": string}, "beats": [{"label": string, "spoken": string, "onScreen": string, "visual": string, "seconds": number}], "cta": string, "caption": string, "hashtags": [string], "whyItWorks": [string]}
-- 30–60 seconds spoken in total (about 80–160 words across hook, beats and cta).
+- 30–60 seconds spoken in total (about 80–160 words across hook, beats and cta), unless the brief asks for a different length.
 - 3–7 beats. "label" names the framework step the beat delivers (or a short beat name if no framework).
 - "spoken" is the words said to camera.
 - "onScreen" is the text overlay for that moment, 8 words or fewer. "visual" is a one-line shot note.
 - "hook" is the first 3 seconds: spoken line plus the on-screen text.
-- "caption" is the post caption (first line is a hook, then value, then the CTA). "hashtags" without the # sign, 5–15.
+- "cta" may be empty if the brief or framework doesn't call for one.
+- "caption" is the post caption (opening line, value or context, and a CTA only when the workspace or brief calls for one). "hashtags" without the # sign, 5–15.
 - "whyItWorks": 2–4 short bullets on the choices made and what in the sources they came from.`,
   carousel: `Deliverable: an Instagram carousel.
 Return: {"title": string, "slides": [{"n": number, "headline": string, "body": string, "visual": string}], "caption": string, "hashtags": [string], "whyItWorks": [string]}
-- 6–10 slides. Slide 1 is the hook: a headline only, body empty. The last slide is the call to action.
+- 6–10 slides (unless the brief asks for a different count). Slide 1 is the hook: a headline only, body empty. End with a call to action on the last slide only if the workspace, brief or framework calls for one; otherwise end on a strong closing takeaway.
 - One idea per slide. "headline" 10 words or fewer; "body" 40 words or fewer; "visual" a one-line design note.
-- "caption" repeats the promise and the CTA. "hashtags" without the # sign, 5–15.
+- "caption" adds context, proof or nuance that complements the slides (do not just repeat the slide hook), and ends on a CTA only when the workspace or brief calls for one. "hashtags" without the # sign, 5–15.
 - "whyItWorks": 2–4 short bullets.`,
   ad: `Deliverable: paid social ad copy.
 Return: {"title": string, "variants": [{"angle": string, "hook": string, "primaryText": string, "headline": string, "description": string, "cta": string}], "whyItWorks": [string]}
-- Exactly 3 variants, each with a clearly different angle (for example: pain, proof, curiosity).
-- "hook" is the first line of the primary text. "primaryText" 60–150 words, answering the objections seen in the comments. "headline" 40 characters or fewer. "description" 30 characters or fewer. "cta" a button label.
+- 3 variants by default (unless the brief asks for a different count), each with a clearly different angle (for example: pain, proof, curiosity).
+- "hook" is the first line of the primary text. "primaryText" 60–150 words, answering objections seen in the comments when relevant. "headline" 40 characters or fewer. "description" 30 characters or fewer. "cta" a button label (or empty if the brief says otherwise).
 - "whyItWorks": 2–4 short bullets.`,
   free: `Deliverable: whatever the brief asks for.
 Return: {"title": string, "markdown": string}
@@ -148,18 +149,30 @@ export function clipLoadedKnowledge(files: KnowledgeFile[], maxFiles = CONTEXT_F
   return out;
 }
 
-function contextIndex(files: KnowledgeFile[]): string {
-  const rows = files
-    .filter((f) => f.text.trim())
-    .map((f) => {
-      const k = files.indexOf(f) + 1;
-      const blurb = f.about?.replace(/\s+/g, " ").slice(0, 300) || knowledgeBlurb(f.text);
-      const head = `K${k} ${f.name} (${[f.kind, knowledgeSize(f.text.length)].filter(Boolean).join(", ")})${blurb ? ` — ${blurb}` : ""}`;
-      const secs = (f.sections ?? []).map((x, j) => `  K${k}§${j + 1} ${x.title}`).join("\n");
-      return secs ? `${head}\n${secs}` : head;
-    });
-  if (!rows.length) return "";
-  return `Context files (not loaded — fetch [{"source":"K1"}], one section [{"source":"K1§2"}], or the file name when you need one; pull only what you need):\n${rows.join("\n")}`;
+function contextIndex(files: KnowledgeFile[], opts?: { loadedIds?: Set<string>; fetchable?: boolean }): string {
+  const loadedIds = opts?.loadedIds;
+  const fetchable = opts?.fetchable !== false;
+  const nonEmpty = files.filter((f) => f.text.trim());
+  if (!nonEmpty.length) return "";
+  const rows = nonEmpty.map((f) => {
+    const k = files.indexOf(f) + 1;
+    const blurb = f.about?.replace(/\s+/g, " ").slice(0, 300) || knowledgeBlurb(f.text);
+    const loadedMark = !fetchable && loadedIds?.has(f.id) ? " [loaded below]" : "";
+    const head = `K${k} ${f.name} (${[f.kind, knowledgeSize(f.text.length)].filter(Boolean).join(", ")})${loadedMark}${blurb ? ` — ${blurb}` : ""}`;
+    const secs = (f.sections ?? []).map((x, j) => `  K${k}§${j + 1} ${x.title}`).join("\n");
+    return secs ? `${head}\n${secs}` : head;
+  });
+  if (fetchable) {
+    return `Context files (not loaded — fetch [{"source":"K1"}], one section [{"source":"K1§2"}], or the file name when you need one; pull only what you need):\n${rows.join("\n")}`;
+  }
+  const loadedCount = nonEmpty.filter((f) => loadedIds?.has(f.id)).length;
+  const heading =
+    loadedCount === nonEmpty.length
+      ? "Context files (loaded in full below):"
+      : loadedCount > 0
+        ? "Context files (files marked [loaded below] are inlined in full; others are listed by summary only):"
+        : "Context files (summary index only — not loaded in full):";
+  return `${heading}\n${rows.join("\n")}`;
 }
 
 export function renderLoadedKnowledge(files: KnowledgeFile[]): string {
@@ -187,12 +200,13 @@ export function renderAccountContext(a: AccountContext): string {
   ].filter(Boolean);
   const bio = a.biography?.trim() ? `\nBio: ${a.biography.trim().slice(0, 400)}` : "";
   const name = a.fullName ? ` (${a.fullName})` : "";
-  return `Author's Instagram @${a.username}${name} — live snapshot of their own account. Posts from this handle in the sources are their scripts; remake those rather than treating them as someone else's research.${stats.length ? `\n${stats.join(" · ")}` : ""}${bio}`;
+  return `Author's Instagram @${a.username}${name} — live snapshot of their own account. Posts from this handle in the sources are the author's own posted pieces — use them as reference for voice and what has already been said; only remake one when the author asks.${stats.length ? `\n${stats.join(" · ")}` : ""}${bio}`;
 }
 
-export function renderInstructions(p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes">): string {
+export function renderInstructions(p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "languages">): string {
   const head = [
     `Workspace: ${p.name}`,
+    p.languages?.length ? `Language${p.languages.length > 1 ? "s" : ""}: ${p.languages.join(", ")}` : "",
     p.audience ? `Audience: ${p.audience}` : "",
     p.voice ? `Voice: ${p.voice}` : "",
     p.cta ? `CTA and links: ${p.cta}` : "",
@@ -210,7 +224,7 @@ export function renderInstructions(p: Pick<Project, "name" | "audience" | "voice
 
 /** Instructions and indexes — stable across turns. Instagram stats are not inlined. */
 export function renderProjectStable(
-  p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge">,
+  p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge" | "languages">,
   account?: Pick<AccountContext, "username" | "fullName"> | null,
 ): string {
   return [renderInstructions(p), account ? renderAccountIndex(account) : "", contextIndex(p.knowledge ?? [])].filter(Boolean).join("\n");
@@ -218,11 +232,14 @@ export function renderProjectStable(
 
 /** Capped instructions always on; context is an index, plus any files loaded this turn. */
 export function renderProjectPrompt(
-  p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge">,
+  p: Pick<Project, "name" | "audience" | "voice" | "cta" | "notes" | "knowledge" | "languages">,
   opts?: { loaded?: KnowledgeFile[]; account?: AccountContext | null },
 ): string {
+  const loadedIds = new Set((opts?.loaded ?? []).map((f) => f.id));
   return [
-    renderProjectStable(p, opts?.account),
+    renderInstructions(p),
+    opts?.account ? renderAccountContext(opts.account) : "",
+    contextIndex(p.knowledge ?? [], { loadedIds, fetchable: false }),
     opts?.loaded?.length ? renderLoadedKnowledge(opts.loaded) : "",
   ]
     .filter(Boolean)
@@ -233,7 +250,7 @@ export function buildGeneratePrompt(input: PromptInput): { system: string; user:
   const blocks: string[] = [];
   const p = input.project;
   if (p) blocks.push(renderProjectPrompt(p, { loaded: input.loaded, account: input.account }));
-  else if (input.account) blocks.push(renderAccountIndex(input.account));
+  else if (input.account) blocks.push(renderAccountContext(input.account));
   const ROLE_WORD: Record<FrameworkRole, string> = {
     narrative: "narrative shape — sets the order of the whole piece",
     persuasion: "persuasion formula — shapes how the piece asks",

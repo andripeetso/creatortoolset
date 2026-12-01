@@ -69,6 +69,9 @@ describe("Obsidian note sync", () => {
     const carousel = await put({ path: "Scripts/Slides.md", title: "Slides", status: "👍 Ready", mtime: T0, markdown: "---\ndetails: CAROUSEL\n---\nSlide one\n\n---\n\nSlide two", media: "🎪 Carousel" });
     expect((await pieceOf(carousel.id!, "carousel")).blocks.map((b) => b.text)).toEqual(["Slide one", "Slide two"]);
 
+    const ad = await put({ path: "Scripts/AdCopy.md", title: "AdCopy", status: "🎥 Filming", mtime: T0, markdown: "---\nselector.Media: 📢 Ad\n---\nVersion one\n\n---\n\nVersion two", media: "📢 Ad" });
+    expect((await pieceOf(ad.id!, "ad")).blocks.map((b) => b.text)).toEqual(["Version one", "Version two"]);
+
     const free = await put({ path: "Scripts/Plain.md", title: "Plain", status: "👍 Ready", mtime: T0, markdown: "One paragraph\n\nAnother", media: "" });
     expect((await pieceOf(free.id!, "free")).blocks.map((b) => b.text)).toEqual(["One paragraph", "Another"]);
   });
@@ -187,5 +190,114 @@ describe("Custom exports", () => {
     const empty = (await put({ path: "Scripts/Empty.md", title: "Empty", status: "👍 Ready", mtime: T0, markdown: "", media: "🎞️ Reel" })).id!;
     expect((await call("POST", `/api/workshop/sessions/${empty}/export/${plain.id}`, undefined)).status).toBe(400);
     expect((await call("POST", `/api/workshop/sessions/${id}/export/nope`, undefined)).status).toBe(404);
+  });
+});
+
+describe("Per-account Obsidian format", () => {
+  type ObsidianRes = {
+    enabled: boolean;
+    customFrontmatter: boolean;
+    format: {
+      dateProperty: string;
+      statusProperty: string;
+      mediaProperty: string;
+      detailsProperty: string;
+      details: Record<string, string>;
+      media: { reel: string; carousel: string; ad: string };
+      statuses: Record<string, string>;
+    };
+  };
+
+  it("defaults off, stores and isolates toggles and custom frontmatter per account, preserves format when toggled off, and resets cleanly", async () => {
+    const initial = await json<ObsidianRes>(await call("GET", "/api/workshop/obsidian-format", undefined, "alex"));
+    expect(initial.enabled).toBe(false);
+    expect(initial.customFrontmatter).toBe(false);
+
+    // turning on Obsidian exports alone leaves customFrontmatter off
+    const on = await json<ObsidianRes>(await call("PUT", "/api/workshop/obsidian-format", { enabled: true }, "alex"));
+    expect(on.enabled).toBe(true);
+    expect(on.customFrontmatter).toBe(false);
+
+    // validation rejects bad property names
+    expect((await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: true, format: { ...initial.format, statusProperty: "bad:key" } }, "alex")).status).toBe(400);
+
+    const custom = {
+      ...initial.format,
+      dateProperty: "updated",
+      detailsProperty: "note_kind",
+      details: { carousel: "DECK" },
+      statusProperty: "stage",
+      mediaProperty: "format",
+      media: { reel: "Video", carousel: "Slides", ad: "Paid Ad" },
+      statuses: { ...initial.format.statuses, production: "Shooting" },
+    };
+    const saved = await json<ObsidianRes>(await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: true, format: custom }, "alex"));
+    expect(saved.enabled).toBe(true);
+    expect(saved.customFrontmatter).toBe(true);
+    expect(saved.format.media.ad).toBe("Paid Ad");
+
+    // another user still gets defaults
+    const other = await json<ObsidianRes>(await call("GET", "/api/workshop/obsidian-format", undefined, "riley"));
+    expect(other.enabled).toBe(false);
+    expect(other.customFrontmatter).toBe(false);
+    expect(other.format.media.ad).toBe("📢 Ad");
+
+    // alex's status sync uses alex's custom status label, and ad copy downloads via built-in obsidian.md
+    const adSession = await put(
+      { path: "Ads/Promo.md", title: "Promo", status: "Shooting", mtime: T0, markdown: "---\n---\nHook one\n\n---\n\nHook two", media: "Paid Ad", create: "send" },
+      "alex",
+    );
+    expect(adSession.status).toBe("production");
+    const dl = await call("GET", `/api/workshop/sessions/${adSession.id}/obsidian.md?day=2026-11-30`, undefined, "alex");
+    expect(dl.status).toBe(200);
+    expect(await dl.text()).toBe(
+      "---\nupdated: 2026-11-30\nnote_kind:\nstage: Shooting\nformat: Paid Ad\n---\nHook one\n\n---\n\nHook two\n",
+    );
+
+    // custom media labels that don't contain "reel" / "carousel" still map back to their Workshop piece kind
+    const slides = await put(
+      { path: "Decks/Tips.md", title: "Tips", status: "Shooting", mtime: T0, markdown: "---\n---\nSlide one\n\n---\n\nSlide two", media: "Slides", create: "send" },
+      "alex",
+    );
+    const slidesDocs = await json<Doc[]>(await call("GET", `/api/workshop/sessions/${slides.id}/docs`, undefined, "alex"));
+    expect(slidesDocs.find((d) => d.kind === "carousel")?.blocks.map((b) => b.text)).toEqual(["Slide one", "Slide two"]);
+
+    const video = await put(
+      { path: "Videos/Intro.md", title: "Intro", status: "Shooting", mtime: T0, markdown: "---\n---\n// Hook\n\nBody", media: "Video", create: "send" },
+      "alex",
+    );
+    const videoDocs = await json<Doc[]>(await call("GET", `/api/workshop/sessions/${video.id}/docs`, undefined, "alex"));
+    expect(videoDocs.find((d) => d.kind === "reel")?.hooks?.map((h) => h.text)).toEqual(["Hook"]);
+
+    // turning Obsidian exports off disables custom frontmatter override even while customFrontmatter stays saved
+    const disabled = await json<ObsidianRes>(await call("PUT", "/api/workshop/obsidian-format", { enabled: false }, "alex"));
+    expect(disabled.enabled).toBe(false);
+    expect(disabled.customFrontmatter).toBe(true);
+    expect(disabled.format.media.ad).toBe("Paid Ad");
+    const dlWhileOff = await call("GET", `/api/workshop/sessions/${adSession.id}/obsidian.md?day=2026-11-30`, undefined, "alex");
+    expect(await dlWhileOff.text()).toContain("selector.Media: 📢 Ad");
+
+    // turning Obsidian exports back on restores custom frontmatter; toggling customFrontmatter off falls back to defaults
+    await call("PUT", "/api/workshop/obsidian-format", { enabled: true }, "alex");
+    const off = await json<ObsidianRes>(await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: false }, "alex"));
+    expect(off.enabled).toBe(true);
+    expect(off.customFrontmatter).toBe(false);
+    expect(off.format.media.ad).toBe("Paid Ad");
+    const dlDefault = await call("GET", `/api/workshop/sessions/${adSession.id}/obsidian.md?day=2026-11-30`, undefined, "alex");
+    expect(await dlDefault.text()).toContain("selector.Media: 📢 Ad");
+
+    // reset drops saved format while keeping Obsidian exports on
+    const reset = await json<ObsidianRes>(await call("DELETE", "/api/workshop/obsidian-format", undefined, "alex"));
+    expect(reset.enabled).toBe(true);
+    expect(reset.customFrontmatter).toBe(false);
+    expect(reset.format.media.ad).toBe("📢 Ad");
+  });
+
+  it("auto-enables Obsidian exports for accounts that already have custom exports before any obsidian config exists", async () => {
+    const res = await call("PUT", "/api/workshop/exports", [{ name: "Vault", target: "plugin", folder: "Scripts", filename: "{{title}}.md", template: "" }], "jordan");
+    expect(res.status).toBe(200);
+    const cfg = await json<ObsidianRes>(await call("GET", "/api/workshop/obsidian-format", undefined, "jordan"));
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.customFrontmatter).toBe(false);
   });
 });

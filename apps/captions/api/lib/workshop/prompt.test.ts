@@ -79,7 +79,7 @@ describe("buildGeneratePrompt", () => {
     expect(user.length).toBeLessThan(NOTES_MAX + 200);
   });
 
-  it("lists context files instead of dumping them", () => {
+  it("lists context files without falsely claiming loaded files are not loaded", () => {
     const { user } = buildGeneratePrompt({
       kind: "reel",
       ...base,
@@ -92,8 +92,9 @@ describe("buildGeneratePrompt", () => {
     });
     expect(user).toContain("Instructions:\nnever medical");
     expect(user).toContain("K1 voice.md");
+    expect(user).toContain("[loaded below]");
     expect(user).toContain("We never say exercise.");
-    expect(user).toContain("Context files (not loaded");
+    expect(user).not.toContain("Context files (not loaded");
     expect(user).toContain("Context loaded this turn");
     expect(user.indexOf("Context files")).toBeLessThan(user.indexOf("PAS — problem first"));
   });
@@ -139,10 +140,27 @@ describe("buildGeneratePrompt", () => {
     expect(matchKnowledge(files, "K2")?.name).toBe("offer.md");
     expect(matchKnowledge(files, "voice.md")?.id).toBe("file-1");
   });
+
+  it("does not hardcode English, renders project languages when set, and avoids carousel caption/CTA contradictions", () => {
+    const { system, user } = buildGeneratePrompt({
+      kind: "carousel",
+      ...base,
+      project: { ...base.project, languages: ["et", "en"] },
+    });
+    expect(system).not.toContain("in English");
+    expect(system).toContain("workspace's language(s)");
+    expect(user).toContain("Languages: et, en");
+    expect(system).not.toContain("repeats the promise");
+    expect(system).toContain("only if the workspace, brief or framework calls for one");
+    expect(system).not.toContain("remake them, keep their voice");
+    expect(system).toContain("only remake one when the author asks");
+    expect(KEEP_PRIVATE).toContain("internal strategy");
+    expect(KEEP_PRIVATE).toContain("why-we-do-this notes");
+  });
 });
 
 describe("renderAccountContext", () => {
-  it("names the handle and says the posts are theirs", () => {
+  it("names the handle and treats own posts as reference, remaking only when asked", () => {
     const text = renderAccountContext({
       id: "a1",
       username: "tinyacrobatics",
@@ -153,7 +171,9 @@ describe("renderAccountContext", () => {
     expect(text).toContain("@tinyacrobatics");
     expect(text).toContain("100 followers");
     expect(text).toContain("Bio: pools");
-    expect(text).toContain("their scripts");
+    expect(text).toContain("own posted pieces");
+    expect(text).toContain("only remake one when the author asks");
+    expect(text).not.toContain("remake those");
   });
 });
 

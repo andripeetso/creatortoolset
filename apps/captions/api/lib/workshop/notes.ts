@@ -78,14 +78,23 @@ export interface PendingExport {
 }
 
 /**
- * The Workshop piece a note becomes, from its text (frontmatter dropped) and its media property: 🎞️ Reel is a reel (its
- * leading `// hook` lines are hooks, the rest the script), 🎪 Carousel a carousel (slides apart by `---`), anything else a
- * free piece (paragraphs). `blocks` are the texts as they go in.
+ * The Workshop piece a note becomes, from its text (frontmatter dropped) and its media property: Reel is a reel (its
+ * leading `// hook` lines are hooks, the rest the script), Carousel a carousel (slides apart by `---`), Ad an ad
+ * (versions apart by `---`), anything else a free piece (paragraphs). `blocks` are the texts as they go in.
  */
-export function pieceFromNote(markdown: string, media: string): { kind: DraftKind; hooks: string[]; blocks: string[] } {
-  const kind: DraftKind = /reel/i.test(media) ? "reel" : /carousel/i.test(media) ? "carousel" : "free";
-  const body = markdown.replace(/\r\n/g, "\n").replace(/^---\n[\s\S]*?\n---\n/, "").trim();
-  if (kind === "carousel") return { kind, hooks: [], blocks: body.split(/\n\s*---\s*\n/).map((s) => s.trim()).filter(Boolean) };
+export function pieceFromNote(
+  markdown: string,
+  media: string,
+  mediaLabels?: Partial<Record<"reel" | "carousel" | "ad", string>>,
+): { kind: DraftKind; hooks: string[]; blocks: string[] } {
+  const trimmed = media.trim();
+  const byLabel = trimmed
+    ? (["reel", "carousel", "ad"] as const).find((k) => mediaLabels?.[k]?.trim() === trimmed)
+    : undefined;
+  const kind: DraftKind =
+    byLabel ?? (/reel/i.test(media) ? "reel" : /carousel/i.test(media) ? "carousel" : /\bad\b/i.test(media) ? "ad" : "free");
+  const body = markdown.replace(/\r\n/g, "\n").replace(/^---\n(?:[\s\S]*?\n)??---\n/, "").trim();
+  if (kind === "carousel" || kind === "ad") return { kind, hooks: [], blocks: body.split(/\n\s*---\s*\n/).map((s) => s.trim()).filter(Boolean) };
   if (kind === "free") return { kind, hooks: [], blocks: blocksFromMarkdown(body) };
   const [first = "", ...rest] = body.split(/\n\s*\n/);
   const hooked = first.startsWith("// ") && first.split("\n").every((l) => l.startsWith("// "));

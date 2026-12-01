@@ -17,6 +17,8 @@ describe("other ways to say this", () => {
     expect(user).toContain("Slide 2 (the one with the selection)\n«Every position asks their body for something different»");
     expect(user).toContain("- No asks.");
     expect(system).toContain('{"options": [string, string, string]}');
+    expect(system).toContain("put the real subject and action in the sentence");
+    expect(system).not.toMatch(/puppy/i);
   });
 
   it("is told the workspace first when the piece is in one, and reads exactly as before when it is in none", () => {

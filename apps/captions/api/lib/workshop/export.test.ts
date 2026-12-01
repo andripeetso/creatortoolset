@@ -1,5 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildExportMarkdown, demoteHeadings, obsidianPieces, obsidianReelExport, obsidianExports, obsidianStatus, sessionStatusOf, setObsidianFormat, setObsidianStatusLabels } from "./export";
+import {
+  buildExportMarkdown,
+  defaultObsidianSettings,
+  demoteHeadings,
+  normalizeObsidianConfig,
+  obsidianExports,
+  obsidianOverrideFrom,
+  obsidianPieces,
+  obsidianReelExport,
+  obsidianStatus,
+  parseObsidianSettings,
+  sessionStatusOf,
+  setObsidianFormat,
+  setObsidianStatusLabels,
+} from "./export";
 import { installTestPlugin } from "./export-test-plugin";
 import type { DraftMeta, Document } from "./types";
 
@@ -177,5 +191,123 @@ describe("obsidian format is a hook", () => {
     });
     const out = obsidianReelExport({ title: "Hooks", status: "ready" }, [reel as never], "2026-11-05");
     expect(out!.markdown.startsWith("---\ntags: workshop\ndate: 2026-11-05\nstatus: 👍 Ready\nkind: Reel\n---\n")).toBe(true);
+  });
+});
+
+describe("obsidian ad copy export", () => {
+  const reel = { id: "r1", kind: "reel", title: "Reel", blocks: [{ id: "b1", text: "The script.", author: "user", at: 0 }] };
+  const carousel = { id: "c1", kind: "carousel", title: "Carousel", blocks: [{ id: "b1", text: "Slide one", author: "user", at: 0 }] };
+  const singleAd = { id: "a1", kind: "ad", title: "Ad copy", blocks: [{ id: "b1", text: "Headline\n\nBody copy", author: "user", at: 0 }] };
+  const multiAd = {
+    id: "a2",
+    kind: "ad",
+    title: "Ad copy",
+    blocks: [
+      { id: "b1", text: "Version one", author: "user", at: 0 },
+      { id: "b2", text: "Version two", author: "user", at: 0 },
+    ],
+  };
+
+  it("exports a single-version ad without a separator, and separates multiple versions with ---", () => {
+    const one = obsidianExports({ title: "ClosingWindow", status: "production" }, [singleAd as never], "2026-09-14");
+    expect(one).toHaveLength(1);
+    expect(one[0]!.filename).toBe("ClosingWindow.md");
+    expect(one[0]!.markdown).toBe(
+      "---\nchange: 2026-09-14\ndetails:\nselector.Status: 🎥 Filming\nselector.Media: 📢 Ad\n---\nHeadline\n\nBody copy\n",
+    );
+
+    const many = obsidianExports({ title: "HolidayAd", status: "production" }, [multiAd as never], "2026-11-30");
+    expect(many[0]!.markdown).toBe(
+      "---\nchange: 2026-11-30\ndetails:\nselector.Status: 🎥 Filming\nselector.Media: 📢 Ad\n---\nVersion one\n\n---\n\nVersion two\n",
+    );
+  });
+
+  it("names pieces -Reel, -Carousel and -Ad when a session has several, and falls back to 'ad' if a plug-in omits media.ad", () => {
+    const all = obsidianExports({ title: "Launch", status: "ready" }, [reel, carousel, singleAd] as never, "2026-11-30");
+    expect(all.map((n) => n.filename)).toEqual(["Launch-Reel.md", "Launch-Carousel.md", "Launch-Ad.md"]);
+
+    setObsidianFormat({
+      media: { reel: "Reel", carousel: "Carousel" },
+      frontmatter: ({ day, status, media }) => [["change", day], ["status", status], ["media", media]],
+    });
+    const fallback = obsidianPieces({ title: "Launch", status: "ready" }, [singleAd as never], "2026-11-30");
+    expect(fallback[0]!.media).toBe("ad");
+    expect(fallback[0]!.markdown).toContain("media: ad\n");
+  });
+});
+
+describe("per-account obsidian settings", () => {
+  const reel = { id: "r1", kind: "reel", title: "Reel", blocks: [{ id: "b1", text: "Script.", author: "user", at: 0 }] };
+  const carousel = { id: "c1", kind: "carousel", title: "Carousel", blocks: [{ id: "b1", text: "Slide.", author: "user", at: 0 }] };
+  const ad = { id: "a1", kind: "ad", title: "Ad", blocks: [{ id: "b1", text: "Ad copy.", author: "user", at: 0 }] };
+
+  it("reads active defaults from either the generic format or a plug-in", () => {
+    const fromPlugin = defaultObsidianSettings();
+    expect(fromPlugin.dateProperty).toBe("change");
+    expect(fromPlugin.detailsProperty).toBe("details");
+    expect(fromPlugin.details).toEqual({ carousel: "CAROUSEL" });
+    expect(fromPlugin.statusProperty).toBe("selector.Status");
+    expect(fromPlugin.mediaProperty).toBe("selector.Media");
+    expect(fromPlugin.media).toEqual({ reel: "🎞️ Reel", carousel: "🎪 Carousel", ad: "📢 Ad" });
+    expect(fromPlugin.statuses.production).toBe("🎥 Filming");
+
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const generic = defaultObsidianSettings();
+    expect(generic.dateProperty).toBe("change");
+    expect(generic.detailsProperty).toBe("");
+    expect(generic.details).toEqual({});
+    expect(generic.statusProperty).toBe("status");
+    expect(generic.mediaProperty).toBe("media");
+    expect(generic.media).toEqual({ reel: "reel", carousel: "carousel", ad: "ad" });
+    expect(generic.statuses.production).toBe("Filming");
+  });
+
+  it("validates settings and builds an override that emits custom frontmatter and status maps", () => {
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const base = defaultObsidianSettings();
+
+    expect(() => parseObsidianSettings({ ...base, statusProperty: "bad:key" })).toThrow();
+    expect(() => parseObsidianSettings({ ...base, dateProperty: "", statusProperty: "", mediaProperty: "", detailsProperty: "" })).toThrow();
+    expect(() => parseObsidianSettings({ ...base, media: { ...base.media, ad: "   " } })).toThrow();
+    expect(() => parseObsidianSettings({ ...base, statuses: { ...base.statuses, production: "line1\nline2" } })).toThrow();
+
+    const parsed = parseObsidianSettings({
+      ...base,
+      detailsProperty: "details",
+      details: { carousel: "CAROUSEL" },
+      statusProperty: "selector.Status",
+      mediaProperty: "selector.Media",
+      media: { reel: "🎞️ Reel", carousel: "🎪 Carousel", ad: "📢 Ad" },
+      statuses: { ...base.statuses, production: "🎥 Filming" },
+    });
+    const override = obsidianOverrideFrom(parsed)!;
+    const pieces = obsidianPieces({ title: "Promo", status: "production" }, [reel, carousel, ad] as never, "2026-11-30", undefined, override);
+    expect(pieces[0]!.markdown).toBe("---\nchange: 2026-11-30\ndetails:\nselector.Status: 🎥 Filming\nselector.Media: 🎞️ Reel\n---\nScript.\n");
+    expect(pieces[1]!.markdown).toBe("---\nchange: 2026-11-30\ndetails: CAROUSEL\nselector.Status: 🎥 Filming\nselector.Media: 🎪 Carousel\n---\nSlide.\n");
+    expect(pieces[2]!.markdown).toBe("---\nchange: 2026-11-30\ndetails:\nselector.Status: 🎥 Filming\nselector.Media: 📢 Ad\n---\nAd copy.\n");
+    expect(obsidianStatus("production", override.statuses)).toBe("🎥 Filming");
+    expect(sessionStatusOf("🎥 Filming", override.statuses)).toBe("production");
+  });
+
+  it("fills missing keys in a partial stored obsidian config from current defaults", () => {
+    const cfg = normalizeObsidianConfig({
+      enabled: true,
+      customFrontmatter: true,
+      format: {
+        dateProperty: "updated",
+        media: { reel: "Video" },
+        statuses: { production: "Shooting" },
+      },
+    });
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.customFrontmatter).toBe(true);
+    expect(cfg.format?.dateProperty).toBe("updated");
+    expect(cfg.format?.statusProperty).toBe("selector.Status");
+    expect(cfg.format?.media).toEqual({ reel: "Video", carousel: "🎪 Carousel", ad: "📢 Ad" });
+    expect(cfg.format?.statuses.production).toBe("Shooting");
+    expect(cfg.format?.statuses.draft).toBe("💡 Idea");
+    expect(cfg.format?.statuses.toPost).toBe("📤 Ready to post");
   });
 });

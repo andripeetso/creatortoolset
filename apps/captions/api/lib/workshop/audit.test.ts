@@ -154,3 +154,12 @@ describe("splitSources", () => {
     expect(splitSources("No sources here.")).toEqual({ content: "No sources here.", citations: [] });
   });
 });
+
+describe("AUDIT_SYSTEM", () => {
+  it("frames auditing for any creator format, not only short videos and carousels", async () => {
+    const { AUDIT_SYSTEM } = await import("./audit");
+    expect(AUDIT_SYSTEM).not.toContain("short-form social post");
+    expect(AUDIT_SYSTEM).toContain("newsletter");
+    expect(AUDIT_SYSTEM).toContain("article");
+  });
+});

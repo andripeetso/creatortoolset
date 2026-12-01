@@ -17,30 +17,51 @@ const doc = (extra: Partial<Document> = {}): Document =>
   ({ blocks: [{ id: "b1", text: "Research shows floor time helps.", author: "ai" }], ...extra }) as Document;
 
 describe("checking a draft against its rules", () => {
-  it("flags only clear breaks, strongest first", async () => {
+  it("flags only clear breaks of workspace rules, strongest first", async () => {
     vi.mocked(ask).mockResolvedValueOnce({
-      rule0: { noul: 0.93 },
+      rule0: { noul: 0.9 },
       rule1: { noul: FLAG_MIN - 0.05 },
-      captionQuestion: { noul: 0.9 },
+      rule2: { noul: 0.96 },
     });
-    const flags = await checkDraft("k", 
-      doc({ caption: { text: "how old was yours when they crawled", author: "ai", at: 0 } } as Partial<Document>),
-      [rule("r1", "Show, don't claim", "Never say research shows without the finding."), rule("r2", "Write like you talk", "…")],
+    const flags = await checkDraft(
+      "k",
+      doc({
+        caption: { text: "How old was yours when they crawled?", author: "ai", at: 0 },
+        pinned: { text: "Did you try this?", author: "ai", at: 0 },
+      } as Partial<Document>),
+      [
+        rule("r1", "Show, don't claim", "Never say research shows without the finding."),
+        rule("r2", "Write like you talk", "…"),
+        rule("r3", "No vague claims", "Name the study."),
+      ],
     );
-    expect(flags.map((f) => f.name)).toEqual(["Show, don't claim", "The description asks a question"]);
+    expect(flags.map((f) => f.name)).toEqual(["No vague claims", "Show, don't claim"]);
   });
 
-  it("asks one question per rule, plus the description and pinned comment when there are any", async () => {
+  it("asks only one question per active workspace rule, never injecting caption or pinned question checks", async () => {
     vi.mocked(ask).mockResolvedValueOnce({});
-    await checkDraft("k", 
-      doc({ pinned: { text: "Save this", author: "ai", at: 0 } } as Partial<Document>),
-      [rule("r1", "A", "a"), rule("r2", "B", "b")],
+    await checkDraft(
+      "k",
+      doc({
+        caption: { text: "What worked for you?", author: "ai", at: 0 },
+        pinned: { text: "Have you tried this?", author: "ai", at: 0 },
+      } as Partial<Document>),
+      [rule("r1", "A", "a"), rule("r2", "B", "b"), rule("r3", "Empty", "   ")],
     );
-    expect(Object.keys(vi.mocked(ask).mock.calls[0][2])).toEqual(["rule0", "rule1", "pinnedQuestion"]);
+    expect(Object.keys(vi.mocked(ask).mock.calls[0][2])).toEqual(["rule0", "rule1"]);
   });
 
-  it("asks nothing with no rules and no description or pin", async () => {
-    expect(await checkDraft("k", doc(), [])).toEqual([]);
+  it("asks nothing with no rules, even when caption and pinned comment contain questions", async () => {
+    expect(
+      await checkDraft(
+        "k",
+        doc({
+          caption: { text: "How old was yours?", author: "ai", at: 0 },
+          pinned: { text: "What did you notice?", author: "ai", at: 0 },
+        } as Partial<Document>),
+        [],
+      ),
+    ).toEqual([]);
     expect(ask).not.toHaveBeenCalled();
   });
 });

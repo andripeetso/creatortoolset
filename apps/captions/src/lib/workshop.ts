@@ -534,6 +534,44 @@ export interface WorkshopExport {
   filename: string;
   template: string;
 }
+export type ObsidianKind = "reel" | "carousel" | "ad";
+
+/** Per-account Obsidian frontmatter settings (Export → Edit exports…). */
+export interface ObsidianFormatSettings {
+  dateProperty: string;
+  statusProperty: string;
+  mediaProperty: string;
+  detailsProperty: string;
+  details: Partial<Record<ObsidianKind, string>>;
+  media: Record<ObsidianKind, string>;
+  statuses: Record<SessionStatus, string>;
+}
+
+export interface ObsidianFormatResponse {
+  enabled: boolean;
+  customFrontmatter: boolean;
+  format: ObsidianFormatSettings;
+}
+
+export interface ObsidianFormatPatch {
+  enabled?: boolean;
+  customFrontmatter?: boolean;
+  format?: ObsidianFormatSettings;
+}
+
+/** Dispatched when the account's Obsidian settings change so open Export menus refresh immediately. */
+export const OBSIDIAN_CHANGE_EVENT = "workshop:obsidian-change";
+const notifyObsidian = (res: ObsidianFormatResponse) => {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(OBSIDIAN_CHANGE_EVENT, { detail: res }));
+  return res;
+};
+
+export const getObsidianFormat = () => fetch("/api/workshop/obsidian-format").then((r) => json<ObsidianFormatResponse>(r));
+export const saveObsidianFormat = (patch: ObsidianFormatPatch) =>
+  fetch("/api/workshop/obsidian-format", jsonInit(patch, "PUT")).then((r) => json<ObsidianFormatResponse>(r)).then(notifyObsidian);
+export const resetObsidianFormat = () =>
+  fetch("/api/workshop/obsidian-format", { method: "DELETE" }).then((r) => json<ObsidianFormatResponse>(r)).then(notifyObsidian);
+
 export const listExports = () => fetch("/api/workshop/exports").then((r) => json<WorkshopExport[]>(r));
 export const saveExports = (exports: WorkshopExport[]) => fetch("/api/workshop/exports", jsonInit(exports, "PUT")).then((r) => json<WorkshopExport[]>(r));
 /** Runs an export on a session: a download answers the file (or, with several pieces, their names); a plugin export queues them. */

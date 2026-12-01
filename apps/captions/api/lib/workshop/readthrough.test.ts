@@ -70,7 +70,7 @@ describe("the writer keeps every note", () => {
 
   it("quotes the author's earlier notes right above the new one", () => {
     const { user } = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history, message: "too much text" });
-    const notes = user.indexOf("Everything the author said about this piece before this message");
+    const notes = user.indexOf("Recent instructions from the author on this piece");
     expect(notes).toBeGreaterThan(user.indexOf("Conversation so far"));
     expect(notes).toBeLessThan(user.indexOf("Author now: too much text"));
     expect(user).toContain("- Slides 1 and 2 are both hooks.\n- Let sentences run, no clipped fragments.");
@@ -97,15 +97,84 @@ describe("the post description", () => {
 
   it("is told to back the slides' claims, not recap them", () => {
     const { system } = buildTurnPrompt({ frameworks: [], rules: [], doc: carousel("x"), pinned: [], sources: [], history: [], message: "write the description" });
-    expect(system).toContain("the description balances it and cites the sources");
+    expect(system).toContain("add context, depth or sources that don't fit on the slides");
     expect(system).toContain("stops at 2,200 characters");
   });
 });
+
+const reel = (text: string) => {
+  const d = newDocument("d2", "s1", "reel", "Reel", { text: "x", now: 1 });
+  d.blocks = [{ id: "b1", text, author: "ai" as const, at: 1 }];
+  d.nextBlock = 2;
+  return d;
+};
 
 describe("clipped sentences", () => {
   it("are caught two in a row, while a list of arrows or one short line passes", () => {
     const notes = readThrough(carousel("In a chair their back, belly and arms don't hold anything up\n\nFine for the bus. Not the whole trip.", "Chest → back, shoulders, arms\nSide → the muscles down their side\n\nAnd it shows up later."));
     expect(notes).toEqual(['Two clipped sentences in a row on slide 1: "Fine for the bus. Not the whole trip."']);
+  });
+});
+
+describe("staccato fragments", () => {
+  it("catches a standalone 1–2 word paragraph or punchy 3-word fragment paragraph", () => {
+    const notUs = readThrough(
+      reel("Everyone else froze when the lights went out and waited for help.\n\nNot us.\n\nWe grabbed the flashlights and finished dinner on the porch."),
+    );
+    expect(notUs.join(" ")).toContain('Standalone staccato fragment on the script: "Not us."');
+
+    const notReally = readThrough(
+      reel("It sounds like the kind of habit that takes hours of prep every Sunday night.\n\nBut not really.\n\nMost of the work happens in the five minutes before you close your laptop."),
+    );
+    expect(notReally.join(" ")).toContain('Standalone staccato fragment on the script: "But not really."');
+  });
+
+  it("catches repeated isolated short staccato sentences even when not back-to-back", () => {
+    const notes = readThrough(
+      reel("We walked into the kitchen expecting a calm breakfast with everyone awake. Full meltdown. Ten minutes later we wiped the counter and started over. Every time."),
+    );
+    expect(notes.join(" ")).toContain('Staccato fragments (2 short lines): "Full meltdown.", "Every time."');
+  });
+
+  it("does not false-positive on headings, questions, CTAs, quoted speech, or cover titles", () => {
+    expect(
+      readThrough(
+        reel(
+          [
+            "Morning routine",
+            "Most people spend the first twenty minutes scrolling before they even drink water.",
+            "Why?",
+            'He looked at the half-built shelf and laughed.\n\n"Not today."',
+            "Start with five quiet minutes before you open your inbox and keep it boring.",
+            "Save this.",
+          ].join("\n\n"),
+        ),
+      ),
+    ).toEqual([]);
+
+    expect(
+      readThrough(carousel("Morning light.", "Step outside for ten minutes before looking at a screen so your eyes register daylight early.")),
+    ).toEqual([]);
+  });
+});
+
+describe("intra-block phrase repetition in single-block scripts", () => {
+  it("catches a 4-word phrase repeated across sentences in a reel script", () => {
+    const notes = readThrough(
+      reel(
+        "Most parents think ten minutes on the floor is barely enough to matter.\n\nBy week three, ten minutes on the floor changes how confident they move.",
+      ),
+    );
+    expect(notes.join(" ")).toContain('"ten minutes on the" (in the script)');
+  });
+
+  it("ignores stopword-only runs like 'if you want to'", () => {
+    const notes = readThrough(
+      reel(
+        "You can start small if you want to build a steadier morning habit.\n\nKeep the timer short if you want to finish before breakfast gets cold.",
+      ),
+    );
+    expect(notes).toEqual([]);
   });
 });
 
@@ -154,7 +223,7 @@ describe("the description against the author's own captions (a 1,969-character s
     expect(user).toContain("The piece this description is for, in full");
     expect(user).toContain("older turn 29");
     expect(user).not.toContain("older turn 0");
-    expect(user).not.toContain("Everything the author said");
+    expect(user).not.toContain("Recent instructions from the author");
     expect(user).toContain("newest reels first");
   });
 
