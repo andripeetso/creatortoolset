@@ -40,6 +40,10 @@ describe("keepChatWheelOffPage", () => {
     document.documentElement.setAttribute("data-chat-mode", "");
     expect(spin(chats)).toBe(true);
     expect(spin(page)).toBe(false);
+    expect(spin(document.body)).toBe(false);
     document.documentElement.removeAttribute("data-chat-mode");
+    // the floating chat and its menus, chat mode or not
+    chats.setAttribute("data-wheel-own", "");
+    expect(spin(chats)).toBe(true);
   });
 });

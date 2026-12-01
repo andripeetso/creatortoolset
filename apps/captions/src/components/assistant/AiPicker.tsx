@@ -46,7 +46,7 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
       </PopoverTrigger>
       {/* over the floating dock (z-[55]) */}
       {/* a press in it stays in it: the dock's click-away (it is portalled out of the dock) doesn't close the dock */}
-      <PopoverContent side="top" align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] flex w-[26rem] max-w-[calc(100vw-2rem)] p-0">
+      <PopoverContent data-wheel-own side="top" align="end" onPointerDown={(e) => e.stopPropagation()} className="z-[60] flex w-[26rem] max-w-[calc(100vw-2rem)] p-0">
         <Command className="min-w-0 flex-1 rounded-r-none">
           <CommandInput placeholder="Search models…" />
           <CommandList>

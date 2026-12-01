@@ -12,16 +12,20 @@ export function lockPageScroll(): () => void {
 }
 
 /**
- * In chat mode the chats stand beside the page, and a wheel over them (their header, the room under a short list, the
- * model menu at its end) scrolled the page (owner, 2026-11-30). A wheel outside the page's <main> that no box under the
- * pointer can take is dropped there.
+ * The chats stand over or beside the page, and a wheel over them (their header, the room under a short list, the model
+ * menu at its end) scrolled the page (owner, 2026-11-30). Such a wheel that no box under the pointer can take is
+ * dropped: over what carries `data-wheel-own` (the chats, the model menu), and in chat mode over anything outside the
+ * page's <main> but the page itself (<html>/<body>: the window's scrollbar).
  */
 export function keepChatWheelOffPage(win: Window = window) {
+  const doc = win.document;
   win.addEventListener(
     "wheel",
     (e) => {
       const t = e.target instanceof Element ? e.target : null;
-      if (win.document.documentElement.hasAttribute("data-chat-mode") && t && !t.closest("main") && strayWheel(e)) e.preventDefault();
+      if (!t) return;
+      const off = t.closest("[data-wheel-own]") || (doc.documentElement.hasAttribute("data-chat-mode") && t !== doc.documentElement && t !== doc.body && !t.closest("main"));
+      if (off && strayWheel(e)) e.preventDefault();
     },
     { passive: false, capture: true },
   );

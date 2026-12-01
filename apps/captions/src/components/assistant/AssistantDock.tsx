@@ -883,6 +883,7 @@ export function AssistantDock() {
       aria-label="Assistant"
       data-assistant-dock
       data-keep-picked
+      data-wheel-own
       // where the open card stands, for what else stands at the window's edges (a toast keeps clear of it, index.css)
       data-corner={chatMode ? "chats" : place.mode === "dock" ? "dock" : place.corner}
       data-chat-panel={chatMode || undefined}
