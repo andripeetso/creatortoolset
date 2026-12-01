@@ -379,6 +379,22 @@ describe("P2: proxies and the proxy proof", () => {
     expect(await acceptLibraryFile(id, device.id, "proxy", Readable.from([Buffer.from("proxy")]))).toMatchObject({ ok: false });
   });
 
+  it("a proxy sent in parts is checked as the whole file; a part out of order is refused", async () => {
+    const { device } = pairDevice("tinyacrobatics", "Tiny Mac Parts");
+    setDeviceWork(device.id, proving.work);
+    d.prepare(`INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_parts', 'lib_p', 'video', 'Cartwheel', 'tinyacrobatics', 0)`).run();
+    d.prepare(
+      `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, created_by, created_at, state) VALUES ('v_parts', 'a_parts', 1, 'mac:v_parts', 500, 'mac:x', 'tinyacrobatics', 0, 'ready')`,
+    ).run();
+    const id = Number(d.prepare(`INSERT INTO jobs (library_id, version_id, kind, state, actor, held_by) VALUES ('lib_p', 'v_parts', 'proxy', 'running', 'tinyacrobatics', ?) RETURNING id`).get(device.id)!.id);
+    const send = (text: string, at: number) => acceptLibraryFile(id, device.id, "proxy", Readable.from([Buffer.from(text)]), undefined, hex("proxyfile"), { at, size: 9 });
+    expect(await send("proxy", 0)).toBe(true);
+    expect(await send("file", 6)).toBe(false); // the server has 5 bytes, not 6
+    expect(await send("file", 5)).toBe(true);
+    expect(readFileSync(path.join(dir, "library", "incoming", String(id), "proxy"), "utf8")).toBe("proxyfile");
+    d.prepare("DELETE FROM jobs WHERE id = ?").run(id);
+  });
+
   it("a computer's proxy of a file the server holds (a phone's, held under none too) is kept only if smaller than the original", async () => {
     const { device } = pairDevice("tinyacrobatics", "Tiny Mac");
     setDeviceWork(device.id, proving.work);

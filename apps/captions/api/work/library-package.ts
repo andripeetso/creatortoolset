@@ -14,7 +14,8 @@
 import { Hono, type Context } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { sha256File } from "../lib/uploads";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -84,6 +85,8 @@ const proxyComing = (versionId: string): boolean =>
 /** The most a small file (picture, waveform, strip) may weigh; a proxy is capped as a result file is. */
 const SMALL_MAX = 16 * 1024 ** 2;
 const FILE_MAX = 8 * 1024 ** 3;
+/** One request of a send's file: under the 100 MB a proxy in front of the server takes. */
+export const PART_BYTES = 64 * 1024 ** 2;
 
 /** A computer whose worker claimed with `library: true` on this server (stamping `libraryAt`) and whose package is not too old. */
 export const takesLibrary = (d: Pick<Device, "work">): boolean =>
@@ -443,6 +446,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
       ? {
+          partBytes: PART_BYTES,
           // older workers read only "proxies" | "all": Originals only is sent as "all" with no proxy (UNIFIED-PRD §4.2, E9)
           upload: hostsProxies(upload) && !hostsOriginals(upload) ? "proxies" : "all",
           // the add's own answer (db.ts fileProxy): Skip processing makes none, Generate proxies one; else the switch.
@@ -593,6 +597,7 @@ export async function acceptLibraryFile(
   body: Readable,
   claim?: string,
   declared?: string,
+  part?: { at: number; size: number },
 ): Promise<boolean | "gone" | Exclude<Received, { ok: true }>> {
   const job = heldBy(jobId, deviceId, claim);
   if (!job) return "gone";
@@ -609,6 +614,9 @@ export async function acceptLibraryFile(
   const cap = name === "original" ? (r?.bytes ?? 0) : name === "proxy" ? FILE_MAX : SMALL_MAX;
   await mkdir(incoming(jobId), { recursive: true });
   const out = path.join(incoming(jobId), name);
+  // a part goes on the end of what came before it, and only there: a part out of order fails the send, which tries again
+  const at = part?.at ?? 0;
+  if (at > 0 && (await stat(out).then((s) => s.size, () => -1)) !== at) return false;
   const hash = createHash("sha256");
   let bytes = 0;
   const tally = new Transform({
@@ -619,14 +627,17 @@ export async function acceptLibraryFile(
     },
   });
   try {
-    await pipeline(body, capped(cap), tally, createWriteStream(out));
+    await pipeline(body, capped(cap - at), tally, createWriteStream(out, { flags: at > 0 ? "a" : "w" }));
   } catch {
     await rm(out, { force: true });
     return false;
   }
+  if (part && at + bytes < part.size) return true; // more parts to come: the checks below are of the whole file
+  const got = at > 0 ? await sha256File(out) : hash.digest("hex");
+  bytes += at;
   const allowLarger = name === "proxy" && mayBeLargerProxy(r);
   if (kind === "proxy") {
-    const after = mayReceive("proxy", into, "computer", { sender, proof: { ...(declared ? { sha256: declared } : {}), got: hash.digest("hex"), bytes, original: r?.bytes, allowLarger } });
+    const after = mayReceive("proxy", into, "computer", { sender, proof: { ...(declared ? { sha256: declared } : {}), got, bytes, original: r?.bytes, allowLarger } });
     if (!after.ok) {
       await rm(out, { force: true }); // not the proxy it said: nothing of it is kept
       return after;
@@ -813,12 +824,17 @@ libWorkApp.post("/:id/hear", async (c) => {
   }
 });
 
+/** `&at=<offset>&size=<total>`: one part of a file sent in parts (LibraryPackage.partBytes); none for a whole file. */
+const partOf = (c: Context) => {
+  const at = Number(c.req.query("at")), size = Number(c.req.query("size"));
+  return Number.isSafeInteger(at) && Number.isSafeInteger(size) && at >= 0 && size > at ? { at, size } : undefined;
+};
 libWorkApp.put("/:id/file", async (c) => {
   const d = caller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const body = c.req.raw.body;
   if (!body) return c.json({ error: "Send the file." }, 400);
-  const ok = await acceptLibraryFile(idOf(c), d.id, c.req.query("name") ?? "", Readable.fromWeb(body as never), claimOf(c), c.req.query("sha256") || undefined);
+  const ok = await acceptLibraryFile(idOf(c), d.id, c.req.query("name") ?? "", Readable.fromWeb(body as never), claimOf(c), c.req.query("sha256") || undefined, partOf(c));
   if (ok === "gone") return GONE(c);
   if (typeof ok === "object") return c.json(ok.body, ok.status);
   return ok ? c.json({ ok }) : c.json({ error: "Not a file this job may send" }, 400);

@@ -187,7 +187,11 @@ describe("library work on the computer that has the file", () => {
     const { lib } = await claim();
     expect(lib?.upload).toBe("all");
     expect(await runLibraryJob(lib!, o())).toBe("done");
-    expect(puts.map((p) => p.name).sort()).toEqual(["original", "proxy", "sprite", "thumb", "wave"]);
+    expect([...new Set(puts.map((p) => p.name))].sort()).toEqual(["original", "proxy", "sprite", "thumb", "wave"]);
+    // an original over the server's part size goes in parts, none over it (a proxy in front refuses over 100 MB)
+    const parts = puts.filter((p) => p.name === "original");
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.every((p) => p.bytes <= lib!.partBytes!)).toBe(true);
     const v = version(r.versionId);
     expect(v.source_key).toBe(`libraries/lib_all/v/${r.versionId}/source`);
     expect(v.mac_path).toBeNull();

@@ -164,6 +164,9 @@ export interface LibraryPackage {
   job: { id: number; kind: string; versionId: string; libraryId: string; actor: string; claim?: string };
   /** the file, read where it is first (path, quick fingerprint), else the server's light copy (`proxy`) */
   file: WorkFile;
+  /** a send: the most one request may carry (a proxy in front, such as Cloudflare, refuses over 100 MB); a bigger file goes
+   *  in parts with `&at=<offset>&size=<total>`. Absent from an older server, which takes one request only */
+  partBytes?: number;
   /** the account's storage folders as paths on this computer */
   folders?: string[];
   /** kind "proxy" of a file only the server has: its original may be downloaded, to make the proxy, and is deleted after */

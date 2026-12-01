@@ -311,18 +311,27 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       const at = before;
       // a proxy is declared before its bytes: the server takes only bytes that hash to it (library/upload-gate.ts)
       const declared = name === "proxy" ? `&sha256=${await sha256File(file)}` : "";
-      const res = await call(() =>
-        c.raw(`${base}/file?name=${name}${declared}`, {
-          method: "PUT",
-          headers: { "content-type": "application/octet-stream", "content-length": String(size) },
-          body: Readable.toWeb(createReadStream(file).pipe(counter(size, (p) => progress({ ...p, done: at + p.done, total })))) as ReadableStream,
-          signal: ctl.signal,
-          duplex: "half",
-        } as RequestInit),
-      );
+      // a file over the server's part size goes in parts, each under what a proxy in front of the server takes
+      const part = lib.partBytes && size > lib.partBytes ? lib.partBytes : size;
+      for (let from = 0; from < size || from === 0; from += part) {
+        const n = Math.min(part, size - from);
+        const parted = part < size ? `&at=${from}&size=${size}` : "";
+        const res = await call(() =>
+          c.raw(`${base}/file?name=${name}${declared}${parted}`, {
+            method: "PUT",
+            headers: { "content-type": "application/octet-stream", "content-length": String(n) },
+            body: Readable.toWeb(
+              createReadStream(file, n ? { start: from, end: from + n - 1 } : {}).pipe(counter(n, (p) => progress({ ...p, done: at + from + p.done, total }))),
+            ) as ReadableStream,
+            signal: ctl.signal,
+            duplex: "half",
+          } as RequestInit),
+        );
+        // a result without one of its files would be filed half: the try fails and the job is made again
+        if (!res.ok) throw new Error(`The server refused the ${name} (${res.status})`);
+        if (!n) break;
+      }
       before += size;
-      // a result without one of its files would be filed half: the try fails and the job is made again
-      if (!res.ok) throw new Error(`The server refused the ${name} (${res.status})`);
       sent.push(name);
     }
     still();
