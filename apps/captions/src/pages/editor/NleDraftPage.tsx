@@ -108,6 +108,16 @@ function markNativeTaken(reqId: string) {
   }
 }
 
+type TimelineFormat = Parameters<typeof exportUrl>[2];
+/** The timeline files the server writes (api/editor/routes.ts, export), for other editing apps. */
+const TIMELINE_FORMATS: [TimelineFormat, string][] = [
+  ["fcpxml", "Final Cut (.fcpxml)"],
+  ["xml", "Premiere / Resolve (.xml)"],
+  ["otio", "Timeline (.otio)"],
+  ["edl", "Any editor (.edl)"],
+  ["zip", "All of them (.zip)"],
+];
+
 export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const editable = canChange(useMe(), "editor");
   const navigate = useNavigate();
@@ -764,15 +774,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     undoable("version deleted", () => markVersion(id, name, { trashed: false }));
   });
 
-  const triggerOtioDownload = () => {
-    const a = document.createElement("a");
-    a.href = exportUrl(id, name, "otio");
-    a.download = "";
-    a.click();
-  };
-  const downloadOtio = () => {
-    if (!localCount) triggerOtioDownload();
-    else if (editable) openIngestFunnel("export", triggerOtioDownload);
+  const downloadTimeline = (format: TimelineFormat) => {
+    const go = () => {
+      const a = document.createElement("a");
+      a.href = exportUrl(id, name, format);
+      a.download = "";
+      a.click();
+    };
+    if (!localCount) go();
+    else if (editable) openIngestFunnel("export", go);
     else toast.error("Local clips must be processed into the Media Library before exporting.");
   };
 
@@ -826,11 +836,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             <Button size="sm" variant="ghost" aria-label="More" className="px-2"><MoreHorizontal className="h-4 w-4" /></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            {showNative && editable && (
-              <DropdownMenuItem disabled={nativeAction !== null || !!making} onSelect={() => void handleNativeSendBack()}>Send back</DropdownMenuItem>
-            )}
             {filed && <DropdownMenuItem asChild><Link to={`/review/${filed.assetId}?v=${filed.n}`}>Open in Review</Link></DropdownMenuItem>}
-            <DropdownMenuItem onSelect={downloadOtio}>Download timeline (.otio)</DropdownMenuItem>
+            <DropdownMenuSeparator />
+            {TIMELINE_FORMATS.map(([format, label]) => (
+              <DropdownMenuItem key={format} onSelect={() => downloadTimeline(format)}>{label}</DropdownMenuItem>
+            ))}
             {editable && (
               <>
                 <DropdownMenuSeparator />

@@ -469,6 +469,9 @@ describe("the public timeline page on the editor", () => {
       await act(async () => void host.querySelector('button[aria-label="More"]')!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
       const otioItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((a) => a.textContent?.includes(".otio"))!;
       expect(otioItem).toBeTruthy();
+      const menu = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((a) => a.textContent).join("|");
+      expect(menu).toMatch(/\.fcpxml.*\.xml/);
+      expect(menu).not.toMatch(/Send back/);
       await act(async () => otioItem.click());
       await flush();
       expect(document.body.textContent).toContain("Process & ingest to Media Library");
