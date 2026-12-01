@@ -65,6 +65,10 @@ export type DictationState = {
   models: Array<{ id: string; name: string; size: string; here: boolean; removable: boolean; progress: number | null }>;
   keep: number;
   sounds: boolean;
+  /** the microphone dictation records, a device id ("" = the system's default input); missing in older Mac apps */
+  mic?: string;
+  /** the microphones connected now; missing in older Mac apps */
+  mics?: Array<{ id: string; name: string }>;
   /** the person's own speech server, tried before this Mac's model ("" = none); missing in older Mac apps */
   server?: string;
   /** whether that server answered its last check; null with none set or before the first check; missing in older Mac apps */

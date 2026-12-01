@@ -1007,6 +1007,9 @@ final class Dictation: ObservableObject {
             },
             "keep": prefs.keep,
             "sounds": prefs.sounds,
+            // the microphone dictation records ("" = the default input), and the ones connected now
+            "mic": UserDefaults.standard.string(forKey: InputDevice.micKey) ?? "",
+            "mics": InputDevice.inputs().map { ["id": $0.id, "name": $0.name] },
             "server": prefs.server,
             "serverAnswers": serverAnswers() ?? NSNull(),
             // Settings may offer Cancel on a running download (`cancel` below)
@@ -1030,6 +1033,7 @@ final class Dictation: ObservableObject {
         case "remove": remove(value)
         case "keep": if let n = Int(value), (1...500).contains(n) { update { $0.keep = n } }
         case "sounds": update { $0.sounds = value == "1" }
+        case "mic": UserDefaults.standard.set(value, forKey: InputDevice.micKey)
         // an address, or "" for none; anything else is not a speech server and changes nothing
         case "server":
             let text = value.trimmingCharacters(in: .whitespaces)

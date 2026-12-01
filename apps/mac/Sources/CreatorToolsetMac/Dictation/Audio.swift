@@ -164,8 +164,8 @@ final class AudioCapture {
     private func logStats(_ stats: CaptureBuffer.Stats) {
         func ms(_ delay: TimeInterval?) -> String { delay.map { String(format: "%.0f ms", $0 * 1000) } ?? "none" }
         var line = String(
-            format: "  input %.0f Hz × %u · delivered %.0f Hz × %u · %@ start %.0f ms",
-            device.sampleRate, device.channels, delivered.sampleRate, delivered.channels,
+            format: "  input %@ %.0f Hz × %u · delivered %.0f Hz × %u · %@ start %.0f ms",
+            InputDevice.name(device.id), device.sampleRate, device.channels, delivered.sampleRate, delivered.channels,
             "hal", startDelay * 1000
         )
         line += " · press→first sample \(ms(stats.firstSampleDelay)) · first sound \(ms(stats.firstSoundDelay))"
@@ -508,10 +508,10 @@ struct InputDevice: Equatable {
     /// The Core Audio device, or `kAudioObjectUnknown` when not read from one.
     var id: AudioDeviceID = kAudioObjectUnknown
 
-    /// The current default input. Throws `CaptureError.noInputDevice` if there
-    /// is none, or `.invalidInputFormat` if it cannot be recorded.
+    /// The microphone dictation records: Settings' choice (`micKey`, a Core Audio UID) while it is connected, else the
+    /// default input. Throws `CaptureError.noInputDevice` if there is none, or `.invalidInputFormat` if it cannot be recorded.
     static func current() throws -> InputDevice {
-        guard let id = defaultInputID() else { throw CaptureError.noInputDevice }
+        guard let id = chosenID() ?? defaultInputID() else { throw CaptureError.noInputDevice }
         let device = InputDevice(sampleRate: nominalSampleRate(id), channels: inputChannels(id), id: id)
         try validate(sampleRate: device.sampleRate, channels: device.channels)
         return device
@@ -537,6 +537,47 @@ struct InputDevice: Equatable {
         )
         guard status == noErr, id != kAudioObjectUnknown else { return nil }
         return id
+    }
+
+    /// Settings' microphone (a Core Audio UID; "" or missing = the default input).
+    static let micKey = "dictation.mic"
+
+    /// The inputs Settings offers, as (UID, name). An AVCaptureDevice's uniqueID is its Core Audio UID.
+    static func inputs() -> [(id: String, name: String)] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified)
+            .devices.map { ($0.uniqueID, $0.localizedName) }
+    }
+
+    /// The chosen microphone's device, or nil with none chosen or while it is not connected.
+    static func chosenID() -> AudioDeviceID? {
+        guard let uid = UserDefaults.standard.string(forKey: micKey), !uid.isEmpty else { return nil }
+        var cfUID = uid as CFString
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = withUnsafeMutablePointer(to: &cfUID) { uidPtr in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), uidPtr, &size, &id)
+        }
+        guard status == noErr, id != kAudioObjectUnknown, inputChannels(id) > 0 else { return nil }
+        return id
+    }
+
+    /// A device's name, for the log ("unknown" when it has none).
+    static func name(_ id: AudioDeviceID) -> String {
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name) == noErr, let name else { return "unknown" }
+        return name.takeRetainedValue() as String
     }
 
     static func nominalSampleRate(_ id: AudioDeviceID) -> Double {

@@ -104,6 +104,25 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
           {d.on && (
             <>
               <Row title="Setup" control={open("guide", "Open setup")} />
+              {d.mics && (
+                <Row
+                  id="dictation-mic"
+                  title="Microphone"
+                  control={
+                    <SettingsSelect
+                      label="Microphone"
+                      value={d.mic || "default"}
+                      onValueChange={(v) => pref("mic", v === "default" ? "" : v)}
+                      options={[
+                        { value: "default", label: "System default" },
+                        ...d.mics.map((m) => ({ value: m.id, label: m.name })),
+                        // a chosen microphone that is unplugged stays chosen; dictation uses the default meanwhile
+                        ...(d.mic && !d.mics.some((m) => m.id === d.mic) ? [{ value: d.mic, label: "Not connected" }] : []),
+                      ]}
+                    />
+                  }
+                />
+              )}
               <Row id="dictation-file" title="File transcription" description="Transcribes an audio or video file on this Mac." control={open("file", "Open file transcription")} />
               <Row
                 id="dictation-sounds"
