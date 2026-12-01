@@ -195,7 +195,7 @@ describe("LocalIngestFunnel", () => {
     await flush();
 
     // Step 1: shows export notice, used vs unused split, Needs proxy pill, and disabled Continue because Slide needs re-attaching
-    expect(document.body.textContent).toContain("Exporting .otio needs every clip on this timeline");
+    expect(document.body.textContent).toContain("Exporting the timeline needs every clip on this timeline");
     expect(document.body.textContent).toContain("Used in this timeline (2)");
     expect(document.body.textContent).toContain("Unused dropped files (1)");
     expect(document.body.textContent).toContain("Needs proxy");
