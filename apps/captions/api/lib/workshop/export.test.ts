@@ -275,6 +275,8 @@ describe("per-account obsidian settings", () => {
     const pieces = obsidianPieces({ title: "Promo", status: "production" }, [reel, carousel, ad] as never, "2026-11-30", undefined, override);
     expect(pieces[0]!.markdown).toBe("---\ntype: script\ntags:\n  - workshop\n  - Video\nstage: \"🎥 Filming\"\nupdated: 2026-11-30\n---\nScript.\n");
     expect(pieces[1]!.media).toBe("Slides");
+    const titled = obsidianOverrideFrom({ ...parsed, template: "title: {{title}}" })!;
+    expect(obsidianPieces({ title: "Promo", status: "ready" }, [reel] as never, "2026-11-30", undefined, titled)[0]!.markdown).toBe("---\ntitle: Promo\n---\nScript.\n");
     expect(pieces[2]!.markdown).toContain("  - Paid Ad\n");
     expect(obsidianStatus("production", override.statuses)).toBe("🎥 Filming");
     expect(sessionStatusOf("🎥 Filming", override.statuses)).toBe("production");

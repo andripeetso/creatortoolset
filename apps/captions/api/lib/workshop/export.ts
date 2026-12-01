@@ -21,7 +21,7 @@ export interface ObsidianFormat {
 
 /**
  * Per-account Obsidian frontmatter settings (Settings → Content Workshop): the frontmatter as the vault writes it, with
- * {{date}}, {{status}} and {{media}} filled in per note, plus the values status and media take (read back on sync).
+ * {{date}}, {{status}}, {{media}} and {{title}} filled in per note, plus the values status and media take (read back on sync).
  */
 export interface ObsidianSettings {
   template: string;
@@ -77,8 +77,12 @@ export function setObsidianStatusLabels(labels: Record<string, string> | null): 
 const PLACEHOLDERS = { day: "{{date}}", status: "{{status}}", media: "{{media}}" } as const;
 
 /** The template filled in for one note, as a frontmatter block. */
-export function templateHead(template: string, piece: { day: string; status: string; media: string }): string {
-  const body = template.replaceAll(PLACEHOLDERS.day, piece.day).replaceAll(PLACEHOLDERS.status, piece.status).replaceAll(PLACEHOLDERS.media, piece.media);
+export function templateHead(template: string, piece: { day: string; status: string; media: string; title: string }): string {
+  const body = template
+    .replaceAll(PLACEHOLDERS.day, piece.day)
+    .replaceAll(PLACEHOLDERS.status, piece.status)
+    .replaceAll(PLACEHOLDERS.media, piece.media)
+    .replaceAll("{{title}}", piece.title);
   return `---\n${body}\n---\n`;
 }
 
@@ -254,7 +258,7 @@ export function obsidianPieces(
     const swap = (text: string) => text.replace(PICTURE_TOKEN, (_all, _alt: string, id: string) => (embed.has(id) ? `![[${embed.get(id)}]]` : ""));
     const media = activeFormat.media[kind] ?? GENERIC_FORMAT.media[kind]!;
     const piece = { kind, day, status: obsidianStatus(session.status, activeStatuses), media };
-    const head = override?.template ? templateHead(override.template, piece) : frontmatterBlock(activeFormat.frontmatter(piece));
+    const head = override?.template ? templateHead(override.template, { ...piece, title: session.title }) : frontmatterBlock(activeFormat.frontmatter(piece));
     const blocks = doc.blocks.map((b) => ({ text: swap(b.text) }));
     // carousel slides and ad versions both separate blocks with --- (a single version writes no ---)
     const markdown =

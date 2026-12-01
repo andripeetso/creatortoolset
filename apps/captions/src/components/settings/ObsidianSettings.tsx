@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,6 +29,85 @@ function ValueRow({ label, value, onChange }: { label: string; value: string; on
       <span className="truncate text-xs text-muted-foreground">{label}</span>
       <Input value={value} onChange={(ev) => onChange(ev.target.value)} required aria-label={label} className="h-7 text-xs" />
     </label>
+  );
+}
+
+/** The values a note fills in: the token, its chip, and the sample the preview shows. */
+const TOKENS = [
+  { token: "{{date}}", label: "Date" },
+  { token: "{{status}}", label: "Status" },
+  { token: "{{media}}", label: "Media" },
+  { token: "{{title}}", label: "Title" },
+] as const;
+const TOKEN_RE = /(\{\{(?:date|status|media|title)\}\})/g;
+
+/** The template as one note would get it: a reel being filmed, saved today. */
+function previewOf(f: ObsidianFormatSettings): string {
+  const sample: Record<string, string> = {
+    "{{date}}": new Date().toISOString().slice(0, 10),
+    "{{status}}": f.statuses.production,
+    "{{media}}": f.media.reel,
+    "{{title}}": "Morning routine",
+  };
+  return `---\n${f.template.replace(TOKEN_RE, (t) => sample[t] ?? t)}\n---`;
+}
+
+/** The template field: values go in by click (at the cursor) or by drag, and show as marked chips in the text. */
+function TemplateField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const insert = (token: string) => {
+    const el = ref.current;
+    const at = el ? el.selectionStart : value.length;
+    const end = el ? el.selectionEnd : value.length;
+    onChange(value.slice(0, at) + token + value.slice(end));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(at + token.length, at + token.length);
+    });
+  };
+  // the same box metrics on both layers, so the marks sit under the typed text
+  const box = "px-3 py-2 font-mono text-xs md:text-xs leading-5 whitespace-pre-wrap break-words";
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {TOKENS.map((t) => (
+          <button
+            key={t.token}
+            type="button"
+            draggable
+            onDragStart={(ev) => ev.dataTransfer.setData("text/plain", t.token)}
+            onClick={() => insert(t.token)}
+            title={`Insert ${t.token}`}
+            className="cursor-grab rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/20 active:cursor-grabbing"
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="relative rounded-md bg-background dark:bg-input/30">
+        <div aria-hidden className={`pointer-events-none absolute inset-0 overflow-hidden rounded-md border border-transparent text-foreground ${box}`}>
+          {value.split(TOKEN_RE).map((part, i) =>
+            i % 2 ? (
+              <span key={i} className="rounded-sm bg-primary/15 text-primary">
+                {part}
+              </span>
+            ) : (
+              part
+            ),
+          )}
+          {"\n"}
+        </div>
+        <Textarea
+          ref={ref}
+          value={value}
+          onChange={(ev) => onChange(ev.target.value)}
+          spellCheck={false}
+          required
+          aria-label="Frontmatter"
+          className={`relative resize-none bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -130,20 +209,7 @@ export function ObsidianSettings() {
                   saveFormat();
                 }}
               >
-                <div className="space-y-1">
-                  <Textarea
-                    value={draft.template}
-                    onChange={(ev) => edit({ ...draft, template: ev.target.value })}
-                    rows={Math.max(3, draft.template.split("\n").length + 1)}
-                    spellCheck={false}
-                    required
-                    aria-label="Frontmatter"
-                    className="font-mono text-xs"
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    <code className="font-mono">{"{{date}}"}</code>, <code className="font-mono">{"{{status}}"}</code> and <code className="font-mono">{"{{media}}"}</code> are filled in for each note.
-                  </p>
-                </div>
+                <TemplateField value={draft.template} onChange={(template) => edit({ ...draft, template })} />
                 <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
                   <div className="grid grid-cols-[7rem_1fr] items-center gap-x-2 gap-y-1">
                     <span className="col-span-2 text-xs font-medium text-foreground">{"{{status}}"}</span>
@@ -157,6 +223,10 @@ export function ObsidianSettings() {
                       <ValueRow key={k.id} label={k.label} value={draft.media[k.id]} onChange={(v) => edit({ ...draft, media: { ...draft.media, [k.id]: v } })} />
                     ))}
                   </div>
+                </div>
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-foreground">Preview</span>
+                  <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs leading-5 text-foreground">{previewOf(draft)}</pre>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="submit" size="sm">

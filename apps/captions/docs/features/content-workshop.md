@@ -64,7 +64,7 @@ Code: `api/workshop.ts` (routes), `api/lib/workshop/notes.ts` (rules, templates,
 - Settings → Content Workshop (`GET/PUT/DELETE /api/workshop/obsidian-format`, `$DATA_DIR/workshop/exports/<user>.obsidian.json`):
   **Obsidian exports** (off by default; on if custom exports already exist) switches the Workshop Export menu from plain
   Markdown (`export.md`) to Obsidian Markdown (`obsidian.md`) plus custom exports (`Edit exports…`). **Custom frontmatter**
-  (off by default) is the frontmatter written as is, any YAML, with `{{date}}`, `{{status}}` and `{{media}}` filled in, plus the
+  (off by default) is the frontmatter written as is, any YAML, with `{{date}}`, `{{status}}`, `{{media}}` and `{{title}}` filled in (chips insert them by click or drag), plus the
   value each status and kind (Reel, Carousel, Ad) takes; Obsidian Markdown, `{{frontmatter}}` in custom exports and plugin
   status sync use it. Settings saved before the template become one (`legacyTemplate`).
 - Exports (Export → Edit exports…, `$DATA_DIR/workshop/exports/<user>.json`): the built-in Obsidian Markdown first, then the
