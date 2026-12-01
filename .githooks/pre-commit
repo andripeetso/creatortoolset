@@ -8,7 +8,7 @@
 if [ "${ALLOW_NON_MAIN:-0}" != "1" ] && [ "$(git config --bool creatortoolset.lockMain 2>/dev/null)" = "true" ]; then
   git_dir="$(git rev-parse --path-format=absolute --git-dir)"
   common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
-  if [ "$git_dir" = "$common_dir" ]; then
+  if [ -n "$git_dir" ] && [ "$git_dir" = "$common_dir" ]; then
     branch="$(git symbolic-ref --short -q HEAD || echo DETACHED)"
     if [ "$branch" != "main" ]; then
       echo "pre-commit: primary checkout is locked to 'main' (currently on '$branch')." >&2
