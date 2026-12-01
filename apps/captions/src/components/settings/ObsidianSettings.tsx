@@ -3,6 +3,7 @@ import { RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import {
   getObsidianFormat,
   resetObsidianFormat,
@@ -12,7 +13,6 @@ import {
   type ObsidianFormatSettings,
   type ObsidianKind,
 } from "@/lib/workshop";
-import { frontmatterBlock } from "@/lib/workshop-markdown";
 import { Card, LoadingRow, markSave, Notice, Row, saveFailed, Section } from "./ui";
 import { msg } from "./helpers";
 
@@ -22,21 +22,12 @@ const KINDS: Array<{ id: ObsidianKind; label: string }> = [
   { id: "ad", label: "Ad" },
 ];
 
-function previewFrontmatter(f: ObsidianFormatSettings): string {
-  const lines: Array<[string, string]> = [];
-  if (f.dateProperty.trim()) lines.push([f.dateProperty.trim(), "2026-11-30"]);
-  if (f.detailsProperty.trim()) lines.push([f.detailsProperty.trim(), (f.details.reel ?? "").trim()]);
-  if (f.statusProperty.trim()) lines.push([f.statusProperty.trim(), f.statuses.production.trim()]);
-  if (f.mediaProperty.trim()) lines.push([f.mediaProperty.trim(), f.media.reel.trim()]);
-  return lines.length ? frontmatterBlock(lines).trimEnd() : "";
-}
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+/** One label beside its value: Workshop word on the left, the vault's word on the right. */
+function ValueRow({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   return (
-    <label className="block min-w-0 flex-1 space-y-1">
-      <span className="block text-xs font-medium text-foreground">{label}</span>
-      {children}
-      {hint && <span className="block text-[11px] text-muted-foreground">{hint}</span>}
+    <label className="contents">
+      <span className="truncate text-xs text-muted-foreground">{label}</span>
+      <Input value={value} onChange={(ev) => onChange(ev.target.value)} required aria-label={label} className="h-7 text-xs" />
     </label>
   );
 }
@@ -110,8 +101,6 @@ export function ObsidianSettings() {
     );
   };
 
-  const preview = draft ? previewFrontmatter(draft) : "";
-
   return (
     <Section title="Obsidian">
       <Card>
@@ -129,71 +118,56 @@ export function ObsidianSettings() {
               <Row
                 id="obsidian-custom-frontmatter"
                 title="Custom frontmatter"
-                description="Custom YAML property names, media values and status values for exported notes and plugin sync."
+                description="The frontmatter at the top of each exported and synced note."
                 control={<Switch checked={state.customFrontmatter} aria-label="Custom frontmatter" onCheckedChange={(customFrontmatter) => toggle({ customFrontmatter })} />}
               />
             )}
             {state.enabled && state.customFrontmatter && (
-              <div className="space-y-3 border-t border-border/50 px-3 py-3 sm:px-4">
-                <p className="text-xs text-muted-foreground">
-                  Applied to Obsidian Markdown, <code className="font-mono">{"{{frontmatter}}"}</code> in custom exports and plugin status sync. Leave a property name blank to omit it.
-                </p>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <Field label="Date property">
-                    <Input value={draft.dateProperty} onChange={(ev) => edit({ ...draft, dateProperty: ev.target.value })} placeholder="change" className="h-8 font-mono text-xs" />
-                  </Field>
-                  <Field label="Status property">
-                    <Input value={draft.statusProperty} onChange={(ev) => edit({ ...draft, statusProperty: ev.target.value })} placeholder="status" className="h-8 font-mono text-xs" />
-                  </Field>
-                  <Field label="Media property">
-                    <Input value={draft.mediaProperty} onChange={(ev) => edit({ ...draft, mediaProperty: ev.target.value })} placeholder="media" className="h-8 font-mono text-xs" />
-                  </Field>
-                  <Field label="Extra property" hint="Optional">
-                    <Input value={draft.detailsProperty} onChange={(ev) => edit({ ...draft, detailsProperty: ev.target.value })} placeholder="details" className="h-8 font-mono text-xs" />
-                  </Field>
+              <form
+                className="space-y-3 border-t border-border/50 px-3 py-3 sm:px-4"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  saveFormat();
+                }}
+              >
+                <div className="space-y-1">
+                  <Textarea
+                    value={draft.template}
+                    onChange={(ev) => edit({ ...draft, template: ev.target.value })}
+                    rows={Math.max(3, draft.template.split("\n").length + 1)}
+                    spellCheck={false}
+                    required
+                    aria-label="Frontmatter"
+                    className="font-mono text-xs"
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    <code className="font-mono">{"{{date}}"}</code>, <code className="font-mono">{"{{status}}"}</code> and <code className="font-mono">{"{{media}}"}</code> are filled in for each note.
+                  </p>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {KINDS.map((k) => (
-                    <Field key={k.id} label={`${k.label} media value`}>
-                      <Input value={draft.media[k.id]} onChange={(ev) => edit({ ...draft, media: { ...draft.media, [k.id]: ev.target.value } })} className="h-8 text-xs" />
-                    </Field>
-                  ))}
-                </div>
-                {draft.detailsProperty.trim() && (
-                  <div className="grid grid-cols-3 gap-2">
-                    {KINDS.map((k) => (
-                      <Field key={k.id} label={`${k.label} ${draft.detailsProperty.trim()}`} hint="Optional">
-                        <Input value={draft.details[k.id] ?? ""} onChange={(ev) => edit({ ...draft, details: { ...draft.details, [k.id]: ev.target.value } })} className="h-8 text-xs" />
-                      </Field>
-                    ))}
-                  </div>
-                )}
-                <div className="space-y-1.5">
-                  <span className="block text-xs font-medium text-foreground">Status values</span>
-                  <div className="grid grid-cols-2 gap-2">
+                <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
+                  <div className="grid grid-cols-[7rem_1fr] items-center gap-x-2 gap-y-1">
+                    <span className="col-span-2 text-xs font-medium text-foreground">{"{{status}}"}</span>
                     {SESSION_STATUSES.map((s) => (
-                      <Field key={s.id} label={s.label}>
-                        <Input value={draft.statuses[s.id]} onChange={(ev) => edit({ ...draft, statuses: { ...draft.statuses, [s.id]: ev.target.value } })} className="h-8 text-xs" />
-                      </Field>
+                      <ValueRow key={s.id} label={s.label} value={draft.statuses[s.id]} onChange={(v) => edit({ ...draft, statuses: { ...draft.statuses, [s.id]: v } })} />
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-[7rem_1fr] content-start items-center gap-x-2 gap-y-1">
+                    <span className="col-span-2 text-xs font-medium text-foreground">{"{{media}}"}</span>
+                    {KINDS.map((k) => (
+                      <ValueRow key={k.id} label={k.label} value={draft.media[k.id]} onChange={(v) => edit({ ...draft, media: { ...draft.media, [k.id]: v } })} />
                     ))}
                   </div>
                 </div>
-                {preview && (
-                  <div className="space-y-1">
-                    <span className="block text-xs font-medium text-foreground">Preview (Reel · In Production)</span>
-                    <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px] leading-relaxed text-foreground">{preview}</pre>
-                  </div>
-                )}
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" onClick={saveFormat} disabled={!dirty}>
-                    Save format
+                  <Button type="submit" size="sm">
+                    Save
                   </Button>
-                  <Button variant="ghost" size="sm" onClick={reset}>
+                  <Button type="button" variant="ghost" size="sm" onClick={reset}>
                     <RotateCcw /> Reset to default
                   </Button>
                 </div>
                 {error && <Notice tone="error">{error}</Notice>}
-              </div>
+              </form>
             )}
           </>
         )}

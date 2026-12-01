@@ -198,11 +198,7 @@ describe("Per-account Obsidian format", () => {
     enabled: boolean;
     customFrontmatter: boolean;
     format: {
-      dateProperty: string;
-      statusProperty: string;
-      mediaProperty: string;
-      detailsProperty: string;
-      details: Record<string, string>;
+      template: string;
       media: { reel: string; carousel: string; ad: string };
       statuses: Record<string, string>;
     };
@@ -218,16 +214,12 @@ describe("Per-account Obsidian format", () => {
     expect(on.enabled).toBe(true);
     expect(on.customFrontmatter).toBe(false);
 
-    // validation rejects bad property names
-    expect((await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: true, format: { ...initial.format, statusProperty: "bad:key" } }, "alex")).status).toBe(400);
+    // validation rejects an empty template
+    expect((await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: true, format: { ...initial.format, template: " " } }, "alex")).status).toBe(400);
 
     const custom = {
       ...initial.format,
-      dateProperty: "updated",
-      detailsProperty: "note_kind",
-      details: { carousel: "DECK" },
-      statusProperty: "stage",
-      mediaProperty: "format",
+      template: "updated: {{date}}\nnote_kind:\nstage: {{status}}\nformat: {{media}}",
       media: { reel: "Video", carousel: "Slides", ad: "Paid Ad" },
       statuses: { ...initial.format.statuses, production: "Shooting" },
     };

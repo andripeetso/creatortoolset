@@ -19,13 +19,12 @@ export interface ObsidianFormat {
   frontmatter: (piece: { kind: ObsidianKind; day: string; status: string; media: string }) => Array<[string, string]>;
 }
 
-/** Per-account Obsidian frontmatter settings (Export → Edit exports…). */
+/**
+ * Per-account Obsidian frontmatter settings (Settings → Content Workshop): the frontmatter as the vault writes it, with
+ * {{date}}, {{status}} and {{media}} filled in per note, plus the values status and media take (read back on sync).
+ */
 export interface ObsidianSettings {
-  dateProperty: string;
-  statusProperty: string;
-  mediaProperty: string;
-  detailsProperty: string;
-  details: Partial<Record<ObsidianKind, string>>;
+  template: string;
   media: Record<ObsidianKind, string>;
   statuses: Record<SessionStatus, string>;
 }
@@ -33,6 +32,8 @@ export interface ObsidianSettings {
 export interface ObsidianOverride {
   format: ObsidianFormat;
   statuses: Map<string, string>;
+  /** The account's frontmatter template; set, it replaces format.frontmatter. */
+  template?: string;
 }
 
 const GENERIC_FORMAT: ObsidianFormat = {
@@ -73,31 +74,21 @@ export function setObsidianStatusLabels(labels: Record<string, string> | null): 
   statusLabels = new Map(Object.entries(labels ? { ...GENERIC_STATUS, ...labels } : GENERIC_STATUS));
 }
 
-/** Current effective settings (plug-in format if installed, else generic), used to seed the Edit exports… form. */
+const PLACEHOLDERS = { day: "{{date}}", status: "{{status}}", media: "{{media}}" } as const;
+
+/** The template filled in for one note, as a frontmatter block. */
+export function templateHead(template: string, piece: { day: string; status: string; media: string }): string {
+  const body = template.replaceAll(PLACEHOLDERS.day, piece.day).replaceAll(PLACEHOLDERS.status, piece.status).replaceAll(PLACEHOLDERS.media, piece.media);
+  return `---\n${body}\n---\n`;
+}
+
+/** Current effective settings (plug-in format if installed, else generic), used to seed the Settings form. */
 export function defaultObsidianSettings(): ObsidianSettings {
-  const probe = (kind: ObsidianKind) => format.frontmatter({ kind, day: "__DAY__", status: "__STATUS__", media: "__MEDIA__" });
-  const lines = probe("reel");
-  const keyOf = (sentinel: string) => lines.find(([, v]) => v === sentinel)?.[0] ?? "";
-  const dateProperty = keyOf("__DAY__");
-  const statusProperty = keyOf("__STATUS__");
-  const mediaProperty = keyOf("__MEDIA__");
-  const known = new Set([dateProperty, statusProperty, mediaProperty].filter(Boolean));
-  const detailsProperty = lines.find(([k]) => !known.has(k))?.[0] ?? "";
-  const details: Partial<Record<ObsidianKind, string>> = {};
-  if (detailsProperty) {
-    for (const kind of OBSIDIAN_KINDS) {
-      const value = probe(kind).find(([k]) => k === detailsProperty)?.[1] ?? "";
-      if (value) details[kind] = value;
-    }
-  }
   const statuses = {} as Record<SessionStatus, string>;
   for (const s of SESSION_STATUSES) statuses[s] = statusLabels.get(s) ?? GENERIC_STATUS[s];
+  const lines = format.frontmatter({ kind: "reel", ...PLACEHOLDERS });
   return {
-    dateProperty,
-    statusProperty,
-    mediaProperty,
-    detailsProperty,
-    details,
+    template: frontmatterBlock(lines).slice(4, -5),
     media: {
       reel: format.media.reel,
       carousel: format.media.carousel,
@@ -107,10 +98,18 @@ export function defaultObsidianSettings(): ObsidianSettings {
   };
 }
 
-function cleanProp(raw: unknown): string {
-  const s = typeof raw === "string" ? raw.trim().slice(0, 80) : "";
-  if (/[:\r\n]/.test(s)) throw new Error("Frontmatter property names cannot contain colons or line breaks");
-  return s;
+/** A template saved before the template existed: its property names and extra value, in their old order. */
+function legacyTemplate(f: Record<string, unknown>): string | undefined {
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  if (!("dateProperty" in f || "statusProperty" in f || "mediaProperty" in f || "detailsProperty" in f)) return undefined;
+  const details = (f.details && typeof f.details === "object" ? f.details : {}) as Record<string, unknown>;
+  const lines: Array<[string, string]> = [];
+  if (str(f.dateProperty)) lines.push([str(f.dateProperty), PLACEHOLDERS.day]);
+  // shortcut: one template for every kind, so a per-kind extra value keeps the reel's
+  if (str(f.detailsProperty)) lines.push([str(f.detailsProperty), str(details.reel)]);
+  if (str(f.statusProperty)) lines.push([str(f.statusProperty), PLACEHOLDERS.status]);
+  if (str(f.mediaProperty)) lines.push([str(f.mediaProperty), PLACEHOLDERS.media]);
+  return lines.length ? frontmatterBlock(lines).slice(4, -5) : undefined;
 }
 
 function cleanVal(raw: unknown): string {
@@ -123,34 +122,25 @@ function cleanVal(raw: unknown): string {
 export function parseObsidianSettings(raw: unknown): ObsidianSettings {
   if (!raw || typeof raw !== "object") throw new Error("Obsidian format must be an object");
   const r = raw as Record<string, unknown>;
-  const dateProperty = cleanProp(r.dateProperty);
-  const statusProperty = cleanProp(r.statusProperty);
-  const mediaProperty = cleanProp(r.mediaProperty);
-  const detailsProperty = cleanProp(r.detailsProperty);
-  if (!dateProperty && !statusProperty && !mediaProperty && !detailsProperty) {
-    throw new Error("Set at least one frontmatter property");
-  }
+  const template = (typeof r.template === "string" ? r.template : "").replace(/\r\n?/g, "\n").replace(/^\n+|\s+$/g, "");
+  if (!template.trim()) throw new Error("Frontmatter is empty");
+  if (template.length > 4000) throw new Error("Frontmatter is too long");
+  if (/^---\s*$/m.test(template)) throw new Error("Leave out the --- lines");
   const rawMedia = (r.media && typeof r.media === "object" ? r.media : {}) as Record<string, unknown>;
   const media = {} as Record<ObsidianKind, string>;
   for (const kind of OBSIDIAN_KINDS) {
     const v = cleanVal(rawMedia[kind]);
-    if (!v) throw new Error("Fill in a media label for reel, carousel and ad");
+    if (!v) throw new Error("Fill in a media value for reel, carousel and ad");
     media[kind] = v;
   }
   const rawStatuses = (r.statuses && typeof r.statuses === "object" ? r.statuses : {}) as Record<string, unknown>;
   const statuses = {} as Record<SessionStatus, string>;
   for (const s of SESSION_STATUSES) {
     const v = cleanVal(rawStatuses[s]);
-    if (!v) throw new Error("Fill in a label for every status");
+    if (!v) throw new Error("Fill in a value for every status");
     statuses[s] = v;
   }
-  const rawDetails = (r.details && typeof r.details === "object" ? r.details : {}) as Record<string, unknown>;
-  const details: Partial<Record<ObsidianKind, string>> = {};
-  for (const kind of OBSIDIAN_KINDS) {
-    const v = cleanVal(rawDetails[kind]);
-    if (v) details[kind] = v;
-  }
-  return { dateProperty, statusProperty, mediaProperty, detailsProperty, details, media, statuses };
+  return { template, media, statuses };
 }
 
 /** Per-account Obsidian export switches and saved custom frontmatter. */
@@ -170,25 +160,13 @@ export function normalizeObsidianConfig(raw: unknown, hasCustomExports = false):
   let format: ObsidianSettings | undefined;
   if (r.format && typeof r.format === "object") {
     const base = defaultObsidianSettings();
-    const f = r.format as Partial<ObsidianSettings>;
-    const str = (v: unknown, fallback: string) => (typeof v === "string" ? v : fallback);
+    const f = r.format as Record<string, unknown> & Partial<ObsidianSettings>;
     const media = { ...base.media };
     for (const k of OBSIDIAN_KINDS) if (typeof f.media?.[k] === "string" && f.media[k].trim()) media[k] = f.media[k];
     const statuses = { ...base.statuses };
     for (const s of SESSION_STATUSES) if (typeof f.statuses?.[s] === "string" && f.statuses[s].trim()) statuses[s] = f.statuses[s];
-    const details: Partial<Record<ObsidianKind, string>> = {};
-    if (f.details && typeof f.details === "object") {
-      for (const k of OBSIDIAN_KINDS) if (typeof f.details[k] === "string" && f.details[k].trim()) details[k] = f.details[k];
-    }
-    format = {
-      dateProperty: str(f.dateProperty, base.dateProperty),
-      statusProperty: str(f.statusProperty, base.statusProperty),
-      mediaProperty: str(f.mediaProperty, base.mediaProperty),
-      detailsProperty: str(f.detailsProperty, base.detailsProperty),
-      details,
-      media,
-      statuses,
-    };
+    const template = typeof f.template === "string" && f.template.trim() ? f.template : (legacyTemplate(f) ?? base.template);
+    format = { template, media, statuses };
   }
   return {
     enabled: r.enabled === true,
@@ -202,17 +180,8 @@ export function obsidianOverrideFrom(settings: ObsidianSettings | null): Obsidia
   if (!settings) return undefined;
   return {
     statuses: new Map(Object.entries(settings.statuses)),
-    format: {
-      media: settings.media,
-      frontmatter: ({ kind, day, status, media }) => {
-        const out: Array<[string, string]> = [];
-        if (settings.dateProperty) out.push([settings.dateProperty, day]);
-        if (settings.detailsProperty) out.push([settings.detailsProperty, settings.details[kind] ?? ""]);
-        if (settings.statusProperty) out.push([settings.statusProperty, status]);
-        if (settings.mediaProperty) out.push([settings.mediaProperty, media]);
-        return out;
-      },
-    },
+    format: { media: settings.media, frontmatter: GENERIC_FORMAT.frontmatter },
+    template: settings.template,
   };
 }
 
@@ -284,7 +253,8 @@ export function obsidianPieces(
     // a picture that is gone leaves nothing behind
     const swap = (text: string) => text.replace(PICTURE_TOKEN, (_all, _alt: string, id: string) => (embed.has(id) ? `![[${embed.get(id)}]]` : ""));
     const media = activeFormat.media[kind] ?? GENERIC_FORMAT.media[kind]!;
-    const head = frontmatterBlock(activeFormat.frontmatter({ kind, day, status: obsidianStatus(session.status, activeStatuses), media }));
+    const piece = { kind, day, status: obsidianStatus(session.status, activeStatuses), media };
+    const head = override?.template ? templateHead(override.template, piece) : frontmatterBlock(activeFormat.frontmatter(piece));
     const blocks = doc.blocks.map((b) => ({ text: swap(b.text) }));
     // carousel slides and ad versions both separate blocks with --- (a single version writes no ---)
     const markdown =

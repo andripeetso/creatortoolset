@@ -536,13 +536,9 @@ export interface WorkshopExport {
 }
 export type ObsidianKind = "reel" | "carousel" | "ad";
 
-/** Per-account Obsidian frontmatter settings (Export → Edit exports…). */
+/** Per-account Obsidian frontmatter: the template ({{date}}, {{status}}, {{media}}) and the values status and media take. */
 export interface ObsidianFormatSettings {
-  dateProperty: string;
-  statusProperty: string;
-  mediaProperty: string;
-  detailsProperty: string;
-  details: Partial<Record<ObsidianKind, string>>;
+  template: string;
   media: Record<ObsidianKind, string>;
   statuses: Record<SessionStatus, string>;
 }
