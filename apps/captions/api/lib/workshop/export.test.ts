@@ -299,13 +299,14 @@ describe("per-account obsidian settings", () => {
     );
   });
 
-  it("every kind of piece but Anything else becomes a note, with its own media value", () => {
+  it("every kind of piece becomes a note (Anything else only alone), with its own media value", () => {
     setObsidianStatusLabels(null);
     setObsidianFormat(null);
     const youtube = { id: "y1", kind: "youtube", title: "YouTube script", blocks: [{ id: "b1", text: "Intro.\n\nPart one.", author: "user", at: 0 }] };
     const free = { id: "f1", kind: "free", title: "Draft", blocks: [{ id: "b1", text: "Loose idea.", author: "user", at: 0 }] };
     const notes = obsidianPieces({ title: "Launch", status: "ready" }, [reel, youtube, free] as never, "2026-11-30");
     expect(notes.map((n) => n.filename)).toEqual(["Launch-Reel.md", "Launch-YouTube.md"]);
+    expect(obsidianPieces({ title: "Launch", status: "ready" }, [free] as never, "2026-11-30").map((n) => n.filename)).toEqual(["Launch.md"]);
     expect(notes[1]!.markdown).toBe("---\nchange: 2026-11-30\nstatus: Ready\nmedia: youtube\n---\nIntro.\n\nPart one.\n");
   });
 

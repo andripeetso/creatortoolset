@@ -236,8 +236,9 @@ export function obsidianPieces(
   override?: ObsidianOverride,
 ): ObsidianPiece[] {
   const worded = (kind: Document["kind"]) => docs.find((d) => d.kind === kind && d.blocks.some((b) => b.text.trim()));
-  // "Anything else" stays out: a draft beside a reel would rename the reel's note to <title>-Reel.md in the vault
-  const pieces = OBSIDIAN_KINDS.filter((k) => k !== "free").map(worded).filter((d): d is Document => !!d);
+  let pieces = OBSIDIAN_KINDS.map(worded).filter((d): d is Document => !!d);
+  // "Anything else" goes only alone: beside a reel it would rename the reel's note to <title>-Reel.md in the vault
+  if (pieces.length > 1) pieces = pieces.filter((d) => d.kind !== "free");
   const base = obsidianFilename(session.title).replace(/\.md$/, "");
   const activeFormat = override?.format ?? format;
   const activeStatuses = override?.statuses;
