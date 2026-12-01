@@ -17,7 +17,7 @@ export function useThrow(target: RefObject<HTMLElement | null>, canDock: boolean
   const dragged = useRef(false);
 
   const onPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.ctrlKey) return;
     // the header's own buttons are buttons, not handles
     const hit = (e.target as HTMLElement).closest("button,a,input,textarea");
     if (hit && hit !== e.currentTarget) return;

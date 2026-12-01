@@ -76,6 +76,10 @@ export const persistHomeGlow = (on: boolean) => persistFlag(HOME_GLOW_KEY, on);
 const CHAT_WAVE_KEY = "appearance:chat-wave";
 export const storedChatWave = () => storedFlag(CHAT_WAVE_KEY);
 export const persistChatWave = (on: boolean) => persistFlag(CHAT_WAVE_KEY, on);
+/** The floating assistant button in the corner; on unless switched off in Settings → Appearance. */
+const CHAT_BUBBLE_KEY = "appearance:chat-bubble";
+export const storedChatBubble = () => storedFlag(CHAT_BUBBLE_KEY);
+export const persistChatBubble = (on: boolean) => persistFlag(CHAT_BUBBLE_KEY, on);
 
 export function storedOwnColour(): string {
   try {
@@ -94,13 +98,13 @@ export function persistOwnColour(colour: string): void {
   persistProjectTint(false);
 }
 
-export function useAppearance(): { projectTint: boolean; homeGlow: boolean; chatWave: boolean; ownColour: string } {
+export function useAppearance(): { projectTint: boolean; homeGlow: boolean; chatWave: boolean; chatBubble: boolean; ownColour: string } {
   const key = useSyncExternalStore(
     (cb) => {
       window.addEventListener(APPEARANCE_EVENT, cb);
       return () => window.removeEventListener(APPEARANCE_EVENT, cb);
     },
-    () => `${+storedProjectTint()}${+storedHomeGlow()}${+storedChatWave()}${storedOwnColour()}`,
+    () => `${+storedProjectTint()}${+storedHomeGlow()}${+storedChatWave()}${+storedChatBubble()}${storedOwnColour()}`,
   );
-  return { projectTint: key[0] === "1", homeGlow: key[1] === "1", chatWave: key[2] === "1", ownColour: key.slice(3) };
+  return { projectTint: key[0] === "1", homeGlow: key[1] === "1", chatWave: key[2] === "1", chatBubble: key[3] === "1", ownColour: key.slice(4) };
 }

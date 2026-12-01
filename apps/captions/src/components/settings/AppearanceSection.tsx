@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { BROWSE_TOOLS, BROWSE_VIEWS, persistDefaultView, resetDefaultViews, useDefaultViews, type BrowseTool } from "@/components/browse/views";
 import { canUse, canUseTile, useMe } from "@/lib/auth";
 import { canRecordScreen } from "@/lib/mac-record";
-import { persistChatWave, persistHomeGlow, persistOwnColour, persistProjectTint, useAppearance } from "@/lib/settings";
+import { persistChatBubble, persistChatWave, persistHomeGlow, persistOwnColour, persistProjectTint, useAppearance } from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { isHexColour, PROJECT_COLORS, projectColor, useWorkspace, type ProjectColor } from "@/lib/workspace";
 import { persistClipView, useClipView, type ClipView } from "@/pages/library/clip";
@@ -58,10 +58,10 @@ function Preview({ look }: { look: Look }) {
   );
 }
 
-/** Settings → Appearance: the theme, the colour, the chat-mode wave, and what a Media Library clip opens in. */
+/** Settings → Appearance: the theme, the colour, chat-mode options, and what a Media Library clip opens in. */
 export function AppearanceSection() {
   const { choice, setChoice, dark } = useShareTheme();
-  const { chatWave } = useAppearance();
+  const { chatBubble, chatWave } = useAppearance();
   const clipView = useClipView();
   return (
     <>
@@ -108,6 +108,12 @@ export function AppearanceSection() {
 
       <Section title="Chat mode">
         <Card>
+          <Row
+            id="chat-bubble"
+            title="Floating chat button"
+            description="The corner button to open the assistant. Still appears if a reply needs your approval."
+            control={<Switch checked={chatBubble} aria-label="Floating chat button" onCheckedChange={(on) => void markSave(persistChatBubble(on))} />}
+          />
           <Row
             id="chat-wave"
             title="Transition effect"

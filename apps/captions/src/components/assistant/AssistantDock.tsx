@@ -27,11 +27,13 @@ import {
   sendAnswer,
   useAssistant,
 } from "@/lib/assistant";
+import { toast } from "sonner";
 import { bareNow, leavesChat, useChatMode, useChatModeKey, useChatModeLayout, washTo } from "@/lib/chat-mode";
 import { historyDepth } from "@/lib/history-depth";
 import { cornerOf, storePlace, storedPlace, type Corner, type Place } from "@/lib/dock-place";
 import { pageContext } from "@/lib/page-context";
 import { speak, stopSpeaking, unlockAudio, useReadAloud } from "@/lib/read-aloud";
+import { persistChatBubble, useAppearance } from "@/lib/settings";
 import { onTopic } from "@/lib/sync";
 import { cn } from "@/lib/utils";
 import { whenSaid } from "@/lib/when-said";
@@ -188,13 +190,17 @@ export function AssistantDock() {
   const remind = !!setup && left.length > 0 && remindersOn(setup, reminders);
   // Hide pressed: the question, then what was answered (its reply stays until the chat is next drawn)
   const [hiding, setHiding] = useState<"ask" | RemindLater | null>(null);
+  const { chatBubble } = useAppearance();
   // the bubble's own Hide (its right-click menu): off until the page is next loaded, the chat is opened another way
-  // (chat mode, Send back) or a reply needs reading
+  // (chat mode, Send back) or a reply needs reading; Settings → Appearance can also turn it off permanently
   const [bubbleOff, setBubbleOff] = useState(false);
   useEffect(() => {
     if (collapsed) setHiding(null);
-    else setBubbleOff(false);
-  }, [collapsed]);
+    if (!collapsed || chatMode) setBubbleOff(false);
+  }, [collapsed, chatMode]);
+  useEffect(() => {
+    if (chatBubble) setBubbleOff(false);
+  }, [chatBubble]);
   const welcome = useWelcome({
     open: !collapsed || chatMode,
     eligible: !!view && !!setup && talk !== "chat" && setupFinished(setup) && view.messages.length === 0,
@@ -738,7 +744,7 @@ export function AssistantDock() {
   const corner = cornerOf(place);
 
   if (collapsed && !chatMode) {
-    if (bubbleOff && !unread) return null;
+    if ((!chatBubble && !asking) || (bubbleOff && !unread)) return null;
     return (
       <ContextMenu>
         <ContextMenuTrigger asChild>
@@ -780,7 +786,19 @@ export function AssistantDock() {
         {/* over the bubble (z-55), which it opens on */}
         <ContextMenuContent className="z-[60]">
           {/* read first: an unread reply would bring it straight back */}
-          <ContextMenuItem onSelect={() => { setSeenId(last?.id ?? null); setBubbleOff(true); }}>Hide until restart</ContextMenuItem>
+          <ContextMenuItem disabled={asking} onSelect={() => { setSeenId(last?.id ?? null); setBubbleOff(true); }}>Hide until restart</ContextMenuItem>
+          {chatBubble && (
+            <ContextMenuItem
+              disabled={asking}
+              onSelect={() => {
+                setSeenId(last?.id ?? null);
+                persistChatBubble(false);
+                toast("Chat button turned off", { description: "Turn it back on in Settings → Appearance." });
+              }}
+            >
+              Turn off
+            </ContextMenuItem>
+          )}
         </ContextMenuContent>
         {/* the one "I'm here if you need me" after the welcome, once */}
         {welcome.pillDue && <WelcomePill corner={corner} onOpen={openAssistant} onDone={welcome.pillDone} />}

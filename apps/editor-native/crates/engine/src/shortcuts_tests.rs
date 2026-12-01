@@ -15,6 +15,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn with_ui_commands(s: &mut Session) {
     s.shortcuts.register_external(vec![
         CommandInfo::new("playback.toggle", "Play/Stop", &[], Some("Space")),
+        CommandInfo::new("playback.reverse", "Shuttle Left", &[], Some("J")),
         CommandInfo::new("playback.forward", "Shuttle Right", &[], Some("L")),
         CommandInfo::new("playback.slowForward", "Shuttle Slow Right", &[], None),
         CommandInfo::new("playback.playAround", "Play Around", &[], None),
@@ -434,13 +435,20 @@ fn creator_toolset_keys_start_only_where_no_set_was_saved() {
     let mut s = Session::default();
     with_ui_commands(&mut s);
     s.shortcuts.start_with(crate::shortcuts::CREATOR_PRESET);
-    for (key, command) in
-        [("Q", "trim.ripplePrevious"), ("W", "sequence.addEdit"), ("E", "trim.rippleNext"), ("2", "playback.toggle"), ("3", "playback.forward")]
-    {
+    for (key, command) in [
+        ("Q", "trim.ripplePrevious"),
+        ("W", "sequence.addEdit"),
+        ("E", "trim.rippleNext"),
+        ("1", "playback.reverse"),
+        ("2", "playback.toggle"),
+        ("3", "playback.forward"),
+    ] {
         assert_eq!(on(&s, key).as_deref(), Some(command), "{key}");
     }
     // the keys they stand beside still work
+    assert_eq!(on(&s, "J").as_deref(), Some("playback.reverse"));
     assert_eq!(on(&s, "Space").as_deref(), Some("playback.toggle"));
+    assert_eq!(on(&s, "L").as_deref(), Some("playback.forward"));
     assert_eq!(on(&s, "Cmd+K").as_deref(), Some("sequence.addEdit"));
     // someone who changed their keys keeps them
     let dir = temp_dir("creator");
