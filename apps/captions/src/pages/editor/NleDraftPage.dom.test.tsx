@@ -467,15 +467,18 @@ describe("the public timeline page on the editor", () => {
 
       // Download timeline (.otio), in the bar's More menu, intercepts the download and opens the guided funnel in export mode
       await act(async () => void host.querySelector('button[aria-label="More"]')!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+      const menuEl = document.querySelector<HTMLElement>('[role="menu"]')!;
+      expect(menuEl.firstElementChild?.getAttribute("role")).not.toBe("separator");
+      expect(menuEl.textContent).toContain("Export timeline");
       const otioItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((a) => a.textContent?.includes(".otio"))!;
       expect(otioItem).toBeTruthy();
       const menu = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((a) => a.textContent).join("|");
-      expect(menu).toMatch(/\.fcpxml.*\.xml/);
+      expect(menu).toMatch(/\.fcpxml.*\.otio.*\.xml/);
       expect(menu).not.toMatch(/Send back/);
       await act(async () => otioItem.click());
       await flush();
       expect(document.body.textContent).toContain("Process & ingest to Media Library");
-      expect(document.body.textContent).toContain("Exporting .otio needs every clip on this timeline");
+      expect(document.body.textContent).toContain("Exporting the timeline needs every clip on this timeline");
       expect(document.body.textContent).toContain("raw-take");
       expect(document.body.textContent).toContain("card");
     } finally {

@@ -81,8 +81,8 @@ mod ffi {
         let wake: Wake = Arc::default();
         let slot = Arc::clone(&wake);
         let editor = Editor::new(&config, &wgpu, &instance, surface, move || {
-            let set = *slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((call, user)) = set {
+            let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((call, user)) = *guard {
                 call(user as *mut c_void);
             }
         })?;

@@ -620,17 +620,34 @@ impl FrameServer {
         }
     }
 
-    /// Drops every cached frame (a closed project's frames are no use to the next).
+    /// Drops every cached frame (CPU and GPU plans) and cancels queued/in-flight work
+    /// (a closed project's frames are no use to the next).
     pub fn clear_cache(&self) {
-        let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
-        c.map = HashMap::new();
-        c.bytes = 0;
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        for (_, cancel, _, _) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        {
+            let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
+            c.map = HashMap::new();
+            c.bytes = 0;
+        }
+        {
+            let mut p = self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner);
+            p.map = HashMap::new();
+            p.bytes = 0;
+        }
     }
 
     /// (bytes cached, budget).
     pub fn cache_usage(&self) -> (usize, usize) {
         let c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
         (c.bytes, c.budget)
+    }
+
+    /// Number of cached GPU frame plans (tests, diagnostics).
+    pub fn plan_cache_count(&self) -> usize {
+        self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.len()
     }
 
     pub fn new(pool: Arc<MediaPool>, services: Arc<dyn Services>, previews: Arc<PreviewStore>, workers: usize) -> Self {

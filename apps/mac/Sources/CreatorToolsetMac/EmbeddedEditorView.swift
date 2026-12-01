@@ -68,6 +68,8 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     private let embed: FilmcraftEmbed
     private let metal = CAMetalLayer()
     private var editor: UnsafeMutableRawPointer?
+    /// Retained self-pointer handed to Rust's wake callback; released on the main queue after destroy.
+    private var wakeBox: UnsafeMutableRawPointer?
     /// The web view over this one: it says which points are the editor's (AppWebView.editorTakes).
     weak var page: AppWebView?
 
@@ -104,8 +106,9 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
                           userInfo: [NSLocalizedDescriptionKey: "Could not start the editor" + (why.isEmpty ? "" : ": \(why)")])
         }
         editor = made
-        // never released: a wake already on its way to the main thread may arrive after destroy
-        embed.setWake(made, editorWoke, Unmanaged.passRetained(self).toOpaque())
+        let box = Unmanaged.passRetained(self).toOpaque()
+        wakeBox = box
+        embed.setWake(made, editorWoke, box)
         told = (size, scale)
         sizeChanged()
         send(["t": "visible", "on": seen])
@@ -118,11 +121,25 @@ final class EmbeddedEditorView: NSView, NSTextInputClient {
     func destroy() -> Bool {
         guard let editor, !calling else { return false }
         self.editor = nil
+        watching.forEach(NotificationCenter.default.removeObserver)
+        watching = []
         link?.invalidate()
+        link = nil
         late?.invalidate()
+        late = nil
         sleeping?.invalidate()
+        sleeping = nil
         embed.setWake(editor, nil, nil)
         embed.destroy(editor)
+        if let box = wakeBox {
+            wakeBox = nil
+            // Rust holds its wake lock across `editorWoke` and cleared the slot above, so no new
+            // main-queue wake can be enqueued after this point; main-queue FIFO runs any already-queued
+            // wakes ahead of this release, then frees the view and its CAMetalLayer.
+            DispatchQueue.main.async {
+                Unmanaged<EmbeddedEditorView>.fromOpaque(box).release()
+            }
+        }
         return true
     }
 

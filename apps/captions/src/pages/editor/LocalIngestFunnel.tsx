@@ -604,7 +604,7 @@ function SelectFilesStep({
     <div className="flex flex-col gap-3">
       {reason === "export" && (
         <div role="status" className="rounded-md border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs text-violet-200">
-          Exporting .otio needs every clip on this timeline to be in the Media Library first.
+          Exporting the timeline needs every clip on this timeline to be in the Media Library first.
         </div>
       )}
 
@@ -678,7 +678,7 @@ function SelectFilesStep({
 
       {reason === "export" && uncheckedUsedCount > 0 && (
         <div className="text-xs text-amber-300">
-          Select all {used.length} clips used in this timeline to complete .otio export.
+          Select all {used.length} clips used in this timeline to complete timeline export.
         </div>
       )}
 
@@ -854,7 +854,7 @@ function SetupOptionsStep({
             </label>
             <span className="text-xs text-zinc-500">
               {mustSave
-                ? "Required before exporting .otio so the server has the updated timeline."
+                ? "Required before exporting the timeline so the server has the updated timeline."
                 : "Saves the updated timeline and queues a preview render once all clips finish."}
             </span>
           </span>

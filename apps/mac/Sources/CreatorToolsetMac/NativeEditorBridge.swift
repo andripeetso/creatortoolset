@@ -367,6 +367,7 @@ final class NativeEditorBridge {
     private var pollTask: Task<Void, Never>?
     private var pollingInFlight = false
     private var sessionGeneration: UInt64 = 0
+    private var librarySearchGeneration: UInt64 = 0
     private var eventTasks: [UUID: Task<Void, Never>] = [:]
 
     private(set) var activeEditId: String?
@@ -528,6 +529,7 @@ final class NativeEditorBridge {
         }
 
         sessionGeneration &+= 1
+        librarySearchGeneration &+= 1
         let gen = sessionGeneration
         stopPolling()
         cancelEventTasks()
@@ -652,6 +654,7 @@ final class NativeEditorBridge {
 
     func closeSession() async {
         sessionGeneration &+= 1
+        librarySearchGeneration &+= 1
         stopPolling()
         cancelEventTasks()
         let prevEdit = activeEditId
@@ -695,10 +698,15 @@ final class NativeEditorBridge {
     /// The app quits (`AppDelegate.applicationShouldTerminate` / `willTerminateNotification`): the editor goes with it.
     func terminateSynchronously() {
         sessionGeneration &+= 1
+        librarySearchGeneration &+= 1
+        unloadTask?.cancel()
+        unloadTask = nil
         stopPolling()
         cancelEventTasks()
         webView?.editorOpen = false
         editorView?.destroy()
+        webView?.editorView = nil
+        editorView = nil
         controlPort = nil
         controlToken = nil
         clearSessionState()
@@ -1118,14 +1126,21 @@ final class NativeEditorBridge {
         guard let port = controlPort, let token = controlToken else { return }
         let query = ((event["query"] as? String) ?? (event["q"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cursor = event["cursor"] as? String
+        let isAppend = cursor.map { !$0.isEmpty } ?? false
+        if !isAppend {
+            librarySearchGeneration &+= 1
+        }
+        let searchGen = librarySearchGeneration
 
         func sendError(_ message: String) async {
-            guard sessionGeneration == generation, isRunning else { return }
+            guard sessionGeneration == generation, librarySearchGeneration == searchGen, isRunning else { return }
+            var params: [String: Any] = ["query": query, "items": [], "error": message]
+            if isAppend { params["append"] = true }
             _ = try? await NativeEditorRPC.call(
                 port: port,
                 token: token,
                 method: "ct.library.set",
-                params: ["query": query, "items": [], "error": message]
+                params: params
             )
         }
 
@@ -1133,12 +1148,12 @@ final class NativeEditorBridge {
             await sendError("No matching server connection available.")
             return
         }
-        guard sessionGeneration == generation else { return }
+        guard sessionGeneration == generation, librarySearchGeneration == searchGen else { return }
 
         var libId = (event["libraryId"] as? String) ?? activeLibraryId
         if libId == nil {
             libId = await discoverLibraryId(site: site, workspaceId: activeWorkspaceId)
-            guard sessionGeneration == generation else { return }
+            guard sessionGeneration == generation, librarySearchGeneration == searchGen else { return }
             activeLibraryId = libId
         }
         guard let libId, isValidNativeEditorID(libId) else {
@@ -1149,13 +1164,17 @@ final class NativeEditorBridge {
         let path = Self.libraryAssetsPath(libraryId: libId, query: query, cursor: cursor)
         do {
             let data = try await site.getData(path)
-            guard sessionGeneration == generation else { return }
+            guard sessionGeneration == generation, librarySearchGeneration == searchGen else { return }
             guard let page = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 await sendError("Server returned invalid library search results.")
                 return
             }
             let rawItems = (page["items"] as? [[String: Any]]) ?? []
             let mappedItems = rawItems.compactMap(Self.mapLibraryAssetCard)
+            let thumbVersionIds = rawItems.compactMap { item -> String? in
+                guard let thumbUrl = item["thumbUrl"] as? String, !thumbUrl.isEmpty else { return nil }
+                return item["versionId"] as? String
+            }
 
             var params: [String: Any] = [
                 "query": query,
@@ -1163,10 +1182,10 @@ final class NativeEditorBridge {
                 "items": mappedItems,
             ]
             if let next = page["next"] { params["next"] = next }
-            if let cursor, !cursor.isEmpty { params["append"] = true }
-            guard sessionGeneration == generation else { return }
+            if isAppend { params["append"] = true }
+            guard sessionGeneration == generation, librarySearchGeneration == searchGen else { return }
             _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.library.set", params: params)
-            await sendLibraryThumbs(mappedItems.compactMap { $0["versionId"] as? String }, site: site, generation: generation)
+            await sendLibraryThumbs(thumbVersionIds, site: site, generation: generation, searchGeneration: searchGen)
         } catch {
             AppLog.write("[native-editor] library_search failed: \(error.localizedDescription)")
             await sendError(error.localizedDescription)
@@ -1174,10 +1193,12 @@ final class NativeEditorBridge {
     }
 
     /// Downloads the listed clips' thumbnails and hands each batch of 12 to the editor, so the first show early.
-    private func sendLibraryThumbs(_ versionIds: [String], site: Site, generation: UInt64) async {
+    private func sendLibraryThumbs(_ versionIds: [String], site: Site, generation: UInt64, searchGeneration: UInt64) async {
         for batch in stride(from: 0, to: versionIds.count, by: 12).map({ Array(versionIds[$0..<min($0 + 12, versionIds.count)]) }) {
-            let thumbs = await NativeEditorMedia.resolveThumbs(versionIds: batch, site: site)
-            guard sessionGeneration == generation, isRunning, let port = controlPort, let token = controlToken else { return }
+            guard sessionGeneration == generation, librarySearchGeneration == searchGeneration else { return }
+            let thumbs = await NativeEditorMedia.resolveThumbs(versionIds: batch, site: site, cacheRoot: mediaCacheRoot)
+            guard sessionGeneration == generation, librarySearchGeneration == searchGeneration, isRunning,
+                  let port = controlPort, let token = controlToken else { return }
             if !thumbs.isEmpty {
                 _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.library.thumbs", params: ["thumbs": thumbs])
             }

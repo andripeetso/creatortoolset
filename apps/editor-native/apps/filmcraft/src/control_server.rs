@@ -81,11 +81,19 @@ pub struct StopServer {
     stop: Arc<AtomicBool>,
 }
 
+impl StopServer {
+    /// The loopback port the server actually bound (useful when started with port `0`).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
 impl Drop for StopServer {
     fn drop(&mut self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
+        if !self.stop.swap(true, Ordering::SeqCst) && self.port != 0 {
             // the accept loop is blocked in `accept`: one connection wakes it to see the flag
-            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
         }
     }
 }
@@ -93,7 +101,6 @@ impl Drop for StopServer {
 /// [`start_with_token`] for a server that ends before the process does (an editor drawn inside a host app).
 pub fn start_stoppable(port: u16, ctx: egui::Context, token: Option<String>) -> (Receiver<ControlRequest>, Arc<AtomicBool>, Option<DisabledWhy>, StopServer) {
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = StopServer { port, stop: Arc::clone(&stop) };
     let (tx, rx) = channel::<ControlRequest>();
     // An inherited environment variable shares the credential with the owner's bridge process
     // without exposing it in command-line arguments, logs, or a shared discovery file.
@@ -102,11 +109,13 @@ pub fn start_stoppable(port: u16, ctx: egui::Context, token: Option<String>) -> 
         // the app, which shows it in the status bar.
         log::warn!("control server disabled: {}", DisabledWhy::Token.reason());
         stop.store(true, Ordering::SeqCst);
-        return (rx, Arc::new(AtomicBool::new(true)), Some(DisabledWhy::Token), handle);
+        return (rx, Arc::new(AtomicBool::new(true)), Some(DisabledWhy::Token), StopServer { port: 0, stop });
     };
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
-            log::info!("control server listening on 127.0.0.1:{port}");
+            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+            let handle = StopServer { port: bound_port, stop: Arc::clone(&stop) };
+            log::info!("control server listening on 127.0.0.1:{bound_port}");
             // Requests that arrive before the app can answer them are rejected with a retryable
             // error instead of queued: a queued request outlives its 60 s reply wait, and a
             // client retry would then apply the same mutation twice (#3436).
@@ -126,7 +135,7 @@ pub fn start_stoppable(port: u16, ctx: egui::Context, token: Option<String>) -> 
             let why = DisabledWhy::Bind { port, error: detail };
             log::warn!("control server disabled: {}", why.reason());
             stop.store(true, Ordering::SeqCst);
-            (rx, Arc::new(AtomicBool::new(true)), Some(why), handle)
+            (rx, Arc::new(AtomicBool::new(true)), Some(why), StopServer { port: 0, stop })
         }
     }
 }

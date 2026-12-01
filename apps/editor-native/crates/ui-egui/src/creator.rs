@@ -132,12 +132,16 @@ pub struct CreatorState {
     pub library_query: String,
     pub library_items: Vec<LibraryClipMeta>,
     pub library_loading: bool,
+    /// True once the current session has triggered (or seeded) its initial Media Library listing.
+    pub library_initialized: bool,
     /// Last Media Library search error returned by the host bridge.
     pub library_error: Option<String>,
     /// Cursor of the Media Library's next page (none: every page is loaded).
     pub library_next: Option<String>,
     /// Media Library panel shows thumbnails in a grid instead of rows.
     pub library_grid: bool,
+    /// Background JPEG decoder for Media Library thumbnails (Drop-safe, bounded, off the UI thread).
+    pub library_thumbs: LibraryThumbDecoder,
     /// Revision-keyed cache `(document_epoch, revision) -> (keyed EdjTimeline, local_count)` so
     /// 60fps UI panels never re-export the whole project every frame.
     pub cached_edj: Option<((u64, u64), Arc<EdjTimeline>, usize)>,
@@ -145,6 +149,148 @@ pub struct CreatorState {
     pub events: VecDeque<QueuedCreatorEvent>,
     /// Last `(dirty, local_count)` reported to Swift via dirty tracking.
     pub last_reported_dirty: Option<(bool, usize)>,
+}
+
+/// Bounded, Drop-safe background image decoder for Media Library thumbnails.
+///
+/// Spawns a single worker thread lazily on the first [`Self::request`] so headless tests spawn none,
+/// drops oldest queued paths when scrolling fast, and stops the worker cleanly on `Drop`.
+pub struct LibraryThumbDecoder {
+    shared: Arc<ThumbDecodeShared>,
+    started: std::sync::atomic::AtomicBool,
+}
+
+struct ThumbDecodeShared {
+    state: std::sync::Mutex<ThumbDecodeState>,
+    cv: std::sync::Condvar,
+    repaint: std::sync::Mutex<Option<egui::Context>>,
+}
+
+#[derive(Default)]
+struct ThumbDecodeState {
+    queue: VecDeque<String>,
+    in_flight: std::collections::HashSet<String>,
+    ready: VecDeque<(String, egui::ColorImage)>,
+    failed_until: std::collections::HashMap<String, web_time::Instant>,
+    stop: bool,
+}
+
+impl Default for LibraryThumbDecoder {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new(ThumbDecodeShared {
+                state: std::sync::Mutex::new(ThumbDecodeState::default()),
+                cv: std::sync::Condvar::new(),
+                repaint: std::sync::Mutex::new(None),
+            }),
+            started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl LibraryThumbDecoder {
+    const MAX_QUEUE: usize = 64;
+    const MAX_READY: usize = 32;
+    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Queue `path` for off-UI-thread thumbnail decoding if not already queued, decoding, or cooling down.
+    pub fn request(&self, ctx: &egui::Context, path: &str) {
+        *self.shared.repaint.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+        let mut st = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.in_flight.contains(path) {
+            return;
+        }
+        if let Some(&until) = st.failed_until.get(path)
+            && web_time::Instant::now() < until
+        {
+            return;
+        }
+        st.failed_until.remove(path);
+        while st.queue.len() >= Self::MAX_QUEUE {
+            if let Some(evicted) = st.queue.pop_front() {
+                st.in_flight.remove(&evicted);
+            }
+        }
+        st.in_flight.insert(path.to_string());
+        st.queue.push_back(path.to_string());
+        drop(st);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let sh = Arc::clone(&self.shared);
+            if std::thread::Builder::new().name("filmcraft-lib-thumbs".into()).spawn(move || thumb_decode_loop(sh)).is_err() {
+                self.started.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.shared.cv.notify_one();
+    }
+
+    /// Drain decoded thumbnails ready to upload to GPU textures on the UI thread.
+    pub fn drain_ready(&self) -> Vec<(String, egui::ColorImage)> {
+        let mut st = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.ready.drain(..).collect()
+    }
+
+    /// Drop queued/decoded thumbnails and retry backoff (e.g. on session open/close).
+    pub fn clear(&self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.queue.clear();
+        st.in_flight.clear();
+        st.ready.clear();
+        st.failed_until.clear();
+    }
+}
+
+impl Drop for LibraryThumbDecoder {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop = true;
+        self.shared.cv.notify_all();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_decode_loop(sh: Arc<ThumbDecodeShared>) {
+    loop {
+        let path = {
+            let mut st = sh.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while st.queue.is_empty() && !st.stop {
+                st = sh.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if st.stop {
+                return;
+            }
+            st.queue.pop_front()
+        };
+        let Some(path) = path else { continue };
+        let decoded = image::open(&path).ok().map(|img| {
+            let img = img.thumbnail(320, 320).to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+        });
+        let notify = {
+            let mut st = sh.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.in_flight.remove(&path);
+            if st.stop {
+                return;
+            }
+            match decoded {
+                Some(img) => {
+                    while st.ready.len() >= LibraryThumbDecoder::MAX_READY {
+                        st.ready.pop_front();
+                    }
+                    st.ready.push_back((path, img));
+                    true
+                }
+                None => {
+                    st.failed_until.insert(path, web_time::Instant::now() + LibraryThumbDecoder::RETRY_AFTER);
+                    false
+                }
+            }
+        };
+        if notify && let Some(ctx) = sh.repaint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Optional playhead, selection, and sequence In/Out marks applied when committing an EDJ step.

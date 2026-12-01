@@ -5,12 +5,11 @@ import { AlertCircle, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from
 import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
-import { approveCut } from "@/components/assistant/VideoCard";
 import { NleEditor, type NleControl, type NleFile } from "@/components/nle/NleEditor";
 import { PickFiles } from "@/components/nle/NleMediaPool";
 import { Picture } from "@/components/Picture";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { askAbout } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
@@ -112,10 +111,10 @@ type TimelineFormat = Parameters<typeof exportUrl>[2];
 /** The timeline files the server writes (api/editor/routes.ts, export), for other editing apps. */
 const TIMELINE_FORMATS: [TimelineFormat, string][] = [
   ["fcpxml", "Final Cut (.fcpxml)"],
-  ["xml", "Premiere / Resolve (.xml)"],
-  ["otio", "Timeline (.otio)"],
+  ["otio", "DaVinci Resolve (.otio)"],
+  ["xml", "Premiere (.xml, speaker track)"],
   ["edl", "Any editor (.edl)"],
-  ["zip", "All of them (.zip)"],
+  ["zip", "All formats (.zip)"],
 ];
 
 export function NleDraftPage({ id, name }: { id: string; name: string }) {
@@ -128,10 +127,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const [nativeDirty, setNativeDirty] = useState(false);
   // the chat knows which version is open here and what the person changed by hand and has not saved yet
   const [unsaved, setUnsaved] = useState("");
-  const [nativeChanges, setNativeChanges] = useState(0);
   const [nativeLocalCount, setNativeLocalCount] = useState<number | null>(null);
   const [nativeRetry, setNativeRetry] = useState(0);
-  const [nativeAction, setNativeAction] = useState<"save" | "approve" | "back" | null>(null);
+  const [nativeSaving, setNativeSaving] = useState(false);
   const hostSlotRef = useRef<HTMLDivElement | null>(null);
   const sentRef = useRef("");
   /** Tells the Mac app where the slot is, once per change. */
@@ -243,7 +241,6 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     let asked = false;
     setNativePhase("checking");
     setNativeDirty(false);
-    setNativeChanges(0);
     setNativeLocalCount(null);
     setUnsaved("");
     setRefused(null);
@@ -544,8 +541,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   useEffect(() => usePageNote.setState({ note: said }), [said]);
   useEffect(() => () => usePageNote.setState({ note: null }), []);
 
-  const handleNativeSave = useCallback(async (opts?: { keepAction?: boolean }): Promise<boolean> => {
-    if (!opts?.keepAction) setNativeAction("save");
+  const handleNativeSave = useCallback(async (): Promise<boolean> => {
+    setNativeSaving(true);
     setRefused(null);
     try {
       const res = await saveNativeEditor();
@@ -557,46 +554,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       }
       return true;
     } finally {
-      if (!opts?.keepAction) setNativeAction((cur) => (cur === "save" ? null : cur));
+      setNativeSaving(false);
     }
   }, []);
-
-  const handleNativeSendBack = useCallback(async (opts?: { dirty?: boolean; prompt?: string; summary?: string; changes?: number }) => {
-    setNativeAction("back");
-    try {
-      const needsSave = opts?.dirty ?? nativeDirty;
-      if (needsSave) {
-        const ok = await handleNativeSave({ keepAction: true });
-        if (!ok) return;
-      }
-      const changed = opts?.summary ?? unsaved;
-      const changes = opts?.changes ?? nativeChanges;
-      const prompt = opts?.prompt?.trim()
-        || `Send back ${e?.name ?? id}, ${title}${changed ? `, with my changes: ${changed}` : changes ? ", with my changes" : ""}`;
-      askAbout(prompt);
-    } finally {
-      setNativeAction((cur) => (cur === "back" ? null : cur));
-    }
-  }, [e?.name, handleNativeSave, id, nativeChanges, nativeDirty, title, unsaved]);
-
-  const handleNativeApprove = useCallback(async (override?: { assetId?: string; version?: number }) => {
-    const asset = override?.assetId ?? filed?.assetId;
-    const n = override?.version ?? filed?.n;
-    if (!asset || n == null) {
-      toast.error("Its render isn't in Review yet");
-      return;
-    }
-    setNativeAction("approve");
-    try {
-      const notInFinals = await approveCut({ asset, n });
-      if (notInFinals) toast(`Approved, not in Finals: ${notInFinals}`);
-      else toast(`${title} is approved`, { action: { label: "Open in Review", onClick: () => navigate(`/review/${asset}?v=${n}`) } });
-    } catch (x) {
-      toast.error(message(x));
-    } finally {
-      setNativeAction((cur) => (cur === "approve" ? null : cur));
-    }
-  }, [filed, navigate, title]);
 
   const openIngestFunnel = useCallback((reason: IngestReason = "manual", after?: () => void) => {
     if (inNativeMode) {
@@ -648,21 +608,12 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       }
       case "dirty": {
         setNativeDirty(ev.dirty);
-        if (typeof ev.changes === "number") setNativeChanges(ev.changes);
         if (typeof ev.localCount === "number") setNativeLocalCount(ev.localCount);
         setUnsaved(ev.dirty ? (ev.summary || "Unsaved edits") : "");
         break;
       }
       case "point_chat": {
         if (ev.prompt) askAbout(ev.prompt);
-        break;
-      }
-      case "send_back": {
-        void handleNativeSendBack({ dirty: ev.dirty, prompt: ev.prompt, summary: ev.summary, changes: ev.changes });
-        break;
-      }
-      case "approve": {
-        void handleNativeApprove({ assetId: ev.assetId, version: ev.version ?? ev.n });
         break;
       }
       case "open_review": {
@@ -824,8 +775,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                 <span className="truncate">{refused}</span>
               </span>
             )}
-            <Button type="button" size="sm" variant="outline" disabled={nativeAction !== null} onClick={() => void handleNativeSave()}>
-              {nativeAction === "save" || nativeAction === "back" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+            <Button type="button" size="sm" variant="outline" disabled={nativeSaving} onClick={() => void handleNativeSave()}>
+              {nativeSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               Save
               {nativeDirty && <span role="img" aria-label="Unsaved changes" className="size-1.5 rounded-full bg-amber-400" />}
             </Button>
@@ -836,8 +787,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             <Button size="sm" variant="ghost" aria-label="More" className="px-2"><MoreHorizontal className="h-4 w-4" /></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            {filed && <DropdownMenuItem asChild><Link to={`/review/${filed.assetId}?v=${filed.n}`}>Open in Review</Link></DropdownMenuItem>}
-            <DropdownMenuSeparator />
+            {filed && (
+              <>
+                <DropdownMenuItem asChild><Link to={`/review/${filed.assetId}?v=${filed.n}`}>Open in Review</Link></DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
+            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Export timeline</DropdownMenuLabel>
             {TIMELINE_FORMATS.map(([format, label]) => (
               <DropdownMenuItem key={format} onSelect={() => downloadTimeline(format)}>{label}</DropdownMenuItem>
             ))}

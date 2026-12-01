@@ -138,6 +138,21 @@ impl FilmcraftApp {
         }
     }
 
+    /// Upload a decoded thumbnail image under `name` (sharing the [`MAX_THUMB_TEXTURES`] LRU cache).
+    pub fn insert_thumb_image(&mut self, ctx: &egui::Context, name: &str, image: egui::ColorImage) {
+        let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+        let key = FrameKey { target: Target::Item(filmcraft_project::ItemId(0)), frame: 0, size: 0, revision: 0, draft: false };
+        self.textures.insert(name.to_string(), (key, tex));
+        self.thumb_touched(ctx, name);
+    }
+
+    /// Look up a cached thumbnail texture and mark it recently used in this pass.
+    pub fn touch_thumb_texture(&mut self, ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui::Vec2)> {
+        let shown = self.texture_existing(name)?;
+        self.thumb_touched(ctx, name);
+        Some(shown)
+    }
+
     /// The number of thumbnail textures held (tests, diagnostics).
     pub fn thumbnail_textures(&self) -> usize {
         self.textures.keys().filter(|n| n.starts_with("thumb-")).count()

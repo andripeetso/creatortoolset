@@ -550,7 +550,8 @@ final class NativeEditorBridgeTests: XCTestCase {
                     "durationS": 14.25,
                     "width": 1920,
                     "height": 1080,
-                    "fps": 29.97
+                    "fps": 29.97,
+                    "thumbUrl": "/api/library/media/ver_2/thumb"
                   }],
                   "next": null
                 }
@@ -841,5 +842,100 @@ final class NativeEditorBridgeTests: XCTestCase {
         // 13. Quitting ends the editor
         bridge.terminateSynchronously()
         XCTAssertFalse(bridge.isRunning)
+    }
+
+    @MainActor
+    func testLibrarySearchStaleGuardThumbsFilterAndCacheRoot() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-lib-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cacheRoot = dir.appendingPathComponent("isolated-cache", isDirectory: true)
+        let fake = FakeSite()
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/assets") {
+                if req.path.contains("cursor=bad_page") {
+                    return (503, #"{"error":"page failed"}"#)
+                }
+                if req.path.contains("q=slow") {
+                    // Delay the older search so the newer search finishes first
+                    Thread.sleep(forTimeInterval: 0.25)
+                    return (200, #"""
+                    { "items": [{ "id": "a_old", "versionId": "ver_old", "title": "Old.mp4", "kind": "video", "thumbUrl": "/api/library/media/ver_old/thumb" }], "next": null }
+                    """#)
+                }
+                return (200, #"""
+                {
+                  "items": [
+                    { "id": "a_vid", "versionId": "ver_vid", "title": "Video.mp4", "kind": "video", "thumbUrl": "/api/library/media/ver_vid/thumb" },
+                    { "id": "a_aud", "versionId": "ver_aud", "title": "Music.wav", "kind": "audio" }
+                  ],
+                  "next": "bad_page"
+                }
+                """#)
+            }
+            if req.method == "GET", req.path.hasSuffix("/thumb") {
+                return (200, "fake-jpeg-bytes")
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        var queuedEvents: [[String: Any]] = []
+        let eventLock = NSLock()
+        let control = MockControlServer(token: token) { call in
+            switch call.method {
+            case "ct.events.poll":
+                let batch = eventLock.withLock {
+                    let out = queuedEvents
+                    queuedEvents = []
+                    return out
+                }
+                return ["ok": true, "result": ["events": batch]]
+            case "ct.library.set", "ct.library.thumbs":
+                return ["ok": true, "result": [:]]
+            default:
+                return ["ok": true, "result": [:]]
+            }
+        }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = cacheRoot
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.getBaseURL = { fake.url }
+        bridge.attachForTesting(port: control.port, token: token, editId: "ed_1", draftName: "v1", libraryId: "lib_1", serverBase: fake.url)
+
+        // Fire slow search followed immediately by fresh search: slow response must be dropped
+        eventLock.withLock {
+            queuedEvents = [
+                ["type": "library_search", "query": "slow"],
+                ["type": "library_search", "query": "fast"],
+            ]
+        }
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+
+        let setCalls = control.calls.filter { $0.method == "ct.library.set" }
+        XCTAssertEqual(setCalls.count, 1, "stale `slow` search must not overwrite `fast` results")
+        XCTAssertEqual(setCalls[0].params["query"] as? String, "fast")
+
+        let thumbReqs = Set(fake.requests.map(\.path).filter { $0.hasSuffix("/thumb") })
+        XCTAssertEqual(thumbReqs, ["/api/library/media/ver_vid/thumb"], "audio/no-thumbUrl items must not fetch /thumb, and stale search must not fetch thumbs")
+
+        let thumbCall = try XCTUnwrap(control.calls.first { $0.method == "ct.library.thumbs" })
+        let thumbsMap = try XCTUnwrap(thumbCall.params["thumbs"] as? [String: String])
+        let savedPath = try XCTUnwrap(thumbsMap["ver_vid"])
+        XCTAssertTrue(savedPath.hasPrefix(cacheRoot.path), "thumbnails must be written under bridge.mediaCacheRoot, got \(savedPath)")
+
+        // Append error includes append: true so Rust keeps loaded items
+        eventLock.withLock {
+            queuedEvents = [["type": "library_search", "query": "fast", "cursor": "bad_page"]]
+        }
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+        let appendErr = try XCTUnwrap(control.calls.last { $0.method == "ct.library.set" })
+        XCTAssertEqual(appendErr.params["append"] as? Bool, true)
+        XCTAssertEqual(appendErr.params["error"] as? String, "page failed")
     }
 }

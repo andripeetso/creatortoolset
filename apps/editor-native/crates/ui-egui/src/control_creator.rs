@@ -129,9 +129,13 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     app.creator.session = Some(meta);
     app.creator.takes_index = takes_index;
     app.creator.plans = plans;
+    app.creator.library_initialized = !library_items.is_empty();
+    app.creator.library_query.clear();
     app.creator.library_items = library_items;
+    app.creator.library_next = None;
     app.creator.library_loading = false;
     app.creator.library_error = None;
+    app.creator.library_thumbs.clear();
     app.creator.takes_cache.clear();
     app.creator.takes_loading.clear();
     app.creator.takes_errors.clear();
@@ -154,6 +158,8 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
 }
 
 fn handle_session_close(app: &mut FilmcraftApp) -> Outcome {
+    app.stop();
+    app.stop_source();
     let _ = drop_try_preview(&mut app.session, &mut app.creator);
     app.creator.session = None;
     app.creator.base_edj = None;
@@ -164,19 +170,24 @@ fn handle_session_close(app: &mut FilmcraftApp) -> Outcome {
     app.creator.takes_loading.clear();
     app.creator.takes_errors.clear();
     app.creator.plans.clear();
+    app.creator.library_query.clear();
     app.creator.library_items.clear();
+    app.creator.library_initialized = false;
     app.creator.library_loading = false;
     app.creator.library_error = None;
+    app.creator.library_thumbs.clear();
     app.creator.filed = None;
     app.creator.read_only = false;
     app.creator.last_reported_dirty = None;
     app.creator.library_next = None;
-    // the closed draft's timeline, frames, open files and pictures go too, so a hidden editor holds no draft
+    // the closed draft's timeline, frames, open files, waveforms and pictures go too, so a hidden editor holds no draft
     let _ = app.session.execute("file.closeProject", json!({ "force": true }));
     app.frames.clear_cache();
     app.frames.pool.clear();
     app.textures.clear();
     app.thumb_used.clear();
+    app.tl.reset_media_caches();
+    app.clear_gpu_texture();
     app.quit_confirmed = true;
     ok(json!({ "closed": true }))
 }
@@ -445,12 +456,20 @@ fn handle_nle_run(app: &mut FilmcraftApp, p: &Value) -> Outcome {
 
 fn handle_library_set(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     app.creator.library_loading = false;
+    let is_append = p.get("append").and_then(Value::as_bool) == Some(true);
     if let Some(msg) = str_field(p, "error") {
         app.creator.library_error = Some(msg.to_string());
         app.ui.status = format!("Media Library: {msg}");
-        if p.get("items").is_none() {
+        if is_append || p.get("items").is_none() {
             return ok(json!({ "count": app.creator.library_items.len(), "error": msg }));
         }
+        if let Some(items_val) = p.get("items")
+            && let Ok(items) = serde_json::from_value::<Vec<LibraryClipMeta>>(items_val.clone())
+        {
+            app.creator.library_items = items;
+            app.creator.library_next = None;
+        }
+        return ok(json!({ "count": app.creator.library_items.len(), "error": msg }));
     }
     let Some(items_val) = p.get("items") else {
         app.creator.library_error = Some("missing `items`".to_string());
@@ -465,7 +484,7 @@ fn handle_library_set(app: &mut FilmcraftApp, p: &Value) -> Outcome {
         }
     };
     // a next page (`append`) adds to the list; a new search replaces it
-    if p.get("append").and_then(Value::as_bool) == Some(true) {
+    if is_append {
         let seen: std::collections::HashSet<String> = app.creator.library_items.iter().map(|i| i.version_id.clone()).collect();
         app.creator.library_items.extend(items.into_iter().filter(|i| !seen.contains(&i.version_id)));
     } else {
@@ -1228,12 +1247,37 @@ mod tests {
         let mut app = test_app();
         open_sample(&mut app);
         let epoch = app.session.document_epoch;
-        assert!(app.session.state.active_sequence.is_some());
+        let seq = app.session.state.active_sequence.expect("active sequence");
+        let project = app.session.project.clone();
+        // Populate both the CPU frame cache (`done`) and the GPU plan cache (`plans`) so the test
+        // actually proves `ct.session.close` frees both.
+        let cpu_key = crate::frames::FrameKey { target: crate::frames::Target::Sequence(seq), frame: 0, size: 100, revision: app.session.revision, draft: false };
+        let gpu_key = crate::frames::FrameKey {
+            target: crate::frames::Target::SequencePlan(seq, filmcraft_render::plan::DeviceCaps::NONE),
+            frame: 0,
+            size: 100,
+            revision: app.session.revision,
+            draft: false,
+        };
+        app.frames.request(cpu_key, filmcraft_time::Tick(0), 0.1, &project, 0);
+        app.frames.request(gpu_key, filmcraft_time::Tick(0), 0.1, &project, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (app.frames.cache_usage().0 == 0 || app.frames.plan_cache_count() == 0) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.frames.cache_usage().0 > 0, "precondition: CPU frame cache must be non-empty before close");
+        assert!(app.frames.plan_cache_count() > 0, "precondition: GPU plan cache must be non-empty before close");
+
+        app.creator.library_initialized = true;
+        app.creator.library_query = "b-roll".to_string();
         let res = call(&mut app, "ct.session.close", json!({}));
         assert_eq!(res["ok"], true, "{res}");
         assert_ne!(app.session.document_epoch, epoch, "the draft's timeline is closed, not kept");
         assert!(app.session.state.active_sequence.is_none());
         assert_eq!(app.frames.cache_usage().0, 0);
+        assert_eq!(app.frames.plan_cache_count(), 0);
+        assert!(!app.creator.library_initialized, "reopening a draft must re-trigger the initial library search");
+        assert!(app.creator.library_query.is_empty());
         assert!(!app.session.is_dirty());
     }
 
@@ -1241,17 +1285,28 @@ mod tests {
     fn library_set_appends_next_page_and_takes_thumbs() {
         let mut app = test_app();
         open_sample(&mut app);
+        assert!(!app.creator.library_initialized, "fresh open without preloaded clips triggers initial search");
         call(&mut app, "ct.library.set", json!({ "items": [{ "versionId": "v1", "name": "a" }], "next": "c1" }));
         assert_eq!(app.creator.library_next.as_deref(), Some("c1"));
+        // a failed next-page fetch keeps already-loaded items and the retry cursor
+        call(&mut app, "ct.library.set", json!({ "append": true, "items": [], "error": "timeout" }));
+        assert_eq!(app.creator.library_items.len(), 1);
+        assert_eq!(app.creator.library_next.as_deref(), Some("c1"));
+        assert_eq!(app.creator.library_error.as_deref(), Some("timeout"));
         call(&mut app, "ct.library.set", json!({ "append": true, "items": [{ "versionId": "v1", "name": "a" }, { "versionId": "v2", "name": "b" }] }));
         assert_eq!(app.creator.library_items.len(), 2);
         assert!(app.creator.library_next.is_none());
+        assert!(app.creator.library_error.is_none());
         let res = call(&mut app, "ct.library.thumbs", json!({ "thumbs": { "v2": "/cache/v2.jpg" } }));
         assert_eq!(res["result"]["count"], 1);
         assert_eq!(app.creator.library_items[1].extra.get("thumbPath"), Some(&json!("/cache/v2.jpg")));
         // a new search replaces the list
         call(&mut app, "ct.library.set", json!({ "items": [{ "versionId": "v3", "name": "c" }] }));
         assert_eq!(app.creator.library_items.len(), 1);
+        // a fresh search error clears items AND keeps the error message visible
+        call(&mut app, "ct.library.set", json!({ "items": [], "error": "offline" }));
+        assert!(app.creator.library_items.is_empty());
+        assert_eq!(app.creator.library_error.as_deref(), Some("offline"));
     }
 
     #[test]

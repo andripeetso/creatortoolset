@@ -42,6 +42,17 @@ impl FilmcraftApp {
         self.ui.status = tl!("Graphics problem: switched to software compositing").into();
     }
 
+    /// Free the monitor's cached GPU texture (e.g. when a session closes) without disabling the GPU compositor.
+    pub fn clear_gpu_texture(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            if let Some(id) = g.texture.take() {
+                g.render_state.renderer.write().free_texture(&id);
+            }
+            g.last_key = None;
+            g.size = (0, 0);
+        }
+    }
+
     /// Composite a plan on the GPU and return the egui texture showing it.
     pub fn gpu_present(&mut self, key: FrameKey, plan: &frames::GpuPlan) -> Option<(egui::TextureId, (u32, u32))> {
         if self.gpu.as_ref()?.broken.load(std::sync::atomic::Ordering::Relaxed) {

@@ -396,3 +396,18 @@ fn a_stopped_server_gives_its_port_back() {
     });
     assert!(freed, "the port is free once the server stops");
 }
+
+#[test]
+fn a_stopped_ephemeral_server_gives_its_port_back() {
+    let (_rx, _ready, why, stop) = start_stoppable(0, egui::Context::default(), Some(TOKEN.into()));
+    assert!(why.is_none());
+    let port = stop.port();
+    assert_ne!(port, 0, "ephemeral bind must record its assigned port");
+    assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "the server holds its ephemeral port");
+    drop(stop);
+    let freed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    });
+    assert!(freed, "dropping StopServer for port 0 must wake and stop the accept loop");
+}

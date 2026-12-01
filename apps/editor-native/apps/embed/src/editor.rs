@@ -107,18 +107,21 @@ impl Editor {
         filmcraft_ui_egui::framework::install_headless(&ctx);
         filmcraft_ui_egui::install_ime_reset_callbacks(&ctx);
         let waker = Arc::new(wake);
+        let ui_thread = std::thread::current().id();
         let in_frame = Arc::new(AtomicBool::new(false));
         let framing = Arc::clone(&in_frame);
         let hidden = Arc::new(AtomicBool::new(false));
         let hiding = Arc::clone(&hidden);
         ctx.set_request_repaint_callback(move |info| {
-            // a hidden editor's own pass asking for the next: its answer (`after`) paces it instead
-            if info.delay.is_zero() && !(framing.load(Ordering::Relaxed) && hidden.load(Ordering::Relaxed)) {
+            let from_ui = std::thread::current().id() == ui_thread;
+            // a hidden editor's own pass asking for the next: its answer (`after`) paces it instead;
+            // external threads (control server, frame workers) always wake immediately
+            if info.delay.is_zero() && !(from_ui && framing.load(Ordering::Relaxed) && hidden.load(Ordering::Relaxed)) {
                 waker();
                 return;
             }
-            // asked inside a frame: that frame's answer tells the host when (`after`)
-            if framing.load(Ordering::Relaxed) {
+            // asked inside a frame on the UI thread: that frame's answer tells the host when (`after`)
+            if from_ui && framing.load(Ordering::Relaxed) {
                 return;
             }
             // shortcut: a thread per delayed request made between frames; a timer wheel if that ever shows in a profile
