@@ -1,7 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import { STRETCH_TEXT_MAX, type LookLevel, type PictureSignal, type Stretch } from "../../contracts/library";
+import { CAMERA_MOVES, STRETCH_TEXT_MAX, type CameraMove, type LookLevel, type PictureSignal, type Stretch } from "../../contracts/library";
 import { CUTS_BY_MODEL, cutsFromModel } from "./cuts";
 import { shotsOf } from "./look";
+
+const cameraVal = (v: string | null | undefined): CameraMove | undefined =>
+  v && (CAMERA_MOVES as readonly string[]).includes(v) ? (v as CameraMove) : undefined;
 
 /**
  * A video's shot descriptions (contracts/library.ts Stretch; table `stretches`, migration 21), in order. Where the
@@ -23,6 +26,7 @@ export function stretchesOf(db: DatabaseSync, versionId: string): Stretch[] {
     ph: string | null;
     quality: number | null;
     flaws: string | null;
+    camera: string | null;
     source: string;
     stamp: string | null;
   }[];
@@ -30,6 +34,7 @@ export function stretchesOf(db: DatabaseSync, versionId: string): Stretch[] {
   for (const r of rows) {
     if (out.length && out[out.length - 1]!.seg === r.seg) continue;
     const tags = listOf(r.tags);
+    const camera = cameraVal(r.camera);
     out.push({
       versionId: r.version_id,
       seg: r.seg,
@@ -43,6 +48,7 @@ export function stretchesOf(db: DatabaseSync, versionId: string): Stretch[] {
       ph: r.ph ?? "",
       quality: r.quality,
       flaws: listOf(r.flaws),
+      ...(camera ? { camera } : {}),
       source: r.source === "user" ? "user" : "ai",
       stamp: r.stamp ?? "",
     });
@@ -61,7 +67,7 @@ function listOf(cell: string | null): string[] {
 }
 
 /** A video's stretches as found in its picture (look.ts shotsOf), each with the picture hash of its middle frame and,
- * when the read measured it, how well it is taken. */
+ * when the read measured it, how well it is taken and how the camera moved. */
 export interface FoundStretch {
   a: number;
   b: number;
@@ -69,6 +75,7 @@ export interface FoundStretch {
   ph?: string | null;
   quality?: number;
   flaws?: string[];
+  camera?: CameraMove;
 }
 
 /** One line for a stretch, checked (look.ts ratedLine) and with the hash of its middle frame when the writer has it. */
@@ -92,9 +99,9 @@ export function storeStretches(db: DatabaseSync, versionId: string, found: Found
     db.prepare("DELETE FROM stretches WHERE version_id = ? AND source = 'ai'").run(versionId);
     db.prepare("UPDATE asset_versions SET look_level = ?, cuts_by = ? WHERE id = ?").run(level === "standard" ? null : level, cutsBy, versionId);
     db.prepare("DELETE FROM pictures WHERE version_id = ? AND seg >= 0").run(versionId);
-    const add = db.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, ph, quality, flaws, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)");
+    const add = db.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, ph, quality, flaws, camera, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)");
     const now = Date.now();
-    found.forEach((s, seg) => add.run(versionId, seg, s.a, s.b, s.motion, s.ph || null, s.quality ?? null, s.flaws?.length ? JSON.stringify(s.flaws) : null, now));
+    found.forEach((s, seg) => add.run(versionId, seg, s.a, s.b, s.motion, s.ph || null, s.quality ?? null, s.flaws?.length ? JSON.stringify(s.flaws) : null, s.camera ?? null, now));
     indexStretches(db, versionId);
     db.exec("COMMIT");
   } catch (e) {
@@ -124,15 +131,15 @@ export function storeLines(db: DatabaseSync, versionId: string, stamp: string, l
 
 /**
  * The person's own line for a stretch, which wins over the AI's (stretchesOf); empty removes it and the AI's shows
- * again. It keeps the AI's action, tags, picture hash and quality: the person corrects the words. False when there is no such stretch.
+ * again. It keeps the AI's action, tags, picture hash, quality and camera: the person corrects the words. False when there is no such stretch.
  */
 export function setUserLine(db: DatabaseSync, versionId: string, seg: number, text: string): boolean {
   const t = text.trim().replace(/\s+/g, " ").slice(0, STRETCH_TEXT_MAX);
   if (!db.prepare("SELECT 1 FROM stretches WHERE version_id = ? AND seg = ? AND source = 'ai'").get(versionId, seg)) return false;
   if (t)
     db.prepare(
-      `INSERT OR REPLACE INTO stretches (version_id, seg, a, b, motion, action, clear, tags, text, ph, quality, flaws, source, stamp, created_at)
-       SELECT version_id, seg, a, b, motion, action, clear, tags, ?, ph, quality, flaws, 'user', NULL, ? FROM stretches WHERE version_id = ? AND seg = ? AND source = 'ai'`,
+      `INSERT OR REPLACE INTO stretches (version_id, seg, a, b, motion, action, clear, tags, text, ph, quality, flaws, camera, source, stamp, created_at)
+       SELECT version_id, seg, a, b, motion, action, clear, tags, ?, ph, quality, flaws, camera, 'user', NULL, ? FROM stretches WHERE version_id = ? AND seg = ? AND source = 'ai'`,
     ).run(t, Date.now(), versionId, seg);
   else db.prepare("DELETE FROM stretches WHERE version_id = ? AND seg = ? AND source = 'user'").run(versionId, seg);
   indexStretches(db, versionId);

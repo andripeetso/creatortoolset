@@ -72,6 +72,8 @@ const pictured = (s: IndexSource) => s.w > 0 && s.shots.length > 0;
 const flawless = (x: IndexShot) => (x.flaws?.length ? 0 : 1);
 /** Its flaws as a line's tail: ` · blurry, shaky` */
 const flawTail = (x: IndexShot) => (x.flaws?.length ? ` · ${x.flaws.join(", ")}` : "");
+/** Its measured camera movement as a line's tail: ` · dolly-out` */
+const cameraTail = (x: IndexShot) => (x.camera ? ` · ${x.camera}` : "");
 
 /* ---------------- which edits are planned ---------------- */
 
@@ -353,7 +355,7 @@ Write the edit as shots played one after another from 0, with no gaps. Times are
 
 Editorial craft:
 - Narrative arc: unless the brief sets another order, shape a real story arc (Hook / Establish → Process / Build → Climax / Payoff → Clean Closing). Follow real filming chronology (filmed offsets / timeline order, and within one source never play a later moment before an earlier one; an action's start plays before its end). Let micro-actions finish cleanly instead of cutting mid-motion or trailing into camera drops.
-- Visual grammar: vary framing, angle and shot scale across adjacent cuts (avoid jump cuts or back-to-back shots of the same framing/angle on the same beat). Never use the same moment of a source twice, and show each action once: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again.
+- Visual grammar: vary framing, angle and shot scale across adjacent cuts (avoid jump cuts or back-to-back shots of the same framing/angle on the same beat), and respect camera motion and shot flow across cuts (don't fight a dolly/push/pull/pan's direction or cut from a wider move into a closer move in the same direction). Never use the same moment of a source twice, and show each action once: two stretches with the same thing happening (the same character casting the same skill, the same summon, the same view of a place), from one source or two, count as the same moment unless the brief asks for it again.
 - Pacing by length: short cuts (15–30 s) commit to one tight arc; longer story, recap, family, lifestyle or product cuts (45 s–2:00) give calm, emotional and process moments breathing room (roughly 3–6 s holds when clear and steady) instead of chopping into jittery 1–2 s fragments. Keep rapid beat cuts for hard edits, gaming and high-energy montages.
 - Openers & limits: the listed shots are the cleanest moments, spread out for you. When the brief says what to open with, the first shot is that. Never make the edit longer than the length given.
 
@@ -537,7 +539,7 @@ function selectShotLines(index: FootageIndex): Map<string, IndexShot[]> {
 
 const formatShotLine = (tag: string, x: IndexShot) => {
   const text = (x.desc ?? "").replace(/\s+/g, " ").trim().slice(0, LINE_TEXT);
-  return `${tag} ${mmss(x.a)}–${mmss(x.b)} a${x.action ?? 0}${x.clear ? " clear" : ""}${looksLike(x)}${flawTail(x)}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
+  return `${tag} ${mmss(x.a)}–${mmss(x.b)} a${x.action ?? 0}${x.clear ? " clear" : ""}${looksLike(x)}${cameraTail(x)}${flawTail(x)}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
 };
 
 /**
@@ -620,7 +622,7 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
     // the library's shot descriptions: clean lines (LINES_MAX in all, balanced action + clear quiet moments); else the strongest shots, spread out
     const own = selected.get(s.id)?.map((x) => formatShotLine(tag, x));
     const pool = pools.get(s.id) ?? [];
-    const shots = own ?? pool.map((x) => `  ${x.a.toFixed(1)}-${x.b.toFixed(1)} motion ${x.motion.toFixed(2)}${looksLike(x)}${flawTail(x)}${x.desc ? `: ${x.desc}` : ""}`);
+    const shots = own ?? pool.map((x) => `  ${x.a.toFixed(1)}-${x.b.toFixed(1)} motion ${x.motion.toFixed(2)}${looksLike(x)}${cameraTail(x)}${flawTail(x)}${x.desc ? `: ${x.desc}` : ""}`);
     if (own && own.length < s.shots.length) shots.unshift(`  ${own.length} of its ${s.shots.length} shot lines:`);
     else if (!own && pool.length < s.shots.length) shots.unshift(`  ${pool.length} of its ${s.shots.length} shots:`);
     const said = i.words[s.id] ? [`  said: ${i.words[s.id]}`] : [];

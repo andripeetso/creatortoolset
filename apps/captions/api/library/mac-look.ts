@@ -13,14 +13,14 @@ import { libraryChanged } from "./access";
 import { randomUUID } from "node:crypto";
 import { libraryDb, libraryLookLevel } from "./db";
 import { defer, extendLease, finishJob, firstClips } from "./jobs";
-import { SHEET_STRETCHES } from "./look";
+import { FLAWS, SHEET_STRETCHES } from "./look";
 import { triesOn } from "./places";
 import { MAC_WAITS, SHEET_FORMAT, type LookSheet } from "./shots";
 import { parseSignal, storeStretches, stretchLevelOf, takeSignal } from "./stretches";
 import { WATCH_LEVELS, wantsWatch } from "./timeline";
 import { resolveDevice } from "./whereis";
 import { env } from "../lib/env";
-import type { LookLevel } from "../../contracts/library";
+import { CAMERA_MOVES, type LookLevel } from "../../contracts/library";
 
 /**
  * Shot descriptions of a file kept on a Mac with nothing uploaded (tasks/flywheel/PLAN.md 2.11, D5). Its look job waits
@@ -307,6 +307,19 @@ export const macLookJob: DeviceJobSlot = {
     if (!segs.length || on.join() !== segs.join()) return { error: "The sheets don't show the file's stretches: read its picture again", status: 409 };
     const put = db.prepare("UPDATE stretches SET ph = ? WHERE version_id = ? AND seg = ? AND source = 'ai'");
     for (const s of h.sheets) s.ph.forEach((ph, k) => ph && put.run(ph, h.versionId, s.segs[k]!));
+    if (Array.isArray(b.measures)) {
+      const putM = db.prepare("UPDATE stretches SET quality = ?, flaws = ?, camera = ? WHERE version_id = ? AND seg = ? AND source = 'ai'");
+      for (const m of b.measures as unknown[]) {
+        if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+        const r = m as Record<string, unknown>;
+        if (typeof r.seg !== "number" || !Number.isSafeInteger(r.seg) || r.seg < 0) continue;
+        const quality = typeof r.quality === "number" && Number.isFinite(r.quality) && r.quality >= 0 && r.quality <= 1 ? r.quality : null;
+        const flaws = Array.isArray(r.flaws) ? r.flaws.filter((f): f is string => typeof f === "string" && (FLAWS as readonly string[]).includes(f)) : [];
+        const camera = typeof r.camera === "string" && (CAMERA_MOVES as readonly string[]).includes(r.camera) ? r.camera : null;
+        if (quality !== null || flaws.length || camera !== null)
+          putM.run(quality, flaws.length ? JSON.stringify(flaws) : null, camera, h.versionId, r.seg);
+      }
+    }
     sent.set(h.versionId, h.sheets.map(({ segs, jpeg }) => ({ segs, jpeg })));
     if (h.copy) {
       dropCopy(copies.get(h.versionId));

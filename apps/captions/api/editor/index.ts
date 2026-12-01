@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { FootageIndex, IndexShot, IndexSource, SongBeats } from "../../contracts/edit-plan";
-import type { Stretch, TimelineEvent } from "../../contracts/library";
+import type { LookLevel, Stretch, TimelineEvent } from "../../contracts/library";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { ffmpegCommand } from "../ffmpeg-runtime";
@@ -17,7 +17,7 @@ import { refreshDescription } from "../library/describe";
 import { enqueueJob } from "../library/jobs";
 import { TOO_BIG } from "../library/mac-look";
 import { lookFirst, lookStamp, queueLook } from "../library/shots";
-import { stretchesOf } from "../library/stretches";
+import { stretchesOf, stretchLevelOf } from "../library/stretches";
 import { timelineOf } from "../library/timeline";
 import { notifyWorkshopOwner } from "../review";
 import { clock, COLS, contactSheet, CX, CY, HUD_MAX, hudOf, junkOf, looks, lookPrompt, median, parseLooked, readPicture, ROWS, RULE, shotsOf } from "../library/look";
@@ -38,7 +38,7 @@ import { gateOf, onComputer } from "../work/on-computer";
 // ── the picture ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Bump when the shots a source gets would change: a cached index of another version is read again. */
-const INDEX_V = 2;
+const INDEX_V = 3;
 /** A phone game's skill buttons sit over a moving world and never stay put: in a very wide picture (a 9:16 window
  * under WIDE of its width, a phone's 2.2:1) a window at the outer EDGE of either side never fills either. */
 const WIDE = 0.3;
@@ -108,22 +108,22 @@ export function focusOf(src: Pick<IndexSource, "w" | "h" | "shots" | "hud">, a: 
  * has looked at it (describeShots), so a shot it left without words is not asked about again.
  */
 const indexFile = (versionId: string) => path.join(env.dataDir, "editor", "cache", `${versionId}.index.json`);
-type Cached = { v: number; src: Omit<IndexSource, "speech">; looked?: string | true };
+type Cached = { v: number; level?: LookLevel; src: Omit<IndexSource, "speech">; looked?: string | true };
 
-async function cached(versionId: string): Promise<Cached | null> {
+async function cached(versionId: string, level?: LookLevel): Promise<Cached | null> {
   try {
     const c = JSON.parse(await readFile(indexFile(versionId), "utf8")) as Cached;
-    return c.v === INDEX_V ? c : null;
+    return c.v === INDEX_V && (!level || (c.level ?? "standard") === level) ? c : null;
   } catch {
     return null;
   }
 }
 
 /** `looked`: the stamp of the workspace context the AI looked at it under (lookedUnder), when it has. */
-async function keep(src: Omit<IndexSource, "speech"> & { speech?: boolean }, looked = ""): Promise<void> {
+async function keep(src: Omit<IndexSource, "speech"> & { speech?: boolean }, looked = "", level?: LookLevel): Promise<void> {
   const { speech: _, ...rest } = src;
   await mkdir(path.dirname(indexFile(src.id)), { recursive: true });
-  await writeJsonAtomic(indexFile(src.id), { v: INDEX_V, src: rest, ...(looked ? { looked } : {}) } satisfies Cached);
+  await writeJsonAtomic(indexFile(src.id), { v: INDEX_V, ...(level && level !== "standard" ? { level } : {}), src: rest, ...(looked ? { looked } : {}) } satisfies Cached);
 }
 
 const beatsFile = (versionId: string) => path.join(env.dataDir, "editor", "cache", `${versionId}.beats.json`);
@@ -201,7 +201,7 @@ type IndexEdit = { id?: string; name?: string; createdBy?: string; projectId?: s
 
 /** What the index gate hands the read: the sources ready to read, and the ones left out with why. */
 export interface IndexGate {
-  ready: { id: string; row: Row; probe: ProbeSummary; lines: Stretch[]; timeline?: TimelineEvent[]; why?: string }[];
+  ready: { id: string; row: Row; probe: ProbeSummary; lines: Stretch[]; level?: LookLevel; timeline?: TimelineEvent[]; why?: string }[];
   left: LeftOut[];
 }
 
@@ -224,16 +224,17 @@ export async function indexSources(edit: IndexEdit, signal: AbortSignal, now = D
   const { ready, left } = onComputer.on ? gateOf<IndexGate>() : await indexGate(edit, signal, now);
   const db = libraryDb();
   const sources: IndexSource[] = [];
-  for (const { id, row, probe, lines, timeline, why } of ready) {
+  for (const { id, row, probe, lines, level, timeline, why } of ready) {
     if (signal.aborted) throw signal.reason ?? new Error("Stopped");
     const speech = !!(wordsOf(db, id)?.length || segmentsOf(db, id).length);
     const turned = probe.rotation === 90 || probe.rotation === 270;
     const size = { dur: probe.duration, fps: probe.fps, w: turned ? probe.height : probe.width, h: turned ? probe.width : probe.height };
     // the library's shot descriptions are its shots: the same stretches this file's picture gives (library/look.ts)
     const described = !!probe.vcodec && !probe.cover && lines.length > 0;
+    const lookLevel = level ?? "standard";
     // its picture is still read once per version (cached): the lines say what happens, the read where it moves and
     // what is junk
-    let src = (await cached(id))?.src;
+    let src = (await cached(id, described ? lookLevel : undefined))?.src;
     if (!src) {
       const picture = !!probe.vcodec && !probe.cover;
       const reading = picture ? measurable(id, row.source_key).then((f) => readPicture(f, probe.fps, signal)) : Promise.resolve(null);
@@ -249,9 +250,9 @@ export async function indexSources(edit: IndexEdit, signal: AbortSignal, now = D
         left.push({ id, title: row.title, why: why ?? ON_MAC });
         continue;
       }
-      const shots = read ? shotsOf(read, probe.duration) : [];
+      const shots = read ? shotsOf(read, probe.duration, described ? lookLevel : "standard") : [];
       src = { id, title: row.title, ...size, shots, ...(read ? { hud: hudOf(read) } : {}) };
-      if (read || !picture) await keep(src);
+      if (read || !picture) await keep(src, "", described ? lookLevel : undefined);
     }
     if (described) src = { ...src, ...size, shots: lines.map((l) => lineShot(l, src!.shots)) };
     const capturedAt = typeof probe.capturedAt === "number" && Number.isFinite(probe.capturedAt) ? probe.capturedAt : undefined;
@@ -327,7 +328,8 @@ export async function indexGate(edit: IndexEdit, signal: AbortSignal, now = Date
       continue;
     }
     const timeline = timelineOf(db, id);
-    ready.push({ id, row, probe, lines, ...(timeline.length ? { timeline } : {}), ...(why ? { why } : {}) });
+    const level = lines.length ? stretchLevelOf(db, id) : undefined;
+    ready.push({ id, row, probe, lines, ...(level && level !== "standard" ? { level } : {}), ...(timeline.length ? { timeline } : {}), ...(why ? { why } : {}) });
   }
   const key = edit.id ?? edit.sources.join(",");
   if (pending.length && !edit.now) {
@@ -349,8 +351,9 @@ export async function indexGate(edit: IndexEdit, signal: AbortSignal, now = Date
 /** What is known of a source's shots without reading it again: the library's shot descriptions (with what its cached
  * index measured), else the AI Editor's own index of it. */
 export async function knownShots(versionId: string): Promise<IndexShot[]> {
-  const lines = stretchesOf(libraryDb(), versionId);
-  const measured = (await cached(versionId))?.src.shots ?? [];
+  const db = libraryDb();
+  const lines = stretchesOf(db, versionId);
+  const measured = (await cached(versionId, lines.length ? stretchLevelOf(db, versionId) : undefined))?.src.shots ?? [];
   return lines.length ? lines.map((l) => lineShot(l, measured)) : measured;
 }
 
@@ -362,7 +365,8 @@ export const lineShot = (s: Stretch, measured: IndexShot[] = []): IndexShot => {
   const m = measured.find((x) => x.a <= mid && mid < x.b);
   const quality = typeof s.quality === "number" && typeof m?.quality === "number" ? Math.min(s.quality, m.quality) : typeof s.quality === "number" ? s.quality : m?.quality;
   const flaws = [...new Set([...(s.flaws ?? []), ...(m?.flaws ?? [])])];
-  const q = { ...(quality !== undefined ? { quality } : {}), ...(flaws.length ? { flaws } : {}) };
+  const camera = s.camera ?? m?.camera;
+  const q = { ...(quality !== undefined ? { quality } : {}), ...(flaws.length ? { flaws } : {}), ...(camera ? { camera } : {}) };
   return { a: s.a, b: s.b, motion: s.motion, ...(s.text ? { desc: s.text } : {}), action: s.action, clear: s.clear, tags: s.tags, ...(s.ph ? { ph: s.ph } : {}), ...(m?.junk ? { junk: m.junk } : {}), ...(m?.moves ? { moves: m.moves } : {}), ...q };
 };
 

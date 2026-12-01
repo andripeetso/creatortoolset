@@ -793,4 +793,6 @@ export const MIGRATIONS: string[] = [
   // its lease ends; without these every tick (each lane, every 2 s) scanned the whole jobs table
   `CREATE INDEX IF NOT EXISTS jobs_state_run ON jobs(state, run_after);
   CREATE INDEX IF NOT EXISTS jobs_state_lease ON jobs(state, lease_until);`,
+  // dominant camera movement measured across each stretch (look.ts cameraOf: dolly-in, dolly-out, pan-left, etc.)
+  `ALTER TABLE stretches ADD COLUMN camera TEXT;`,
 ];

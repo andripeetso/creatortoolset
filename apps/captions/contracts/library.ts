@@ -856,6 +856,10 @@ export interface PictureSignal {
  * the person's own AI with the workspace's context: what happens, how much, and whether its subject is easy to see.
  * Never who anyone is. The person can write their own line, which wins over the AI's.
  */
+/** Measured camera movement across a stretch (api/library/look.ts cameraOf). */
+export const CAMERA_MOVES = ["static", "dolly-in", "dolly-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "handheld"] as const;
+export type CameraMove = (typeof CAMERA_MOVES)[number];
+
 export interface Stretch {
   versionId: string;
   /** its place in the video, from 0 */
@@ -878,6 +882,8 @@ export interface Stretch {
   quality: number | null;
   /** "blurry", "too dark", "shaky": a measure past its line */
   flaws: string[];
+  /** measured dominant camera movement across the stretch (dolly-in, dolly-out, pan-left, etc.); absent when not measured */
+  camera?: CameraMove | null;
   source: "ai" | "user";
   /** the context stamp it was written under (lib/workshop/context.ts contextStamp) */
   stamp: string;

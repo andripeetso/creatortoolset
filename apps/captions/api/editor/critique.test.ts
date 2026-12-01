@@ -29,7 +29,7 @@ const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { NeedsKey } = await import("../library/transcribe");
 const { readMeta } = await import("../review");
-const { critiquePrompt, critiqueStep, parseCritique, shotFrames, withFlaws } = await import("./critique");
+const { critiquePrompt, critiqueStep, described, parseCritique, shotFrames, withFlaws } = await import("./critique");
 const { nextFor, placeOf } = await import("./engine");
 const { keepBeats, shotLog } = await import("./index");
 const { fixPlannedCut } = await import("./plan-fix");
@@ -606,5 +606,14 @@ describe("the look's parts", () => {
       const f = Math.round(s.at * 30);
       expect(beatFrames.some((bf) => bf - f >= 0 && bf - f <= 2)).toBe(true);
     }
+  });
+
+  it("includes measured camera movement in described() and instructs critique to catch camera-movement clashes", () => {
+    expect(described({ action: 2, clear: true, camera: "dolly-out", tags: ["cafe"], desc: "pulling back from counter" })).toBe(
+      " · a2 clear · dolly-out · cafe · pulling back from counter",
+    );
+    expect(described({ camera: "pan-left", desc: "wide shot of street" })).toBe(" · pan-left · wide shot of street");
+    const { system } = critiquePrompt({ brief: "Short reel", notes: [], style: "", shots: ["1. 0.00–2.00 s · S1 · dolly-out"], sheets: 1, seconds: 2, song: false });
+    expect(system).toMatch(/camera-movement clashes/i);
   });
 });

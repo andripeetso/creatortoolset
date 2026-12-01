@@ -139,8 +139,8 @@ export function describePrompt(input: DescribeInput): { system: string; user: st
   const words = !!input.shots || input.was !== undefined;
   return {
     system:
-      "You describe one clip in a creator's media library so they can find it later by searching. Say what is seen and heard: " +
-      `the setting, what happens, objects, shot type and mood. ${RULE} Answer with JSON only.`,
+      "You describe one clip in a creator's media library so they can find it later by searching and editing. Say what is seen and heard: " +
+      `the setting, what happens, objects, shot type/framing, any visible camera movement or flow from start to end (e.g. pushing in, pulling out, panning, static, close → wide), and mood. ${RULE} Answer with JSON only.`,
     user: [
       ...(input.workspace
         ? [`The workspace this clip belongs to. Use it to name what is seen (the product, the game, its places and features) when ${words ? "its words show it; never add what they don't say" : "the frames show it; never add what they don't show"}:\n${input.workspace}`]

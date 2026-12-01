@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { blurOf, lookPrompt, measuresOf, pictureHash, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, type PictureRead } from "./look";
+import { blurOf, cameraOf, lookPrompt, measuresOf, pictureHash, projOf, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, shotsOf, zoomOf, type PictureRead } from "./look";
 import { MIGRATIONS } from "./schema";
 import { setUserLine, storeStretches, stretchesOf } from "./stretches";
 
@@ -141,15 +141,110 @@ describe("how a shot is taken", () => {
     db.exec("PRAGMA foreign_keys = OFF");
     for (const m of MIGRATIONS) db.exec(m);
     storeStretches(db, "v1", [
-      { a: 0, b: 4, motion: 0.2, quality: 0.3, flaws: ["blurry"] },
-      { a: 4, b: 8, motion: 0.5 },
+      { a: 0, b: 4, motion: 0.2, quality: 0.3, flaws: ["blurry"], camera: "dolly-out" },
+      { a: 4, b: 8, motion: 0.5, camera: "pan-right" },
     ]);
     expect(setUserLine(db, "v1", 0, "the jump")).toBe(true);
-    expect(stretchesOf(db, "v1").map((x) => [x.text, x.quality, x.flaws])).toEqual([
-      ["the jump", 0.3, ["blurry"]],
-      ["", null, []],
+    expect(stretchesOf(db, "v1").map((x) => [x.text, x.quality, x.flaws, x.camera])).toEqual([
+      ["the jump", 0.3, ["blurry"], "dolly-out"],
+      ["", null, [], "pan-right"],
     ]);
   });
+
+  it("classifies dolly-in, dolly-out, pans, tilts, static and handheld from 2D warped frames without confusing pan for dolly", () => {
+    const W = 160;
+    const H = 90;
+    const fps = 25;
+    const n = 50; // 2 s
+    const zLag = Math.max(1, Math.round(0.25 * fps));
+    // Rich 2D textured scene with both horizontal and vertical features at multiple frequencies
+    const scene = (x: number, y: number) =>
+      128 +
+      42 * Math.sin(x * 0.23 + 0.4) * Math.cos(y * 0.19 - 0.2) +
+      35 * Math.sin(x * 0.51 - y * 0.37) +
+      28 * Math.cos(x * 0.13 + y * 0.43);
+    const render = (scale: number, ox: number, oy: number) => {
+      const f = new Float32Array(W * H);
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) {
+          const sx = (x - W / 2) / scale + W / 2 + ox;
+          const sy = (y - H / 2) / scale + H / 2 + oy;
+          f[y * W + x] = Math.max(0, Math.min(255, scene(sx, sy)));
+        }
+      return f;
+    };
+    const run = (pose: (t: number) => { scale: number; ox: number; oy: number }) => {
+      const shift = new Float32Array(n * 2);
+      const zoom = new Float32Array(n);
+      const ring: { cols: Float64Array; rows: Float64Array; cx: number; cy: number }[] = [];
+      let prev: Float32Array | null = null;
+      let cumX = 0;
+      let cumY = 0;
+      for (let i = 0; i < n; i++) {
+        const { scale, ox, oy } = pose(i / fps);
+        const f = render(scale, ox, oy);
+        const [cols, rows] = projOf(f, W, H);
+        const [dx, dy] = prev ? shiftOf(prev, f, W, H) : [0, 0];
+        shift[2 * i] = dx;
+        shift[2 * i + 1] = dy;
+        cumX += dx;
+        cumY += dy;
+        const back = ring.length >= zLag ? ring[ring.length - zLag]! : undefined;
+        zoom[i] = back ? zoomOf(back.cols, back.rows, cols, rows, Math.round((cumX - back.cx) * W), Math.round((cumY - back.cy) * H)) : 0;
+        ring.push({ cols, rows, cx: cumX, cy: cumY });
+        if (ring.length > zLag + 1) ring.shift();
+        prev = f;
+      }
+      const read: PictureRead = { fps, step: new Float32Array(n), cut: new Float32Array(n), lag: new Float32Array(n), shift, zoom };
+      return cameraOf(read, 0, n).camera;
+    };
+
+    expect(run((t) => ({ scale: 1 + 0.14 * t, ox: 0, oy: 0 }))).toBe("dolly-in");
+    expect(run((t) => ({ scale: 1.3 - 0.14 * t, ox: 0, oy: 0 }))).toBe("dolly-out");
+    // Camera panning right moves sampling window +ox (scene moves left in frame)
+    expect(run((t) => ({ scale: 1, ox: 18 * t, oy: 0 }))).toBe("pan-right");
+    expect(run((t) => ({ scale: 1, ox: -18 * t, oy: 0 }))).toBe("pan-left");
+    // Camera tilting down moves sampling window +oy (scene moves up in frame)
+    expect(run((t) => ({ scale: 1, ox: 0, oy: 12 * t }))).toBe("tilt-down");
+    expect(run((t) => ({ scale: 1, ox: 0, oy: -12 * t }))).toBe("tilt-up");
+    expect(run(() => ({ scale: 1, ox: 0, oy: 0 }))).toBe("static");
+    expect(run((t) => ({ scale: 1, ox: 3.5 * Math.sin(2 * Math.PI * 1.5 * t), oy: 2.5 * Math.cos(2 * Math.PI * 1.5 * t) }))).toBe("handheld");
+
+    // 30 fps tripod shot with ±0.12 px/frame sub-pixel noise stays static (never mislabeled handheld)
+    const n30 = 90;
+    const noisy = new Float32Array(n30 * 2);
+    for (let i = 1; i < n30; i++) {
+      const sgn = i % 2 === 0 ? 1 : -1;
+      noisy[2 * i] = (sgn * 0.12) / W;
+      noisy[2 * i + 1] = (-sgn * 0.12) / H;
+    }
+    expect(cameraOf({ fps: 30, step: new Float32Array(n30), cut: new Float32Array(n30), lag: new Float32Array(n30), shift: noisy }, 0, n30).camera).toBe("static");
+  });
+
+  it("reads static, pan-right, dolly-out, and dolly-in end-to-end through ffmpeg readPicture and shotsOf", async () => {
+    const moveOf = async (name: string, src: string, vf: string) => {
+      const file = path.join(dir, `cam-${name}.mp4`);
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", src, "-vf", vf, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", file]);
+      const read = await readPicture(file, 25);
+      return shotsOf(read, 3)[0]?.camera;
+    };
+    expect(await moveOf("static", "testsrc=s=704x396:r=25:d=3", still)).toBe("static");
+    expect(await moveOf("pan", "testsrc=s=800x450:r=25:d=3", "crop=640:360:min(160\\,50*t):45")).toBe("pan-right");
+    expect(
+      await moveOf(
+        "dolly-out",
+        "testsrc=s=704x396:r=25:d=3",
+        "zoompan=z='max(1,1.35-0.005*on)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=640x360:fps=25",
+      ),
+    ).toBe("dolly-out");
+    expect(
+      await moveOf(
+        "dolly-in",
+        "testsrc=s=704x396:r=25:d=3",
+        "zoompan=z='min(1.35,1+0.005*on)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=640x360:fps=25",
+      ),
+    ).toBe("dolly-in");
+  }, 60_000);
 });
 
 describe("lookPrompt", () => {

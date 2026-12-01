@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import type { IndexShot } from "../../contracts/edit-plan";
-import { LOOK_LEVELS, STRETCH_TAGS, STRETCH_TEXT_MAX, type LookLevel } from "../../contracts/library";
+import { LOOK_LEVELS, STRETCH_TAGS, STRETCH_TEXT_MAX, type CameraMove, type LookLevel } from "../../contracts/library";
 import type { InferenceSession } from "onnxruntime-node";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { cutModel, cutsFromModel, modelWindows, TH, TW } from "./cuts";
@@ -74,10 +74,11 @@ export interface PictureRead {
   /** where each frame changed from LAG_S before: CX×CY cells (row by row), mean |Δ| × 4, frames one after another */
   maps?: Uint8Array;
   /** how the picture is taken (qualityOf): each frame's bright end (its HI_PCT grey, 0..1), its move from the frame
-   * before (across, down: shares of the frame, two a frame), and its blur SHARP_FPS a second (blurOf; -1 where the
-   * frame has too little detail to tell) */
+   * before (across, down: shares of the frame, two a frame), its radial zoom over ZOOM_LAG_S (+ dolly-in, - dolly-out),
+   * and its blur SHARP_FPS a second (blurOf; -1 where the frame has too little detail to tell) */
   hi?: Float32Array;
   shift?: Float32Array;
+  zoom?: Float32Array;
   blur?: Float32Array;
   /** the frames where a new shot starts, when the cut model found them (cuts.ts); else cutsOf finds them */
   cuts?: number[];
@@ -191,19 +192,30 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
             for (; tiny.length >= F; tiny = tiny.subarray(F)) windows.push(Buffer.from(tiny.subarray(0, F)));
             tiny = Buffer.from(tiny);
           });
-        // the move and the blur, read as they come
+        // the move, radial zoom and blur, read as they come
         const hi: number[] = [];
         const shift: number[] = [];
+        const zoom: number[] = [];
         const blur: number[] = [];
+        const zLag = Math.max(1, Math.round(ZOOM_LAG_S * rate));
+        const projRing: { cols: Float64Array; rows: Float64Array; cx: number; cy: number }[] = [];
+        let cumX = 0;
+        let cumY = 0;
         let small: Buffer = Buffer.alloc(0);
-        let before: Buffer | undefined;
         (p.stdio[3] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
           small = small.length ? Buffer.concat([small, d]) : d;
           while (small.length >= SW * SH) {
             const f = small.subarray(0, SW * SH);
-            const [x, y] = before ? shiftOf(before, f, SW, SH) : [0, 0];
+            const [cols, rows] = projOf(f, SW, SH);
+            const prev = projRing.at(-1);
+            const [x, y] = prev ? shiftProj(prev.cols, prev.rows, cols, rows) : [0, 0];
             shift.push(x, y);
-            before = Buffer.from(f);
+            cumX += x;
+            cumY += y;
+            const back = projRing.length >= zLag ? projRing[projRing.length - zLag]! : undefined;
+            zoom.push(back ? zoomOf(back.cols, back.rows, cols, rows, Math.round((cumX - back.cx) * SW), Math.round((cumY - back.cy) * SH)) : 0);
+            projRing.push({ cols, rows, cx: cumX, cy: cumY });
+            if (projRing.length > zLag + 1) projRing.shift();
             small = small.subarray(SW * SH);
           }
           small = Buffer.from(small);
@@ -295,6 +307,7 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
             maps: all,
             hi: Float32Array.from(hi),
             shift: Float32Array.from(shift),
+            zoom: Float32Array.from(zoom),
             blur: Float32Array.from(blur),
           });
         });
@@ -337,37 +350,103 @@ export function pgmFrame(buf: Buffer): { g: Buffer; w: number; h: number; end: n
   return buf.length < end ? null : { g: buf.subarray(m[0].length, end), w, h, end };
 }
 
+/** Time gap (s) over which radial zoom (dolly-in / dolly-out) is measured so gentle phone camera moves resolve cleanly. */
+export const ZOOM_LAG_S = 0.25;
+const ZOOM_MAX = 8;
+
+/** Column and row mean profiles of a w×h grey frame. */
+export function projOf(f: ArrayLike<number>, w: number, h: number): [Float64Array, Float64Array] {
+  const cols = new Float64Array(w);
+  const rows = new Float64Array(h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) (cols[x] += f[y * w + x]! / h), (rows[y] += f[y * w + x]! / w);
+  return [cols, rows];
+}
+
+function shift1d(p: Float64Array, q: Float64Array): number {
+  const n = p.length;
+  const cost = (d: number) => {
+    let s = 0;
+    for (let i = SHIFT_MAX; i < n - SHIFT_MAX; i++) s += Math.abs(p[i]! - q[i + d]!);
+    return s;
+  };
+  const cs = Array.from({ length: 2 * SHIFT_MAX + 1 }, (_, k) => cost(k - SHIFT_MAX));
+  // from no move outwards: a picture with nothing to line up (a plain sky, all ties) has not moved
+  let k = SHIFT_MAX;
+  for (let r = 1; r <= SHIFT_MAX; r++) for (const j of [SHIFT_MAX - r, SHIFT_MAX + r]) if (cs[j]! < cs[k]!) k = j;
+  // the parabola through the best and its neighbours: the move between pixels
+  const [l, c, r] = [cs[k - 1], cs[k]!, cs[k + 1]];
+  const sub = l !== undefined && r !== undefined && l + r - 2 * c > 0 ? (0.5 * (l - r)) / (l + r - 2 * c) : 0;
+  return (k - SHIFT_MAX + sub) / n;
+}
+
+function shiftProj(ca: Float64Array, ra: Float64Array, cb: Float64Array, rb: Float64Array): [number, number] {
+  return [shift1d(ca, cb), shift1d(ra, rb)];
+}
+
 /**
  * How much the picture moved between two SW×SH grey frames, across and down as shares of the frame: the offset that
  * best lines up their column and row means (a frame's projections), to a tenth of a pixel. The whole picture moving
  * reads as a move; one thing moving in a still frame barely does.
  */
 export function shiftOf(a: ArrayLike<number>, b: ArrayLike<number>, w: number, h: number): [number, number] {
-  const prof = (f: ArrayLike<number>) => {
-    const cols = new Float64Array(w);
-    const rows = new Float64Array(h);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) (cols[x] += f[y * w + x]! / h), (rows[y] += f[y * w + x]! / w);
-    return [cols, rows] as const;
+  const [ca, ra] = projOf(a, w, h);
+  const [cb, rb] = projOf(b, w, h);
+  return shiftProj(ca, ra, cb, rb);
+}
+
+/** Zero-mean L1 shift (px) of p[lo..hi) in q shifted by `off`; null when flat or overlap is too narrow. */
+function halfShift(p: Float64Array, q: Float64Array, lo: number, hi: number, off: number): number | null {
+  const a = Math.max(lo, ZOOM_MAX - off);
+  const b = Math.min(hi, q.length - ZOOM_MAX - off);
+  const len = b - a;
+  if (len < 10) return null;
+  let mp = 0;
+  for (let i = a; i < b; i++) mp += p[i]!;
+  mp /= len;
+  let tex = 0;
+  for (let i = a; i < b; i++) tex += Math.abs(p[i]! - mp);
+  if (tex / len < 1.5) return null;
+  const cs = new Float64Array(2 * ZOOM_MAX + 1);
+  for (let k = 0; k <= 2 * ZOOM_MAX; k++) {
+    const d = k - ZOOM_MAX + off;
+    let mq = 0;
+    for (let i = a; i < b; i++) mq += q[i + d]!;
+    mq /= len;
+    let s = 0;
+    for (let i = a; i < b; i++) s += Math.abs(p[i]! - mp - (q[i + d]! - mq));
+    cs[k] = s;
+  }
+  let k = ZOOM_MAX;
+  for (let r = 1; r <= ZOOM_MAX; r++) for (const j of [ZOOM_MAX - r, ZOOM_MAX + r]) if (cs[j]! < cs[k]!) k = j;
+  const [l, c, r] = [cs[k - 1], cs[k]!, cs[k + 1]];
+  const sub = l !== undefined && r !== undefined && l + r - 2 * c > 0 ? (0.5 * (l - r)) / (l + r - 2 * c) : 0;
+  return k - ZOOM_MAX + sub;
+}
+
+/**
+ * Fractional radial scale change between two frame projections (+ = dolly/zoom in, - = dolly/zoom out), pan-compensated
+ * by `(offX, offY)` px. Requires both axes to agree in sign (or opposite half-shifts if one axis is flat sky/wall) so
+ * pans and 1D subject motion do not read as a camera dolly.
+ */
+export function zoomOf(ca: Float64Array, ra: Float64Array, cb: Float64Array, rb: Float64Array, offX = 0, offY = 0): number {
+  const axis = (p: Float64Array, q: Float64Array, off: number): { s: number; opp: boolean } | null => {
+    const mid = Math.floor(p.length / 2);
+    const a1 = Math.max(0, ZOOM_MAX - off);
+    const b1 = Math.min(mid, q.length - ZOOM_MAX - off);
+    const a2 = Math.max(mid, ZOOM_MAX - off);
+    const b2 = Math.min(p.length, q.length - ZOOM_MAX - off);
+    const d1 = halfShift(p, q, a1, b1, off);
+    const d2 = halfShift(p, q, a2, b2, off);
+    if (d1 === null || d2 === null) return null;
+    const span = (a2 + b2 - 1) / 2 - (a1 + b1 - 1) / 2;
+    if (span <= 0) return null;
+    return { s: (d2 - d1) / span, opp: d1 * d2 < 0 };
   };
-  const [ca, ra] = prof(a);
-  const [cb, rb] = prof(b);
-  const best = (p: Float64Array, q: Float64Array) => {
-    const n = p.length;
-    const cost = (d: number) => {
-      let s = 0;
-      for (let i = SHIFT_MAX; i < n - SHIFT_MAX; i++) s += Math.abs(p[i]! - q[i + d]!);
-      return s;
-    };
-    const cs = Array.from({ length: 2 * SHIFT_MAX + 1 }, (_, k) => cost(k - SHIFT_MAX));
-    // from no move outwards: a picture with nothing to line up (a plain sky, all ties) has not moved
-    let k = SHIFT_MAX;
-    for (let r = 1; r <= SHIFT_MAX; r++) for (const j of [SHIFT_MAX - r, SHIFT_MAX + r]) if (cs[j]! < cs[k]!) k = j;
-    // the parabola through the best and its neighbours: the move between pixels
-    const [l, c, r] = [cs[k - 1], cs[k]!, cs[k + 1]];
-    const sub = l !== undefined && r !== undefined && l + r - 2 * c > 0 ? (0.5 * (l - r)) / (l + r - 2 * c) : 0;
-    return (k - SHIFT_MAX + sub) / n;
-  };
-  return [best(ca, cb), best(ra, rb)];
+  const x = axis(ca, cb, offX);
+  const y = axis(ra, rb, offY);
+  if (x && y) return x.s * y.s > 0 ? Math.sign(x.s) * Math.min(Math.abs(x.s), Math.abs(y.s)) : 0;
+  const one = x ?? y;
+  return one && one.opp ? one.s * 0.7 : 0;
 }
 
 /** A frame's blur is read in BLUR_GX×BLUR_GY blocks; a block whose mean step between neighbours (0..255) is under
@@ -482,6 +561,7 @@ export function shotsOf(read: PictureRead, dur: number, level: LookLevel = "stan
     motion: r2(Math.min(1, m / most)),
     ...pictureOf(read, all[k]!, all[k + 1]!, hud),
     ...qualityOf(read, all[k]!, all[k + 1]!),
+    ...cameraOf(read, all[k]!, all[k + 1]!),
   }));
 }
 
@@ -565,6 +645,67 @@ export function qualityOf(read: PictureRead, a: number, b: number): Pick<IndexSh
   const sev = [m.blur === null ? 0 : severity(m.blur, BLUR_OK, BLUR_BAD), m.hi === null ? 0 : severity(m.hi, HI_OK, HI_BAD), shakeSev];
   const flaws = FLAWS.filter((_, k) => sev[k]! >= 0.5);
   return { quality: Math.round((1 - Math.max(...sev)) * 100) / 100, ...(flaws.length ? { flaws } : {}) };
+}
+
+/**
+ * Dominant camera movement across frames [a, b) from the measured frame shifts and radial zoom: dolly-in / dolly-out,
+ * pan-left / pan-right, tilt-up / tilt-down, static, or handheld. Empty when the read has no shift data or the stretch
+ * is shorter than 0.3 s.
+ */
+export function cameraOf(read: PictureRead, a: number, b: number): Pick<IndexShot, "camera"> {
+  const { shift, zoom, fps } = read;
+  if (!shift?.length || fps <= 0) return {};
+  const end = Math.min(b, Math.floor(shift.length / 2));
+  const dur = (end - a) / fps;
+  if (end - a < 3 || dur < 0.3) return {};
+  // shift[2i], shift[2i+1] are scene motion in image coords: scene moving left (dx < 0) means camera panned right
+  let pan = 0;
+  let tilt = 0;
+  let absX = 0;
+  let absY = 0;
+  let minX = 0;
+  let maxX = 0;
+  let minY = 0;
+  let maxY = 0;
+  for (let i = a + 1; i < end; i++) {
+    const dx = shift[2 * i]!;
+    const dy = shift[2 * i + 1]!;
+    pan -= dx;
+    tilt -= dy;
+    absX += Math.abs(dx);
+    absY += Math.abs(dy);
+    if (pan < minX) minX = pan;
+    if (pan > maxX) maxX = pan;
+    if (tilt < minY) minY = tilt;
+    if (tilt > maxY) maxY = tilt;
+  }
+  let netDolly = 0;
+  let isDolly = false;
+  if (zoom?.length) {
+    const zLag = Math.max(1, Math.round(ZOOM_LAG_S * fps));
+    const scale = fps / zLag;
+    const rates: number[] = [];
+    for (let i = a + zLag; i < Math.min(end, zoom.length); i++) rates.push(zoom[i]! * scale);
+    if (rates.length >= 3) {
+      const med = median(rates);
+      netDolly = med * dur;
+      const nz = rates.filter((r) => Math.abs(r) > 0.005);
+      const agree = nz.length ? nz.filter((r) => Math.sign(r) === Math.sign(med)).length / nz.length : 0;
+      isDolly = Math.abs(netDolly) >= 0.06 && Math.abs(med) >= 0.025 && agree >= 0.6;
+    }
+  }
+  const cohX = absX > 1e-6 ? Math.abs(pan) / absX : 0;
+  const cohY = absY > 1e-6 ? Math.abs(tilt) / absY : 0;
+  const isPan = cohX >= 0.45 && (Math.abs(pan) >= 0.08 || Math.abs(pan) / dur >= 0.05);
+  const isTilt = cohY >= 0.45 && (Math.abs(tilt) >= 0.08 || Math.abs(tilt) / dur >= 0.05);
+  const excursion = maxX - minX + (maxY - minY);
+  let camera: CameraMove;
+  if (isDolly && Math.abs(netDolly) >= 0.6 * Math.max(Math.abs(pan), Math.abs(tilt))) camera = netDolly > 0 ? "dolly-in" : "dolly-out";
+  else if (isPan && (!isTilt || Math.abs(pan) >= Math.abs(tilt))) camera = pan > 0 ? "pan-right" : "pan-left";
+  else if (isTilt) camera = tilt > 0 ? "tilt-down" : "tilt-up";
+  else if (excursion < 0.04) camera = "static";
+  else camera = "handheld";
+  return { camera };
 }
 
 /** The HUD of what was read: the CX×CY cells that change under 2 grey levels over LAG_S in STEADY of the frames whose
@@ -763,7 +904,7 @@ export const RATE_RUBRIC =
   "is easy to see; and up to three tags, free words. " +
   "Camera handling, putting the camera away, aiming at the floor, ceiling, pocket, or an obstructed lens, and accidental " +
   'start-stop frames must be rated action: 0, clear: false and described plainly (e.g. "camera pointed at floor, putting camera away"). ' +
-  "Note shot framing/scale (wide, medium, close-up, detail) naturally in the short description or tags when it helps tell shots apart.";
+  "Note shot framing/scale (wide, medium, close-up, detail) and any visible camera move or framing flow across the frames (e.g. pulling out, pushing in, panning, close → wide) naturally in the short description or tags.";
 
 export interface RatedLine {
   text: string;

@@ -216,7 +216,7 @@ export async function fixPlannedCut(
     .map((s) => {
       const head = `${tagOf(index, s.id)} ${JSON.stringify(s.title)}: ${s.dur.toFixed(1)} s, ${s.w}x${s.h} at ${Math.round(s.fps)} fps${s.sound === false ? ", no sound" : ", sound"}${chrono.tagFor(s.id)}`;
       const own = lines.get(s.id);
-      const fallback = !own ? s.shots.slice(0, 24).map((x) => `  ${x.a.toFixed(1)}–${x.b.toFixed(1)}s${x.desc ? `: ${x.desc}` : ""}`) : [];
+      const fallback = !own ? s.shots.slice(0, 24).map((x) => `  ${x.a.toFixed(1)}–${x.b.toFixed(1)}s${x.camera ? ` · ${x.camera}` : ""}${x.desc ? `: ${x.desc}` : ""}`) : [];
       const t = timed.get(s.id) ?? [];
       return [head, ...(own ?? fallback), ...t].join("\n");
     });

@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { LIBRARY_LOOK_KIND, type DeviceClaim, type DeviceJob } from "../../contracts/devices";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { env } from "../lib/env";
-import { readPicture, SHEET_STRETCHES, stretchSheet } from "../library/look";
+import { cameraOf, qualityOf, readPicture, SHEET_STRETCHES, stretchSheet } from "../library/look";
 import { probe } from "../library/media/probe";
 import { SHEET_FORMAT, sheetHashes } from "../library/shots";
 import { claimPost, type client } from "./computer";
@@ -94,12 +94,19 @@ export async function runLook(c: Client, job: DeviceJob, roots?: string[]): Prom
     if (o.format !== SHEET_FORMAT) throw new Refused("The server asks for sheets this Creator Toolset does not make: update it.");
     const src = readable(o.path ?? "", roots);
     const p = await probe(src);
-    let stretches = (JSON.parse(o.stretches || "[]") as [number, number][]).map(([a, b]) => ({ a, b }));
+    let stretches = (JSON.parse(o.stretches || "[]") as [number, number][]).map(([a, b], seg) => ({ seg, a, b }));
+    let measures: { seg: number; quality?: number; flaws?: string[]; camera?: string }[] | undefined;
     if (!stretches.length) {
       const read = await readPicture(src, p.fps, ctl.signal);
       const signal = { fps: read.fps, step: Array.from(read.step), cut: Array.from(read.cut), lag: Array.from(read.lag), ...read.odds };
-      stretches = ((await send({ signal }, 300_000)).stretches as { a: number; b: number }[] | undefined) ?? [];
+      const got = ((await send({ signal }, 300_000)).stretches as { seg?: number; a: number; b: number }[] | undefined) ?? [];
+      stretches = got.map((s, seg) => ({ seg: s.seg ?? seg, a: s.a, b: s.b }));
       if (!stretches.length) throw new Refused("The server found no stretches in the picture.");
+      measures = stretches.map((s) => {
+        const a = Math.max(0, Math.round(s.a * read.fps));
+        const b = Math.min(read.step.length, Math.round(s.b * read.fps));
+        return { seg: s.seg, ...qualityOf(read, a, b), ...cameraOf(read, a, b) };
+      });
     }
     const duration = Number(o.duration) > 0 ? Number(o.duration) : p.duration;
     const turned = p.rotation === 90 || p.rotation === 270;
@@ -115,7 +122,7 @@ export async function runLook(c: Client, job: DeviceJob, roots?: string[]): Prom
     }
     const fps = Number(o.watch);
     if (fps > 0) await sendWatchCopy(c, base, src, fps, path.join(dir, "watch.mp4"), ctl.signal);
-    await send({ done: true, format: SHEET_FORMAT });
+    await send({ done: true, format: SHEET_FORMAT, ...(measures ? { measures } : {}) });
     return "done";
   } catch (e) {
     if (e === GONE || ctl.signal.aborted) return "gone";

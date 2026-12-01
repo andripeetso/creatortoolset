@@ -78,10 +78,10 @@ export async function cutSheets(file: string, frames: number[], landscape: boole
   return Array.from({ length: Math.ceil(frames.length / (COLS * ROWS)) }, (_, k) => path.join(dir, `${k + 1}.jpg`));
 }
 
-/** The shot description a stretch of footage has, as a line's tail: ` · a4 clear · blurry · fight, boss · what happens`. */
-export const described = (x: Pick<IndexShot, "desc" | "action" | "clear" | "tags" | "flaws">): string => {
+/** The shot description a stretch of footage has, as a line's tail: ` · a4 clear · dolly-out · blurry · fight, boss · what happens`. */
+export const described = (x: Pick<IndexShot, "desc" | "action" | "clear" | "tags" | "flaws" | "camera">): string => {
   const text = (x.desc ?? "").replace(/\s+/g, " ").trim().slice(0, LINE_TEXT);
-  return `${x.action !== undefined ? ` · a${x.action}${x.clear ? " clear" : ""}` : ""}${x.flaws?.length ? ` · ${x.flaws.join(", ")}` : ""}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
+  return `${x.action !== undefined ? ` · a${x.action}${x.clear ? " clear" : ""}` : ""}${x.camera ? ` · ${x.camera}` : ""}${x.flaws?.length ? ` · ${x.flaws.join(", ")}` : ""}${x.tags?.length ? ` · ${x.tags.join(", ")}` : ""}${text ? ` · ${text}` : ""}`;
 };
 
 /** The stretch of footage each shot of the cut shows at its middle, by its place in the cut; none for a made clip or footage not indexed. */
@@ -214,7 +214,7 @@ export const CRITIQUE_SYSTEM = `You watch a cut of a video before the person who
 Evaluate BOTH individual shot quality AND narrative flow as a viewer watches from start to finish:
 - Opening hook & establishing context: does the cut open cleanly and pull the viewer in?
 - Causal & chronological flow: does the story progress naturally, or jump around confusingly (effect before cause, jarring time jumps)?
-- Visual variety: flag adjacent jump cuts or duplicate framings of the same beat or action.
+- Visual variety: flag adjacent jump cuts, duplicate framings of the same beat or action, or jarring camera-movement clashes across cuts (e.g. a dolly-out cutting into a closer dolly-out).
 - Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
 - Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
 

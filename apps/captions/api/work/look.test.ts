@@ -119,6 +119,8 @@ describe("a look on a Linux computer's worker", () => {
     expect(found.length).toBeGreaterThanOrEqual(2);
     expect(found.some((s) => Math.abs(s.a - 5) < 0.2)).toBe(true);
     expect(found.every((s) => s.text?.startsWith("shot ") && /^[0-9a-f]{16}$/.test(s.ph ?? ""))).toBe(true);
+    expect(found[0]!.camera).toBe("static");
+    expect(found[0]!.quality).toBeGreaterThan(0);
     expect(sent.length).toBe(found.length);
   });
 

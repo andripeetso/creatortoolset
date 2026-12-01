@@ -254,12 +254,27 @@ describe("the same picture is shown once", () => {
   it("lineShot unions freshly measured flaws (e.g. shakeBurst) with stored stretch flaws and takes the lower quality", () => {
     const base = { versionId: "ver_x", seg: 0, a: 0, b: 4, motion: 0.4, action: 3, clear: true, tags: ["walk"], text: "camera drops at end", ph: ph("x"), flaws: [] as string[], source: "ai" as const, stamp: "s" };
     // Stored stretch had no flaws (indexed before shakeBurst existed), fresh editor-cache measurement detected shaky
-    const picked = lineShot({ ...base, quality: 0.9 }, [{ a: 0, b: 4, motion: 0.4, quality: 0.25, flaws: ["shaky"] }]);
+    const picked = lineShot({ ...base, quality: 0.9 }, [{ a: 0, b: 4, motion: 0.4, quality: 0.25, flaws: ["shaky"], camera: "dolly-out" }]);
     expect(picked.flaws).toEqual(["shaky"]);
     expect(picked.quality).toBe(0.25);
-    // Both carry flaws: union without duplicates, lower quality wins
-    const merged = lineShot({ ...base, quality: 0.4, flaws: ["blurry"] }, [{ a: 0, b: 4, motion: 0.4, quality: 0.6, flaws: ["blurry", "shaky"] }]);
+    expect(picked.camera).toBe("dolly-out");
+    // Stored camera wins when present; flaws union without duplicates, lower quality wins
+    const merged = lineShot({ ...base, quality: 0.4, flaws: ["blurry"], camera: "pan-left" }, [{ a: 0, b: 4, motion: 0.4, quality: 0.6, flaws: ["blurry", "shaky"], camera: "dolly-out" }]);
     expect(merged.flaws).toEqual(["blurry", "shaky"]);
     expect(merged.quality).toBe(0.4);
+    expect(merged.camera).toBe("pan-left");
+  });
+
+  it("planPrompt surfaces measured camera movement on both logged and unlogged shots", () => {
+    const log = logged("ver_log", 2, () => 2);
+    log.shots[0]!.camera = "dolly-out";
+    log.shots[1]!.camera = "static";
+    const short = plain("ver_short", 2);
+    short.shots[0]!.camera = "dolly-in";
+    short.shots[0]!.desc = "close-up pouring coffee";
+    const { user } = planPrompt(input({ sources: [log, short] }));
+    expect(user).toContain("S1 0:00.0–0:06.0 a2 clear · dolly-out · ride, fight ·");
+    expect(user).toContain("S1 0:06.0–0:12.0 a2 · static · ride, fight ·");
+    expect(user).toContain("0.0-4.0 motion 0.00 · dolly-in: close-up pouring coffee");
   });
 });

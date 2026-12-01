@@ -8,7 +8,7 @@
  * style and the sound), the plan step that writes an EditPlan and the renderer that draws it. Times are seconds.
  */
 
-import type { TimelineEvent } from "./library";
+import type { CameraMove, TimelineEvent } from "./library";
 
 /** One stretch of a source between two picture changes, with how much moves in it. */
 export interface IndexShot {
@@ -33,6 +33,8 @@ export interface IndexShot {
   quality?: number;
   /** what it is named for when a measure is past its line: "blurry", "too dark", "shaky" */
   flaws?: string[];
+  /** dominant camera movement measured across the stretch (api/library/look.ts cameraOf) */
+  camera?: CameraMove;
   /** how well its picture matches the brief, 0…1 (1: the best match in this footage), when the library has its picture vectors (search by picture) */
   pic?: number;
 }

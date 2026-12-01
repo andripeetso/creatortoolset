@@ -370,10 +370,10 @@ export function watchPrompt(o: { title: string; workspace: string; level: LookLe
         : "You watch a video for a video editor, so it can find moments by their time without watching it. The video has no " +
           "sound track: say nothing about what is heard, and never guess a sound from the picture. ") +
       `List what happens, in order, as events. Each has its start and end (M:SS, counted from the start of the ${o.file ? "file" : "whole video"}); what happens: ` +
-      "the subject, the action, the place and the kind of shot (wide, close, screen, text); " +
+      "the subject, the action, the place, the shot scale (wide, medium, close, detail) and how the camera or framing moves (static, dollying/pushing in, pulling out, panning left/right, tilting, tracking, close → wide); " +
       (o.sound ? "what the sound adds, when it adds something (a hit, an explosion, a line said, music rising or dropping, a silence); " : "") +
       "and what changed from the event before " +
-      `(a cut, the camera moving, a new place, a new screen). A new event starts whenever something changes, and none is longer than ${long} seconds. ` +
+      `(a cut, camera movement/direction change, a new place, a new screen). A new event starts whenever something changes, and none is longer than ${long} seconds. ` +
       `${RULE} Answer with JSON only.`,
     user: [
       ...(o.workspace ? [`The workspace the footage is for. Use it to name what is seen${o.sound ? " and heard" : ""} when the video shows it; never add what it doesn't:\n${o.workspace}`] : []),
