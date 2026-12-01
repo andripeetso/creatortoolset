@@ -350,12 +350,30 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   const cache = d.report?.machine?.cacheFolder;
   const picked = d.report?.machine?.cacheFolderPicked;
   if (r.machine && cache !== undefined && r.machine.cacheFolder === undefined) r.machine = { ...r.machine, cacheFolder: cache, cacheFolderPicked: picked };
-  // a CLI installed, signed in or on another plan is a change setup shows, and so is the app's new version; the machine's
+  // preserve live model lists across light reports (e.g. folder scans that skip probing), unless a driver is gone or signed out
+  if (d.report?.drivers?.length) {
+    const prior = new Map(d.report.drivers.map((x) => [x.driver, x.models]));
+    r.drivers = r.drivers.map((x) => {
+      if (x.models?.length || !x.installed || x.signedIn === false) return x;
+      const keptModels = prior.get(x.driver);
+      return keptModels?.length ? { ...x, models: keptModels } : x;
+    });
+  }
+  if (d.report?.homes?.length) {
+    const prior = new Map(d.report.homes.map((x) => [`${x.driver}\0${x.home}`, x.models]));
+    r.homes = r.homes.map((x) => {
+      if (x.models?.length) return x;
+      const keptModels = prior.get(`${x.driver}\0${x.home}`);
+      return keptModels?.length ? { ...x, models: keptModels } : x;
+    });
+  }
+  // a CLI installed, signed in, on another plan, or with a new model list is a change setup shows, and so is the app's new version; the machine's
   // load in each report is not
   const drivers = (x: MacReport | undefined) => JSON.stringify(x?.drivers ?? []);
+  const homes = (x: MacReport | undefined) => JSON.stringify(x?.homes ?? []);
   // so is a shared drive connected, gone, away or back (Storage and the Help screen show which folders it reaches)
   const shares = (x: MacReport | undefined) => JSON.stringify((x?.machine?.disks ?? []).filter((k) => k.network).map((k) => [k.path, !!k.away]));
-  if (drivers(d.report) !== drivers(r) || shares(d.report) !== shares(r) || (!!version && version !== d.version)) tell(d.owner);
+  if (drivers(d.report) !== drivers(r) || homes(d.report) !== homes(r) || shares(d.report) !== shares(r) || (!!version && version !== d.version)) tell(d.owner);
   d.report = r;
   if (version) d.version = version;
   persist();

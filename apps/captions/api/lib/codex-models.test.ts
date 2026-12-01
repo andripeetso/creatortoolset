@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DRIVER_MODELS, type ProviderInstance } from "../../contracts/providers";
-import { codexLoginModels, modelsFor } from "./providers";
+
+process.env.DATA_DIR = mkdtempSync(path.join(os.tmpdir(), "codex-models-data-"));
+const { pairDevice, reportOf, saveReport } = await import("./devices");
+const { claudeLoginModels, clearClaudeModelsCache, parseClaudeInitModels } = await import("./local-ai");
+const { codexLoginModels, liveModelsFor, modelsFor, reportModelsFor } = await import("./providers");
 
 const codex: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true };
 let home: string;
@@ -16,6 +20,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.CT_LOCAL;
   delete process.env.CODEX_HOME;
+  clearClaudeModelsCache();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -35,5 +40,82 @@ describe("Codex's model list follows the login on this Mac", () => {
     writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-new", visibility: "list", priority: 1 }] }));
     delete process.env.CT_LOCAL;
     expect(modelsFor(codex)).toEqual(DRIVER_MODELS.codex);
+  });
+});
+
+describe("Claude live model list", () => {
+  it("resolves active aliases from initialize control_response, with fallback when no aliases exist", () => {
+    expect(
+      parseClaudeInitModels([
+        { value: "default", resolvedModel: "claude-opus-5-5" },
+        { value: "opus", resolvedModel: "claude-opus-5-5" },
+        { value: "fable", resolvedModel: "claude-fable-5-2" },
+        { value: "sonnet", resolvedModel: "claude-sonnet-5-5" },
+        { value: "haiku", resolvedModel: "claude-haiku-5-5" },
+        { value: "claude-old-1", resolvedModel: "claude-old-1" },
+      ]),
+    ).toEqual(["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+
+    expect(parseClaudeInitModels([{ value: "default" }, { value: "gateway-model-a" }, { value: "gateway-model-b" }])).toEqual(["gateway-model-a", "gateway-model-b"]);
+  });
+
+  it("probes a Claude CLI initialize handshake and caches per home", async () => {
+    const fake = path.join(home, "claude");
+    writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "control_request" && m.request?.subtype === "initialize") {
+    const custom = process.env.CLAUDE_CONFIG_DIR ? [{ value: "default", resolvedModel: "claude-sonnet-5-5" }] : [{ value: "default", resolvedModel: "claude-opus-5-5" }, { value: "fable", resolvedModel: "claude-fable-5-2" }];
+    process.stdout.write(JSON.stringify({ type: "control_response", response: { request_id: m.request_id, response: { models: custom } } }) + "\\n");
+  }
+});
+`,
+    );
+    chmodSync(fake, 0o755);
+    expect(await claudeLoginModels(undefined, { bin: fake })).toEqual(["claude-opus-5-5", "claude-fable-5-2"]);
+    expect(await claudeLoginModels("/Users/alex/.claude-work", { bin: fake })).toEqual(["claude-sonnet-5-5"]);
+  });
+});
+
+describe("Mac report live models and saveReport preservation", () => {
+  it("uses reported per-home models first, then per-driver models, and preserves models across light reports", async () => {
+    delete process.env.CT_LOCAL;
+    const { device } = pairDevice("alex", "Studio");
+    saveReport(device.id, {
+      at: Date.now(),
+      drivers: [
+        { driver: "antigravity", installed: true, signedIn: true, models: ["gemini-4-neon", "gemini-4-carbon"] },
+        { driver: "claude", installed: true, signedIn: true, models: ["claude-opus-5-5", "claude-fable-5-2"] },
+      ],
+      homes: [
+        { driver: "claude", home: "/Users/alex/.claude", models: ["claude-opus-5-5", "claude-fable-5-2"] },
+        { driver: "claude", home: "/Users/alex/.claude-work", models: ["claude-sonnet-5-5"] },
+      ],
+      machine: { host: "other-mac.local" },
+    });
+
+    const agyInst: ProviderInstance = { id: "agy", driver: "antigravity", name: "Antigravity", enabled: true, device: device.id };
+    const workClaude: ProviderInstance = { id: "cw", driver: "claude", name: "Work", enabled: true, device: device.id, home: "/Users/alex/.claude-work" };
+    expect(reportModelsFor(agyInst)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(await liveModelsFor(agyInst)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(reportModelsFor(workClaude)).toEqual(["claude-sonnet-5-5"]);
+
+    // a light report omitting models preserves prior lists while still installed & signed in
+    saveReport(device.id, {
+      at: Date.now() + 1000,
+      drivers: [
+        { driver: "antigravity", installed: true, signedIn: true },
+        { driver: "claude", installed: true, signedIn: false },
+      ],
+      homes: [{ driver: "claude", home: "/Users/alex/.claude-work" }],
+      machine: { host: "other-mac.local" },
+    });
+    expect(reportOf(device.id)?.drivers.find((d) => d.driver === "antigravity")?.models).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    // signed out driver drops stale models
+    expect(reportOf(device.id)?.drivers.find((d) => d.driver === "claude")?.models).toBeUndefined();
+    expect(reportOf(device.id)?.homes.find((h) => h.home === "/Users/alex/.claude-work")?.models).toEqual(["claude-sonnet-5-5"]);
   });
 });

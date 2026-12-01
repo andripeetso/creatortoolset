@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { addInstanceTo, driverFields, type ProviderInstance, type ProviderSettings } from "@contracts/providers";
-import { autoTestDue, effectiveSelection, modelChoices, shortSelectionLabel } from "./providers";
+import { addInstanceTo, driverFields, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
+import { autoTestDue, effectiveSelection, modelChoices, modelsOf, shortSelectionLabel } from "./providers";
 
 const ready = { enabled: true, runs: true, online: true, reportAt: 100, installed: true };
 
@@ -94,5 +94,43 @@ describe("shortSelectionLabel: the message box's AI button", () => {
     expect(shortSelectionLabel({ instance: "claude", model: "claude-opus-5-5", effort: "high" }, "Claude")).toBe("Opus 5.5 High");
     expect(shortSelectionLabel({ instance: "codex", model: "gpt-5", effort: "xhigh" }, "Codex")).toBe("GPT 5 Extra high");
     expect(shortSelectionLabel({ instance: "codex", model: "", effort: "low" }, "Codex")).toBe("Codex Low");
+  });
+});
+
+describe("modelsOf: reads scoped live model lists from ProvidersView", () => {
+  const agy = (id: string): ProviderInstance => ({ id, driver: "antigravity", name: "Antigravity", enabled: true, device: "d1" });
+  const baseView = (over: Partial<ProvidersView> = {}): ProvidersView => ({
+    workspace: null,
+    own: null,
+    using: "own",
+    devices: [],
+    checks: {},
+    models: {},
+    usage: [],
+    limits: {},
+    teamAi: null,
+    ...over,
+  });
+
+  it("matches `${scope}:${id}` for own and workspace instances even when both share an id", () => {
+    const wsInst = agy("antigravity");
+    const ownInst = agy("antigravity");
+    const view = baseView({
+      workspace: { settings: { instances: [wsInst], default: { instance: "antigravity", model: "", effort: "high" }, jobs: {} }, editable: true },
+      own: { instances: [ownInst], default: { instance: "antigravity", model: "", effort: "high" }, jobs: {} },
+      models: {
+        "workspace:antigravity": ["gemini-4-neon", "gemini-4-carbon"],
+        "alex:antigravity": ["gemini-4-hydrogen"],
+      },
+    });
+    expect(modelsOf(view, wsInst)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(modelsOf(view, ownInst)).toEqual(["gemini-4-hydrogen"]);
+  });
+
+  it("falls back to direct key, view.using scope, and empty list for drivers with no hardcoded models", () => {
+    const inst = agy("antigravity");
+    expect(modelsOf(baseView({ models: { antigravity: ["gemini-4-neon"] } }), inst)).toEqual(["gemini-4-neon"]);
+    expect(modelsOf(baseView({ using: "workspace", models: { "workspace:antigravity": ["gemini-4-neon"] } }), inst)).toEqual(["gemini-4-neon"]);
+    expect(modelsOf(baseView(), inst)).toEqual([]);
   });
 });

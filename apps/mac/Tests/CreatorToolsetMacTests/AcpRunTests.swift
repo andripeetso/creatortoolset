@@ -285,5 +285,27 @@ final class AcpRunTests: XCTestCase {
         XCTAssertEqual(answer.text, "still answered")
         // rejected model keeps the session's currentModelId rather than the unapplied request
         XCTAssertEqual(answer.model, "default-model")
+        XCTAssertEqual(answer.availableModels, ["default-model", "other-model"])
+    }
+
+    func testListModelsReadsSessionConfigOptionsWithoutPrompting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-list-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("full_agent.py")
+        try Self.fullAgent.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir))
+        defer { run.close() }
+        XCTAssertEqual(try run.listModels(timeout: 10), ["gemini-3.8-flash", "gemini-3.1-pro"])
+
+        XCTAssertEqual(
+            acpModelIds(from: [
+                "configOptions": [
+                    ["id": "model", "options": [["group": "Latest", "options": [["value": "gemini-4-neon"], ["value": "gemini-4-carbon"], ["value": "gemini-4-neon"]]]]],
+                ],
+            ]),
+            ["gemini-4-neon", "gemini-4-carbon"]
+        )
     }
 }

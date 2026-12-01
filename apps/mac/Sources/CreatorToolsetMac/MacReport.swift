@@ -187,19 +187,141 @@ func signInFrom(driver: String, output: String) -> (signedIn: Bool, plan: String
 
 private let signInArgs: [String: [String]] = ["claude": ["auth", "status", "--json"], "codex": ["login", "status"], "musecode": ["usage", "--json"]]
 
-/// the Mac relay drivers(): each driver's CLI, installed, its version and path.
+/// Codex's live model list from `<home>/models_cache.json`: `list`-visible slugs ordered by priority.
+func codexModels(home: URL) -> [String] {
+    guard let obj = jsonObject(home.appendingPathComponent("models_cache.json")),
+          let list = obj["models"] as? [[String: Any]] else { return [] }
+    let visible = list.compactMap { m -> (slug: String, priority: Double)? in
+        guard (m["visibility"] as? String) == "list",
+              let raw = m["slug"] as? String else { return nil }
+        let slug = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !slug.isEmpty else { return nil }
+        let priority = (m["priority"] as? NSNumber)?.doubleValue ?? 0
+        return (slug, priority)
+    }
+    var seen = Set<String>()
+    return visible.sorted { $0.priority < $1.priority }.compactMap { seen.insert($0.slug).inserted ? $0.slug : nil }
+}
+
+/// Model ids from Claude Code's `initialize` control response (`response.models`).
+/// Prefers alias entries (`value == "default" || value != resolvedModel`) with a `resolvedModel`; falls back to
+/// distinct `resolvedModel || value` (excluding `"default"`).
+func parseClaudeInitModels(_ list: Any?) -> [String] {
+    guard let entries = list as? [[String: Any]] else { return [] }
+    var seen = Set<String>()
+    var out: [String] = []
+    func add(_ raw: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty && s != "default" && seen.insert(s).inserted { out.append(s) }
+    }
+    for m in entries {
+        let val = (m["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = (m["resolvedModel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !val.isEmpty && !res.isEmpty && (val == "default" || val != res) { add(res) }
+    }
+    if !out.isEmpty { return out }
+    for m in entries {
+        let res = (m["resolvedModel"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let val = (m["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        add(res.isEmpty ? val : res)
+    }
+    return out
+}
+
+private let claudeModelsTtl: TimeInterval = 5 * 60
+private let claudeModelsLock = NSLock()
+private var claudeModelsCache: [String: (changed: Date?, at: Date, models: [String])] = [:]
+
+/// Queries Claude Code's `initialize` control handshake for the account's live models (0 tokens, ~0.2 s), cached 5 min
+/// per (binary, home). With `probe: false`, returns only cached models.
+func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> [String] {
+    let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
+    let key = "\(real)\0\(home?.path ?? "")"
+    let now = Date()
+    let hit = claudeModelsLock.withLock { claudeModelsCache[key] }
+    if let hit, hit.changed == changed, !hit.models.isEmpty {
+        if !probe || now.timeIntervalSince(hit.at) < claudeModelsTtl { return hit.models }
+    }
+    guard probe else { return [] }
+    let models = probeClaudeModels(binary: path, home: home)
+    if !models.isEmpty {
+        claudeModelsLock.withLock { claudeModelsCache[key] = (changed, Date(), models) }
+        return models
+    }
+    return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+}
+
+private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", ""]
+    var env = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
+    env["CLAUDECODE"] = nil
+    env["CLAUDE_CONFIG_DIR"] = home?.path
+    process.environment = env
+    let input = Pipe()
+    let output = Pipe()
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    signal(SIGPIPE, SIG_IGN)
+    do { try process.run() } catch { return [] }
+
+    let done = DispatchSemaphore(value: 0)
+    let boxLock = NSLock()
+    var found: [String] = []
+    Thread {
+        let reader = output.fileHandleForReading
+        var buf = Data()
+        var signalled = false
+        while true {
+            let chunk = reader.availableData
+            if chunk.isEmpty { break }
+            buf.append(chunk)
+            while let nl = buf.firstIndex(of: 0x0A) {
+                let line = Data(buf[buf.startIndex..<nl])
+                buf.removeSubrange(buf.startIndex...nl)
+                guard let msg = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                      (msg["type"] as? String) == "control_response",
+                      let resp = msg["response"] as? [String: Any],
+                      (resp["request_id"] as? String) == "ct-models",
+                      let inner = resp["response"] as? [String: Any] else { continue }
+                let models = parseClaudeInitModels(inner["models"])
+                boxLock.withLock { found = models }
+                signalled = true
+                done.signal()
+                return
+            }
+        }
+        if !signalled { done.signal() }
+    }.start()
+
+    let req = #"{"type":"control_request","request_id":"ct-models","request":{"subtype":"initialize"}}"# + "\n"
+    try? input.fileHandleForWriting.write(contentsOf: Data(req.utf8))
+    _ = done.wait(timeout: .now() + 8)
+    try? input.fileHandleForWriting.close()
+    if process.isRunning { process.terminate() }
+    return boxLock.withLock { found }
+}
+
+/// the Mac relay drivers(): each driver's CLI, installed, its version, path and live models.
 /// The sign-in probe reads each CLI's login (Claude's from the keychain), so it runs only with the plan-limits opt-in on
 /// (Limits.swift). Off, a row has no signedIn or plan: the contract leaves both optional.
-func driverReport(home: URL, signIn: Bool = limitsReadingOn()) -> [[String: Any]] {
+func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot) -> [[String: Any]] {
     reportDrivers.map { driver in
         var row: [String: Any] = ["driver": driver.id, "installed": false]
-        // Antigravity: the copy this app downloaded, read from its files (its program never runs for a report: one start
-        // takes seconds), and its sign-in from its own profile
-        if driver.id == "antigravity", let runtime = antigravityRuntime() {
+        // Antigravity: the copy this app downloaded, its sign-in from its own profile, and its live model list (cached 5 min)
+        if driver.id == "antigravity", let runtime = antigravityRuntime(root: antigravity) {
             row["installed"] = true
             row["path"] = runtime.program
             if let version = runtime.version { row["version"] = version }
-            row["signedIn"] = antigravitySignedIn()
+            let signedIn = antigravitySignedIn(root: antigravity)
+            row["signedIn"] = signedIn
+            if signedIn {
+                let models = antigravityModels(root: antigravity, probe: probeModels)
+                if !models.isEmpty { row["models"] = models }
+            }
             return row
         }
         if let path = binary(driver.id, home: home) {
@@ -211,6 +333,13 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn()) -> [[String: Any]
                 row["signedIn"] = status.signedIn
                 if let plan = status.plan { row["plan"] = plan }
             }
+            if driver.id == "codex" {
+                let models = codexModels(home: home.appendingPathComponent(".codex"))
+                if !models.isEmpty { row["models"] = models }
+            } else if driver.id == "claude" {
+                let models = claudeModels(binary: path, home: nil, probe: probeModels)
+                if !models.isEmpty { row["models"] = models }
+            }
         }
         return row
     }
@@ -218,29 +347,41 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn()) -> [[String: Any]
 
 /// A Claude home for the report. `customEndpoint` says whether its settings.json env sets ANTHROPIC_BASE_URL (a custom
 /// API endpoint, e.g. a gateway). Only that yes or no is reported: the URL and any token stay on this Mac.
-func claudeHome(_ dir: URL) -> [String: Any] {
-    ["driver": "claude", "home": dir.path, "customEndpoint": !(homeEnv(dir.path)["ANTHROPIC_BASE_URL"] ?? "").isEmpty]
+func claudeHome(_ dir: URL, models: [String] = []) -> [String: Any] {
+    var row: [String: Any] = ["driver": "claude", "home": dir.path, "customEndpoint": !(homeEnv(dir.path)["ANTHROPIC_BASE_URL"] ?? "").isEmpty]
+    if !models.isEmpty { row["models"] = models }
+    return row
 }
 
 /// the Mac relay homes(): ~/.claude, every ~/.claude-* with a settings.json or .credentials.json, and ~/.codex.
-func homeReport(home: URL) -> [[String: Any]] {
+func homeReport(home: URL, probeModels: Bool = false) -> [[String: Any]] {
     let fm = FileManager.default
     func isDir(_ url: URL) -> Bool {
         var dir: ObjCBool = false
         return fm.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue
     }
+    let claudeBin = probeModels ? binary("claude", home: home) : nil
     var out: [[String: Any]] = []
     if isDir(home.appendingPathComponent(".claude")) {
-        out.append(claudeHome(home.appendingPathComponent(".claude")))
+        let dir = home.appendingPathComponent(".claude")
+        let models = claudeBin.map { claudeModels(binary: $0, home: nil, probe: true) } ?? []
+        out.append(claudeHome(dir, models: models))
     }
     let names = ((try? fm.contentsOfDirectory(atPath: home.path)) ?? []).filter { $0.hasPrefix(".claude-") }
     for name in names.sorted() {
         let dir = home.appendingPathComponent(name)
         let hasLogin = ["settings.json", ".credentials.json"].contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
-        if isDir(dir) && hasLogin { out.append(claudeHome(dir)) }
+        if isDir(dir) && hasLogin {
+            let models = claudeBin.map { claudeModels(binary: $0, home: dir, probe: true) } ?? []
+            out.append(claudeHome(dir, models: models))
+        }
     }
     if isDir(home.appendingPathComponent(".codex")) {
-        out.append(["driver": "codex", "home": home.appendingPathComponent(".codex").path])
+        let dir = home.appendingPathComponent(".codex")
+        var row: [String: Any] = ["driver": "codex", "home": dir.path]
+        let models = codexModels(home: dir)
+        if !models.isEmpty { row["models"] = models }
+        out.append(row)
     }
     return out
 }
@@ -252,11 +393,11 @@ func jsonObject(_ url: URL) -> [String: Any]? {
 }
 
 /// The whole MacReport body (`POST /api/devices/relay/report`).
-func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn()) -> [String: Any] {
+func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot) -> [String: Any] {
     [
         "at": Int(now.timeIntervalSince1970 * 1000),
-        "drivers": driverReport(home: home, signIn: signIn),
-        "homes": homeReport(home: home),
+        "drivers": driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity),
+        "homes": homeReport(home: home, probeModels: probeModels),
         "machine": machineReport(),
     ]
 }

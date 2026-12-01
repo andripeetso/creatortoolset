@@ -144,6 +144,137 @@ function startAgent(rt: AgyRuntime, profile: string, browser?: string): Agent {
   return { child, request };
 }
 
+/** Model ids advertised by an ACP `session/new` response (`configOptions` model select, else legacy `models.availableModels`). */
+export function agyModelIdsFromSession(result: Record<string, unknown> | undefined): string[] {
+  if (!result || typeof result !== "object") return [];
+  const seen = new Set<string>();
+  const add = (v: unknown) => {
+    const s = typeof v === "string" ? v.trim() : "";
+    if (s && !seen.has(s)) seen.add(s);
+  };
+  const configOptions = Array.isArray(result.configOptions) ? (result.configOptions as Array<Record<string, unknown>>) : [];
+  const modelOpt = configOptions.find((o) => o?.category === "model" || o?.id === "model");
+  if (modelOpt && Array.isArray(modelOpt.options)) {
+    for (const entry of modelOpt.options as Array<Record<string, unknown>>) {
+      if (typeof entry?.value === "string") add(entry.value);
+      else if (Array.isArray(entry?.options)) for (const sub of entry.options as Array<Record<string, unknown>>) add(sub?.value);
+    }
+  }
+  if (seen.size > 0) return [...seen];
+  const models = result.models as { availableModels?: Array<Record<string, unknown>> } | undefined;
+  if (Array.isArray(models?.availableModels)) for (const m of models.availableModels) add(m?.modelId);
+  return [...seen];
+}
+
+const MODELS_TTL_MS = 5 * 60_000;
+const MODELS_PROBE_MS = 30_000;
+interface CachedModels {
+  version: string;
+  tokenMtime: number;
+  at: number;
+  models: string[];
+}
+const modelCache = new Map<string, CachedModels>();
+const modelInflight = new Map<string, Promise<string[]>>();
+
+const tokenMtimeOf = (root: string): number | null => {
+  try {
+    return statSync(path.join(root, "profile", "antigravity-acp", "acp_token.json")).mtimeMs;
+  } catch {
+    return null;
+  }
+};
+
+const agyRuntimeFor = (root: string, custom?: string): AgyRuntime | null => {
+  if (!custom) return agyInstalled(root);
+  const harness = path.join(path.dirname(custom), process.platform === "win32" ? "localharness_external.exe" : "localharness_external");
+  return existsSync(custom) && existsSync(harness) ? { exe: custom, harness, version: "custom" } : null;
+};
+
+const cacheKey = (root: string, custom?: string) => `${root}\0${custom ?? ""}`;
+
+function readModelsFile(root: string): CachedModels | null {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(root, "models.json"), "utf8")) as Partial<CachedModels>;
+    if (!Array.isArray(raw.models) || typeof raw.tokenMtime !== "number" || typeof raw.at !== "number") return null;
+    const models = raw.models.filter((m): m is string => typeof m === "string" && !!m.trim());
+    return { version: typeof raw.version === "string" ? raw.version : "", tokenMtime: raw.tokenMtime, at: raw.at, models };
+  } catch {
+    return null;
+  }
+}
+
+function saveModelsCache(root: string, custom: string | undefined, entry: CachedModels): void {
+  modelCache.set(cacheKey(root, custom), entry);
+  if (custom) return;
+  try {
+    mkdirSync(root, { recursive: true });
+    const file = path.join(root, "models.json");
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify(entry)}\n`);
+    renameSync(tmp, file);
+  } catch {
+    // disk cache is best-effort
+  }
+}
+
+export function clearAgyModelsCache(root = agyRoot()): void {
+  for (const k of modelCache.keys()) if (k.startsWith(`${root}\0`)) modelCache.delete(k);
+  rmSync(path.join(root, "models.json"), { force: true });
+}
+
+const sameMtime = (a: number, b: number) => Math.abs(a - b) < 2;
+
+/** Last live Antigravity model list read for the current sign-in (sync; empty when signed out or not read yet). */
+export function agyModelsCached(root = agyRoot(), custom?: string): string[] {
+  const tokenMtime = tokenMtimeOf(root);
+  if (tokenMtime === null) return [];
+  const key = cacheKey(root, custom);
+  const hit = modelCache.get(key) ?? (!custom ? readModelsFile(root) : null);
+  if (!hit || !sameMtime(hit.tokenMtime, tokenMtime)) return [];
+  if (!modelCache.has(key)) modelCache.set(key, hit);
+  return hit.models;
+}
+
+/**
+ * Live model ids from Antigravity's ACP `session/new` for the signed-in Google account.
+ * Cached for five minutes per sign-in token and runtime version; concurrent callers share one probe.
+ */
+export async function agyModels(root = agyRoot(), custom?: string, opts: { force?: boolean; timeoutMs?: number } = {}): Promise<string[]> {
+  const tokenMtime = tokenMtimeOf(root);
+  if (tokenMtime === null) return [];
+  const rt = agyRuntimeFor(root, custom);
+  if (!rt) return [];
+  const key = cacheKey(root, custom);
+  const hit = modelCache.get(key) ?? (!custom ? readModelsFile(root) : null);
+  if (!opts.force && hit && sameMtime(hit.tokenMtime, tokenMtime) && hit.version === rt.version && Date.now() - hit.at < MODELS_TTL_MS && hit.models.length > 0) {
+    modelCache.set(key, hit);
+    return hit.models;
+  }
+  const existing = modelInflight.get(key);
+  if (existing) return existing;
+  const run = (async () => {
+    const profile = path.join(root, "profile");
+    const ms = opts.timeoutMs ?? MODELS_PROBE_MS;
+    const agent = startAgent(rt, profile, "true");
+    try {
+      const init = await agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, ms);
+      if (init.error) return hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
+      const created = await agent.request("session/new", { cwd: profile, mcpServers: [] }, ms);
+      if (created.error) return hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
+      const models = agyModelIdsFromSession(created.result);
+      if (models.length > 0) saveModelsCache(root, custom, { version: rt.version, tokenMtime, at: Date.now(), models });
+      return models.length > 0 ? models : hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
+    } finally {
+      agent.child.kill();
+    }
+  })().finally(() => {
+    if (modelInflight.get(key) === run) modelInflight.delete(key);
+  });
+  modelInflight.set(key, run);
+  return run;
+}
+
 /** The program starts and names itself as Google's release: what an install checks before it keeps the files. */
 export async function agyLaunchCheck(rt: AgyRuntime, root: string): Promise<string | null> {
   // an empty profile of its own: the check never touches the person's sign-in
@@ -253,6 +384,7 @@ async function runInstall(root: string, deps: AgyInstallDeps): Promise<AgyFailur
     const old = path.join(staging, "old");
     if (existsSync(live)) renameSync(live, old);
     renameSync(dir, live);
+    clearAgyModelsCache(root);
     return null;
   } catch (e) {
     return { message: "Could not install Antigravity. Try again.", raw: errText(e) };
@@ -299,6 +431,7 @@ async function download(rel: AgyRelease, file: string, get: typeof fetch): Promi
 /** Deletes the downloaded program; the sign-in stays (a new install finds it signed in). */
 export function removeAgy(root = agyRoot()): void {
   rmSync(path.join(root, "runtime"), { recursive: true, force: true });
+  clearAgyModelsCache(root);
 }
 
 /* ---- sign in ---- */
@@ -316,11 +449,13 @@ export async function signInAgy(root = agyRoot(), browser?: string): Promise<Agy
   const rt = agyInstalled(root);
   if (!rt) return { message: "Antigravity isn't installed on this computer yet." };
   login?.kill();
-  const acpDir = path.join(root, "profile", "antigravity-acp");
+  clearAgyModelsCache(root);
+  const profile = path.join(root, "profile");
+  const acpDir = path.join(profile, "antigravity-acp");
   mkdirSync(acpDir, { recursive: true, mode: 0o700 });
   writeFileSync(path.join(acpDir, "settings.json"), `${JSON.stringify({ auth: { type: "oauth-personal" } })}\n`);
   // `browser`: a program to hand Google's page to in place of the default browser (a check with nobody at the screen)
-  const agent = startAgent(rt, path.join(root, "profile"), browser);
+  const agent = startAgent(rt, profile, browser);
   login = agent.child;
   const started = await new Promise<boolean>((resolve) => {
     agent.child.once("spawn", () => resolve(true));
@@ -330,7 +465,15 @@ export async function signInAgy(root = agyRoot(), browser?: string): Promise<Agy
   const child = agent.child;
   void (async () => {
     const init = await agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 90_000);
-    if (!init.error) await agent.request("authenticate", { methodId: "oauth-personal" }, LOGIN_MS);
+    if (!init.error) {
+      const auth = await agent.request("authenticate", { methodId: "oauth-personal" }, LOGIN_MS);
+      if (!auth.error) {
+        const created = await agent.request("session/new", { cwd: profile, mcpServers: [] }, MODELS_PROBE_MS);
+        const models = agyModelIdsFromSession(created.result);
+        const tokenMtime = tokenMtimeOf(root);
+        if (models.length > 0 && tokenMtime !== null) saveModelsCache(root, undefined, { version: rt.version, tokenMtime, at: Date.now(), models });
+      }
+    }
     child.kill();
     if (login === child) login = null;
   })();

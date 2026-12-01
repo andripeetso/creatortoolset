@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { AGY_RELEASES, agyEnv, agyInstalled, agySignedIn, installAgy, removeAgy, type AgyRelease } from "./antigravity";
+import { AGY_RELEASES, agyEnv, agyInstalled, agyModelIdsFromSession, agyModels, agyModelsCached, agySignedIn, clearAgyModelsCache, installAgy, removeAgy, type AgyRelease } from "./antigravity";
 import { plainError } from "./local-ai";
 
 const zip = Buffer.from("pretend zip");
@@ -100,4 +100,90 @@ it("writes release.json as the Mac app reads it", async () => {
   await installAgy(dir, deps);
   expect(JSON.parse(readFileSync(path.join(dir, "runtime", "release.json"), "utf8"))).toEqual({ version: "9.9.9", files: release.files });
   expect(existsSync(path.join(dir, "runtime", "agy_acp_server.par"))).toBe(true);
+});
+
+describe("Antigravity live model discovery", () => {
+  it("extracts model ids from flat configOptions, grouped configOptions, and legacy availableModels", () => {
+    expect(
+      agyModelIdsFromSession({
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              { value: "gemini-4-neon", name: "Duplicate" },
+            ],
+          },
+        ],
+      }),
+    ).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+
+    expect(
+      agyModelIdsFromSession({
+        configOptions: [
+          {
+            id: "model",
+            options: [{ group: "Latest", options: [{ value: "gemini-4-hydrogen" }, { value: "gemini-4-neon" }] }],
+          },
+        ],
+      }),
+    ).toEqual(["gemini-4-hydrogen", "gemini-4-neon"]);
+
+    expect(agyModelIdsFromSession({ models: { availableModels: [{ modelId: "legacy-1" }, { modelId: "legacy-2" }] } })).toEqual(["legacy-1", "legacy-2"]);
+  });
+
+  it("probes ACP session/new for live models, caches on disk, and invalidates when acp_token.json changes", async () => {
+    const dir = root();
+    const rtDir = path.join(dir, "runtime");
+    const profDir = path.join(dir, "profile", "antigravity-acp");
+    mkdirSync(rtDir, { recursive: true });
+    mkdirSync(profDir, { recursive: true });
+
+    const countFile = path.join(dir, "calls.txt");
+    const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n");
+const tok = JSON.parse(fs.readFileSync(process.env.GEMINI_HOME + "/antigravity-acp/acp_token.json", "utf8"));
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }) + "\\n");
+  else if (m.method === "session/new") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1", configOptions: [{ id: "model", category: "model", options: tok.models.map((v) => ({ value: v })) }] } }) + "\\n");
+});
+`;
+    const exe = path.join(rtDir, "agy_acp_server.par");
+    const harness = path.join(rtDir, "localharness_external");
+    writeFileSync(exe, script);
+    chmodSync(exe, 0o755);
+    writeFileSync(harness, "ok");
+    chmodSync(harness, 0o755);
+    writeFileSync(
+      path.join(rtDir, "release.json"),
+      JSON.stringify({ version: "1.4.5", files: [{ name: "agy_acp_server.par", bytes: Buffer.byteLength(script) }, { name: "localharness_external", bytes: 2 }] }),
+    );
+
+    // signed out -> empty
+    expect(await agyModels(dir)).toEqual([]);
+
+    // sign in with account A -> probes once and caches
+    const tokFile = path.join(profDir, "acp_token.json");
+    writeFileSync(tokFile, JSON.stringify({ models: ["gemini-4-neon", "gemini-4-carbon"] }));
+    expect(await agyModels(dir)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(agyModelsCached(dir)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(await agyModels(dir)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+    expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // new sign-in token (different mtime) -> invalidates cache and re-probes
+    writeFileSync(tokFile, JSON.stringify({ models: ["gemini-4-hydrogen"] }));
+    const later = new Date(Date.now() + 5000);
+    utimesSync(tokFile, later, later);
+    expect(agyModelsCached(dir)).toEqual([]);
+    expect(await agyModels(dir)).toEqual(["gemini-4-hydrogen"]);
+    expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(2);
+
+    clearAgyModelsCache(dir);
+    expect(existsSync(path.join(dir, "models.json"))).toBe(false);
+  });
 });

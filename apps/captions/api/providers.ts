@@ -5,7 +5,7 @@ import { limitLine } from "../contracts/plans";
 import { TEAM_AI_TOOLS } from "../contracts/workspaces";
 import { MacClaudeError, streamMacClaude, macUsageLines } from "./lib/mac-claude";
 import { forViewer, isOnline, listDevices } from "./lib/devices";
-import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, modelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
+import { deviceIdOf, driverCatalog, dropOwnSettings, instanceIn, liveModelsFor, ownSettings, parseSettings, providerChecks, providerSettings, recordCheck, routeFor, runFields, saveSettings } from "./lib/providers";
 import { limitsFor, type LimitRef } from "./lib/limits";
 import { hasTeam } from "./lib/env";
 import { budgetLeft, spentThisMonth } from "./lib/workspaces";
@@ -54,9 +54,13 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   const seesWorkspace = !!workspace;
   const visible = (scope: Scope) => scope === u.username || (seesWorkspace && scope === "workspace");
 
-  const models: Record<string, string[]> = {};
-  for (const i of own?.instances ?? []) models[`${u.username}:${i.id}`] = modelsFor(i);
-  if (seesWorkspace) for (const i of ws.instances) models[`workspace:${i.id}`] = modelsFor(i);
+  const modelEntries: Array<[string, ProviderInstance]> = [
+    ...(own?.instances ?? []).map((i): [string, ProviderInstance] => [`${u.username}:${i.id}`, i]),
+    ...(seesWorkspace ? ws.instances.map((i): [string, ProviderInstance] => [`workspace:${i.id}`, i]) : []),
+  ];
+  const models: Record<string, string[]> = Object.fromEntries(
+    await Promise.all(modelEntries.map(async ([k, i]) => [k, await liveModelsFor(i)] as const)),
+  );
 
   const checks: Record<string, ProviderCheck> = {};
   for (const [k, v] of Object.entries(providerChecks())) if (visible(splitKey(k).scope)) checks[k] = v;
@@ -139,7 +143,8 @@ providersApp.put("/own", async (c) => {
  */
 export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
   const device = inst.device ?? "";
-  const model = (s?.default.instance === inst.id ? s?.default.model : undefined) ?? modelsFor(inst)[0] ?? "";
+  const pickedModel = s?.default.instance === inst.id && s.default.model ? s.default.model : undefined;
+  const model = pickedModel ?? (await liveModelsFor(inst, { force: true }))[0] ?? "";
   const started = Date.now();
   // note: the plan's limit is reached (the sentence with its reset time); the AI is signed in and reachable, so the check passes
   let check: ProviderCheck;

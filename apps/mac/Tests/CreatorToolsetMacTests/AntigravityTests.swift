@@ -76,6 +76,78 @@ final class AntigravityTests: XCTestCase {
         XCTAssertTrue(limitFlag("antigravity", "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED"))
         XCTAssertFalse(limitFlag("antigravity", "Authentication required"))
     }
+
+    func testAntigravityModelsProbesCachesAndAppearsInDriverReport() throws {
+        let root = temp()
+        let rtDir = root.appendingPathComponent("runtime")
+        try FileManager.default.createDirectory(at: rtDir, withIntermediateDirectories: true)
+        let script = """
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            m = json.loads(line)
+            if m.get("method") == "initialize":
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1}}) + "\\n")
+                sys.stdout.flush()
+            elif m.get("method") == "session/new":
+                sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s1","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-neon"},{"value":"gemini-4-carbon"}]}]}}) + "\\n")
+                sys.stdout.flush()
+        """
+        let exe = rtDir.appendingPathComponent("agy_acp_server.par")
+        let harness = rtDir.appendingPathComponent("localharness_external")
+        try Data(script.utf8).write(to: exe)
+        try Data("ok\n".utf8).write(to: harness)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: harness.path)
+        let record = #"{"version":"1.4.5","files":[{"name":"agy_acp_server.par","bytes":\#(script.utf8.count)},{"name":"localharness_external","bytes":3}]}"#
+        try Data(record.utf8).write(to: rtDir.appendingPathComponent("release.json"))
+
+        XCTAssertEqual(antigravityModels(root: root), [])
+        signIn(root)
+        XCTAssertEqual(antigravityModels(root: root), ["gemini-4-neon", "gemini-4-carbon"])
+        XCTAssertEqual(antigravityModels(root: root, probe: false), ["gemini-4-neon", "gemini-4-carbon"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("models.json").path))
+
+        let drivers = driverReport(home: temp(), signIn: false, probeModels: false, antigravity: root)
+        let agyRow = try XCTUnwrap(drivers.first { ($0["driver"] as? String) == "antigravity" })
+        XCTAssertEqual(agyRow["models"] as? [String], ["gemini-4-neon", "gemini-4-carbon"])
+    }
+
+    func testCodexAndClaudeModelDiscovery() throws {
+        let dir = temp()
+        let codexDir = dir.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        let cache = #"{"models":[{"slug":"gpt-hidden","visibility":"hide","priority":1},{"slug":"gpt-b","visibility":"list","priority":3},{"slug":"gpt-a","visibility":"list","priority":2}]}"#
+        try Data(cache.utf8).write(to: codexDir.appendingPathComponent("models_cache.json"))
+        XCTAssertEqual(codexModels(home: codexDir), ["gpt-a", "gpt-b"])
+
+        XCTAssertEqual(
+            parseClaudeInitModels([
+                ["value": "default", "resolvedModel": "claude-opus-5-5"],
+                ["value": "opus", "resolvedModel": "claude-opus-5-5"],
+                ["value": "fable", "resolvedModel": "claude-fable-5-2"],
+                ["value": "sonnet", "resolvedModel": "claude-sonnet-5-5"],
+                ["value": "old-1", "resolvedModel": "old-1"],
+            ]),
+            ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"]
+        )
+
+        let fakeClaude = dir.appendingPathComponent("fake-claude")
+        let claudeScript = """
+        #!/usr/bin/python3
+        import json, os, sys
+        for line in sys.stdin:
+            m = json.loads(line)
+            if m.get("type") == "control_request" and m.get("request", {}).get("subtype") == "initialize":
+                models = [{"value":"default","resolvedModel":"claude-sonnet-5-5"}] if os.environ.get("CLAUDE_CONFIG_DIR") else [{"value":"default","resolvedModel":"claude-opus-5-5"},{"value":"fable","resolvedModel":"claude-fable-5-2"}]
+                sys.stdout.write(json.dumps({"type":"control_response","response":{"request_id":m["request_id"],"response":{"models":models}}}) + "\\n")
+                sys.stdout.flush()
+        """
+        try Data(claudeScript.utf8).write(to: fakeClaude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+        XCTAssertEqual(claudeModels(binary: fakeClaude.path, home: nil), ["claude-opus-5-5", "claude-fable-5-2"])
+        XCTAssertEqual(claudeModels(binary: fakeClaude.path, home: dir.appendingPathComponent(".claude-work")), ["claude-sonnet-5-5"])
+    }
 }
 
 /// One real chat turn through the downloaded program, as the relay runs it (requestOptions, then acpAnswer). Runs only

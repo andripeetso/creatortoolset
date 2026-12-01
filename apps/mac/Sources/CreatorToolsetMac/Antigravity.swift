@@ -57,6 +57,89 @@ func antigravityEnv(_ runtime: AntigravityRuntime, root: URL = antigravityRoot, 
     return env
 }
 
+private struct AntigravityModelCache {
+    let version: String
+    let tokenMtime: Double
+    let at: Double
+    let models: [String]
+}
+
+private let antigravityModelsTtlMs: Double = 5 * 60_000
+private let antigravityModelsLock = NSLock()
+private var antigravityModelsMemory: [String: AntigravityModelCache] = [:]
+
+private func antigravityTokenMtimeMs(root: URL) -> Double? {
+    let path = root.appendingPathComponent("profile/antigravity-acp/acp_token.json").path
+    guard let mtime = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { return nil }
+    return mtime.timeIntervalSince1970 * 1000
+}
+
+private func sameMtimeMs(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 2 }
+
+private func readAntigravityModelsFile(root: URL) -> AntigravityModelCache? {
+    guard let data = try? Data(contentsOf: root.appendingPathComponent("models.json")),
+          let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let list = raw["models"] as? [String],
+          let tokenMtime = (raw["tokenMtime"] as? NSNumber)?.doubleValue,
+          let at = (raw["at"] as? NSNumber)?.doubleValue else { return nil }
+    let models = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let version = raw["version"] as? String ?? ""
+    return AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: at, models: models)
+}
+
+private func writeAntigravityModelsCache(_ entry: AntigravityModelCache, root: URL, custom: String) {
+    let key = "\(root.path)\0\(custom)"
+    antigravityModelsLock.withLock { antigravityModelsMemory[key] = entry }
+    guard custom.isEmpty else { return }
+    let body: [String: Any] = [
+        "version": entry.version,
+        "tokenMtime": entry.tokenMtime,
+        "at": entry.at,
+        "models": entry.models,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: body) {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try? (data + Data("\n".utf8)).write(to: root.appendingPathComponent("models.json"), options: .atomic)
+    }
+}
+
+/// Records the live model ids observed from a real Antigravity session or sign-in so reports reuse them without probing.
+func recordAntigravityModels(_ models: [String], root: URL = antigravityRoot, custom: String = "") {
+    guard !models.isEmpty, let tokenMtime = antigravityTokenMtimeMs(root: root) else { return }
+    let version = antigravityRuntime(custom: custom, root: root)?.version ?? (custom.isEmpty ? "" : "custom")
+    let entry = AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: Date().timeIntervalSince1970 * 1000, models: models)
+    writeAntigravityModelsCache(entry, root: root, custom: custom)
+}
+
+/// Live model ids advertised by Antigravity for the signed-in Google account. Cached 5 min in memory and in
+/// `<root>/models.json` keyed on `acp_token.json` mtime and runtime version. With `probe: false`, returns only cached models.
+func antigravityModels(root: URL = antigravityRoot, custom: String = "", force: Bool = false, probe: Bool = true) -> [String] {
+    guard let tokenMtime = antigravityTokenMtimeMs(root: root),
+          let runtime = antigravityRuntime(custom: custom, root: root) else { return [] }
+    let version = runtime.version ?? "custom"
+    let key = "\(root.path)\0\(custom)"
+    let nowMs = Date().timeIntervalSince1970 * 1000
+    let hit = antigravityModelsLock.withLock { antigravityModelsMemory[key] } ?? (custom.isEmpty ? readAntigravityModelsFile(root: root) : nil)
+    if let hit, sameMtimeMs(hit.tokenMtime, tokenMtime), !hit.models.isEmpty {
+        antigravityModelsLock.withLock { antigravityModelsMemory[key] = hit }
+        if !probe || (!force && hit.version == version && nowMs - hit.at < antigravityModelsTtlMs) {
+            return hit.models
+        }
+    }
+    guard probe else { return [] }
+    let profile = root.appendingPathComponent("profile", isDirectory: true)
+    let env = driverEnv(base: ProcessInfo.processInfo.environment).merging(antigravityEnv(runtime, root: root, browser: false)) { _, own in own }
+    guard let run = try? AcpRun(command: AcpCommand(executable: runtime.program, arguments: [], cwd: profile, environment: env)) else {
+        return hit.flatMap { sameMtimeMs($0.tokenMtime, tokenMtime) ? $0.models : nil } ?? []
+    }
+    defer { run.close() }
+    if let models = try? run.listModels(timeout: 30), !models.isEmpty {
+        writeAntigravityModelsCache(AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: Date().timeIntervalSince1970 * 1000, models: models), root: root, custom: custom)
+        return models
+    }
+    return hit.flatMap { sameMtimeMs($0.tokenMtime, tokenMtime) ? $0.models : nil } ?? []
+}
+
 /// The provider page's Sign in button on this Mac (Shell.signIn): the program is asked to sign in with a Google account
 /// (`authenticate`, oauth-personal), opens Google's page in the default browser and waits for it there, five minutes at
 /// most; the answer saves the token. The settings file names the Google account as the way in, so a chat needs no sign-in
@@ -76,7 +159,14 @@ final class AntigravityLogin {
             let run = try AcpRun(command: AcpCommand(executable: runtime.program, arguments: [], cwd: root, environment: env))
             self.run = run
             Thread {
-                do { try run.signIn(method: "oauth-personal", timeout: 5 * 60) } catch { AppLog.write("sign in: antigravity \(error)") }
+                do {
+                    try run.signIn(method: "oauth-personal", timeout: 5 * 60)
+                    if let models = try? run.listModels(timeout: 30), !models.isEmpty {
+                        recordAntigravityModels(models, root: root, custom: custom)
+                    }
+                } catch {
+                    AppLog.write("sign in: antigravity \(error)")
+                }
                 run.close()
             }.start()
         } catch {

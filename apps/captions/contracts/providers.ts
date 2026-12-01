@@ -228,14 +228,15 @@ export interface Device {
 /** What the Mac app found on the Mac (the Mac relay `report`, hourly and at start). */
 export interface MacReport {
   at: number;
-  /** `signedIn` and `plan`: what the CLI itself says (`claude auth status --json`: its subscriptionType and planTier; `codex login status`), never read from its files */
-  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string }>;
-  /** config folders found for a driver, e.g. ~/.claude-work */
+  /** `signedIn` and `plan`: what the CLI itself says (`claude auth status --json`: its subscriptionType and planTier; `codex login status`), never read from its files. `models`: the live model ids the CLI or ACP agent reported for this Mac. */
+  drivers: Array<{ driver: Driver; installed: boolean; version?: string; path?: string; signedIn?: boolean; plan?: string; models?: string[] }>;
+  /** config folders found for a driver, e.g. ~/.claude-work, with each login's live models when known */
   homes: Array<{
     driver: Driver;
     home: string;
     /** a Claude folder whose settings.json sets a custom API endpoint (ANTHROPIC_BASE_URL); only the yes or no is sent, never the URL or token */
     customEndpoint?: boolean;
+    models?: string[];
   }>;
   /** the computer itself: what it is and how busy it was when it reported */
   machine?: Machine;
@@ -375,15 +376,13 @@ export interface LimitsIdentity {
   instances: string[];
 }
 
-/** Models offered per driver (the Claude CLI on the user's Mac runs every one). */
+/** Fallback models per driver when a Mac's live list has not been read yet (Antigravity and other ACP agents report their own live models). */
 export const DRIVER_MODELS: Partial<Record<Driver, string[]>> = {
   claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
   // the current GA flash and lite models, and the pro one that is still preview-only
   gemini: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
-  // Google's Antigravity ACP agent: family ids accepted by session/set_config_option (AcpRun.swift skips any not on the account)
-  antigravity: ["gemini-3.8-flash", "gemini-3.1-pro", "gemini-4-argon"],
   // fallback for Codex: the models a ChatGPT login listed in codex-cli 0.39. On the owner's Mac the server reads the
-  // login's own list (api/lib/providers.ts codexLoginModels), so this only answers where Codex's cache can't be read.
+  // login's own list (api/lib/providers.ts codexLoginModels) and the Mac app reports it in MacReport.
   codex: ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
 };
 

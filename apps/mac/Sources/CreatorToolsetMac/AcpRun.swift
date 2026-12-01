@@ -51,6 +51,7 @@ struct AcpAnswer {
     let stopReason: String
     var usage: [String: Any] = [:]
     var model: String = ""
+    var availableModels: [String] = []
 }
 
 /// A failed ACP step: the message the caller shows.
@@ -251,7 +252,9 @@ final class AcpRun {
     /// the text and seen tool-call ids of the prompt in progress, written by the reader thread
     private let box: TurnBox
     private var sessionId: String?
+    private var initialized = false
     private var activeModel = ""
+    private var availableModels: [String] = []
 
     /// Starts the agent process. Throws if the program can't be started.
     init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "",
@@ -290,6 +293,7 @@ final class AcpRun {
             session = sessionId
         } else {
             let initResult = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: 60)
+            initialized = true
             let mcpHttp = ((initResult["agentCapabilities"] as? [String: Any])?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
             var mcpServers: [[String: Any]] = []
             if mcpHttp, let mcp {
@@ -311,13 +315,14 @@ final class AcpRun {
                                             ["sessionId": session, "prompt": [["type": "text", "text": message]]],
                                             timeout: 30 * 60)
         let usage = (result["usage"] as? [String: Any]).map(acpUsage) ?? [:]
-        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel)
+        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels)
     }
 
     /// Applies requested model and thinking level from the agent's advertised configOptions (or legacy models list).
     /// Only values advertised by the session are sent, and an error falls back to the session's default so an unsupported
     /// option or missing model never fails the turn.
     private func configureSession(_ session: String, created: [String: Any]) {
+        availableModels = acpModelIds(from: created)
         var options = created["configOptions"] as? [[String: Any]] ?? []
         if let modelOpt = acpConfigOption(options, category: "model", ids: ["model"]) {
             activeModel = modelOpt.currentValue
@@ -351,7 +356,20 @@ final class AcpRun {
     /// is done or `timeout` runs out. An error from the agent throws.
     func signIn(method: String, timeout: Double) throws {
         _ = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: 60)
+        initialized = true
         _ = try connection.request("authenticate", ["methodId": method], timeout: timeout)
+    }
+
+    /// Queries the agent's live model list via `initialize` (if not already done) + `session/new` without sending any prompt.
+    func listModels(timeout: TimeInterval = 30) throws -> [String] {
+        if !initialized {
+            _ = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: timeout)
+            initialized = true
+        }
+        let created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": []], timeout: timeout)
+        let models = acpModelIds(from: created)
+        availableModels = models
+        return models
     }
 
     /// Asks the agent to stop the prompt in progress (session/cancel). The prompt then ends with stopReason "cancelled".
@@ -364,6 +382,28 @@ final class AcpRun {
     func close() {
         connection.close()
     }
+}
+
+/// Model ids advertised by an ACP `session/new` response (`configOptions` model select, else legacy `models.availableModels`).
+func acpModelIds(from created: [String: Any]) -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    func add(_ raw: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty && seen.insert(s).inserted { out.append(s) }
+    }
+    let options = created["configOptions"] as? [[String: Any]] ?? []
+    if let modelOpt = acpConfigOption(options, category: "model", ids: ["model"]) {
+        for v in modelOpt.values { add(v) }
+    }
+    if !out.isEmpty { return out }
+    if let legacy = created["models"] as? [String: Any],
+       let available = legacy["availableModels"] as? [[String: Any]] {
+        for m in available {
+            if let id = m["modelId"] as? String { add(id) }
+        }
+    }
+    return out
 }
 
 /// Finds a select config option in `session/new`'s `configOptions`, matching by ACP category first, then known ids.

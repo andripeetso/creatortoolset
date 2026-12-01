@@ -179,6 +179,9 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     } catch let error as AcpError {
         throw ClaudeFailure(message: error.message)
     }
+    if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
+        recordAntigravityModels(answer.availableModels)
+    }
     if speech.stopped {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow([:]), stopped: true)
     }

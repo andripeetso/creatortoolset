@@ -112,9 +112,17 @@ export function effectiveSelection(set: ProviderSettings, inst: ProviderInstance
 /** The device an instance runs on. Missing = none picked: it runs nowhere. */
 export const deviceOf = (inst: ProviderInstance) => inst.device ?? "";
 
-/** Models offered for an instance: the view's list, else the driver's. */
+/** Models offered for an instance: the view's live list (keyed by `${scope}:${id}`), else the driver's fallback. */
 export function modelsOf(view: ProvidersView, inst: ProviderInstance): string[] {
-  return view.models[inst.id] ?? DRIVER_MODELS[inst.driver] ?? [];
+  const direct = view.models[inst.id];
+  if (direct) return direct;
+  const suffix = `:${inst.id}`;
+  const ws = view.models[`workspace${suffix}`];
+  const ownKey = Object.keys(view.models).find((k) => k !== `workspace${suffix}` && k.endsWith(suffix));
+  const own = ownKey ? view.models[ownKey] : undefined;
+  if (view.workspace?.settings.instances.includes(inst) && ws) return ws;
+  if (view.own?.instances.includes(inst) && own) return own;
+  return (view.using === "own" ? (own ?? ws) : (ws ?? own)) ?? DRIVER_MODELS[inst.driver] ?? [];
 }
 
 /** The set that answers this account's jobs right now (what `using` says), or null when none does. */

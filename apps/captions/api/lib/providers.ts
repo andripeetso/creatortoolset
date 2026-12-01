@@ -27,7 +27,9 @@ import {
   type Selection,
 } from "../../contracts/providers";
 import { env, serverKind } from "./env";
-import { deviceExists, deviceOf } from "./devices";
+import { deviceExists, deviceOf, isThisMachine } from "./devices";
+import { agyModels, agyModelsCached } from "./antigravity";
+import { claudeLoginModels, claudeModelsCached } from "./local-ai";
 import { USERNAME_RE, announceAdmins, findUser } from "../users";
 import { driverKinds, providerPresets } from "./plugin";
 import { announce } from "./sync";
@@ -204,12 +206,55 @@ export function codexLoginModels(home?: string): string[] {
   }
 }
 
-/** The models an instance offers: its driver's list (Codex: the login's own list on the Mac's server). */
+/** Live model ids last reported by `inst`'s paired Mac (matching the instance's account folder first, then its driver). */
+export function reportModelsFor(inst: ProviderInstance): string[] {
+  if (!inst.device) return [];
+  const r = deviceOf(inst.device)?.report;
+  if (!r) return [];
+  if (inst.home) {
+    const h = r.homes.find((x) => x.driver === inst.driver && x.home === inst.home)?.models;
+    if (h?.length) return h;
+  } else {
+    const h = r.homes.find((x) => x.driver === inst.driver && isDefaultHome(inst.driver, x.home))?.models;
+    if (h?.length) return h;
+  }
+  const d = r.drivers.find((x) => x.driver === inst.driver)?.models;
+  return d?.length ? d : [];
+}
+
+function localModelsCached(inst: ProviderInstance): string[] {
+  if (inst.driver === "codex") return codexLoginModels(inst.home);
+  if (inst.driver === "antigravity") return agyModelsCached(undefined, inst.binaryPath);
+  if (inst.driver === "claude") return claudeModelsCached(inst.home);
+  return [];
+}
+
+/** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback. */
 export function modelsFor(inst: ProviderInstance): string[] {
-  if (inst.driver === "codex" && serverKind() === "mac") {
-    const own = codexLoginModels(inst.home);
+  const reported = reportModelsFor(inst);
+  if (serverKind() === "mac" && (!inst.device || isThisMachine(inst.device) || !reported.length)) {
+    const own = localModelsCached(inst);
     if (own.length) return own;
   }
+  if (reported.length) return reported;
+  return DRIVER_MODELS[inst.driver] ?? [];
+}
+
+/**
+ * The live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
+ * probes the CLI/ACP agent directly (5-min cached, zero tokens) so the picker always shows the account's real models.
+ */
+export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean } = {}): Promise<string[]> {
+  const reported = reportModelsFor(inst);
+  if (inst.device && !isThisMachine(inst.device) && reported.length) return reported;
+  if (serverKind() === "mac") {
+    let own: string[] = [];
+    if (inst.driver === "codex") own = codexLoginModels(inst.home);
+    else if (inst.driver === "antigravity") own = await agyModels(undefined, inst.binaryPath, opts);
+    else if (inst.driver === "claude") own = await claudeLoginModels(inst.home, opts);
+    if (own.length) return own;
+  }
+  if (reported.length) return reported;
   return DRIVER_MODELS[inst.driver] ?? [];
 }
 

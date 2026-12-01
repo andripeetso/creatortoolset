@@ -12,7 +12,7 @@ import { env, keepsOverRestart } from "./env";
 import { deviceName, deviceOf as deviceRecord, isOnline, noteMachineId, saveReport, touchDevice } from "./devices";
 import { saveLimits } from "./limits";
 import { leave, onLeave } from "./sync";
-import { noteCallOutcome } from "./providers";
+import { MODEL_RE, noteCallOutcome } from "./providers";
 import { okId } from "./workshop/validate";
 import { workspaceScope } from "./workshop/workspace";
 
@@ -759,8 +759,28 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const device = c.get("device");
     const b = await body(c);
     const list = <T>(x: unknown): T[] => (Array.isArray(x) ? (x as T[]) : []);
+    const cleanModels = (x: unknown): string[] | undefined => {
+      if (!Array.isArray(x)) return undefined;
+      const seen = new Set<string>();
+      for (const m of x) {
+        if (typeof m !== "string") continue;
+        const s = m.trim();
+        if (MODEL_RE.test(s) && !seen.has(s)) {
+          seen.add(s);
+          if (seen.size >= 200) break;
+        }
+      }
+      return seen.size ? [...seen] : undefined;
+    };
+    const withModels = <T extends { models?: unknown }>(rows: T[]) =>
+      rows.map((row) => {
+        if (!row || typeof row !== "object") return row;
+        const { models: raw, ...rest } = row;
+        const models = cleanModels(raw);
+        return (models ? { ...rest, models } : rest) as T;
+      });
     const machine = parseMachine(b.machine);
-    const r: MacReport = { at: Date.now(), drivers: list(b.drivers), homes: list(b.homes), ...(machine ? { machine } : {}) };
+    const r: MacReport = { at: Date.now(), drivers: withModels(list(b.drivers)), homes: withModels(list(b.homes)), ...(machine ? { machine } : {}) };
     saveReport(device, r, typeof b.version === "string" ? b.version.slice(0, 40) : undefined);
     // reportVersion 2 (contracts/places.ts ReportV2): the computer's folders too, matched to its place rows
     if (b.reportVersion !== 2) return c.json({ ok: true });

@@ -240,7 +240,7 @@ final class LocationAgent: @unchecked Sendable {
             watch = FolderWatch(paths: paths, queue: queue) { [weak self] in self?.watchEvents.poke() }
             watchedPaths = paths
         }
-        var head = macReport()
+        var head = macReport(probeModels: false)
         head["reportVersion"] = 2
         head["machineId"] = MachineID.value
         head["version"] = appVersion

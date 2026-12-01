@@ -8,7 +8,7 @@ import { type CliId, type ConnectResult, type LocalAiRow, type LocalAiView, type
 import { codexPlan, noPlanLine, planFromCli, type PlanId } from "../../contracts/plans";
 import { addInstanceTo, DRIVERS, type Driver, type ProviderInstance } from "../../contracts/providers";
 import { checkInstance } from "../providers";
-import { connectedOwn, modelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
+import { connectedOwn, liveModelsFor, ownSettings, parseSettings, saveSettings } from "./providers";
 import { AGY_VERSION, agyInstalled, agySignedIn, installAgy, signInAgy } from "./antigravity";
 import { deviceOf, isOnline, listDevices } from "./devices";
 import { reportedPlan } from "./limits";
@@ -90,6 +90,7 @@ export function setRunnerForTests(r?: Runner, onDisk?: (p: string) => boolean): 
   versions.clear();
   codexUrl = undefined;
   loggedIn.clear();
+  claudeModelCache.clear();
 }
 
 const isExecutable = (p: string): boolean => {
@@ -764,6 +765,120 @@ export function folderEnv(id: Driver, home: string | undefined, env: NodeJS.Proc
 }
 
 /**
+ * Model ids from Claude Code's `initialize` control response (`response.models`).
+ * Claude Code returns one entry per alias (`value` like `"default"`, `"opus"`, `"sonnet"`, `"haiku"`) with
+ * `resolvedModel` holding the real model id. Prefer alias entries with a `resolvedModel` so the picker tracks the
+ * account's current models; if none exist (custom gateway or older CLI), fall back to distinct `resolvedModel || value`.
+ */
+export function parseClaudeInitModels(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const entries = list.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+  const seen = new Set<string>();
+  const add = (v: unknown) => {
+    const s = typeof v === "string" ? v.trim() : "";
+    if (s && s !== "default" && !seen.has(s)) seen.add(s);
+  };
+  for (const m of entries) {
+    const val = typeof m.value === "string" ? m.value.trim() : "";
+    const res = typeof m.resolvedModel === "string" ? m.resolvedModel.trim() : "";
+    if (val && res && (val === "default" || val !== res)) add(res);
+  }
+  if (seen.size > 0) return [...seen];
+  for (const m of entries) {
+    const res = typeof m.resolvedModel === "string" ? m.resolvedModel.trim() : "";
+    const val = typeof m.value === "string" ? m.value.trim() : "";
+    add(res || val);
+  }
+  return [...seen];
+}
+
+const CLAUDE_MODELS_TTL_MS = 5 * 60_000;
+const CLAUDE_MODELS_PROBE_MS = 8_000;
+const claudeModelCache = new Map<string, { bin: string; changed: number; at: number; models: string[] }>();
+const claudeModelInflight = new Map<string, Promise<string[]>>();
+
+export function clearClaudeModelsCache(home?: string): void {
+  if (home === undefined) claudeModelCache.clear();
+  else claudeModelCache.delete(home);
+}
+
+/** Last live Claude model list read on this Mac for `home` (sync; empty when not read yet). */
+export function claudeModelsCached(home?: string): string[] {
+  return claudeModelCache.get(home ?? "")?.models ?? [];
+}
+
+/**
+ * The models Claude Code's own `initialize` handshake reports for `home` on this Mac. Cached 5 min per
+ * (binary mtime, home), deduplicated across concurrent callers. No prompt is sent (0 tokens).
+ */
+export async function claudeLoginModels(home?: string, opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
+  const bin = opts.bin ?? (await binFor("claude"));
+  if (!bin) return [];
+  const key = home ?? "";
+  const changed = changedAt(bin);
+  const hit = claudeModelCache.get(key);
+  if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < CLAUDE_MODELS_TTL_MS) return hit.models;
+  const live = claudeModelInflight.get(key);
+  if (live) return live;
+  const probeRun = probeClaudeModels(bin, home)
+    .then((models) => {
+      if (models.length) claudeModelCache.set(key, { bin, changed, at: Date.now(), models });
+      return models.length ? models : (hit?.models ?? []);
+    })
+    .finally(() => {
+      if (claudeModelInflight.get(key) === probeRun) claudeModelInflight.delete(key);
+    });
+  claudeModelInflight.set(key, probeRun);
+  return probeRun;
+}
+
+function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (models: string[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // already exited
+      }
+      resolve(models);
+    };
+    const env = folderEnv("claude", home, { ...process.env, PATH: toolPath(bin) });
+    delete env.CLAUDECODE;
+    const child = spawn(bin, ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", ""], {
+      env,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const timer = setTimeout(() => finish([]), CLAUDE_MODELS_PROBE_MS);
+    let buf = "";
+    child.stdout?.on("data", (d: Buffer) => {
+      buf += d.toString();
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as { type?: string; response?: { request_id?: string; response?: { models?: unknown } } };
+          if (msg.type === "control_response" && msg.response?.request_id === "ct-models") {
+            finish(parseClaudeInitModels(msg.response?.response?.models));
+            return;
+          }
+        } catch {
+          // ignore non-JSON lines
+        }
+      }
+    });
+    child.stdin?.on("error", () => {});
+    child.on("error", () => finish([]));
+    child.on("exit", () => finish([]));
+    child.stdin?.write(`${JSON.stringify({ type: "control_request", request_id: "ct-models", request: { subtype: "initialize" } })}\n`);
+  });
+}
+
+/**
  * Starts the vendor's sign-in (its browser opens) as a child process. The page checks the sign-in every few seconds until
  * it is done. `home`: the provider's account folder; the sign-in must use it as its runs do, or Claude keeps the sign-in
  * under another Keychain name and the provider stays signed out.
@@ -778,6 +893,7 @@ export async function signIn(id: Driver, home?: string): Promise<SignInResult> {
   if (!bin) return { ok: false, message: MISSING };
   logins.get(id)?.kill();
   loggedIn.delete(id);
+  if (id === "claude") clearClaudeModelsCache(home ?? "");
   const child =
     id === "gemini"
       ? geminiLogin(bin)
@@ -798,6 +914,7 @@ export async function signIn(id: Driver, home?: string): Promise<SignInResult> {
     clearTimeout(timer);
     if (logins.get(id) === child) logins.delete(id);
     if (code === 0 && vendor) loggedIn.add(id);
+    if (code === 0 && id === "claude") clearClaudeModelsCache(home ?? "");
     Object.assign(kept, { ended: Date.now(), code, signal });
   });
   if (id !== "musecode") {
@@ -856,10 +973,10 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
   const name = nameOf(id);
   const inst: ProviderInstance = { id: instId, driver: id, name, enabled: true, device: device.id, ...(p.home ? { home: p.home } : {}) };
   // the same writer as the Settings page's Add provider: addInstanceTo builds the set, parseSettings checks it.
-  // A first AI becomes the default with the first model this login really has (modelsFor), not the catalogue's.
+  // A first AI becomes the default with the first model this login really has (liveModelsFor), not the catalogue's.
   const cur = ownSettings(username);
   const built = addInstanceTo(cur, inst);
-  const first = modelsFor(inst)[0];
+  const first = (await liveModelsFor(inst))[0];
   const next = parseSettings(!cur?.default.instance && first ? { ...built, default: { ...built.default, model: first } } : built, username, { trustedFolder: true });
 
   // the check runs before anything is saved: a failed check leaves the saved set, its default included, as it was
