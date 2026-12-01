@@ -179,6 +179,25 @@ describe("library work on the computer that has the file", () => {
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId); // what its send queued next is not the next tests' to claim
   }, 60_000);
 
+  it("Upload switched off while a send waits: the computer sends its pictures and no original, and the file stays on its Mac", async () => {
+    puts = [];
+    const r = await send("lib_all", camera("tiny-switched-off.mp4"));
+    const setUpload = (v: string) => d.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', ?) WHERE id = 'lib_all'").run(v);
+    setUpload("none");
+    try {
+      const { lib } = await claim();
+      expect(lib?.job).toMatchObject({ kind: "send", versionId: r.versionId });
+      expect(lib?.upload).toBeUndefined();
+      expect(await runLibraryJob(lib!, o())).toBe("done");
+      expect(puts.map((p) => p.name)).toContain("thumb");
+      for (const name of ["proxy", "original"]) expect(puts.map((p) => p.name), name).not.toContain(name);
+      expect(version(r.versionId).source_key).toBe(`mac:${r.versionId}`);
+    } finally {
+      setUpload("all");
+      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId);
+    }
+  }, 60_000);
+
   it("a library that keeps originals gets the original too, and makes none of what came with it", async () => {
     puts = [];
     // over 1080 on its short side, to a library that makes proxies: the server would make one, but the computer did
