@@ -210,6 +210,8 @@ export interface LibraryResult {
   transcript?: LibraryTranscript;
   /** this computer kept the proxy in its own cache (keepProxy) instead of uploading it */
   keptProxy?: boolean;
+  /** a send whose upload the server refused: the rest is filed and the upload is tried again (a server sending partBytes) */
+  unsent?: { file: "original" | "proxy"; error: string };
 }
 
 /**

@@ -697,6 +697,13 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     }
     await recordDerived(job.version_id!, { files, ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
     if (files.thumb) wakePictures();
+    // what was made is filed and the clip is ready; only its upload failed: the send is tried again after its wait, and
+    // a last failed try leaves the clip ready with the reason on the job (never "failed", which says the file is unreadable)
+    if (job.kind === "send" && r.unsent) {
+      finishJob(db, job.id, false, String(r.unsent.error).slice(0, 500), Date.now(), "jobs", job.claim_id);
+      libraryChanged(job.library_id);
+      return "done";
+    }
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);
     sortAfter(job);
     return "done";

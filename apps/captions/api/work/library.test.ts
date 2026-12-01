@@ -179,6 +179,22 @@ describe("library work on the computer that has the file", () => {
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId); // what its send queued next is not the next tests' to claim
   }, 60_000);
 
+  it("an original the server refuses (a proxy in front over its size): the clip is filed ready with its pictures, and the upload is tried again", async () => {
+    puts = [];
+    const r = await send("lib_all", camera("tiny-refused.mp4", "1366x768"));
+    const { lib } = await claim();
+    const refusing = { ...o(), fetch: (u: string, i?: RequestInit) => (i?.method === "PUT" && new URL(u).searchParams.get("name") === "original" ? Promise.resolve(new Response("Payload Too Large", { status: 413 })) : o().fetch(u, i)) };
+    expect(await runLibraryJob(lib!, refusing)).toBe("done");
+    const v = version(r.versionId);
+    expect(v.state).toBe("ready");
+    expect(v.source_key).not.toMatch(/\/source$/); // the original stays on its Mac until its upload lands
+    expect(v.mac_path).not.toBeNull();
+    expect(Object.keys(derived(r.versionId))).toContain("thumb");
+    const job = d.prepare("SELECT state, error FROM jobs WHERE version_id = ? AND kind = 'send'").get(r.versionId) as { state: string; error: string };
+    expect(job).toEqual({ state: "queued", error: "The server refused the original (413)" });
+    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId);
+  }, 60_000);
+
   it("Upload switched off while a send waits: the computer sends its pictures and no original, and the file stays on its Mac", async () => {
     puts = [];
     const r = await send("lib_all", camera("tiny-switched-off.mp4"));

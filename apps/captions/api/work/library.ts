@@ -301,7 +301,10 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       delete made.files.proxy;
     }
 
-    const names = Object.keys(made.files) as LibraryResult["files"];
+    // the pictures first: a big file the server refuses then leaves the clip with its card picture, waveform and strip
+    const BIG = ["proxy", "original"];
+    const names = (Object.keys(made.files) as LibraryResult["files"]).sort((a, b) => BIG.indexOf(a) - BIG.indexOf(b));
+    let unsent: LibraryResult["unsent"];
     const total = names.reduce((n, k) => n + statSync(made.files[k]!).size, 0);
     let before = 0;
     const sent: LibraryResult["files"] = [];
@@ -327,16 +330,23 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
             duplex: "half",
           } as RequestInit),
         );
-        // a result without one of its files would be filed half: the try fails and the job is made again
-        if (!res.ok) throw new Error(`The server refused the ${name} (${res.status})`);
+        if (!res.ok) {
+          const error = `The server refused the ${name} (${res.status})`;
+          // a server that takes a result without its upload (one that sends partBytes) files what was made and tries the
+          // upload again; an older one would file it as sent, so the whole try fails there and the job is made again
+          if (!lib.partBytes || !BIG.includes(name)) throw new Error(error);
+          unsent = { file: name as "original" | "proxy", error };
+          break;
+        }
         if (!n) break;
       }
+      if (unsent) break;
       before += size;
       sent.push(name);
     }
     still();
     const { files: _, ...rest } = made;
-    const result: LibraryResult = { v: WORK_V, outcome: { done: true }, files: sent, ...(keptProxy !== undefined ? { keptProxy } : {}), ...rest };
+    const result: LibraryResult = { v: WORK_V, outcome: { done: true }, files: sent, ...(unsent ? { unsent } : {}), ...(keptProxy !== undefined ? { keptProxy } : {}), ...rest };
     closing = true;
     clearTimeout(timer);
     const res = await call(() => c.raw(`${base}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(result) }));
