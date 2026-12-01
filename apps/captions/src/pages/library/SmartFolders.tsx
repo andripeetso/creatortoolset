@@ -46,7 +46,10 @@ const sameQuery = (a: SearchQuery | undefined, b: SearchQuery | undefined) =>
 /** The line under an automatic folder's name: its rule, or what its saved search is when it is one of AUTOMATIC */
 export const automaticAbout = (c: Collection): string | undefined => c.rule ?? AUTOMATIC.find((a) => sameQuery(a.query, c.query))?.about;
 
-/** New folder: a plain one, one with a rule, or one of AUTOMATIC. `parentId` undefined: closed */
+/**
+ * New folder: a plain one, or one of AUTOMATIC. Never a rule typed here (owner, 2026-12-01: an optional box made a plain
+ * folder fill itself with clips nobody put there); a rule is set in Folder settings. `parentId` undefined: closed
+ */
 export function NewFolderDialog({
   libraryId,
   parentId,
@@ -61,14 +64,12 @@ export function NewFolderDialog({
   onCreated: () => void;
 }) {
   const [name, setName] = useState("");
-  const [rule, setRule] = useState("");
   const [preset, setPreset] = useState<(typeof AUTOMATIC)[number] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const open = parentId !== undefined;
   useEffect(() => {
     setName("");
-    setRule("");
     setPreset(null);
     setError(null);
   }, [open]);
@@ -80,13 +81,12 @@ export function NewFolderDialog({
     // the name follows the button only while it is the button's own (empty, or the last one's name); a typed name stays
     const ours = !name.trim() || name === preset?.name;
     if (ours) setName(off ? "" : a.name);
-    setRule(off || !a.rule ? "" : a.rule);
   };
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
     const n = name.trim();
     if (!n || busy) return;
-    const r = rule.trim();
+    const r = preset?.rule;
     const parent = parentId ? { parentId } : {};
     setBusy(true);
     try {
@@ -108,20 +108,6 @@ export function NewFolderDialog({
             Name
             {/* no leading spaces: a name of spaces is empty, and `required` says so at the field */}
             <Input autoFocus required value={name} maxLength={80} onChange={(e) => setName(e.target.value.trimStart())} />
-          </label>
-          <label className="flex flex-col gap-1.5 text-sm font-medium">
-            What goes here
-            <Textarea
-              rows={2}
-              value={preset?.query ? preset.about : rule}
-              disabled={!!preset?.query}
-              maxLength={600}
-              placeholder="Optional"
-              onChange={(e) => {
-                setRule(e.target.value);
-                if (preset) setPreset(null);
-              }}
-            />
           </label>
           <div className="flex flex-col gap-1.5">
             <p className="text-sm font-medium">Automatic folders</p>
