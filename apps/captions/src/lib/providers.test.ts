@@ -107,7 +107,7 @@ describe("modelsOf: reads scoped live model lists from ProvidersView", () => {
     checks: {},
     models: {},
     usage: [],
-    limits: {},
+    limits: [],
     teamAi: null,
     ...over,
   });

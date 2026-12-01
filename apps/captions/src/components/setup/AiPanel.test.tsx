@@ -159,7 +159,7 @@ describe("the picker: which AI answers in the app, when two are connected", () =
 
   it("the picker lists the connected AIs and the models of the one picked; nothing when none is connected", () => {
     const own = settings([inst("local-claude", "claude", "Claude Code"), inst("local-codex", "codex", "Codex")], { instance: "local-claude", model: "claude-opus-5-5", effort: "xhigh" });
-    const providers = { own, models: { "local-claude": ["claude-opus-5-5", "claude-sonnet-5"] } } as unknown as ProvidersView;
+    const providers = { own, models: { "own:local-claude": ["claude-opus-5-5", "claude-sonnet-5"] } } as unknown as ProvidersView;
     const html = renderToStaticMarkup(<AnswerPicker view={providers} onPick={() => {}} />);
     expect(html).toContain("Used in the app");
     expect(html).toContain('aria-label="AI used in the app"');
@@ -169,7 +169,7 @@ describe("the picker: which AI answers in the app, when two are connected", () =
     expect(renderToStaticMarkup(<AnswerPicker view={none} onPick={() => {}} />)).toBe("");
     // a saved AI whose default model was empty before its model list existed shows "Tool default", never a blank option
     const blankModel = settings([{ id: "local-antigravity", driver: "antigravity", name: "Antigravity", enabled: true, device: "dev_1" }], { instance: "local-antigravity", model: "", effort: "xhigh" });
-    const blankHtml = renderToStaticMarkup(<AnswerPicker view={{ own: blankModel, models: { "local-antigravity": ["gemini-3.8-flash", "gemini-3.1-pro"] } } as unknown as ProvidersView} onPick={() => {}} />);
+    const blankHtml = renderToStaticMarkup(<AnswerPicker view={{ own: blankModel, models: { "own:local-antigravity": ["gemini-3.8-flash", "gemini-3.1-pro"] } } as unknown as ProvidersView} onPick={() => {}} />);
     expect(blankHtml).toContain(">Tool default</option>");
     expect(blankHtml).toContain(">gemini-3.8-flash</option>");
   });

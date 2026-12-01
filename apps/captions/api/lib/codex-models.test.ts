@@ -118,7 +118,7 @@ describe("Mac report live models, remote isolation, saveReport preservation, and
         { driver: "claude", home: "/Users/alex/.claude", models: ["claude-opus-5-5", "claude-fable-5-2"] },
         { driver: "claude", home: "/Users/alex/.claude-work", models: ["claude-sonnet-5-5"] },
       ],
-      machine: { host: "other-mac.local" },
+      machine: { cpus: 8, memGb: 16, host: "other-mac.local" },
     });
 
     const agyInst: ProviderInstance = { id: "agy", driver: "antigravity", name: "Antigravity", enabled: true, device: device.id };
@@ -139,7 +139,7 @@ describe("Mac report live models, remote isolation, saveReport preservation, and
         { driver: "claude", installed: true, signedIn: false },
       ],
       homes: [{ driver: "claude", home: "/Users/alex/.claude-work" }],
-      machine: { host: "other-mac.local" },
+      machine: { cpus: 8, memGb: 16, host: "other-mac.local" },
     });
     expect(reportOf(device.id)?.drivers.find((d) => d.driver === "antigravity")?.models).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
     expect(reportOf(device.id)?.drivers.find((d) => d.driver === "claude")?.models).toBeUndefined();
