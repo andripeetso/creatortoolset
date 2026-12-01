@@ -73,14 +73,12 @@ describe("the sheet of one add", () => {
     expect(done).toHaveBeenCalledWith({ blur: true, proxy: false, copy: true });
   });
 
-  it("unticking Blur faces where the library blurs asks first, and Cancel adds nothing", async () => {
+  it("unticking Blur faces where the library blurs adds without a second ask", async () => {
     const done = vi.fn();
-    vi.stubGlobal("confirm", () => false);
     mount({ id: 4, count: 1, start: { blur: true, proxy: true }, blurOffered: true, outside: 0, done });
     act(() => option("Blur faces")!.click());
     await add();
-    expect(done).not.toHaveBeenCalled();
-    vi.unstubAllGlobals();
+    expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true });
   });
 });
 

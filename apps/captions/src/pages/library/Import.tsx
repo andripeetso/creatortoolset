@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
 import { uploadSent, type LibrarySummary } from "@contracts/library";
 import { folderName } from "@/components/LibraryProcessing";
-import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type StorageFolder, type StorageView } from "@contracts/storage";
+import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
-import { allGranted, folderGrant, listMediaFolders, macReadFolders, readWhereTheyAre } from "@/lib/local-files";
+import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
-import { importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { WORDS } from "@/lib/wording";
 
 /**
@@ -119,6 +119,26 @@ async function sourceFoldersHere(workspace?: string): Promise<StorageFolder[]> {
 }
 
 /**
+ * Where a copy goes: under the first Media folder here, or, with none, a folder chosen now in the Mac app's open panel
+ * and added as this Mac's Media folder (owner, 2026-12-01: no red line pointing at Settings mid-import). null: the panel
+ * was cancelled; undefined: nothing to choose with (a browser, no computer id), the caller says where to add one.
+ */
+async function copyTarget(rows: string[], name?: string, workspace?: string): Promise<string | null | undefined> {
+  const dir = importTarget(rows, name);
+  if (dir) return dir;
+  const host = thisMacDevice();
+  if (!host) return undefined;
+  const path = await chooseFolderOnMac();
+  if (!path) return path;
+  const body: AddFolderBody = { role: "footage", host, path };
+  const r = await fetch("/api/devices/storage/folders", { method: "POST", headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Could not add the folder");
+  foldersChanged();
+  return importTarget([path], name);
+}
+const NO_MEDIA_FOLDER = "Add a Media folder in Settings → Folders";
+
+/**
  * Where one file added from this Mac is read from, by the import rule (an edit's footage, EditorPage): its own place when
  * this Mac reads it already (readFoldersHere), else a copy made once in the first Media folder's Imports/<name>/. Undefined: no copy
  * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws when a
@@ -130,8 +150,8 @@ export async function importPlace(libraryId: string, file: File, name?: string, 
   const { rows, inPlace } = await readFoldersHere(workspace);
   if (inPlace.some((r) => underFolder(at, r))) return at;
   if ((await checkUpload(libraryId, file.size, `mac:${await quickPrint(file)}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
-  const dir = importTarget(rows, name);
-  if (!dir) throw new Error("Add a Media folder in Settings → Folders");
+  const dir = await copyTarget(rows, name, workspace);
+  if (!dir) throw new Error(NO_MEDIA_FOLDER);
   const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }]);
   // shortcut: a Mac app that doesn't copy into Imports/ yet uses the file where it is, as an older app does; gone once every Mac has the release
   if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) return at;
@@ -387,9 +407,9 @@ export function useImportQuestion({ serverHere, onError }: { serverHere: boolean
     const left = await keepWhereTheyAre(o.files.map((f) => look.paths!.get(f)!), o.readGiven, copy);
     const want = o.files.filter((f) => left.includes(look.paths!.get(f)!));
     if (!want.length) return new Map();
-    const dir = importTarget(o.rows);
+    const dir = await copyTarget(o.rows).catch((e: unknown) => (onError(e instanceof Error ? e.message : String(e)), null));
     if (!dir) {
-      onError("Add a Media folder in Settings → Folders");
+      if (dir === undefined) onError(NO_MEDIA_FOLDER);
       return null;
     }
     return new Map(want.map((f) => [f, copyInto(dir, f)]));

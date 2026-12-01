@@ -246,13 +246,13 @@ describe("Folder access (the Mac app's read list)", () => {
   const draw = (folders: string[], reads: string[]) =>
     renderToStaticMarkup(<AllowedRows list={{ folders, reads }} busy={false} onAsk={() => async () => {}} onRemove={async () => {}} />);
 
-  it("lists each folder this Mac reads, each with its menu; a drop's is copied on import with Allow", () => {
+  it("lists each folder this Mac reads, each with its menu; a dropped one has no warning and no Allow", () => {
     const html = draw(["/Volumes/NAS/FOOTAGE", "/Users/tiny/Downloads"], ["/Volumes/NAS/FOOTAGE"]);
     expect(html).toContain(">This Mac<");
     expect(html).toContain('aria-label="Actions for FOOTAGE"');
     expect(html).toContain('aria-label="Actions for Downloads"');
-    expect(html.match(/Copied on import/g)).toHaveLength(1);
-    expect(html.match(/>Allow</g)).toHaveLength(1);
+    expect(html).not.toContain("Copied on import");
+    expect(html).not.toContain(">Allow<");
   });
 
   it("lists the five newest folders first and puts the rest behind Show more", () => {

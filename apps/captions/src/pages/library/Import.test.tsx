@@ -7,8 +7,8 @@ import type { PlacesReport } from "@contracts/places";
 import { EmptyDrop } from "./EmptyDrop";
 import { CantRead, chatAddInPlace, chatWhereTheyAre, copyAvailable, copyInto, importPlace, lookedLine, keepWhereTheyAre, lookForNew, sourceRowsHere, useImportQuestion, useWaitingFolders, waitingFolders } from "./Import";
 
-const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), addFromMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), chooseDialog: vi.fn(), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
-vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), importScan: m.importScan, importPrint: m.importPrint, importCopy: m.importCopy, pathOnMac: m.pathOnMac }));
+const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), addFromMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), chooseDialog: vi.fn(), chooseFolderOnMac: vi.fn(async () => undefined as string | null | undefined), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
+vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), importScan: m.importScan, importPrint: m.importPrint, importCopy: m.importCopy, pathOnMac: m.pathOnMac, chooseFolderOnMac: m.chooseFolderOnMac }));
 vi.mock("@/lib/library", async (orig) => ({ ...(await orig<typeof import("@/lib/library")>()), checkUpload: m.checkUpload, versionPlaces: m.versionPlaces, reportPlaces: m.reportPlaces, listLibraries: m.listLibraries, getWatch: m.getWatch }));
 vi.mock("@/lib/local-files", async (orig) => ({ ...(await orig<typeof import("@/lib/local-files")>()), listMediaFolders: m.listMediaFolders, folderGrant: m.folderGrant, macReadFolders: m.macReadFolders, readWhereTheyAre: m.readWhereTheyAre }));
 vi.mock("@/lib/dialogs", () => ({ chooseDialog: m.chooseDialog }));
@@ -383,11 +383,23 @@ describe("the import rule, with no question", () => {
     expect((await answerWith(mac, [file])).result).toEqual(new Map());
   });
 
-  it("with no Media folder here, a file from outside is refused and the line says where to add one", async () => {
+  it("with no Media folder here, the folder chosen in the Mac's panel is added as one and the copy goes there", async () => {
     storage([]);
+    m.chooseFolderOnMac.mockResolvedValueOnce("/Volumes/Tiny/Footage");
+    const { result, onError } = await answerWith(mac, [file]);
+    expect(result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
+    expect(onError).not.toHaveBeenCalled();
+    const post = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "POST")!;
+    expect(post[0]).toBe("/api/devices/storage/folders");
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ role: "footage", host: "mac_1", path: "/Volumes/Tiny/Footage" });
+  });
+
+  it("with no Media folder here, cancelling the panel adds nothing and says nothing", async () => {
+    storage([]);
+    m.chooseFolderOnMac.mockResolvedValueOnce(null);
     const { result, onError } = await answerWith(mac, [file]);
     expect(result).toBeNull();
-    expect(onError).toHaveBeenCalledWith("Add a Media folder in Settings → Folders");
+    expect(onError).not.toHaveBeenCalled();
   });
 });
 

@@ -321,23 +321,13 @@ export function AllowedRows({ list, busy, onAsk, onRemove }: {
       />
       {shown.map((f) => {
         const name = f.split("/").filter(Boolean).pop() ?? f;
-        const allowed = list.reads.includes(f);
+        // a dropped folder is read like an allowed one; whether its files are copied is asked on each import (owner, 2026-12-01)
         return (
           <ListRow
             key={f}
             className="pl-8 sm:pl-10"
             title={name}
             subtitle={f}
-            status={
-              allowed ? undefined : (
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <Status tone="attention">Copied on import</Status>
-                  <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={busy} onClick={onAsk(f)}>
-                    Allow
-                  </Button>
-                </span>
-              )
-            }
             actions={
               <RowMenu
                 label={`Actions for ${name}`}

@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { confirmDialog } from "@/lib/dialogs";
 
 /**
  * The one sheet of an add (owner, 2026-11-24): how its files are processed and, for files from outside every folder this
@@ -55,8 +54,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
   const [where, setWhere] = useState<"copy" | "here">("copy");
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
-    // only when the person moved off it: a folder kept as filmed starts off Blur faces
-    if (ask.start.blur && !blur && !(await confirmDialog({ title: "Turn off Blur faces?", body: "These files will not be blurred. Faces will show in previews and to your team.", ok: "Turn off" }))) return;
+    // unticking Blur faces is the answer: no second ask (owner, 2026-12-01)
     ask.done({ blur, proxy, copy: where === "copy" });
   };
   const row = (id: string, control: React.ReactNode, title: string, line: string, extra?: React.ReactNode) => (

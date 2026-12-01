@@ -6,7 +6,6 @@ import { LIBRARY_WORDS, NEEDS, type AssetCard, type AssetDetail, type SearchHit,
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { confirmDialog } from "@/lib/dialogs";
 import { SheetTitle } from "@/components/ui/sheet";
 import { canChange, hasTeam, useAuth, useMe } from "@/lib/auth";
 import { createEmpty } from "@/lib/editor";
@@ -228,9 +227,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   };
   // the folders it is in are read again after the move: its Folder line says where it is now
   const move = (id: string | null) => void onMove(id).then(() => setReread((n) => n + 1));
-  // the file's blur answer (contracts Blur): turning it off asks first, turning it on queues the blur
+  // the file's blur answer (contracts Blur): turning it on queues the blur; off needs no second ask (owner, 2026-12-01)
   const changeBlur = async (on: boolean) => {
-    if (!on && !(await confirmDialog({ title: "Turn off Blur faces?", body: "This file will not be blurred. Faces will show in previews and to your team.", ok: "Turn off" }))) return;
     await setAssetBlur(libraryId, a.id, on ? "yes" : "no").then(() => setReread((n) => n + 1), (e) => onError(message(e)));
   };
   // a quarter turn each press: the player, the thumbnail and the strip show it so (api/library/turn.ts)
