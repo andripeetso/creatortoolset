@@ -122,6 +122,9 @@ export const libraryTools: ToolModule = {
     media_add_to_folder: async (a, ctx) => {
       // everything is checked before a folder is made, so a refusal leaves no empty folder behind
       const clips = [...new Set((Array.isArray(a.clips) ? a.clips : []).map((x) => String(x).trim()).filter(Boolean))];
+      if (a.clips !== undefined && a.clips !== null && (!Array.isArray(a.clips) || (a.clips.length > 0 && !clips.length))) {
+        throw new ToolError("Give clips as a list of clip ids (media_search lists them).");
+      }
       if (clips.some(fromSource)) throw new ToolError("A clip from a source a plug-in adds is not the Library's to file: leave those out.");
       const name = typeof a.name === "string" ? a.name.trim() : "";
       if (!a.folder === !name) throw new ToolError("Give folder (the id of a folder there is: media_folders) or name (a new folder to make), one of the two.");
