@@ -37,8 +37,9 @@ final class ThisMacAsksTests: XCTestCase {
         XCTAssertTrue(thisMacAsks.contains("ai-install-progress"))
 
         // progress lines while it downloads, then the answer; a failure carries the installer's sentence
-        let running = aiInstallOutput("{\"done\":10,\"total\":100}\n{\"done\":42,\"total\":100}\n")
+        let running = aiInstallOutput("{\"done\":10,\"total\":100,\"phase\":\"downloading\"}\n{\"done\":42,\"total\":100,\"phase\":\"extracting\"}\n")
         XCTAssertEqual(running.progress?["done"] as? Int, 42)
+        XCTAssertEqual(running.progress?["phase"] as? String, "extracting")
         XCTAssertNil(running.reply)
         XCTAssertEqual(aiInstallOutput("{\"done\":100,\"total\":100}\n{\"ok\":true,\"message\":\"Installed\"}\n").reply?["ok"] as? Bool, true)
         let failed = aiInstallOutput("noise\n{\"ok\":false,\"message\":\"Couldn't install Codex.\"}").reply

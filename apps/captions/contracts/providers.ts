@@ -82,6 +82,8 @@ export const launchArgsAllowed = (driver: Driver): boolean => isAcpDriver(driver
  */
 /** an environment variable name the Mac passes on: letters, digits and _, not starting with a digit */
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+/** Matches a check failure caused by missing sign-in (CLI login prompts or Antigravity "Authentication required"). */
+export const SIGN_IN_ERROR_RE = /sign in|signed in|log ?in|login|authenticat/i;
 
 export const driverFields = (driver: Driver): { home: boolean; program: boolean; args: boolean; env: boolean } => ({
   /** the config folder: CLAUDE_CONFIG_DIR, CODEX_HOME, GEMINI_CLI_HOME */

@@ -31,6 +31,7 @@ export function ProviderDetail({
   onChange,
   onTest,
   onSignIn,
+  signingIn,
   install,
   onMove,
   onRemove,
@@ -58,6 +59,8 @@ export function ProviderDetail({
   onTest: () => void;
   /** set only where the Mac app shows this page and the AI is on this Mac: opens the CLI's sign-in in Terminal */
   onSignIn?: () => void;
+  /** true while a sign-in flow for this provider is in progress */
+  signingIn?: boolean;
   /** the Install button, where the app can install this AI (this Mac); absent: the lines that say how */
   install?: ReactNode;
   onMove?: (deviceId: string) => void;
@@ -128,8 +131,8 @@ export function ProviderDetail({
               {checking ? "Testing…" : "Test"}
             </Button>
           ) : status.action === "sign-in" && onSignIn ? (
-            <Button size="sm" variant="outline" onClick={onSignIn}>
-              Sign in
+            <Button size="sm" variant="outline" disabled={signingIn} onClick={onSignIn}>
+              {signingIn ? "Signing in…" : "Sign in"}
             </Button>
           ) : status.action === "install" ? (
             install
@@ -138,7 +141,7 @@ export function ProviderDetail({
       >
         {status.action === "install" && !install && <InstallHelp driver={inst.driver} />}
         {status.action === "sign-in" && !onSignIn && <SignInHelp driver={inst.driver} computer="its computer" />}
-        {check && !check.ok && check.error && <p className="break-words text-xs text-muted-foreground">{check.error}</p>}
+        {status.tone !== "neutral" && check && !check.ok && check.error && <p className="break-words text-xs text-muted-foreground">{check.error}</p>}
       </Row>
 
       {computers && onMove && (

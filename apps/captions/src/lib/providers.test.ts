@@ -29,6 +29,19 @@ describe("autoTestDue: when Providers tests an AI by itself", () => {
     expect(autoTestDue({ ...failed, now: failedAt + 60_000 })).toBe(false);
     expect(autoTestDue({ ...failed, now: failedAt + 5 * 60_000 })).toBe(true);
   });
+
+  it("skips auto-testing when the computer already reported signedIn: false, and still respects the five-minute backoff when signedIn stays true", () => {
+    expect(autoTestDue({ ...ready, signedIn: false })).toBe(false);
+    const failedAt = 1_000_000;
+    const signInFailed = {
+      ...ready,
+      reportAt: failedAt + 2_000,
+      signedIn: true,
+      check: { ok: false, at: failedAt },
+    };
+    expect(autoTestDue({ ...signInFailed, now: failedAt + 3_000 })).toBe(false);
+    expect(autoTestDue({ ...signInFailed, now: failedAt + 5 * 60_000 })).toBe(true);
+  });
 });
 
 describe("modelChoices: a stored model is offered even when the tool's list lacks it", () => {

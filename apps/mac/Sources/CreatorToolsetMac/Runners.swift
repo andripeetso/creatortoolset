@@ -10,7 +10,15 @@ protocol HostRelay: AnyObject {
     func start()
     func stop()
     func reportNow()
+    func reportNow(done: (@Sendable () -> Void)?)
     func modelsChanged()
+}
+
+extension HostRelay {
+    func reportNow(done: (@Sendable () -> Void)?) {
+        reportNow()
+        done?()
+    }
 }
 
 extension RelayRunner: HostRelay {}

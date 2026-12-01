@@ -64,7 +64,9 @@ describe("Add provider tool grid", () => {
 describe("the one way an AI is built", () => {
   it("names the AI from its folder and makes its id from the folder, unique among the taken ones", () => {
     expect(defaultName("claude", "/Users/me/.claude-work")).toBe("Claude (work)");
-    expect(defaultName("codex", "")).toBe("Codex (default)");
+    expect(defaultName("codex", "")).toBe("Codex");
+    expect(defaultName("antigravity", "")).toBe("Antigravity");
+    expect(defaultName("antigravity", "/Users/me/.custom")).toBe("Antigravity");
     expect(instanceId("claude", "/Users/me/.claude-work", [])).toBe("claude_work");
     expect(instanceId("claude", "/Users/me/.claude-work", ["claude_work"])).toBe("claude_work_2");
     expect(instanceId("grok", "", [])).toBe("grok");

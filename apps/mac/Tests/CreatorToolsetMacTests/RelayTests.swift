@@ -1533,6 +1533,106 @@ final class RelayTests: XCTestCase {
         print("REAL CLAUDE tools: text=\(used.text) steps=\(steps)")
         XCTAssertTrue(used.text.contains("MCP-LOOKUP-RESULT"))
     }
+
+    func testCliVersionCachesPerMtimeAndRefreshesOnChange() throws {
+        let dir = temp()
+        let script = dir.appendingPathComponent("fake-cli")
+        let log = dir.appendingPathComponent("runs.log")
+        let writeScript = { (version: String, mtime: Date) throws in
+            let body = "#!/bin/sh\necho x >> \"\(log.path)\"\necho \"\(version)\"\n"
+            try body.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755, .modificationDate: mtime], ofItemAtPath: script.path)
+        }
+
+        try writeScript("1.0.0", Date(timeIntervalSince1970: 1_700_000_000))
+        let first: String? = cliVersion(script.path)
+        let second: String? = cliVersion(script.path)
+        let numbers: [Int] = cliVersion(script.path)
+        XCTAssertEqual(first, "1.0.0")
+        XCTAssertEqual(second, "1.0.0")
+        XCTAssertEqual(numbers, [1, 0, 0])
+        XCTAssertEqual((try String(contentsOf: log, encoding: .utf8)).split(separator: "\n").count, 1)
+
+        // Updating the binary with a new mtime invalidates the shared cache
+        try writeScript("2.3.4", Date(timeIntervalSince1970: 1_700_000_010))
+        let updated: String? = cliVersion(script.path)
+        let updatedNumbers: [Int] = cliVersion(script.path)
+        XCTAssertEqual(updated, "2.3.4")
+        XCTAssertEqual(updatedNumbers, [2, 3, 4])
+        XCTAssertEqual((try String(contentsOf: log, encoding: .utf8)).split(separator: "\n").count, 2)
+    }
+
+    func testReportNowCoalescesBurstAndDrainsWaitersOnStop() {
+        let dir = temp()
+        let site = FakeSite()
+        let lock = NSLock()
+        var inFlight = 0
+        var maxInFlight = 0
+        var total = 0
+        var holdNext = true
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+
+        site.answer = { request in
+            guard request.path == "/api/devices/relay/report" else { return (200, "{}") }
+            lock.lock()
+            inFlight += 1
+            maxInFlight = max(maxInFlight, inFlight)
+            total += 1
+            let shouldHold = holdNext
+            if shouldHold { holdNext = false }
+            lock.unlock()
+            if shouldHold {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 10)
+            }
+            lock.lock()
+            inFlight -= 1
+            lock.unlock()
+            return (200, #"{"ok":true}"#)
+        }
+
+        let runner = RelayRunner(base: site.url, token: "ctd_test", work: dir.appendingPathComponent("relay"), home: dir,
+                                 onStatus: { _ in }, onRevoked: {})
+
+        let e1 = expectation(description: "first report")
+        let e2 = expectation(description: "burst 1")
+        let e3 = expectation(description: "burst 2")
+        let e4 = expectation(description: "burst 3")
+        runner.reportNow { e1.fulfill() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 15), .success)
+        // Three overlapping triggers while the first report is in flight coalesce into one follow-up pass.
+        runner.reportNow { e2.fulfill() }
+        runner.reportNow { e3.fulfill() }
+        runner.reportNow { e4.fulfill() }
+        release.signal()
+        wait(for: [e1, e2, e3, e4], timeout: 15)
+
+        lock.lock()
+        let burstTotal = total
+        let burstMax = maxInFlight
+        holdNext = true
+        lock.unlock()
+        XCTAssertEqual(burstMax, 1, "overlapping reportNow calls must never post in parallel")
+        XCTAssertEqual(burstTotal, 2, "burst of 3 overlapping triggers coalesces into 1 follow-up report")
+
+        // Stopping mid-report drains both queued waiters and any post-stop calls without posting another report.
+        let e5 = expectation(description: "in-flight before stop")
+        let e6 = expectation(description: "queued before stop")
+        let e7 = expectation(description: "called after stop")
+        runner.reportNow { e5.fulfill() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 15), .success)
+        runner.reportNow { e6.fulfill() }
+        runner.stop()
+        runner.reportNow { e7.fulfill() }
+        release.signal()
+        wait(for: [e5, e6, e7], timeout: 15)
+
+        lock.lock()
+        let finalTotal = total
+        lock.unlock()
+        XCTAssertEqual(finalTotal, 3, "no extra report is posted after stop()")
+    }
 }
 
 /// A stand-in model (chat completions, streamed) and MCP server on 127.0.0.1 for testRealGrokStandInRun. A chat request with

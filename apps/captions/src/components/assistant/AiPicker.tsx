@@ -20,8 +20,13 @@ export function AiPicker({ ai, fallback: given, onChange }: { ai?: Selection; fa
   const fallback = given ?? set?.settings.default;
   const shown = ai ?? fallback;
   if (!view || !set || !shown) return null;
-  // the AIs a computer can run for this account (the server refuses any other)
-  const instances = set.settings.instances.filter((i) => i.enabled && i.device);
+  // the AIs a computer can run for this account (the server refuses any other); hide any reported as not installed unless currently selected
+  const installedOnDevice = (i: (typeof set.settings.instances)[number]) => {
+    if (i.binaryPath) return true;
+    const found = view.devices.find((d) => d.id === i.device)?.report?.drivers.find((d) => d.driver === i.driver);
+    return !found || found.installed;
+  };
+  const instances = set.settings.instances.filter((i) => i.enabled && i.device && (i.id === shown.instance || installedOnDevice(i)));
   const nameOf = (id: string) => set.settings.instances.find((i) => i.id === id)?.name ?? "AI";
   const driverOf = (id: string) => set.settings.instances.find((i) => i.id === id)?.driver ?? "";
   const label = shortSelectionLabel(shown, nameOf(shown.instance));

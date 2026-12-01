@@ -293,7 +293,7 @@ func aiInstallAsk(_ ask: String) -> String? {
     return ["claude", "codex", "gemini", "antigravity"].contains(id) ? id : nil
 }
 
-/// The JSON lines the install program printed (apps/captions api/install-bin.ts): the last { done, total }, and the
+/// The JSON lines the install program printed (apps/captions api/install-bin.ts): the last { done, total, phase? }, and the
 /// page's reply from its last { ok, message } ({ ok } or { ok: false, problem }; nil while there is none).
 func aiInstallOutput(_ text: String) -> (progress: [String: Any]?, reply: [String: Any]?) {
     var progress: [String: Any]?, reply: [String: Any]?
@@ -302,7 +302,9 @@ func aiInstallOutput(_ text: String) -> (progress: [String: Any]?, reply: [Strin
         if let ok = o["ok"] as? Bool {
             reply = ok ? ["ok": true] : ["ok": false, "problem": o["message"] as? String ?? "Could not install it."]
         } else if o["done"] != nil, o["total"] != nil {
-            progress = ["done": o["done"]!, "total": o["total"]!]
+            var p: [String: Any] = ["done": o["done"]!, "total": o["total"]!]
+            if let phase = o["phase"] as? String { p["phase"] = phase }
+            progress = p
         }
     }
     return (progress, reply)
@@ -315,6 +317,7 @@ final class AiInstall: @unchecked Sendable {
     private let lock = NSLock()
     private var output = ""
     private var running = false
+    private var activeId: String?
     private var process: Process?
 
     private init() {
@@ -326,16 +329,20 @@ final class AiInstall: @unchecked Sendable {
         }
     }
 
-    /// { done, total } of the install running now (Antigravity's download); 0 of 0 when none runs.
+    /// { done, total, phase?, active? } of the install running now; 0 of 0 when none runs.
     var progress: [String: Any] {
         lock.lock(); defer { lock.unlock() }
-        return running ? (aiInstallOutput(output).progress ?? ["done": 0, "total": 0]) : ["done": 0, "total": 0]
+        guard running else { return ["done": 0, "total": 0] }
+        var p = aiInstallOutput(output).progress ?? ["done": 0, "total": 0]
+        if let activeId { p["active"] = activeId }
+        return p
     }
 
-    func run(_ id: String, folder: URL, done: @escaping ([String: Any]) -> Void) {
+    func run(_ id: String, folder: URL, done: @escaping ([String: Any], @escaping () -> Void) -> Void) {
         lock.lock()
-        if running { lock.unlock(); return done(["ok": false, "problem": "An install is running. Try again when it ends."]) }
+        if running { lock.unlock(); return done(["ok": false, "problem": "An install is running. Try again when it ends."], {}) }
         running = true
+        activeId = id
         output = ""
         lock.unlock()
         let p = Process()
@@ -363,10 +370,17 @@ final class AiInstall: @unchecked Sendable {
             }
             handle.readabilityHandler = nil
             let reply = aiInstallOutput(self.output).reply ?? ["ok": false, "problem": "Could not install it. Try again."]
-            self.running = false
             self.process = nil
             self.lock.unlock()
-            DispatchQueue.main.async { done(reply) }
+            // Keep running/activeId set until the caller finishes reporting the installed tool to the server.
+            let finish = { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.running = false
+                self.activeId = nil
+                self.lock.unlock()
+            }
+            DispatchQueue.main.async { done(reply, finish) }
         }
         do {
             try p.run()
@@ -375,8 +389,8 @@ final class AiInstall: @unchecked Sendable {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60 * 60) { if p.isRunning { p.terminate() } }
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
-            lock.lock(); running = false; lock.unlock()
-            done(["ok": false, "problem": "Could not start the installer."])
+            lock.lock(); running = false; activeId = nil; lock.unlock()
+            done(["ok": false, "problem": "Could not start the installer."], {})
         }
     }
 }

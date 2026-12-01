@@ -4,6 +4,7 @@ import { Terminal } from "lucide-react";
 import { noPlanLine, PLANS, planFromCli } from "@contracts/plans";
 import { DRIVERS, type Driver, type MacReport, type ProviderCheck, type ProviderInstance, type ProviderSettings } from "@contracts/providers";
 import { Switch } from "@/components/ui/switch";
+import { SIGN_IN_ERROR_RE } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { hasProviderLogo, ProviderLogo } from "./ProviderLogos";
 import { ListRow, Status } from "./ui";
@@ -44,7 +45,7 @@ export function providerStatus(o: {
     if (noPlan) return { tone: "attention", text: noPlan };
     // the plain reason is in the detail; a sign-in problem gets its fix on the row
     // "Authentication required": Antigravity with no Google sign-in in its profile; "not signed in": the Mac app's own words
-    const signIn = /sign in|signed in|log ?in|login|authenticat/i.test(o.check.error ?? "");
+    const signIn = SIGN_IN_ERROR_RE.test(o.check.error ?? "");
     const computer = /did not pick up|is offline|stopped answering/i.test(o.check.error ?? "");
     if (signIn && !computer) return { tone: "attention", text: "Needs sign-in", action: "sign-in" };
     return { tone: "broken", text: computer ? "Computer offline" : "Test failed", action: "test" };

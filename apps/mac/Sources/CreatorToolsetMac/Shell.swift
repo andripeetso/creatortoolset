@@ -308,9 +308,16 @@ final class Shell: NSObject, ObservableObject {
             // app runs its installer itself; a tool installed is reported to the open server at once
             if let id = aiInstallAsk(ask) {
                 guard let folder = LocalServer.folder else { return done(["ok": false, "problem": "Could not install it here."]) }
-                return AiInstall.shared.run(id, folder: folder) { [weak self] reply in
-                    if reply["ok"] as? Bool == true { self?.runner?.reportNow() }
-                    done(reply)
+                return AiInstall.shared.run(id, folder: folder) { [weak self] reply, finish in
+                    if reply["ok"] as? Bool == true, let runner = self?.runner {
+                        runner.reportNow {
+                            finish()
+                            DispatchQueue.main.async { done(reply) }
+                        }
+                    } else {
+                        finish()
+                        done(reply)
+                    }
                 }
             }
             if let reply = self.storageAsk(ask) { return done(reply) }
@@ -974,7 +981,11 @@ final class Shell: NSObject, ObservableObject {
     /// the browser, and a sheet says the code that page asks to confirm. Antigravity's Google page opens in the browser too.
     func signIn(driver: String, home: String) {
         let userHome = FileManager.default.homeDirectoryForCurrentUser
-        if driver == "antigravity" { return antigravityLogin.start() }
+        if driver == "antigravity" {
+            return antigravityLogin.start { [weak self] in
+                Task { @MainActor in self?.runners.forEach { $0.reportNow() } }
+            }
+        }
         if driver == "musecode", let path = binary(driver, home: userHome) {
             return museLogin.start(binary: path) { page, code in
                 DispatchQueue.main.async { [weak self] in

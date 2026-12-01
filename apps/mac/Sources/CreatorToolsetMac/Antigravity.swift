@@ -187,7 +187,7 @@ func antigravityModels(root: URL = antigravityRoot, force: Bool = false, probe: 
 final class AntigravityLogin {
     private var run: AcpRun?
 
-    func start(root: URL = antigravityRoot, custom: String = "") {
+    func start(root: URL = antigravityRoot, custom: String = "", onDone: (@Sendable () -> Void)? = nil) {
         run?.close()
         guard let runtime = antigravityRuntime(custom: custom, root: root) else { return AppLog.write("sign in: \(antigravityMissing)") }
         let settings = root.appendingPathComponent("profile/antigravity-acp", isDirectory: true)
@@ -204,6 +204,7 @@ final class AntigravityLogin {
                     if let models = try? run.listModels(timeout: 15), !models.isEmpty {
                         recordAntigravityModels(models, root: root)
                     }
+                    onDone?()
                 } catch {
                     AppLog.write("sign in: antigravity \(error)")
                 }

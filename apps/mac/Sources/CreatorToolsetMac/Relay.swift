@@ -267,10 +267,56 @@ final class RelayRunner {
         lock.unlock()
     }
 
-    /// A report now (the app came to the front): a coding tool installed a minute ago shows in Settings at once.
-    func reportNow() {
+    /// under `lock`: coalesces overlapping `reportNow()` triggers so app-focus bursts don't stack parallel reports.
+    private var reportInFlight = false
+    private var reportAgain = false
+    private var reportWaiters: [@Sendable () -> Void] = []
+
+    /// A report now (the app came to the front, or after an install/sign-in): coalesced so bursts never overlap.
+    func reportNow() { reportNow(done: nil) }
+
+    func reportNow(done: (@Sendable () -> Void)?) {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            done?()
+            return
+        }
+        if let done { reportWaiters.append(done) }
+        if reportInFlight {
+            reportAgain = true
+            lock.unlock()
+            return
+        }
+        reportInFlight = true
+        lock.unlock()
         DispatchQueue.global(qos: .utility).async { [self] in
-            if !isStopped { _ = try? api.call("POST", "/api/devices/relay/report", macReport(home: home), tries: 1) }
+            while true {
+                lock.lock()
+                let isDone = stopped
+                let batch = reportWaiters
+                reportWaiters = []
+                reportAgain = false
+                if isDone { reportInFlight = false }
+                lock.unlock()
+                if isDone {
+                    for cb in batch { cb() }
+                    return
+                }
+                _ = try? api.call("POST", "/api/devices/relay/report", macReport(home: home), tries: 1)
+                for cb in batch { cb() }
+                lock.lock()
+                let more = !stopped && (reportAgain || !reportWaiters.isEmpty)
+                if !more {
+                    let trailing = reportWaiters
+                    reportWaiters = []
+                    reportInFlight = false
+                    lock.unlock()
+                    for cb in trailing { cb() }
+                    return
+                }
+                lock.unlock()
+            }
         }
     }
 

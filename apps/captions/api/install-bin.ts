@@ -13,7 +13,7 @@ if (!["claude", "codex", "gemini", "antigravity"].includes(id)) {
 const tick = setInterval(() => {
   const p = agyProgress();
   if (p) console.log(JSON.stringify(p));
-}, 1000);
+}, 400);
 const r = await installCli(id as Driver).catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }));
 clearInterval(tick);
 console.log(JSON.stringify({ ok: r.ok, message: r.message }));

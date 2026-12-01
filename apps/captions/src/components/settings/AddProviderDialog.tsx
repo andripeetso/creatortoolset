@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import { DRIVERS, isDefaultHome, type Driver, type DriverCatalog, type MacReport, type PresetView, type ProviderInstance } from "@contracts/providers";
+import { DRIVERS, driverFields, isDefaultHome, type Driver, type DriverCatalog, type MacReport, type PresetView, type ProviderInstance } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -22,11 +22,11 @@ export function instanceId(driver: Driver, home: string, taken: string[]): strin
   return id;
 }
 
-/** "Claude (work)" for ~/.claude-work; "Codex (default)" with no folder. */
+/** "Claude (work)" for ~/.claude-work; "Codex" or "Antigravity" with no custom folder. */
 export function defaultName(driver: Driver, home: string): string {
   const label = DRIVERS.find((d) => d.id === driver)?.label ?? driver;
-  const part = basename(home).replace(/^\./, "").replace(/^(claude|codex|grok|gemini)[-_]?/i, "") || "default";
-  return `${label} (${part})`;
+  const part = driverFields(driver).home ? basename(home).replace(/^\./, "").replace(/^(claude|codex|grok|gemini)[-_]?/i, "") : "";
+  return part ? `${label} (${part})` : label;
 }
 
 /**

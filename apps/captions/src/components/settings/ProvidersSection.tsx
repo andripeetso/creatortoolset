@@ -18,7 +18,7 @@ import {
 } from "@contracts/providers";
 import type { CliId } from "@contracts/local-ai";
 import { hasTeam, useAuth } from "@/lib/auth";
-import { aiInstallProgressOnMac, installAiOnMac } from "@/lib/thisMac";
+import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
 import { autoTestDue, checkProvider, deviceOf, effectiveSelection, effortLabel, modelChoices, modelName, modelsOf, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -53,6 +53,17 @@ const USE_DEFAULT = "use-default";
 /** "2.1.321" from "2.1.321 (Claude Code)", "codex-cli 0.39.0" or "grok 1.0.4 (d846eb93d94d)": the number a person reads. */
 export const shortVersion = (v: string | undefined): string | undefined => v?.match(/\d+(?:\.\d+)+/)?.[0] ?? v;
 
+/** The Install button's busy label from the installer's reported phase and download progress. */
+export function formatInstallProgress(p: InstallProgress | null | undefined): string {
+  if (p?.phase === "extracting") return "Unpacking…";
+  if (p?.phase === "checking") return "Verifying…";
+  if (p && p.total > 0) {
+    if (p.done >= p.total) return "Unpacking…";
+    return `Downloading ${Math.floor((p.done / p.total) * 100)}%`;
+  }
+  return "Installing…";
+}
+
 export function ProvidersSection({ sub }: { sub?: string }) {
   const navigate = useNavigate();
   const me = useAuth((s) => s.me);
@@ -80,13 +91,13 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   }, [params, setParams, view, me, isAdmin]);
   const [checking, setChecking] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState<string | null>(null);
-  /** each install that runs, by its button's key: Antigravity's download so far in percent, else null */
-  const [installs, setInstalls] = useState<Record<string, number | null>>({});
+  /** short click cooldown for Sign in (clears on window focus or after 4 s) so closing OAuth/Terminal never locks retry for 3 min */
+  const [signInBusy, setSignInBusy] = useState<string | null>(null);
+  /** each install that runs, keyed by driver so row, detail, and Add provider share one busy state */
+  const [installs, setInstalls] = useState<Record<string, InstallProgress | null>>({});
+  const installingRef = useRef<Map<string, Promise<true | string>>>(new Map());
   // the Mac app installs an AI on this Mac for a window on any server (a Mac app from before it could, or a browser: no)
   const [macInstall, setMacInstall] = useState(false);
-  useEffect(() => {
-    void aiInstallProgressOnMac().then((p) => setMacInstall(!!p));
-  }, []);
   // an install can take an hour: what it switches on or adds afterwards goes through the page's latest set, not the one it started with
   const patchLatest = useRef<(inst: ProviderInstance, p: Partial<ProviderInstance>) => void>(() => {});
   const addLatest = useRef<(deviceId: string, inst: ProviderInstance) => Promise<void>>(async () => {});
@@ -95,6 +106,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const tried = useRef(new Map<string, number>());
 
   const refreshProviders = providers.refresh;
+  const refreshProvidersRef = useRef(refreshProviders);
+  refreshProvidersRef.current = refreshProviders;
   const refreshLocal = local.refresh;
   const refreshAll = useCallback(() => {
     void refreshProviders().catch(() => {});
@@ -103,6 +116,52 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   useEffect(() => {
     void refreshProviders().then(() => setRead(true), () => {});
   }, [refreshProviders]);
+  useEffect(() => {
+    let cancelled = false;
+    let resumePoll = 0;
+    let resumed: string | null = null;
+    let finishResumed: (() => void) | null = null;
+    const clearResumed = (dropUi: boolean) => {
+      if (!resumed) return;
+      const active = resumed;
+      resumed = null;
+      installingRef.current.delete(active);
+      finishResumed?.();
+      finishResumed = null;
+      if (dropUi) setInstalls(({ [active]: _, ...rest }) => rest);
+    };
+    void aiInstallProgressOnMac().then((p) => {
+      if (cancelled) return;
+      setMacInstall(!!p);
+      const active = p?.active;
+      if (!active || installingRef.current.has(active)) return;
+      // An install started before this tab mounted: show live progress and keep the button disabled until it finishes.
+      resumed = active;
+      let finish!: (v: true | string) => void;
+      installingRef.current.set(active, new Promise<true | string>((r) => (finish = r)));
+      finishResumed = () => finish(true);
+      setInstalls((s) => ({ ...s, [active]: p }));
+      resumePoll = window.setInterval(() => {
+        void aiInstallProgressOnMac().then((next) => {
+          if (cancelled) return;
+          if (next?.active === active) {
+            setInstalls((s) => (active in s ? { ...s, [active]: next } : s));
+          } else {
+            window.clearInterval(resumePoll);
+            resumePoll = 0;
+            void refreshProvidersRef.current()
+              .catch(() => {})
+              .finally(() => clearResumed(!cancelled));
+          }
+        }, () => {});
+      }, 500);
+    });
+    return () => {
+      cancelled = true;
+      if (resumePoll) window.clearInterval(resumePoll);
+      clearResumed(true);
+    };
+  }, []);
 
   // A computer coming online and a tool installed or signed in on it reach this page by themselves: its owner's windows
   // (the admins', for the team's own computer) are told "devices" and the saved copy is read again. What nothing tells:
@@ -118,13 +177,27 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   useEffect(() => {
     if (!signingIn || !view) return;
     const found = view.devices.find((d) => d.id === thisMacDevice())?.report?.drivers.find((d) => d.driver === signingIn);
-    if (found?.signedIn) setSigningIn(null);
-  }, [view, signingIn]);
+    const localRow = localAi?.rows.find((r) => r.id === signingIn);
+    if (found?.signedIn || localRow?.signedIn) {
+      setSigningIn(null);
+      setSignInBusy((cur) => (cur === signingIn ? null : cur));
+    }
+  }, [view, localAi, signingIn]);
   useEffect(() => {
     if (!signingIn) return;
     const t = window.setTimeout(() => setSigningIn(null), 180_000);
     return () => window.clearTimeout(t);
   }, [signingIn]);
+  useEffect(() => {
+    if (!signInBusy) return;
+    const clear = () => setSignInBusy(null);
+    const t = window.setTimeout(clear, 4_000);
+    window.addEventListener("focus", clear);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener("focus", clear);
+    };
+  }, [signInBusy]);
 
   // One test at a time, by itself: an AI with nothing on record (or failed since the computer last reported) on an online
   // computer that has the tool. Each AI is tried once per report; a failure waits five minutes before it is tried again.
@@ -150,12 +223,14 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       const report = device?.report;
       if (!device || !report) continue;
       const key = `${scopeKey}:${i.id}`;
+      const driverReport = report.drivers.find((d) => d.driver === i.driver);
       const due = autoTestDue({
         enabled: i.enabled,
         runs: runsOn(i.driver),
         online: device.online,
         reportAt: report.at,
-        installed: report.drivers.find((d) => d.driver === i.driver)?.installed,
+        installed: driverReport?.installed,
+        signedIn: driverReport?.signedIn,
         check: view.checks[key],
       });
       if (!due || tried.current.get(key) === report.at) continue;
@@ -272,48 +347,80 @@ export function ProvidersSection({ sub }: { sub?: string }) {
 
   // The Mac app's bridge (TitleBar.swift, handler "signIn") opens the CLI's sign-in (Terminal, or the browser for Muse Code), then the page re-reads.
   const signIn = (inst: ProviderInstance) => {
+    if (signInBusy === inst.driver) return;
     (window as unknown as { webkit?: { messageHandlers?: { signIn?: { postMessage: (m: unknown) => void } } } }).webkit?.messageHandlers?.signIn?.postMessage({
       driver: inst.driver,
       home: inst.home ?? "",
     });
     setSigningIn(inst.driver);
+    setSignInBusy(inst.driver);
   };
   const canSignIn = (inst: ProviderInstance) => !!thisMacDevice() && deviceOf(inst) === thisMacDevice() && SIGN_IN_DRIVERS.includes(inst.driver);
   // on an own-computer install the app signs in and installs the tool itself (the local routes)
   const signInHere = (inst: ProviderInstance) => {
+    if (signInBusy === inst.driver) return;
     setSigningIn(inst.driver);
-    void localSignIn(inst.driver as CliId | "antigravity", inst.home).then((r) => !r.ok && saveFailed(r.message ?? "Could not start the sign-in."), (e) => saveFailed(msg(e)));
+    setSignInBusy(inst.driver);
+    void localSignIn(inst.driver as CliId | "antigravity", inst.home).then(
+      (r) => {
+        if (!r.ok) {
+          setSigningIn((cur) => (cur === inst.driver ? null : cur));
+          setSignInBusy((cur) => (cur === inst.driver ? null : cur));
+          saveFailed(r.message ?? "Could not start the sign-in.");
+        }
+      },
+      (e) => {
+        setSigningIn((cur) => (cur === inst.driver ? null : cur));
+        setSignInBusy((cur) => (cur === inst.driver ? null : cur));
+        saveFailed(msg(e));
+      },
+    );
   };
   // The app installs an AI where it can: on an own-computer install through its local routes, else through the Mac app
   // when the AI is on this Mac. Anywhere else the detail says how.
   const canInstall = (driver: Driver, device: string | undefined) => isLocalCli(driver) && (localHere || (macInstall && !!device && device === thisMacDevice()));
-  /** Runs one install (`key` marks its button busy); true, or the sentence that says why not. */
-  const runInstall = async (driver: Driver, key: string): Promise<true | string> => {
+  /** Runs one install (keyed by driver); deduplicates concurrent clicks and awaits fresh report before clearing busy state. */
+  const runInstall = (driver: Driver): Promise<true | string> => {
+    const inflight = installingRef.current.get(driver);
+    if (inflight) return inflight;
     const id = driver as CliId | "antigravity";
-    setInstalls((s) => ({ ...s, [key]: null }));
-    // Antigravity downloads about 100 MB from Google: the button counts it
-    const progress = localHere ? localInstallProgress : aiInstallProgressOnMac;
-    const poll = driver === "antigravity" ? window.setInterval(() => void progress().then((p) => setInstalls((s) => (key in s ? { ...s, [key]: p?.total ? Math.floor((p.done / p.total) * 100) : null } : s)), () => {}), 1000) : 0;
-    try {
-      return localHere ? await localInstall(id).then((r) => r.ok || (r.message ?? "Could not install it.")) : await installAiOnMac(id);
-    } catch (e) {
-      return msg(e);
-    } finally {
-      window.clearInterval(poll);
-      setInstalls(({ [key]: _, ...rest }) => rest);
-      refreshAll();
-    }
+    const task = (async (): Promise<true | string> => {
+      setInstalls((s) => ({ ...s, [driver]: null }));
+      // Antigravity downloads about 100 MB from Google: poll progress so download %, unpacking, and verification stay live
+      const progress = localHere ? localInstallProgress : aiInstallProgressOnMac;
+      const poll =
+        driver === "antigravity"
+          ? window.setInterval(() => void progress().then((p) => setInstalls((s) => (driver in s ? { ...s, [driver]: p } : s)), () => {}), 500)
+          : 0;
+      try {
+        const result = localHere
+          ? await localInstall(id).then((r) => r.ok || (r.message ?? "Could not install it."))
+          : await installAiOnMac(id);
+        await Promise.all([refreshProviders().catch(() => {}), ...(localHere ? [refreshLocal().catch(() => {})] : [])]);
+        return result;
+      } catch (e) {
+        await Promise.all([refreshProviders().catch(() => {}), ...(localHere ? [refreshLocal().catch(() => {})] : [])]);
+        return msg(e);
+      } finally {
+        window.clearInterval(poll);
+        installingRef.current.delete(driver);
+        setInstalls(({ [driver]: _, ...rest }) => rest);
+      }
+    })();
+    installingRef.current.set(driver, task);
+    return task;
   };
   // installed = switched on: it could not be switched on before
   const installHere = async (inst: ProviderInstance) => {
-    const r = await runInstall(inst.driver, inst.id);
+    if (installingRef.current.has(inst.driver)) return;
+    const r = await runInstall(inst.driver);
     if (r !== true) saveFailed(r);
     else if (!inst.enabled) patchLatest.current(inst, { enabled: true });
   };
-  const installLabel = (key: string) => (key in installs ? (installs[key] != null ? `Downloading ${installs[key]}%` : "Installing…") : undefined);
+  const installLabel = (driver: string) => (driver in installs ? formatInstallProgress(installs[driver]) : undefined);
   const installButton = (inst: ProviderInstance) => (
-    <Button size="sm" variant="outline" disabled={inst.id in installs} onClick={() => void installHere(inst)}>
-      {installLabel(inst.id) ?? "Install"}
+    <Button size="sm" variant="outline" disabled={inst.driver in installs} onClick={() => void installHere(inst)}>
+      {installLabel(inst.driver) ?? "Install"}
     </Button>
   );
   const deleteProgram = async () => {
@@ -346,8 +453,21 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const detailOpen = (inst: ProviderInstance) => `/settings/providers/${encodeURIComponent(inst.id)}`;
   const actionOf = (inst: ProviderInstance, st: ProviderStatus): ReactNode => {
     if (st.action === "sign-in") {
-      if (localHere && isLocalCli(inst.driver)) return <Button size="sm" variant="outline" onClick={() => signInHere(inst)}>Sign in</Button>;
-      if (canSignIn(inst)) return <Button size="sm" variant="outline" onClick={() => signIn(inst)}>Sign in</Button>;
+      const busy = signInBusy === inst.driver;
+      if (localHere && isLocalCli(inst.driver)) {
+        return (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => signInHere(inst)}>
+            {busy ? "Signing in…" : "Sign in"}
+          </Button>
+        );
+      }
+      if (canSignIn(inst)) {
+        return (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => signIn(inst)}>
+            {busy ? "Signing in…" : "Sign in"}
+          </Button>
+        );
+      }
       return undefined; // the detail beside the list says how
     }
     if (st.action === "install") return canInstall(inst.driver, deviceOf(inst)) ? installButton(inst) : undefined; // else the detail says how
@@ -497,6 +617,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   onChange={(p) => patch(detailInst, p)}
                   onTest={() => void runCheck(detailInst)}
                   onSignIn={statusOf(detailInst).action === "sign-in" && localHere && isLocalCli(detailInst.driver) ? () => signInHere(detailInst) : statusOf(detailInst).action === "sign-in" && canSignIn(detailInst) ? () => signIn(detailInst) : undefined}
+                  signingIn={signInBusy === detailInst.driver}
                   install={statusOf(detailInst).action === "install" && canInstall(detailInst.driver, deviceOf(detailInst)) ? installButton(detailInst) : undefined}
                   onMove={onDevice(detailInst) ? undefined : (id) => patch(detailInst, { device: id })}
                   onRemove={() => remove(detailInst)}
@@ -583,8 +704,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
           onBackgroundError={saveFailed}
           // the tab is this Mac when one of its records is (a Mac paired twice is one tab)
           canInstall={(d) => canInstall(d, tabGroup?.records.some((r) => r.id === thisMacDevice()) ? thisMacDevice() : tabDevice.id)}
-          onInstall={(d) => runInstall(d, `add:${d}`)}
-          installing={(d) => installLabel(`add:${d}`)}
+          onInstall={(d) => runInstall(d)}
+          installing={(d) => installLabel(d)}
         />
       )}
     </>

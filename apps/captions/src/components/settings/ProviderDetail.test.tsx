@@ -34,6 +34,8 @@ describe("providerStatus", () => {
     expect(providerStatus({ ...base, found: { driver: "codex", installed: true, signedIn: false } })).toEqual({ tone: "attention", text: "Needs sign-in", action: "sign-in" });
     // Antigravity with no Google sign-in in its profile answers "Authentication required"
     expect(providerStatus({ ...base, found: signedIn, check: { ok: false, ms: 0, error: "session/new: Authentication required", at: 1 } })).toEqual({ tone: "attention", text: "Needs sign-in", action: "sign-in" });
+    // A newer signedIn: true report does NOT suppress a failed sign-in check (expired token or secondary folder): the server clears checks only on false -> true
+    expect(providerStatus({ ...base, found: { driver: "claude", installed: true, signedIn: true }, reportAt: 200, check: { ok: false, ms: 0, error: "Not logged in · run /login", at: 100 } })).toEqual({ tone: "attention", text: "Needs sign-in", action: "sign-in" });
   });
 
   it("a passing check with a note (a plan limit) reads as the note, with nothing to press", () => {
@@ -133,11 +135,17 @@ describe("ProviderDetail", () => {
     expect(answered).toContain("Tested 3 min ago · Claude Opus 5.5 · 3.7 s");
   });
 
-  it("offers Sign in only when the status asks for it and the page can open it", () => {
+  it("offers Sign in only when the status asks for it and the page can open it, and disables it while signing in", () => {
     const inst: ProviderInstance = { id: "codex", driver: "codex", name: "Codex", enabled: true, device: "mac1" };
     const status = { tone: "attention" as const, text: "Not signed in", action: "sign-in" as const };
     expect(detail(inst, { status, onSignIn: () => {} })).toContain(">Sign in<");
     expect(detail(inst, { status })).not.toContain(">Sign in<");
+    const busy = detail(inst, { status, onSignIn: () => {}, signingIn: true });
+    expect(busy).toContain(">Signing in…<");
+    expect(busy).toContain('disabled=""');
+    // Stale sign-in error is hidden once status clears back to neutral
+    const cleared = detail(inst, { status: { tone: "neutral", text: "" }, check: { ok: false, ms: 0, at: 1, error: "Antigravity is not signed in" } });
+    expect(cleared).not.toContain("Antigravity is not signed in");
   });
 });
 

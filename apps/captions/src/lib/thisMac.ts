@@ -207,16 +207,24 @@ export async function installAiOnMac(id: "claude" | "codex" | "gemini" | "antigr
   }
 }
 
+export type InstallPhase = "downloading" | "extracting" | "checking";
+export type InstallProgress = { done: number; total: number; phase?: InstallPhase; active?: string };
+const INSTALL_PHASES = new Set<string>(["downloading", "extracting", "checking"]);
+
 /**
- * The install's download so far ({ done, total }; 0 of 0 when none runs), or null when the Mac app can't install AIs for
- * the page: a browser, or a Mac app from before it could (it answers an ask it doesn't know as switched off).
+ * The install's download so far ({ done, total, phase?, active? }; 0 of 0 when none runs), or null when the Mac app
+ * can't install AIs for the page: a browser, or a Mac app from before it could (it answers an ask it doesn't know as
+ * switched off).
  */
-export async function aiInstallProgressOnMac(): Promise<{ done: number; total: number } | null> {
+export async function aiInstallProgressOnMac(): Promise<InstallProgress | null> {
   const bridge = thisMacBridge();
   if (!bridge) return null;
   try {
-    const r = ((await bridge.postMessage("ai-install-progress")) ?? {}) as unknown as { done?: unknown; total?: unknown };
-    return typeof r.done === "number" && typeof r.total === "number" ? { done: r.done, total: r.total } : null;
+    const r = ((await bridge.postMessage("ai-install-progress")) ?? {}) as unknown as { done?: unknown; total?: unknown; phase?: unknown; active?: unknown };
+    if (typeof r.done !== "number" || typeof r.total !== "number") return null;
+    const phase = typeof r.phase === "string" && INSTALL_PHASES.has(r.phase) ? (r.phase as InstallPhase) : undefined;
+    const active = typeof r.active === "string" && r.active ? r.active : undefined;
+    return { done: r.done, total: r.total, ...(phase ? { phase } : {}), ...(active ? { active } : {}) };
   } catch {
     return null;
   }

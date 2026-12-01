@@ -5,7 +5,7 @@ import { rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Device, MacReport, Machine, ProviderSettings } from "../../contracts/providers";
 import { env } from "./env";
-import { dropOwnSettings, ownSettings, providerSettings, saveSettings } from "./providers";
+import { clearSignInChecks, dropOwnSettings, ownSettings, providerSettings, saveSettings } from "./providers";
 import { announce } from "./sync";
 import { announceAdmins, findUser } from "../users";
 
@@ -371,13 +371,17 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   }
   // a CLI installed, signed in, on another plan, or with a new model list is a change setup shows, and so is the app's new version; the machine's
   // load in each report is not
+  const priorSignedIn = new Map((d.report?.drivers ?? []).map((x) => [x.driver, x.signedIn]));
+  const newlySignedIn = new Set(r.drivers.filter((x) => x.signedIn === true && priorSignedIn.get(x.driver) === false).map((x) => x.driver));
+  if (newlySignedIn.size) clearSignInChecks(id, d.owner, newlySignedIn);
   const drivers = (x: MacReport | undefined) => JSON.stringify(x?.drivers ?? []);
   const homes = (x: MacReport | undefined) => JSON.stringify(x?.homes ?? []);
   // so is a shared drive connected, gone, away or back (Storage and the Help screen show which folders it reaches)
   const shares = (x: MacReport | undefined) => JSON.stringify((x?.machine?.disks ?? []).filter((k) => k.network).map((k) => [k.path, !!k.away]));
-  if (drivers(d.report) !== drivers(r) || homes(d.report) !== homes(r) || shares(d.report) !== shares(r) || (!!version && version !== d.version)) tell(d.owner);
+  const changed = drivers(d.report) !== drivers(r) || homes(d.report) !== homes(r) || shares(d.report) !== shares(r) || (!!version && version !== d.version);
   d.report = r;
   if (version) d.version = version;
+  if (changed) tell(d.owner);
   persist();
 }
 

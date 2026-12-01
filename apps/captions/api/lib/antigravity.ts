@@ -327,8 +327,9 @@ export async function agyLaunchCheck(rt: AgyRuntime, root: string): Promise<stri
 
 /* ---- install ---- */
 
-/** The download in progress (bytes so far of the total), for the row's line; null when none runs. */
-let progress: { done: number; total: number } | null = null;
+/** The download/install in progress (bytes and phase), for the row's line; null when none runs. */
+export type AgyInstallPhase = "downloading" | "extracting" | "checking";
+let progress: { done: number; total: number; phase?: AgyInstallPhase } | null = null;
 export const agyProgress = () => progress;
 
 export interface AgyInstallDeps {
@@ -387,6 +388,7 @@ async function runInstall(root: string, deps: AgyInstallDeps): Promise<AgyFailur
     const zip = path.join(staging, "download.zip");
     const failed = await download(rel, zip, deps.fetch ?? fetch);
     if (failed) return failed;
+    progress = { done: rel.bytes, total: rel.bytes, phase: "extracting" };
     const dir = path.join(staging, "runtime");
     mkdirSync(dir);
     try {
@@ -409,6 +411,7 @@ async function runInstall(root: string, deps: AgyInstallDeps): Promise<AgyFailur
         return { message: "Could not prepare Antigravity for this Mac. Try again.", raw: errText(e) };
       }
     }
+    progress = { done: rel.bytes, total: rel.bytes, phase: "checking" };
     const bad = await (deps.check ?? agyLaunchCheck)(rt, root);
     if (bad) return { message: "Antigravity was downloaded but didn't start on this computer. Try again.", raw: bad };
     writeFileSync(path.join(dir, "release.json"), `${JSON.stringify({ version: rel.version, files: rel.files })}\n`);
@@ -442,7 +445,7 @@ async function download(rel: AgyRelease, file: string, get: typeof fetch): Promi
   if ((!encoding || encoding === "identity") && length && Number(length) !== rel.bytes) return failed(`expected ${rel.bytes} bytes, the server said ${length}`);
   const hash = createHash("sha256");
   const out = createWriteStream(file, { mode: 0o600 });
-  progress = { done: 0, total: rel.bytes };
+  progress = { done: 0, total: rel.bytes, phase: "downloading" };
   try {
     for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
       progress.done += chunk.byteLength;

@@ -6,7 +6,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProvidersView } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
 import { clearLocalCache, putCached } from "@/lib/local-cache";
-import { ProvidersSection, shortVersion } from "./ProvidersSection";
+import { formatInstallProgress, ProvidersSection, shortVersion } from "./ProvidersSection";
+
+describe("formatInstallProgress", () => {
+  it("formats downloading, unpacking, verifying, and fallback phases", () => {
+    expect(formatInstallProgress(null)).toBe("Installing…");
+    expect(formatInstallProgress({ done: 0, total: 0 })).toBe("Installing…");
+    expect(formatInstallProgress({ done: 42, total: 100, phase: "downloading" })).toBe("Downloading 42%");
+    expect(formatInstallProgress({ done: 100, total: 100, phase: "downloading" })).toBe("Unpacking…");
+    expect(formatInstallProgress({ done: 100, total: 100, phase: "extracting" })).toBe("Unpacking…");
+    expect(formatInstallProgress({ done: 100, total: 100, phase: "checking" })).toBe("Verifying…");
+  });
+});
 
 describe("shortVersion", () => {
   it("keeps the number a person reads from what each tool prints", () => {

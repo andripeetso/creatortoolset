@@ -31,10 +31,11 @@ private let extraBinDirs = ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin
 /// Read again after a minute, so a CLI installed or an nvm Node changed while the app runs is seen on the next report.
 /// ponytail: one zsh per minute, shared by every which() in a report; per-report read if a report ever needs it fresh.
 private var shellPathCache: (value: String?, at: Date)?
+private let shellPathLock = NSLock()
 func loginShellPath(now: Date = Date()) -> String? {
-    if let cache = shellPathCache, shellPathFresh(readAt: cache.at, now: now) { return cache.value }
+    if let cache = shellPathLock.withLock({ shellPathCache }), shellPathFresh(readAt: cache.at, now: now) { return cache.value }
     let value = runQuick("/bin/zsh", ["-lic", "echo $PATH"], seconds: 5).flatMap(pathFromShellOutput)
-    shellPathCache = (value, now)
+    shellPathLock.withLock { shellPathCache = (value, now) }
     return value
 }
 
@@ -96,20 +97,9 @@ func versionNumbers(_ text: String) -> [Int] {
     return text[range].split(separator: ".").compactMap { Int($0) }
 }
 
-/// A CLI copy's version, read once per file (its path and change date): `--version` starts a process.
-private var versionCache: [String: (changed: Date?, version: [Int])] = [:]
-private let versionLock = NSLock()
+/// A CLI copy's parsed version numbers, backed by the mtime-cached string probe below.
 func cliVersion(_ path: String) -> [Int] {
-    let changed = (try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().path))?[.modificationDate] as? Date
-    versionLock.lock()
-    let hit = versionCache[path]
-    versionLock.unlock()
-    if let hit, hit.changed == changed { return hit.version }
-    let version = versionNumbers(runQuick(path, ["--version"], seconds: 5) ?? "")
-    versionLock.lock()
-    versionCache[path] = (changed, version)
-    versionLock.unlock()
-    return version
+    versionNumbers(cliVersion(path) ?? "")
 }
 
 /// The newest of several copies, by version; the first found wins a tie (and when no copy names a version).
@@ -159,11 +149,18 @@ func runResult(_ path: String, _ args: [String], seconds: Double) -> (status: In
     return (process.terminationStatus, text.isEmpty ? String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) : text)
 }
 
-/// The first line of `<bin> --version`, 2 s at most (the Mac relay version()).
+/// The first line of `<bin> --version`, 5 s at most (the Mac relay version()), cached per real file path and mtime.
+private var versionStringCache: [String: (changed: Date?, value: String?)] = [:]
+private let versionStringLock = NSLock()
 func cliVersion(_ path: String) -> String? {
-    guard let words = runQuick(path, ["--version"], seconds: 2),
-          let first = words.split(separator: "\n", omittingEmptySubsequences: true).first else { return nil }
-    return String(first.trimmingCharacters(in: .whitespaces).prefix(120))
+    let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
+    if let hit = versionStringLock.withLock({ versionStringCache[real] }), hit.changed == changed { return hit.value }
+    let value: String? = runQuick(path, ["--version"], seconds: 5)
+        .flatMap { $0.split(separator: "\n", omittingEmptySubsequences: true).first }
+        .map { String($0.trimmingCharacters(in: .whitespaces).prefix(120)) }
+    if value != nil { versionStringLock.withLock { versionStringCache[real] = (changed, value) } }
+    return value
 }
 
 /// What a CLI says about its own sign-in (`claude auth status --json`, `codex login status`): signed in, and the plan
@@ -334,7 +331,12 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
 /// The sign-in probe reads each CLI's login (Claude's from the keychain), so it runs only with the plan-limits opt-in on
 /// (Limits.swift). Off, a row has no signedIn or plan: the contract leaves both optional.
 func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot) -> [[String: Any]] {
-    reportDrivers.map { driver in
+    // Prime the cached login shell PATH once before concurrent driver probes so only one zsh runs.
+    _ = loginShellPath()
+    let lock = NSLock()
+    var rows = Array<[String: Any]?>(repeating: nil, count: reportDrivers.count)
+    DispatchQueue.concurrentPerform(iterations: reportDrivers.count) { idx in
+        let driver = reportDrivers[idx]
         var row: [String: Any] = ["driver": driver.id, "installed": false]
         // Antigravity: the copy this app downloaded, its sign-in from its own profile, and its live model list (cached 5 min)
         if driver.id == "antigravity", let runtime = antigravityRuntime(root: antigravity) {
@@ -347,7 +349,8 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 let models = antigravityModels(root: antigravity, probe: probeModels)
                 if !models.isEmpty { row["models"] = models }
             }
-            return row
+            lock.withLock { rows[idx] = row }
+            return
         }
         if let path = binary(driver.id, home: home) {
             row["installed"] = true
@@ -366,8 +369,9 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 if !models.isEmpty { row["models"] = models }
             }
         }
-        return row
+        lock.withLock { rows[idx] = row }
     }
+    return rows.compactMap { $0 }
 }
 
 /// A Claude home for the report. `customEndpoint` says whether its settings.json env sets ANTHROPIC_BASE_URL (a custom
@@ -385,30 +389,36 @@ func homeReport(home: URL, probeModels: Bool = false) -> [[String: Any]] {
         var dir: ObjCBool = false
         return fm.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue
     }
-    let claudeBin = probeModels ? binary("claude", home: home) : nil
-    var out: [[String: Any]] = []
-    if isDir(home.appendingPathComponent(".claude")) {
-        let dir = home.appendingPathComponent(".claude")
-        let models = claudeBin.map { claudeModels(binary: $0, home: nil, probe: true) } ?? []
-        out.append(claudeHome(dir, models: models))
-    }
+    var targets: [(driver: String, dir: URL, probeHome: URL?)] = []
+    let defaultClaude = home.appendingPathComponent(".claude")
+    if isDir(defaultClaude) { targets.append(("claude", defaultClaude, nil)) }
     let names = ((try? fm.contentsOfDirectory(atPath: home.path)) ?? []).filter { $0.hasPrefix(".claude-") }
     for name in names.sorted() {
         let dir = home.appendingPathComponent(name)
         let hasLogin = ["settings.json", ".credentials.json"].contains { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
-        if isDir(dir) && hasLogin {
-            let models = claudeBin.map { claudeModels(binary: $0, home: dir, probe: true) } ?? []
-            out.append(claudeHome(dir, models: models))
+        if isDir(dir) && hasLogin { targets.append(("claude", dir, dir)) }
+    }
+    let defaultCodex = home.appendingPathComponent(".codex")
+    if isDir(defaultCodex) { targets.append(("codex", defaultCodex, nil)) }
+    guard !targets.isEmpty else { return [] }
+    let claudeBin = probeModels && targets.contains(where: { $0.driver == "claude" }) ? binary("claude", home: home) : nil
+    let lock = NSLock()
+    var rows = Array<[String: Any]?>(repeating: nil, count: targets.count)
+    DispatchQueue.concurrentPerform(iterations: targets.count) { idx in
+        let t = targets[idx]
+        let row: [String: Any]
+        if t.driver == "claude" {
+            let models = claudeBin.map { claudeModels(binary: $0, home: t.probeHome, probe: true) } ?? []
+            row = claudeHome(t.dir, models: models)
+        } else {
+            var r: [String: Any] = ["driver": "codex", "home": t.dir.path]
+            let models = codexModels(home: t.dir)
+            if !models.isEmpty { r["models"] = models }
+            row = r
         }
+        lock.withLock { rows[idx] = row }
     }
-    if isDir(home.appendingPathComponent(".codex")) {
-        let dir = home.appendingPathComponent(".codex")
-        var row: [String: Any] = ["driver": "codex", "home": dir.path]
-        let models = codexModels(home: dir)
-        if !models.isEmpty { row["models"] = models }
-        out.append(row)
-    }
-    return out
+    return rows.compactMap { $0 }
 }
 
 /// A file's top-level JSON object, or nil when it is missing or not one.

@@ -4,6 +4,7 @@ import type { CliId, ConnectResult, LocalAiRow, LocalAiView, SignInResult } from
 import type { Driver } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { useCachedLoad } from "@/lib/local-cache";
+import type { InstallProgress } from "@/lib/thisMac";
 import { msg } from "./helpers";
 import { DriverMark } from "./ProviderInstanceCard";
 import { ListRow, Status } from "./ui";
@@ -102,7 +103,7 @@ export const localSignIn = (id: LocalId, home?: string) => call<SignInResult>("/
 /** Antigravity's download is about 100 MB: an hour before a slow connection gives up. */
 export const localInstall = (id: LocalId) => call<SignInResult>("/api/setup/ai/install", "POST", { id }, 61 * 60_000);
 /** Antigravity's download so far, while Install runs. */
-export const localInstallProgress = () => call<{ done: number; total: number }>("/api/setup/ai/progress", "GET");
+export const localInstallProgress = () => call<InstallProgress>("/api/setup/ai/progress", "GET");
 /** Deletes the Antigravity program the app downloaded (its sign-in stays). */
 export const localRemoveProgram = () => call<SignInResult>("/api/setup/ai/remove", "POST", {});
 /** Connects it as this account's AI through this computer's Mac app (`device`); without one the answer says to open the app. */

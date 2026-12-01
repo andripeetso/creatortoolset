@@ -81,14 +81,25 @@ export const shortSelectionLabel = (s: Selection, name: string) => `${s.model ? 
 /** A failed test is not repeated by itself for this long (the person can press Test at any time). */
 export const RETEST_AFTER_MS = 5 * 60_000;
 
+export { SIGN_IN_ERROR_RE } from "@contracts/providers";
+
 /**
  * Whether Providers tests an AI by itself, once: it is on, runs, its computer is online and has reported the tool as
- * installed, and either nothing is on record, or the last result failed, the computer has reported since (a sign-in
- * shows up that way) and RETEST_AFTER_MS has passed. A tool that is off or not installed is never tested: its row says
+ * installed (and not signed out), and either nothing is on record, or the last result failed, the computer has reported
+ * since and RETEST_AFTER_MS has passed. A tool that is off, not installed, or signed out is never tested: its row says
  * what to do.
  */
-export function autoTestDue(o: { enabled: boolean; runs: boolean; online: boolean; reportAt?: number; installed?: boolean; check?: { ok: boolean; at: number }; now?: number }): boolean {
-  if (!o.enabled || !o.runs || !o.online || o.reportAt === undefined || o.installed !== true) return false;
+export function autoTestDue(o: {
+  enabled: boolean;
+  runs: boolean;
+  online: boolean;
+  reportAt?: number;
+  installed?: boolean;
+  signedIn?: boolean;
+  check?: { ok: boolean; at: number };
+  now?: number;
+}): boolean {
+  if (!o.enabled || !o.runs || !o.online || o.reportAt === undefined || o.installed !== true || o.signedIn === false) return false;
   if (!o.check) return true;
   return !o.check.ok && o.reportAt > o.check.at && (o.now ?? Date.now()) - o.check.at >= RETEST_AFTER_MS;
 }

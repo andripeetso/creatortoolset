@@ -147,6 +147,6 @@ describe("AddProviderDialog interactive behaviour", () => {
     // switched to Antigravity: banner disappears and Name defaults to Antigravity
     expect(document.body.textContent).not.toContain("Use Antigravity for Google models instead");
     const nameInput = document.querySelector<HTMLInputElement>('input[aria-label="Name"]');
-    expect(nameInput?.value).toBe("Antigravity (default)");
+    expect(nameInput?.value).toBe("Antigravity");
   });
 });

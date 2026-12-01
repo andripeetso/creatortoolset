@@ -103,3 +103,67 @@ describe("a real call's outcome is the AI's check, written only when it changes 
     expect(Date.now() - (providerChecks()[KEY]?.at ?? 0)).toBeLessThan(60_000);
   });
 });
+
+describe("saveReport clears stale sign-in check failures only on signedIn false -> true", () => {
+  it("clears a default-home sign-in failure on false -> true, while keeping true -> true expired tokens, non-sign-in errors, and secondary homes intact", async () => {
+    const { pairDevice, saveReport } = await import("./lib/devices");
+    const { recordCheck } = await import("./lib/providers");
+    const { device } = pairDevice("ana", "Ana Mac");
+    const devId = device.id;
+    await saveSettings(
+      {
+        instances: [
+          { id: "agy_def", driver: "antigravity", name: "Antigravity", enabled: true, device: devId },
+          { id: "claude_def", driver: "claude", name: "Claude", enabled: true, device: devId },
+          { id: "claude_work", driver: "claude", name: "Claude (work)", enabled: true, device: devId, home: "/Users/ana/.claude-work" },
+          { id: "codex_timeout", driver: "codex", name: "Codex", enabled: true, device: devId },
+        ],
+        default: { instance: "claude_def", model: "", effort: "xhigh" },
+        jobs: {},
+      },
+      "ana",
+    );
+
+    // Initial report: antigravity & codex signed out, claude already signed in (e.g. expired token or default signed in while work folder isn't)
+    saveReport(devId, {
+      at: 100,
+      drivers: [
+        { driver: "antigravity", installed: true, signedIn: false },
+        { driver: "claude", installed: true, signedIn: true },
+        { driver: "codex", installed: true, signedIn: false },
+      ],
+      homes: [],
+    });
+
+    await recordCheck("ana:agy_def", { ok: false, ms: 0, at: 150, error: "Antigravity is not signed in on this Mac." });
+    await recordCheck("ana:claude_def", { ok: false, ms: 0, at: 150, error: "Not logged in · run /login" });
+    await recordCheck("ana:claude_work", { ok: false, ms: 0, at: 150, error: "Not logged in · run /login" });
+    await recordCheck("ana:codex_timeout", { ok: false, ms: 0, at: 150, error: "Timed out" });
+
+    // Next report: antigravity & codex flip false -> true; claude stays true -> true
+    saveReport(devId, {
+      at: 200,
+      drivers: [
+        { driver: "antigravity", installed: true, signedIn: true },
+        { driver: "claude", installed: true, signedIn: true },
+        { driver: "codex", installed: true, signedIn: true },
+      ],
+      homes: [],
+    });
+
+    const v = await view();
+    // false -> true sign-in failure is cleared from both memory and saved lastCheck
+    expect(v.checks["ana:agy_def"]).toBeUndefined();
+    expect(ownSettings("ana")?.instances.find((i) => i.id === "agy_def")?.lastCheck).toBeUndefined();
+    // true -> true expired-token failure stays intact
+    expect(v.checks["ana:claude_def"]).toMatchObject({ ok: false, error: "Not logged in · run /login" });
+    // secondary home stays intact even if claude flips false -> true
+    saveReport(devId, { at: 250, drivers: [{ driver: "claude", installed: true, signedIn: false }], homes: [] });
+    saveReport(devId, { at: 300, drivers: [{ driver: "claude", installed: true, signedIn: true }], homes: [] });
+    const v2 = await view();
+    expect(v2.checks["ana:claude_def"]).toBeUndefined();
+    expect(v2.checks["ana:claude_work"]).toMatchObject({ ok: false, error: "Not logged in · run /login" });
+    // non-sign-in failure ("Timed out") is never cleared on false -> true
+    expect(v2.checks["ana:codex_timeout"]).toMatchObject({ ok: false, error: "Timed out" });
+  });
+});

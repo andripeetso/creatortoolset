@@ -12,6 +12,7 @@ import {
   isDefaultHome,
   driverFields,
   ENV_NAME_RE,
+  SIGN_IN_ERROR_RE,
   runsOn,
   type Device,
   type Driver,
@@ -166,6 +167,40 @@ export async function recordCheck(key: string, c: ProviderCheck): Promise<void> 
   if (was?.ok === c.ok && (was.note ?? "") === (c.note ?? "")) return;
   if (scope === "workspace") announceAdmins("providers");
   else announce(scope, "providers");
+}
+
+/**
+ * Clears failed sign-in checks for default-home instances on `deviceId` whose driver just flipped `signedIn: false -> true`.
+ * Runs synchronously on memory + cached settings so the SSE refresh that follows immediately sees the cleared check and auto-tests once.
+ */
+export function clearSignInChecks(deviceId: string, owner: string, drivers: ReadonlySet<Driver>): void {
+  if (!drivers.size) return;
+  const scopes: Scope[] = owner === "workspace" ? ["workspace"] : ["workspace", owner];
+  for (const scope of scopes) {
+    const raw = savedFor(scope);
+    if (!raw) continue;
+    let changed = false;
+    const instances = raw.instances.map((i) => {
+      if (i.device !== deviceId || !drivers.has(i.driver) || i.home) return i;
+      const key = `${scope}:${i.id}`;
+      const mem = checks[key];
+      const signInFailure = mem ? !mem.ok && SIGN_IN_ERROR_RE.test(mem.error ?? "") : i.lastCheck?.ok === false;
+      if (!signInFailure) return i;
+      if (mem) delete checks[key];
+      if (!i.lastCheck) return i;
+      changed = true;
+      const { lastCheck: _, ...rest } = i;
+      return rest;
+    });
+    if (changed) {
+      const stored: ProviderSettings = {
+        ...raw,
+        instances: instances.map((i) => (i.preset ? { ...i, baseUrl: undefined } : i)),
+      };
+      saved.set(scope, stored);
+      void writeAtomic(FILE(scope), stored).catch(() => {});
+    }
+  }
 }
 
 /** A driver id the server knows: a built-in, or a kind a plug-in adds. */
