@@ -1033,7 +1033,7 @@
   },
   {
    "name": "media_add_to_folder",
-   "description": "Put clips (their ids) in a Media Library folder: folder = a plain folder's id (media_folders, kind manual), or name = a new folder to make first. Never Finals.",
+   "description": "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Never Finals.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1049,10 +1049,7 @@
      "name": {
       "type": "string"
      }
-    },
-    "required": [
-     "clips"
-    ]
+    }
    }
   },
   {

@@ -308,10 +308,19 @@ describe("media_add_to_folder", () => {
     expect((await tool(key, "media_search", { folder: made.folder })).value.files.map((f: { id: string }) => f.id).sort()).toEqual(["clip-broll", "clip-long", "clip-talk"]);
   });
 
+  it("makes an empty plain folder by name with no clips, with no rule attached", async () => {
+    const empty = (await tool(key, "media_add_to_folder", { name: "Waiting for footage" })).value;
+    expect(empty).toEqual({ folder: expect.stringMatching(/^col_/), name: "Waiting for footage", made: true, added: 0 });
+    const row = (await folders()).find((f) => f.id === empty.folder);
+    expect(row).toMatchObject({ name: "Waiting for footage", kind: "manual", count: 0 });
+    expect(row?.rule).toBeUndefined();
+  });
+
   it("never files into Finals, by id or by name, nor into a folder that fills itself, and a refusal makes no folder", async () => {
     const { finalsCollectionId } = await import("../library/finals");
     const finals = finalsCollectionId(LIB);
     const smart = await (await app.request(`/api/library/${LIB}/collections`, { method: "POST", ...json({ name: "A-roll", kind: "smart", query: { roll: "a" } }, { authorization: key }) })).json() as { id: string };
+    const plain = (await folders()).find((f) => f.name === "Tiny tumbles")!;
     const before = (await folders()).length;
     const notFinals = "Finals is not a Media Library folder: a finished video goes there from Review or the Editor.";
     expect(await tool(key, "media_add_to_folder", { folder: finals, clips: ["clip-broll"] })).toMatchObject({ error: true, text: notFinals });
@@ -322,7 +331,7 @@ describe("media_add_to_folder", () => {
     const ext = ((await tool(key, "media_search", { q: "archive" })).value.files as Array<{ id: string }>)[0]!.id;
     expect(await tool(key, "media_add_to_folder", { name: "From the archive", clips: [ext] })).toMatchObject({ error: true, text: "A clip from a source a plug-in adds is not the Library's to file: leave those out." });
     expect((await tool(key, "media_add_to_folder", { name: "Both", folder: finals, clips: ["clip-broll"] })).error).toBe(true);
-    expect((await tool(key, "media_add_to_folder", { name: "Empty", clips: [] })).error).toBe(true);
+    expect((await tool(key, "media_add_to_folder", { folder: plain.id, clips: [] })).error).toBe(true);
     expect(await tool(key, "media_add_to_folder", { folder: "col_nope", clips: ["clip-broll"] })).toMatchObject({ error: true, text: "No folder has that id: media_folders lists them." });
     expect((await folders()).length).toBe(before);
     expect((await get<{ items: unknown[] }>(`/api/library/${LIB}/assets?collectionId=${finals}`)).items).toEqual([]);

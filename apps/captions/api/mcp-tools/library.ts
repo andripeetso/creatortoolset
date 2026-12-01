@@ -62,8 +62,8 @@ export const libraryTools: ToolModule = {
     },
     {
       name: "media_add_to_folder",
-      description: "Put clips (their ids) in a Media Library folder: folder = a plain folder's id (media_folders, kind manual), or name = a new folder to make first. Never Finals.",
-      inputSchema: { type: "object", properties: { clips: { type: "array", items: str }, folder: str, name: str }, required: ["clips"] },
+      description: "Make a plain Media Library folder (name) or put clips (their ids) in one: folder = a plain folder's id (media_folders, kind manual), or name = a new plain folder to make (clips optional). Never Finals.",
+      inputSchema: { type: "object", properties: { clips: { type: "array", items: str }, folder: str, name: str } },
     },
     {
       name: "media_smart_folder",
@@ -122,11 +122,11 @@ export const libraryTools: ToolModule = {
     media_add_to_folder: async (a, ctx) => {
       // everything is checked before a folder is made, so a refusal leaves no empty folder behind
       const clips = [...new Set((Array.isArray(a.clips) ? a.clips : []).map((x) => String(x).trim()).filter(Boolean))];
-      if (!clips.length) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
       if (clips.some(fromSource)) throw new ToolError("A clip from a source a plug-in adds is not the Library's to file: leave those out.");
       const name = typeof a.name === "string" ? a.name.trim() : "";
       if (!a.folder === !name) throw new ToolError("Give folder (the id of a folder there is: media_folders) or name (a new folder to make), one of the two.");
       if (/^finals$/i.test(name)) throw new ToolError(NOT_FINALS);
+      if (!clips.length && !name) throw new ToolError("Give clips: the ids of the clips to file (media_search lists them).");
       const lib = await home(ctx);
       const at = `/api/library/${enc(lib)}/collections`;
       let folder: Pick<Collection, "id" | "name">;
@@ -139,6 +139,7 @@ export const libraryTools: ToolModule = {
         if (found.kind !== "manual") throw new ToolError(`"${found.name}" fills itself from a search: pick a plain folder (kind manual), or give name to make one.`);
         folder = found;
       }
+      if (!clips.length) return { folder: folder.id, name: folder.name, made: true, added: 0 };
       const { added } = await ctx.json<{ added: number }>(`${at}/${enc(folder.id)}/items`, "POST", { assetIds: clips });
       return {
         folder: folder.id,

@@ -118,9 +118,24 @@ describe("New folder", () => {
     await act(async () => box().click()); // off and on again: what was typed is still there
     await act(async () => button("Create")!.click());
     expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Gifts", rule: "Clips of gifts" });
-    await open();
     await act(async () => box().click());
     await act(async () => button("Create")!.click());
     expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Gifts" });
+  });
+
+  it("a preset makes a saved-search smart folder while Smart folder is checked, and a plain one if unchecked", async () => {
+    vi.mocked(createCollection).mockClear();
+    await open();
+    const box = () => document.querySelector<HTMLElement>('[role="dialog"] [role="checkbox"]')!;
+    await act(async () => box().click());
+    await act(async () => button("Vertical")!.click());
+    const area = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(area.disabled).toBe(true);
+    expect(area.value).toBe("Clips taller than wide");
+    await act(async () => button("Create")!.click());
+    expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Vertical", kind: "smart", query: { orientation: "vertical" } });
+    await act(async () => box().click());
+    await act(async () => button("Create")!.click());
+    expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Vertical" });
   });
 });

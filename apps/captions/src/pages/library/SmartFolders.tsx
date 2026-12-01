@@ -81,13 +81,15 @@ function SmartFolderFields({ on, onOn, rule, onRule, fixed, children }: { on: bo
   );
 }
 
-/** In an open smart folder: its criteria in sight, and the way to Folder settings where the person may change it. */
+/** In an open smart folder: its criteria (rule, or preset description) in sight, and the way to Folder settings where the person may change it. */
 export function SmartFolderLine({ folder, onOpen }: { folder: Collection; onOpen?: () => void }) {
+  const about = automaticAbout(folder);
+  if (!about) return null;
   return (
-    <button type="button" disabled={!onOpen} onClick={onOpen} title={folder.rule} className="flex min-w-0 max-w-full items-center gap-1.5 self-start text-left text-xs text-zinc-500 enabled:hover:text-zinc-300">
+    <button type="button" disabled={!onOpen} onClick={onOpen} title={about} className="flex min-w-0 max-w-full items-center gap-1.5 self-start text-left text-xs text-zinc-500 enabled:hover:text-zinc-300">
       <FolderCog className="h-3.5 w-3.5 shrink-0" />
       <span className="truncate">
-        Smart folder{folder.sorting ? " · Sorting" : ""} · {folder.rule}
+        Smart folder{folder.sorting ? " · Sorting" : ""} · {about}
       </span>
     </button>
   );

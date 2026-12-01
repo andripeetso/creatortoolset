@@ -1277,9 +1277,14 @@ export default function LibraryPage() {
                 {/* the open folder's settings in sight, not only in its right-click menu (owner, 2026-12-01) */}
                 {openFolder && hasSettings(openFolder) && (
                   <Button size="sm" variant="ghost" className="h-8" title="Folder settings" aria-label="Folder settings" onClick={() => setSetting(openFolder)}>
-                    <FolderCog className="h-4 w-4" />
-                    {/* its words only where the bar has the room: narrower, they pushed Upload to a second row */}
-                    <span className="hidden 2xl:inline">Folder settings</span>
+                    <Settings2 className="h-4 w-4" />
+                    {/* short label on laptops, full label on wide windows so Upload stays on one row */}
+                    <span aria-hidden className="hidden xl:inline 2xl:hidden">
+                      Settings
+                    </span>
+                    <span aria-hidden className="hidden 2xl:inline">
+                      Folder settings
+                    </span>
                   </Button>
                 )}
                 {changing && !smart && !firstScreen && (
@@ -1325,7 +1330,7 @@ export default function LibraryPage() {
                   />
                 )}
                 {!firstScreen && sidebar && <ActiveFilters {...narrowing} />}
-                {openFolder?.rule && <SmartFolderLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
+                {openFolder && <SmartFolderLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
 
                 {/* one line while a drop goes in; the library's own progress line otherwise */}
                 {lookLine && !importLine && (

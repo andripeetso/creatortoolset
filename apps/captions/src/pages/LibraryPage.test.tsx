@@ -1072,16 +1072,33 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.some((c) => (c as unknown[])[0] === "rule")).toBe(false);
   });
 
-  it("an open folder has a Folder settings button, and a smart folder says its criteria", async () => {
+  it("an open folder has a Folder settings button, and a smart folder says its criteria and turns off on Save", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders.map((f) => (f.id === "col_m" ? { ...f, rule: "Songs with singing" } : f));
     const host = await mount("/library?f=col_m");
     expect(host.textContent).toContain("Smart folder · Songs with singing");
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Folder settings")!.click());
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Folder settings")!.click());
     expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!.value).toBe("Songs with singing");
+    // unticking Smart folder and saving clears the rule so AI-filed clips leave the folder
+    const auto = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Smart folder"))!;
+    await act(async () => auto.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+    expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
+    await settle();
+    expect(server.changed).toContainEqual(["rule", "col_m", null]);
   });
 
-  it("Folder settings shows the criteria only once Smart folder is checked", async () => {
+  it("an open preset smart folder says what fills it", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = [
+      ...folders,
+      { id: "col_v", name: "Vertical", parentId: null, kind: "smart", query: { orientation: "vertical" }, createdBy: "admin" } as Collection,
+    ];
+    const host = await mount("/library?f=col_v");
+    expect(host.textContent).toContain("Smart folder · Clips taller than wide");
+  });
+
+  it("Folder settings shows the criteria only once Smart folder is checked, and saves it", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     const host = await mount();
@@ -1090,7 +1107,15 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
     const auto = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Smart folder"))!;
     await act(async () => auto.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
-    expect(document.querySelector('[role="dialog"] textarea')).not.toBeNull();
+    const area = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!;
+    expect(area).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, "Acoustic songs");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
+    await settle();
+    expect(server.changed).toContainEqual(["rule", "col_m", "Acoustic songs"]);
   });
 
   it("Folder settings turns Blur faces off for a folder only once the person agrees", async () => {
