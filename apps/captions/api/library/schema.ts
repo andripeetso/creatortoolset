@@ -795,4 +795,7 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS jobs_state_lease ON jobs(state, lease_until);`,
   // dominant camera movement measured across each stretch (look.ts cameraOf: dolly-in, dolly-out, pan-left, etc.)
   `ALTER TABLE stretches ADD COLUMN camera TEXT;`,
+  // a file the person kept on their computer at its add (the add sheet's Upload to server unticked, owner 2026-12-01):
+  // 'no' sends nothing of it to the server, whatever the library's Upload says (db.ts versionUpload); null follows Upload
+  `ALTER TABLE assets ADD COLUMN upload TEXT;`,
 ];

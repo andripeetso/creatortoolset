@@ -290,11 +290,13 @@ export const isFinalsCollection = (collectionId: string): boolean =>
 export function versionUpload(versionId: string): LibraryUpload {
   const r = libraryDb()
     .prepare(
-      `SELECT a.library_id AS lib, EXISTS (SELECT 1 FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
+      `SELECT a.library_id AS lib, a.upload, EXISTS (SELECT 1 FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
          WHERE ci.asset_id = a.id AND c.parent_id IS NULL AND c.kind = 'manual' AND c.name = 'Finals') AS fin
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
-    .get(versionId) as { lib: string; fin: number } | undefined;
+    .get(versionId) as { lib: string; upload: string | null; fin: number } | undefined;
+  // kept on its computer at its add: nothing of it goes to the server, blurred copy and proxy included
+  if (r?.upload === "no") return "none";
   // a blurred render, or a file kept as filmed, follows what the owner chose; under Blur faces any other clip reads none
   if (r && blursFaces(r.lib) && (isBlurred(versionId) || fileBlur(versionId)?.blur === "no")) return r.fin ? finalsUploadStored(r.lib) : libraryUploadStored(r.lib);
   return !r ? "none" : r.fin ? finalsUpload(r.lib) : libraryUpload(r.lib);

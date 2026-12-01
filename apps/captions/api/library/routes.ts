@@ -195,13 +195,15 @@ export function recordVersion(
     blur?: Blur | null;
     /** a new clip's proxy answer from its add (db.ts fileProxy); none: null, the library's Generate proxies */
     proxy?: ProxyAnswer | null;
+    /** "no": the add kept the new clip on its computer (db.ts versionUpload); none: null, the library's Upload */
+    upload?: "no" | null;
   },
 ): string {
   const now = Date.now();
   const linked = !o.assetId && o.blurredOf ? originalClipOf(d, o.libraryId, o.blurredOf) : undefined;
   const assetId = o.assetId ?? linked ?? randomUUID();
   if (!o.assetId && !linked) {
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, blur, proxy) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)").run(
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, blur, proxy, upload) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)").run(
       assetId,
       o.libraryId,
       kindOf(o.filename),
@@ -210,6 +212,7 @@ export function recordVersion(
       now,
       o.blur ?? null,
       o.proxy ?? null,
+      o.upload ?? null,
     );
   }
   const { n } = d.prepare("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM asset_versions WHERE asset_id = ?").get(assetId) as { n: number };
@@ -939,10 +942,10 @@ libraryApp.post("/:id/on-mac", async (c) => {
     // the app sends a member's file by upload where Hosted media takes it; this path is never a member's folder
     return c.json({ error: MEMBER_NOT_INDEXED, code: "forbidden" }, 403);
   }
-  const raw = (await c.req.json().catch(() => null)) as { blur?: unknown; proxy?: unknown } | null;
+  const raw = (await c.req.json().catch(() => null)) as { blur?: unknown; proxy?: unknown; upload?: unknown } | null;
   const parsed = parseOnMac(raw);
   if (typeof parsed === "string") return c.json({ error: parsed, code: "invalid" }, 400);
-  const x = { ...parsed, blur: blurAtIntake(user.username, libraryId, raw?.blur, parsed.collectionId), proxy: proxyAsked(raw?.proxy) };
+  const x = { ...parsed, blur: blurAtIntake(user.username, libraryId, raw?.blur, parsed.collectionId), proxy: proxyAsked(raw?.proxy), upload: raw?.upload === "no" ? ("no" as const) : null };
   // inside a folder one of the caller's Media folders leaves out: never indexed, a scan's file or a drop alike
   if (await leftOut(user.username, libraryId, x.path, x.device)) return c.json({ error: LIBRARY_WORDS.notFootage, code: "invalid" }, 400);
   if (x.collectionId) {
