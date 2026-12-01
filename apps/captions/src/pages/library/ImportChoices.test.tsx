@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ImportChoices, importOptions, type ImportAsk } from "./ImportChoices";
+import { fileLooks, ImportChoices, importOptions, type ImportAsk } from "./ImportChoices";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -79,6 +79,14 @@ describe("the sheet of one add", () => {
     act(() => option("Blur faces")!.click());
     await add();
     expect(done).toHaveBeenCalledWith({ blur: false, proxy: true, copy: true });
+  });
+});
+
+describe("what a file is", () => {
+  it("an audio file is neither a video nor has faces; a photo has faces and no proxy", () => {
+    expect(fileLooks({ name: "voice.wav", type: "audio/wav" })).toEqual({ video: false, visual: false });
+    expect(fileLooks({ name: "IMG_1.HEIC", type: "" })).toEqual({ video: false, visual: true });
+    expect(fileLooks({ name: "clip.MOV", type: "" })).toEqual({ video: true, visual: true });
   });
 });
 

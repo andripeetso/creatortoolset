@@ -21,6 +21,8 @@ export type ImportAsk = {
   start: Processing;
   /** Blur faces is a choice here; where it is not, the files keep `start.blur` */
   blurOffered: boolean;
+  /** Generate proxies is a choice here (a video among the files); where it is not, the files keep `start.proxy` */
+  proxyOffered?: boolean;
   /** files from outside every folder this Mac reads (0: no Location section) */
   outside: number;
   done: (c: ImportChoice | null) => void;
@@ -42,6 +44,14 @@ export function importOptions(c: Processing, at: { start: Processing; libraryBlu
     ...(c.proxy === at.start.proxy ? {} : { proxy: c.proxy ? ("yes" as const) : ("no" as const) }),
   };
 }
+
+const VIDEO = /\.(mp4|mov|m4v|mkv|webm|avi|mts|m2ts|mxf|3gp|hevc|braw|r3d)$/i;
+const IMAGE = /\.(jpe?g|png|heic|heif|webp|gif|tiff?|dng|avif)$/i;
+/** What a file is, from its type or else its name: only a video gets a proxy, only a video or a photo has faces. */
+export const fileLooks = (f: { name: string; type: string }) => ({
+  video: f.type.startsWith("video/") || VIDEO.test(f.name),
+  visual: f.type.startsWith("video/") || f.type.startsWith("image/") || VIDEO.test(f.name) || IMAGE.test(f.name),
+});
 
 /** A new add starts from its own choice (keyed by the ask), never the last one's. */
 export function ImportChoices({ ask }: { ask: ImportAsk | null }) {
@@ -89,7 +99,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
           <DialogTitle className="text-base">
             Add {ask.count.toLocaleString()} {ask.count === 1 ? "file" : "files"}
           </DialogTitle>
-          {section(
+          {(ask.blurOffered || ask.proxyOffered !== false) && section(
             "Processing",
             // in the order of the chain: the proxy is made from the blurred copy
             <div role="group" aria-label="Processing" className="flex flex-col gap-3">
@@ -103,7 +113,7 @@ function Sheet({ ask }: { ask: ImportAsk }) {
                     Face Blur settings
                   </Link>,
                 )}
-              {tick("process-proxy", proxy, setProxy, LIBRARY_WORDS.generateProxies)}
+              {ask.proxyOffered !== false && tick("process-proxy", proxy, setProxy, LIBRARY_WORDS.generateProxies)}
             </div>,
           )}
           {ask.outside > 0 &&

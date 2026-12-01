@@ -4,7 +4,7 @@ import { addRefused } from "@/lib/library";
 import { addImports, useImportQueue } from "@/lib/import-queue";
 import { thisMacBridge } from "@/lib/thisMac";
 import { useImportQuestion } from "./Import";
-import { ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
+import { fileLooks, ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
 
 /**
  * Adding files to a Media Library, the same on the Library page and in the AI Editor's Media Pool: the one sheet of an add
@@ -47,7 +47,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     // the one sheet of an add (owner, 2026-11-24): processing, and copy or use in place for files from outside, asked
     // before anything is saved ("Use where they are" adds folders to Folder access only once Add is pressed)
     const outside = await importQ.outside(look, all);
-    const c = await chooseImport(all.length, outside);
+    const c = await chooseImport(all, outside);
     if (!c) return [];
     const copies = await importQ.answer(look, outside, c.copy);
     return copies ? queue(all, here, look.paths, copies, c) : [];
@@ -56,11 +56,15 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   // Processing: two ticks, Blur faces and Generate proxies, each from the library's and the folder's settings. Blur faces
   // is a choice where this Mac can blur (an owner or admin may untick it where the library blurs; a member's file is
   // always blurred there); Generate proxies always is
-  const chooseImport = (count: number, outside: { count: number }): Promise<(ImportChoice & { start: Processing }) | null> => {
+  // only what applies to these files is asked: audio has no faces and no proxy, and with nothing to ask there is no sheet
+  const chooseImport = (files: File[], outside: { count: number }): Promise<(ImportChoice & { start: Processing }) | null> => {
     const libraryBlurs = !!library?.settings.blurFaces;
     const start: Processing = { blur: libraryBlurs && folderBlur !== "no", proxy: !!library && makesProxies(library.settings) };
-    const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed);
-    return new Promise((done) => setImportAsk({ id: Date.now(), count, start, blurOffered, outside: outside.count, done: (c) => (setImportAsk(null), done(c && { ...c, start })) }));
+    const looks = files.map(fileLooks);
+    const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed) && looks.some((l) => l.visual);
+    const proxyOffered = looks.some((l) => l.video);
+    if (!blurOffered && !proxyOffered && !outside.count) return Promise.resolve({ ...start, copy: true, start });
+    return new Promise((done) => setImportAsk({ id: Date.now(), count: files.length, start, blurOffered, proxyOffered, outside: outside.count, done: (c) => (setImportAsk(null), done(c && { ...c, start })) }));
   };
 
   // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
