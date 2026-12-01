@@ -96,7 +96,7 @@ describe("New folder", () => {
     });
   const open = () => act(async () => root.render(<NewFolderDialog libraryId="lib_1" parentId={null} folders={folders} onClose={() => {}} onCreated={() => {}} />));
 
-  it("is a plain folder, with no rule to type, until Automatic filing is checked", async () => {
+  it("is a plain folder, with no rule to type, until Smart folder is checked", async () => {
     vi.mocked(createCollection).mockClear();
     await open();
     expect(document.querySelector("textarea")).toBeNull();
@@ -106,7 +106,7 @@ describe("New folder", () => {
     expect(createCollection).toHaveBeenCalledWith("lib_1", { name: "Christmas" });
   });
 
-  it("checked, it asks for the rule and the folder is made with it; unchecked again, plain", async () => {
+  it("checked, it asks for the criteria and the folder is made with it; unchecked again, plain", async () => {
     vi.mocked(createCollection).mockClear();
     await open();
     const box = () => document.querySelector<HTMLElement>('[role="dialog"] [role="checkbox"]')!;

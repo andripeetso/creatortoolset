@@ -88,7 +88,7 @@ import { ListHeader, SORT_IDS, SortControls } from "./library/SortControls";
 import { noBrowserMenu, SpaceMenu } from "./library/SpaceMenu";
 import { InstagramAdd } from "./library/InstagramAdd";
 import { LibraryTabs, useHiddenTabs, withHidden, type Tab } from "./library/Tabs";
-import { automaticAbout, FilingLine, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog, type FolderChanges } from "./library/SmartFolders";
+import { automaticAbout, SmartFolderLine, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog, type FolderChanges } from "./library/SmartFolders";
 import { TabSettingsDialog } from "./library/TabSettings";
 import { cardColumns, LibraryViewMenu, useCardSize, useLibraryView } from "./library/views";
 
@@ -1324,7 +1324,7 @@ export default function LibraryPage() {
                   />
                 )}
                 {!firstScreen && sidebar && <ActiveFilters {...narrowing} />}
-                {openFolder?.rule && <FilingLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
+                {openFolder?.rule && <SmartFolderLine folder={openFolder} onOpen={hasSettings(openFolder) ? () => setSetting(openFolder) : undefined} />}
 
                 {/* one line while a drop goes in; the library's own progress line otherwise */}
                 {lookLine && !importLine && (

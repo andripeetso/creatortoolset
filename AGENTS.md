@@ -372,7 +372,7 @@ and answers:
     - **AI is the default here, so nothing is labelled as AI.** No "AI", "by AI", "AI-made", "smart" on an option, a
       button, a badge or a section: say what the thing does ("Automatic", "Descriptions", "Suggested"). No wand or
       sparkle icon: `CtMark` on what is made for the person, else the icon of what the button does. Allowed: the
-      names AI Editor, AI provider, AI apps, and a sentence that must name it to be true.
+      names AI Editor, AI provider, AI apps, Smart folder (the owner's name for a folder that adds matching clips itself, 2026-12-01), and a sentence that must name it to be true.
     - A label is a noun of one to three words, or for an action a specific verb with its object ("Delete video",
       "Add folder"); never "OK", "Yes", "Got it". No full stop on any one-line label, badge, tab, status or option.
       A field's label says what goes in it; with a label there is no example placeholder.

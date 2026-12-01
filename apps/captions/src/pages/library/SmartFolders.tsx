@@ -48,23 +48,23 @@ const sameQuery = (a: SearchQuery | undefined, b: SearchQuery | undefined) =>
 export const automaticAbout = (c: Collection): string | undefined => c.rule ?? AUTOMATIC.find((a) => sameQuery(a.query, c.query))?.about;
 
 /**
- * Automatic filing, the same choice in New folder and Folder settings (owner, 2026-12-01: a folder never fills itself as
- * the side effect of a text box): off, a plain folder; on, its rule under it. `fixed`: what a saved search holds, shown
+ * Smart folder, the same choice in New folder and Folder settings (owner, 2026-12-01: his name for it, and a folder
+ * never fills itself as the side effect of a text box): off, a plain folder; on, its criteria (the rule) under it. `fixed`: what a saved search holds, shown
  * in place of a rule and not typed.
  */
-function Filing({ on, onOn, rule, onRule, fixed, children }: { on: boolean; onOn: (on: boolean) => void; rule: string; onRule: (rule: string) => void; fixed?: string; children?: React.ReactNode }) {
+function SmartFolderFields({ on, onOn, rule, onRule, fixed, children }: { on: boolean; onOn: (on: boolean) => void; rule: string; onRule: (rule: string) => void; fixed?: string; children?: React.ReactNode }) {
   return (
     <>
       <label className="flex items-start gap-2.5 text-sm">
         <Checkbox className="mt-0.5" checked={on} onCheckedChange={(v) => onOn(v === true)} />
         <span className="flex flex-col gap-0.5">
-          <span className="font-medium">Automatic filing</span>
-          <span className="text-xs text-zinc-500">Clips from the whole library that fit the rule are added to this folder, now and when new ones come in.</span>
+          <span className="font-medium">Smart folder</span>
+          <span className="text-xs text-zinc-500">Automatically adds clips from the library that match the criteria.</span>
         </span>
       </label>
       {on && (
         <label className="flex flex-col gap-1.5 text-sm font-medium">
-          Rule
+          Criteria
           <Textarea
             required
             rows={3}
@@ -81,19 +81,19 @@ function Filing({ on, onOn, rule, onRule, fixed, children }: { on: boolean; onOn
   );
 }
 
-/** In an open folder that files by itself: its rule in sight, and the way to Folder settings where the person may change it. */
-export function FilingLine({ folder, onOpen }: { folder: Collection; onOpen?: () => void }) {
+/** In an open smart folder: its criteria in sight, and the way to Folder settings where the person may change it. */
+export function SmartFolderLine({ folder, onOpen }: { folder: Collection; onOpen?: () => void }) {
   return (
     <button type="button" disabled={!onOpen} onClick={onOpen} title={folder.rule} className="flex min-w-0 max-w-full items-center gap-1.5 self-start text-left text-xs text-zinc-500 enabled:hover:text-zinc-300">
       <FolderCog className="h-3.5 w-3.5 shrink-0" />
       <span className="truncate">
-        Automatic filing{folder.sorting ? " · Sorting" : ""} · {folder.rule}
+        Smart folder{folder.sorting ? " · Sorting" : ""} · {folder.rule}
       </span>
     </button>
   );
 }
 
-/** New folder: a plain one unless Automatic filing is checked; then its rule, or one of AUTOMATIC. `parentId` undefined: closed */
+/** New folder: a plain one unless Smart folder is checked; then its criteria, or one of AUTOMATIC. `parentId` undefined: closed */
 export function NewFolderDialog({
   libraryId,
   parentId,
@@ -160,7 +160,7 @@ export function NewFolderDialog({
             {/* no leading spaces: a name of spaces is empty, and `required` says so at the field */}
             <Input autoFocus required value={name} maxLength={80} onChange={(e) => setName(e.target.value.trimStart())} />
           </label>
-          <Filing
+          <SmartFolderFields
             on={auto}
             onOn={setAuto}
             rule={rule}
@@ -190,7 +190,7 @@ export function NewFolderDialog({
                 ))}
               </div>
             </div>
-          </Filing>
+          </SmartFolderFields>
           {error && <p className="text-sm text-red-400">{error}</p>}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={onClose}>
@@ -279,7 +279,7 @@ export function FolderSettingsDialog({
               <Input required value={name} maxLength={120} onChange={(e) => setName(e.target.value)} />
             </label>
           )}
-          {ruleShown && <Filing on={auto} onOn={setAuto} rule={rule} onRule={setRule} />}
+          {ruleShown && <SmartFolderFields on={auto} onOn={setAuto} rule={rule} onRule={setRule} />}
           {blur !== undefined && (
             <label className="flex items-start gap-2.5 text-sm">
               <Checkbox className="mt-0.5" checked={blurs} onCheckedChange={(v) => setBlurs(v === true)} />

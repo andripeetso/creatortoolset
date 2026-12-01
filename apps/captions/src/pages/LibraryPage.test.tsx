@@ -1072,23 +1072,23 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.some((c) => (c as unknown[])[0] === "rule")).toBe(false);
   });
 
-  it("an open folder has a Folder settings button, and one that files by itself says its rule", async () => {
+  it("an open folder has a Folder settings button, and a smart folder says its criteria", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders.map((f) => (f.id === "col_m" ? { ...f, rule: "Songs with singing" } : f));
     const host = await mount("/library?f=col_m");
-    expect(host.textContent).toContain("Automatic filing · Songs with singing");
+    expect(host.textContent).toContain("Smart folder · Songs with singing");
     await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Folder settings")!.click());
     expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!.value).toBe("Songs with singing");
   });
 
-  it("Folder settings shows a rule only once Automatic filing is checked", async () => {
+  it("Folder settings shows the criteria only once Smart folder is checked", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     const host = await mount();
     await act(async () => void rightClick(tab(host, "col_m")!));
     await act(async () => menuItem("Folder settings")!.click());
     expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
-    const auto = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Automatic filing"))!;
+    const auto = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Smart folder"))!;
     await act(async () => auto.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
     expect(document.querySelector('[role="dialog"] textarea')).not.toBeNull();
   });
