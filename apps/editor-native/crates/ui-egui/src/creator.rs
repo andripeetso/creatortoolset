@@ -134,6 +134,10 @@ pub struct CreatorState {
     pub library_loading: bool,
     /// True once the current session has triggered (or seeded) its initial Media Library listing.
     pub library_initialized: bool,
+    /// Timestamp when the user last edited `library_query` and a debounced search is pending.
+    pub library_search_pending_since: Option<f64>,
+    /// Last query dispatched to the host bridge in this session (suppresses duplicate debounced searches).
+    pub library_last_dispatched: String,
     /// Last Media Library search error returned by the host bridge.
     pub library_error: Option<String>,
     /// Cursor of the Media Library's next page (none: every page is loaded).
@@ -263,7 +267,7 @@ fn thumb_decode_loop(sh: Arc<ThumbDecodeShared>) {
         };
         let Some(path) = path else { continue };
         let decoded = image::open(&path).ok().map(|img| {
-            let img = img.thumbnail(320, 320).to_rgba8();
+            let img = if img.width() > 320 || img.height() > 320 { img.thumbnail(320, 320) } else { img }.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
             egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
         });
@@ -659,4 +663,72 @@ pub fn bind_source_binding(creator: &mut CreatorState, key: String, binding: Med
 /// Register a media path binding for a newly added or relinked source key.
 pub fn bind_source_media(creator: &mut CreatorState, key: String, file_path: String, proxy_path: Option<String>, source: Option<&EdjSource>) {
     bind_source_binding(creator, key, MediaBinding { file_path, proxy_path, ..MediaBinding::default() }, source);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumb_decoder_decodes_png_off_thread_and_drops_cleanly() {
+        let path = std::env::temp_dir().join(format!("filmcraft_thumb_test_{}.png", std::process::id()));
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([12, 34, 56, 255]));
+        img.save(&path).expect("write temp png");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let decoder = LibraryThumbDecoder::default();
+        let ctx = egui::Context::default();
+        decoder.request(&ctx, &path_str);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut ready = Vec::new();
+        while ready.is_empty() && std::time::Instant::now() < deadline {
+            ready = decoder.drain_ready();
+            if ready.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(ready.len(), 1, "expected decoded thumbnail");
+        assert_eq!(ready[0].0, path_str);
+        assert_eq!(ready[0].1.size, [4, 2]);
+        drop(decoder);
+    }
+
+    #[test]
+    fn thumb_decoder_cools_down_missing_file_and_clears() {
+        let missing = std::env::temp_dir()
+            .join(format!("filmcraft_missing_thumb_{}.png", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let decoder = LibraryThumbDecoder::default();
+        let ctx = egui::Context::default();
+        decoder.request(&ctx, &missing);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut recorded_failure = false;
+        while !recorded_failure && std::time::Instant::now() < deadline {
+            {
+                let st = decoder.shared.state.lock().unwrap();
+                recorded_failure = st.failed_until.contains_key(&missing) && !st.in_flight.contains(&missing);
+            }
+            if !recorded_failure {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(recorded_failure, "missing file should enter cooldown");
+        assert!(decoder.drain_ready().is_empty());
+
+        // Re-requesting during cooldown must be ignored.
+        decoder.request(&ctx, &missing);
+        {
+            let st = decoder.shared.state.lock().unwrap();
+            assert!(st.queue.is_empty());
+            assert!(!st.in_flight.contains(&missing));
+        }
+
+        decoder.clear();
+        assert!(decoder.shared.state.lock().unwrap().failed_until.is_empty());
+    }
 }

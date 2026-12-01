@@ -131,6 +131,8 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     app.creator.plans = plans;
     app.creator.library_initialized = !library_items.is_empty();
     app.creator.library_query.clear();
+    app.creator.library_search_pending_since = None;
+    app.creator.library_last_dispatched.clear();
     app.creator.library_items = library_items;
     app.creator.library_next = None;
     app.creator.library_loading = false;
@@ -171,6 +173,8 @@ fn handle_session_close(app: &mut FilmcraftApp) -> Outcome {
     app.creator.takes_errors.clear();
     app.creator.plans.clear();
     app.creator.library_query.clear();
+    app.creator.library_search_pending_since = None;
+    app.creator.library_last_dispatched.clear();
     app.creator.library_items.clear();
     app.creator.library_initialized = false;
     app.creator.library_loading = false;
@@ -1270,6 +1274,8 @@ mod tests {
 
         app.creator.library_initialized = true;
         app.creator.library_query = "b-roll".to_string();
+        app.creator.library_search_pending_since = Some(1.5);
+        app.creator.library_last_dispatched = "b-roll".to_string();
         let res = call(&mut app, "ct.session.close", json!({}));
         assert_eq!(res["ok"], true, "{res}");
         assert_ne!(app.session.document_epoch, epoch, "the draft's timeline is closed, not kept");
@@ -1278,6 +1284,8 @@ mod tests {
         assert_eq!(app.frames.plan_cache_count(), 0);
         assert!(!app.creator.library_initialized, "reopening a draft must re-trigger the initial library search");
         assert!(app.creator.library_query.is_empty());
+        assert!(app.creator.library_search_pending_since.is_none());
+        assert!(app.creator.library_last_dispatched.is_empty());
         assert!(!app.session.is_dirty());
     }
 

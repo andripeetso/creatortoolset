@@ -19,12 +19,6 @@ use crate::theme::Tokens;
 /// Debounce delay (seconds) before pushing an automatic `LibrarySearch` after typing.
 const SEARCH_DEBOUNCE_S: f64 = 0.28;
 
-#[derive(Clone, Default)]
-struct SearchDebounce {
-    pending_since: Option<f64>,
-    last_dispatched: String,
-}
-
 /// Grid tile width (points); the thumbnail is 16:9 above the clip's name.
 const TILE_W: f32 = 112.0;
 /// Fixed list row height (points) for virtualized scrolling.
@@ -69,10 +63,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-fn debounce_id() -> egui::Id {
-    egui::Id::unique("creator-library-debounce")
-}
-
 fn thumb_tex_name(path: &str) -> String {
     format!("thumb-lib-{path}")
 }
@@ -80,7 +70,6 @@ fn thumb_tex_name(path: &str) -> String {
 fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Option<LibraryAction> {
     let mut trigger = None;
     let now = app.now();
-    let mut state = ui.ctx().data(|d| d.get_temp::<SearchDebounce>(debounce_id())).unwrap_or_default();
 
     ui.horizontal(|ui| {
         let edit_w = (ui.available_width() - 62.0).max(80.0);
@@ -95,11 +84,11 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
 
         let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if resp.changed() {
-            state.pending_since = Some(now);
+            app.creator.library_search_pending_since = Some(now);
         }
         if enter_pressed {
-            state.pending_since = None;
-            state.last_dispatched = app.creator.library_query.clone();
+            app.creator.library_search_pending_since = None;
+            app.creator.library_last_dispatched = app.creator.library_query.clone();
             app.creator.library_initialized = true;
             trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
         }
@@ -108,8 +97,8 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
         icons::paint(ui.painter(), btn.rect.shrink(5.0), Icon::Search, if btn.hovered() { t.text } else { t.text_dim });
         app.auto.add("creator_library.search_btn", btn.rect, "Search");
         if btn.clicked() {
-            state.pending_since = None;
-            state.last_dispatched = app.creator.library_query.clone();
+            app.creator.library_search_pending_since = None;
+            app.creator.library_last_dispatched = app.creator.library_query.clone();
             app.creator.library_initialized = true;
             trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
         }
@@ -124,11 +113,11 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     });
 
     if trigger.is_none() {
-        if let Some(since) = state.pending_since {
+        if let Some(since) = app.creator.library_search_pending_since {
             if now - since >= SEARCH_DEBOUNCE_S {
-                state.pending_since = None;
-                if state.last_dispatched != app.creator.library_query {
-                    state.last_dispatched = app.creator.library_query.clone();
+                app.creator.library_search_pending_since = None;
+                if app.creator.library_last_dispatched != app.creator.library_query {
+                    app.creator.library_last_dispatched = app.creator.library_query.clone();
                     app.creator.library_initialized = true;
                     trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
                 }
@@ -137,12 +126,11 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
             }
         } else if !app.creator.library_initialized && app.creator.enabled && app.creator.library_items.is_empty() && !app.creator.library_loading {
             app.creator.library_initialized = true;
-            state.last_dispatched = app.creator.library_query.clone();
+            app.creator.library_last_dispatched = app.creator.library_query.clone();
             trigger = Some(LibraryAction::Search(app.creator.library_query.clone()));
         }
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(debounce_id(), state));
     ui.add_space(6.0);
     trigger
 }
@@ -190,20 +178,32 @@ fn visible_items(app: &FilmcraftApp) -> Vec<LibraryClipMeta> {
 }
 
 fn draw_items_list(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Option<LibraryAction> {
+    let items = visible_items(app);
+    let mut action = None;
+
     if app.creator.library_loading {
         let r = ui.label(RichText::new("Searching media library…").size(11.5).color(t.text_dim));
         app.auto.add("creator_library.loading", r.rect, "Searching media library");
         ui.add_space(4.0);
     } else if let Some(err_msg) = app.creator.library_error.clone() {
-        let r = ui.label(RichText::new(format!("Search failed: {err_msg}")).size(11.5).color(Color32::from_rgb(0xfb, 0xbf, 0x24)));
-        app.auto.add("creator_library.error", r.rect, &err_msg);
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.label(RichText::new(format!("Search failed: {err_msg}")).size(11.5).color(Color32::from_rgb(0xfb, 0xbf, 0x24)));
+            app.auto.add("creator_library.error", r.rect, &err_msg);
+            let retry = ui.add(egui::Button::new(RichText::new("Retry").size(10.5).color(t.text)).fill(t.control_surface));
+            app.auto.add("creator_library.retry", retry.rect, "Retry");
+            if retry.clicked() {
+                action = Some(match app.creator.library_next.clone() {
+                    Some(cursor) if !items.is_empty() => LibraryAction::LoadMore(cursor),
+                    _ => LibraryAction::Search(app.creator.library_query.clone()),
+                });
+            }
+        });
         ui.add_space(4.0);
     }
 
-    let items = visible_items(app);
     if items.is_empty() && !app.creator.library_loading {
         if app.creator.library_error.is_some() {
-            return None;
+            return action;
         }
         let msg = if app.creator.library_query.trim().is_empty() {
             "Search your workspace media library to preview or drop clips."
@@ -212,10 +212,9 @@ fn draw_items_list(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
         };
         let r = ui.label(RichText::new(msg).size(11.5).color(t.text_dim));
         app.auto.add("creator_library.empty", r.rect, msg);
-        return None;
+        return action;
     }
 
-    let mut action = None;
     let mut near_end = false;
     if app.creator.library_grid {
         let cols = ((ui.available_width() + 6.0) / (TILE_W + 6.0)).floor().max(1.0) as usize;
@@ -251,6 +250,7 @@ fn draw_items_list(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
     if action.is_none()
         && near_end
         && !app.creator.library_loading
+        && app.creator.library_error.is_none()
         && let Some(cursor) = app.creator.library_next.clone()
     {
         action = Some(LibraryAction::LoadMore(cursor));
@@ -363,9 +363,11 @@ fn draw_item_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: usi
                 }
             }
 
+            let text_max_w = (ui.available_width() - 62.0).max(40.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&item.name).size(12.0).color(t.text));
-                ui.label(RichText::new(&meta_line).size(10.5).color(t.text_dim));
+                ui.set_max_width(text_max_w);
+                ui.add(egui::Label::new(RichText::new(&item.name).size(12.0).color(t.text)).truncate());
+                ui.add(egui::Label::new(RichText::new(&meta_line).size(10.5).color(t.text_dim)).truncate());
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -464,6 +466,7 @@ fn apply_action(app: &mut FilmcraftApp, action: LibraryAction) {
         }
         LibraryAction::LoadMore(cursor) => {
             app.creator.library_loading = true;
+            app.creator.library_error = None;
             let query = app.creator.library_query.clone();
             app.creator.push_event(CreatorUiEvent::LibrarySearch { query, cursor: Some(cursor) });
         }
@@ -502,4 +505,103 @@ fn open_path_in_source(app: &mut FilmcraftApp, path: &str) -> bool {
     }
     app.show_panel(PanelKind::Source);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filmcraft_engine::Session;
+
+    fn sample_clip(version_id: &str, name: &str) -> LibraryClipMeta {
+        serde_json::from_value(json!({
+            "versionId": version_id,
+            "name": name,
+            "mediaKind": "video",
+            "dur": 90,
+            "fps": 30.0,
+            "w": 1920,
+            "h": 1080,
+        }))
+        .expect("valid LibraryClipMeta")
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut FilmcraftApp, rect: Rect, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.auto.begin_frame();
+            show(app, ui, rect);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn append_error_does_not_loop_load_more_and_retry_retriggers_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = FilmcraftApp::new(Session::default());
+        app.creator.enabled = true;
+        app.creator.library_initialized = true;
+        app.creator.library_grid = false;
+        app.creator.library_items = vec![sample_clip("v1", "Clip 1")];
+        app.creator.library_next = Some("c1".into());
+        app.creator.library_error = Some("timeout".into());
+
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(320.0, 320.0));
+        run_frame(&ctx, &mut app, rect, Vec::new());
+        run_frame(&ctx, &mut app, rect, Vec::new());
+
+        assert!(app.creator.drain_events().is_empty(), "append error must not auto-loop LibrarySearch");
+        assert!(!app.creator.library_loading);
+
+        let retry = app.auto.find("creator_library.retry").expect("retry button registered").rect;
+        let center = egui::pos2(retry[0] + retry[2] * 0.5, retry[1] + retry[3] * 0.5);
+        run_frame(
+            &ctx,
+            &mut app,
+            rect,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            rect,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+
+        let events = app.creator.drain_events();
+        assert_eq!(events.len(), 1, "clicking Retry should emit one LibrarySearch");
+        assert_eq!(events[0]["type"], "library_search");
+        assert_eq!(events[0]["cursor"], "c1");
+        assert!(app.creator.library_loading);
+        assert!(app.creator.library_error.is_none());
+    }
+
+    #[test]
+    fn long_filename_list_row_stays_single_line_and_keeps_add_visible() {
+        let ctx = egui::Context::default();
+        let mut app = FilmcraftApp::new(Session::default());
+        app.creator.enabled = true;
+        app.creator.library_initialized = true;
+        app.creator.library_grid = false;
+        let long_name = "A001_C014_20261201_VeryLongDescriptiveClipNameThatWouldOtherwiseWrapOntoMultipleLines.mov";
+        app.creator.library_items = vec![sample_clip("v1", long_name)];
+
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(260.0, 300.0));
+        run_frame(&ctx, &mut app, rect, Vec::new());
+        run_frame(&ctx, &mut app, rect, Vec::new());
+
+        let item = app.auto.find("creator_library.item.0").expect("item row registered").rect;
+        let drop = app.auto.find("creator_library.drop.0").expect("+ Add button registered").rect;
+        assert!(item[3] <= ROW_H, "list row height {} exceeded virtualized ROW_H {}", item[3], ROW_H);
+        assert!(drop[0] + drop[2] <= rect.right(), "+ Add button right edge {} exceeded panel right {}", drop[0] + drop[2], rect.right());
+    }
 }
