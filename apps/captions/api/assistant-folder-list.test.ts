@@ -53,7 +53,7 @@ describe("folder_list on the person's own computer", () => {
     keep([{ host: "this-computer", path: path.join(dir, "Tiny Acrobatics") }]);
     const r = (await (await list({ path: shoot, match: "song" })).json()) as { folder: string; entries: { path: string; kind: string }[] };
     expect(r.folder).toBe(shoot);
-    expect(r.entries).toEqual([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 3 }]);
+    expect(r.entries).toMatchObject([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 3 }]);
   });
 
   it("refuses a folder that is not the workspace's or the chat's", async () => {
@@ -88,7 +88,7 @@ describe("folder_list on a hosted server", () => {
     const walk = { entries: [{ path: "FOOTAGE", dir: true }, { path: "FOOTAGE/MUSIC", dir: true }, { path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", size: 3 }, { path: "../escape.m4a", size: 1 }], deeper: 0 };
     expect((await post(url, walk, as(mac.token))).status).toBe(200);
     const r = (await (await asked).json()) as { entries: unknown[]; looked_at: number };
-    expect(r.entries).toEqual([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 3 }]);
+    expect(r.entries).toMatchObject([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 3 }]);
     expect(r.looked_at).toBe(3);
   });
 

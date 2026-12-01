@@ -1208,6 +1208,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     },
     get_work_prefs: async () => json("/api/work-prefs"),
     upload_file: async (a) => {
+      // the app's own chat sends a dropped file with use_file by its path (the Mac app sends it), never a shell command
+      if (isJob(auth)) throw new ToolError("Not in this chat: use_file with the file's path sends it.");
       const p = String(a.path ?? "");
       if (!p.startsWith("/")) throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov.");
       const name = p.split("/").pop()!;
@@ -1663,7 +1665,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
       // the editor commands (mcp-tools/nle.ts): only on a turn sent from a timeline page, so no other chat carries them
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
       // dockOnly says who gets a tool; it is not part of the listing
-      return ok({ tools: [...listed.filter((t) => !plugged.replaced.has(t.name) && !notHere(t.name, finalsOff) && (skills || t.name !== "skill_read") && (nle || !NLE_TOOLS.has(t.name)) && (t.name !== "editor_style_use" || hasStyle(user.username))), ...plugged.defs].map(({ name, description, inputSchema }) =>
+      return ok({ tools: [...listed.filter((t) => !plugged.replaced.has(t.name) && !notHere(t.name, finalsOff) && (skills || t.name !== "skill_read") && (nle || !NLE_TOOLS.has(t.name)) && (!dock || t.name !== "upload_file") && (t.name !== "editor_style_use" || hasStyle(user.username))), ...plugged.defs].map(({ name, description, inputSchema }) =>
           // the labels are for an AI app outside (it asks before a tool that can remove); the dock's list stays as it was
           dock ? { name, description, inputSchema } : { name, title: annotationsOf(name).title, description, inputSchema, annotations: annotationsOf(name), ...(cardToolMeta(name) && !plugged.handlers.has(name) ? { _meta: cardToolMeta(name) } : {}) },
         ) });

@@ -35,7 +35,7 @@ describe("walking a folder", () => {
     expect(paths).toContain("a/b/c/d/e/f");
     expect(paths).not.toContain("a/b/c/d/e/f/deep.mov");
     expect(walk.deeper).toBe(1);
-    expect(walk.entries.find((e) => e.path === "take1.mp4")).toEqual({ path: "take1.mp4", size: 10 });
+    expect(walk.entries.find((e) => e.path === "take1.mp4")).toMatchObject({ path: "take1.mp4", size: 10 });
   });
 
   it("stops at the depth asked and says how many folders it did not look in", async () => {
@@ -68,7 +68,7 @@ describe("what the AI reads", () => {
 
   it("finds the song by what it is, wherever it is named", async () => {
     const out = listing(shoot, await walkFolder(shoot), "the song");
-    expect(out.entries).toEqual([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 7 }]);
+    expect(out.entries).toMatchObject([{ path: "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a", type: "file", kind: "audio", size: 7 }]);
     expect(out.matched).toBe(1);
     // every word must be there; a folder matches by its name
     expect(listing(shoot, await walkFolder(shoot), "music").entries.map((e) => e.path)).toEqual(["FOOTAGE/MUSIC", "FOOTAGE/MUSIC/tiny-acrobatics-theme.m4a"]);
@@ -107,4 +107,11 @@ describe("which folders are walked", () => {
     expect(await folderHere(path.join(root, "nope"), false)).toEqual({ error: expect.stringContaining("No such folder") });
     expect(await folderHere(shoot, false)).toEqual({ real: shoot });
   });
+});
+
+it("newest lists files only, most recently changed first, with their dates", () => {
+  const walk = { entries: [{ path: "A", dir: true as const }, { path: "A/old.mp4", size: 1, mtime: 1_000 }, { path: "new.wav", size: 2, mtime: 2_000_000_000_000 }], deeper: 0 };
+  const l = listing("/x", walk, "", {}, true);
+  expect(l.entries.map((e) => e.path)).toEqual(["new.wav", "A/old.mp4"]);
+  expect(l.entries[0].modified).toBe("2033-05-18 03:33");
 });

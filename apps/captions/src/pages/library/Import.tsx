@@ -78,19 +78,21 @@ export async function chatWhereTheyAre(paths: string[], ask: () => Promise<"ok" 
 }
 
 /**
- * A chat's send to the Media Library of a file this Mac reads where it is (the reading list, a Media folder here), on a
- * server elsewhere: indexed in place, as the Media Library page does, never uploaded. The clip's id, or null to upload it
- * as before (outside every read folder, a library that keeps originals or proxies, or the index failed).
+ * A chat's send to the Media Library of a file dropped on this Mac, on a server elsewhere: indexed where this Mac reads
+ * it, never uploaded. A file outside every read folder (Downloads, a camera card) is copied once into the first Media
+ * folder's Imports/ by the import rule (importPlace) and read there. The clip's id, or null to upload it as before (a
+ * library that keeps originals or proxies, no Media folder, or the copy or index failed).
  */
 export async function chatAddInPlace(file: File, at: string): Promise<string | null> {
   if (!macImports()) return null;
-  const { inPlace } = await readFoldersHere();
-  if (!inPlace.some((r) => underFolder(at, r))) return null;
   const lib = (await listLibraries().catch(() => []))[0];
   const sent = lib && uploadSent(lib.settings);
   if (!lib || !sent || hostsOriginals(sent) || hostsProxies(sent)) return null;
+  // undefined: a file the library has already, found by its print (the index answers with that clip)
+  const where = await importPlace(lib.id, file).catch(() => null);
+  if (where === null) return null;
   // a file dropped in a chat is kept as filmed (api/assistant-files.ts useFile); the server decides who may
-  const r = await indexOnMac(lib.id, file, at, undefined, undefined, !!lib.settings.blurFaces, true).catch(() => null);
+  const r = await indexOnMac(lib.id, file, where ?? at, undefined, undefined, !!lib.settings.blurFaces, true).catch(() => null);
   return r?.assetId ?? r?.duplicateOf ?? null;
 }
 

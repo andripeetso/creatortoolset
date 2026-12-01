@@ -123,7 +123,7 @@ ${serverKind() === "mac" ? LINK_LOCAL : LINK_AWAY}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
-Before saying a file is not there, or asking what it is called, look with folder_list (match: words from what they said, like song): it sees every subfolder.`;
+Look at the user's files with folder_list and the app's tools, never with Bash (ls, find, stat, afinfo, dd, curl): each command is a question the user must answer. Before saying a file is not there, or asking what it is called, look with folder_list (match: words from what they said, like song): it sees every subfolder.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -1237,7 +1237,7 @@ function newestFacts(input: TurnInput, msgId: string): string[] {
   for (const f of input.uploading ?? [])
     out.push(`The user attached a video still uploading from their phone: "${f.name}", file id ${f.id}. Go on with it now: use_file waits for it (and says when to call again), and a tool whose description says it takes videos still uploading takes it at once. Never wait for it yourself or ask the user to.`);
   for (const p of input.paths) out.push(`The user dropped a folder from their computer: ${JSON.stringify(p)} (its path there).`);
-  for (const p of input.local) out.push(`The user dropped a video from their computer: ${JSON.stringify(p)} (its path there; nothing was uploaded).`);
+  for (const p of input.local) out.push(`The user dropped a file from their computer: ${JSON.stringify(p)} (its path there). use_file takes it by this path and the app sends it itself: never copy, upload or inspect it with a shell command.`);
   if (input.clips.length) out.push(clipsSaid(input.clips));
   if (input.note) out.push(input.note);
   for (const [i, p] of input.pasted.entries()) out.push(`The user pasted "${p.name}" (${p.text.length.toLocaleString("en-US")} characters), in ${pastedName(p.name, i, input.dir)}.`);
@@ -2174,6 +2174,7 @@ assistantApp.post("/folder-list", async (c) => {
   const raw = typeof b?.path === "string" ? b.path.trim().slice(0, 1000) : "";
   const depth = Math.min(FOLDER_LIST.depth, Math.max(1, Number.isInteger(b?.depth) ? (b!.depth as number) : FOLDER_LIST.depth));
   const match = typeof b?.match === "string" ? b.match.slice(0, 200) : "";
+  const newest = b?.newest === true;
   const here = watchAllowed(u.username);
   // "~/…" is the home folder of the computer that holds it: this one's when the server may read its folders, else the Mac's own
   const full = (p: string) => (here && (p === "~" || p.startsWith("~/")) ? path.join(os.homedir(), p.slice(1)) : p).normalize("NFC").replace(/(.)\/+$/, "$1");
@@ -2207,10 +2208,10 @@ assistantApp.post("/folder-list", async (c) => {
       const f = await folderHere(asked, drive);
       if ("error" in f) return c.json({ error: f.error }, 400);
       const walk = await walkFolder(f.real, depth);
-      return c.json(listing(f.real, walk, match, knownDurations(f.real, walk)));
+      return c.json(listing(f.real, walk, match, knownDurations(f.real, walk), newest));
     }
     if (host === THIS_COMPUTER) return c.json({ error: "That folder is on the computer this server runs on, which may not read it for this account." }, 400);
-    return c.json(listing(asked, await walkOnMac(u.username, asked, depth, drive, host), match));
+    return c.json(listing(asked, await walkOnMac(u.username, asked, depth, drive, host), match, {}, newest));
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
   }
@@ -2304,7 +2305,11 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.clips.length ? { clips: input.clips } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
   };
-  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
+  // a file dropped in the Mac app, on a server elsewhere: the app adds it to the Media Library before the AI starts
+  // (the dock's send, askSend), so the AI gets its clip and never moves the file itself
+  // shortcut: the first dropped file only; the AI sends any others with use_file. A chain per file when people drop several.
+  const drop = !again && serverKind() !== "mac" ? input.local[0] : undefined;
+  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ...(drop ? { send: { path: drop, name: path.basename(drop), to: USE_NAMES.library } } : {}) };
   chat.messages.push(...(again ? [] : [asked]), reply);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
     const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name)];
@@ -2323,6 +2328,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(fit || about ? { fit: [fit, about].filter(Boolean).join("\n") } : {}),
     ...(input.later ? { later: true as const } : {}),
     ...(chat.ai ? { ai: chat.ai } : {}),
+    ...(drop ? { send: "library" as const } : {}),
   };
   save(u.username);
   await pump(u.username);

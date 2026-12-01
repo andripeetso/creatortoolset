@@ -2,7 +2,7 @@
 // its device job "folder-list"). It reaches this Mac the way a cut-out does (Relay.swift: claimed by kind). The claim's
 // options: path (on this Mac), depth (levels, 1 to 6), disk ("1": the folder may be a drive's own top folder). Then,
 // with the device token:
-//   POST /api/devices/relay/job/folder-list/:id        { entries: [{ path, dir?, size? }], deeper, unreadable?, stopped? }
+//   POST /api/devices/relay/job/folder-list/:id        { entries: [{ path, dir?, size?, mtime? (ms) }], deeper, unreadable?, stopped? }
 //   or   /api/devices/relay/job/folder-list/:id/fail   { error } with a reason a person can read
 // The walk is the server's own walkFolder's: level by level, never into hidden entries, links or packages, at most
 // `most` entries and `seconds`. Matching and the cap of what the AI reads are the server's.
@@ -40,7 +40,7 @@ struct FolderListJob {
     /// What is inside `root`, `depth` levels down: the body the server takes.
     static func walk(_ root: URL, depth: Int) -> [String: Any] {
         let by = Date().addingTimeInterval(seconds)
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isRegularFileKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         var entries: [[String: Any]] = []
         var deeper = 0
         var unreadable = 0
@@ -69,7 +69,9 @@ struct FolderListJob {
                         if v.isPackage == true { continue }
                         if d < depth { next.append(path) } else { deeper += 1 }
                     } else if v.isRegularFile == true {
-                        entries.append(["path": path, "size": v.fileSize ?? 0])
+                        var e: [String: Any] = ["path": path, "size": v.fileSize ?? 0]
+                        if let m = v.contentModificationDate { e["mtime"] = Int(m.timeIntervalSince1970 * 1000) }
+                        entries.append(e)
                     }
                 }
             }

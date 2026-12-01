@@ -265,12 +265,23 @@ describe("videos dropped in the chat", () => {
     m.macReadFolders.mockReset();
   });
 
-  it("a send to the Media Library of a file on the reading list is indexed in place; anything else uploads", async () => {
+  it("a send to the Media Library is indexed where this Mac reads it, a file from outside copied into Imports first; a library that keeps files uploads", async () => {
     m.macReadFolders.mockResolvedValue({ folders: ["/Volumes/Card"], reads: ["/Volumes/Card"], readGiven: true });
     m.indexOnMac.mockResolvedValue({ assetId: "ast_1" });
     const f = new File(["x"], "b.mov");
+    m.pathOnMac.mockResolvedValue("/Volumes/Card/b.mov");
     expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toBe("ast_1");
     expect(m.indexOnMac.mock.calls.at(-1)!.slice(0, 3)).toEqual(["lib", f, "/Volumes/Card/b.mov"]);
+    // from Downloads: copied once into the Media folder's Imports/, read there
+    storage([{ path: "/Volumes/Tiny/Footage" }]);
+    m.pathOnMac.mockResolvedValue("/Users/tiny/Downloads/b.mov");
+    m.checkUpload.mockResolvedValue({});
+    m.importCopy.mockImplementation(async (_id: string, pairs: { from: string; to: string }[]) => ({ copied: pairs, failed: [] }));
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBe("ast_1");
+    expect(m.importCopy.mock.calls.at(-1)![1][0].from).toBe("/Users/tiny/Downloads/b.mov");
+    expect(m.indexOnMac.mock.calls.at(-1)![2]).toMatch(/^\/Volumes\/Tiny\/Footage\/Imports\//);
+    // no Media folder to copy into: uploads as before
+    storage([]);
     expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBeNull();
     m.listLibraries.mockResolvedValueOnce([{ ...lib, settings: { upload: "all" } }]);
     expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toBeNull();

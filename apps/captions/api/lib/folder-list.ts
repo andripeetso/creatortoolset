@@ -29,8 +29,8 @@ export const FOLDER_LIST = {
   waitMs: 45_000,
 } as const;
 
-/** One entry as walked: its path inside the folder ("/" between levels), a folder or a file's bytes. */
-export type Walked = { path: string; dir?: true; size?: number };
+/** One entry as walked: its path inside the folder ("/" between levels), a folder or a file's bytes and when it was last changed (ms). */
+export type Walked = { path: string; dir?: true; size?: number; mtime?: number };
 /** A walk: what it saw, how many folders were past the depth or could not be read, and whether it stopped at its limits. */
 export type FolderWalk = { entries: Walked[]; deeper: number; unreadable?: number; stopped?: true };
 
@@ -63,7 +63,8 @@ export async function walkFolder(root: string, depth: number = FOLDER_LIST.depth
           if (d < depth) next.push(p);
           else deeper++;
         } else if (e.isFile()) {
-          entries.push({ path: p, size: (await lstat(path.join(root, p)).catch(() => null))?.size ?? 0 });
+          const st = await lstat(path.join(root, p)).catch(() => null);
+          entries.push({ path: p, size: st?.size ?? 0, ...(st ? { mtime: st.mtimeMs } : {}) });
         }
       }
     }
@@ -85,17 +86,21 @@ const SKIP = new Set(["the", "a", "an", "my", "our", "of", "in", "on", "for", "a
 export const matchWords = (match: string): string[] => match.normalize("NFC").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w && !SKIP.has(w));
 
 /** An entry as the AI reads it. */
-export type FolderEntry = { path: string; type: "folder" | "file"; kind?: Kind; size?: number; duration_s?: number };
+export type FolderEntry = { path: string; type: "folder" | "file"; kind?: Kind; size?: number; duration_s?: number; modified?: string };
 export type FolderListing = { folder: string; entries: FolderEntry[]; looked_at: number; matched?: number; left_out?: string; note?: string };
 
-/** A walk as the AI reads it: matched, capped, with what was left out said in words. `durations`: seconds by entry path. */
-export function listing(folder: string, walk: FolderWalk, match = "", durations: Record<string, number> = {}): FolderListing {
+/**
+ * A walk as the AI reads it: matched, capped, with what was left out said in words. `durations`: seconds by entry path.
+ * `newest`: files only, the most recently changed first ("the latest footage").
+ */
+export function listing(folder: string, walk: FolderWalk, match = "", durations: Record<string, number> = {}, newest = false): FolderListing {
   const words = matchWords(match);
-  const all = walk.entries.map((e): FolderEntry => {
+  const walked = newest ? walk.entries.filter((e) => !e.dir).sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0)) : walk.entries;
+  const all = walked.map((e): FolderEntry => {
     if (e.dir) return { path: e.path, type: "folder" };
     const kind = kindOf(e.path) as Kind;
     const d = durations[e.path];
-    return { path: e.path, type: "file", kind, size: e.size ?? 0, ...(d ? { duration_s: Math.round(d * 10) / 10 } : {}) };
+    return { path: e.path, type: "file", kind, size: e.size ?? 0, ...(d ? { duration_s: Math.round(d * 10) / 10 } : {}), ...(e.mtime ? { modified: new Date(e.mtime).toISOString().slice(0, 16).replace("T", " ") } : {}) };
   });
   const hits = words.length ? all.filter((e) => words.every((w) => `${e.path.normalize("NFC").toLowerCase()} ${e.kind ? KIND_WORDS[e.kind] : "folder"}`.includes(w))) : all;
   const out = hits.slice(0, FOLDER_LIST.entries);
@@ -208,7 +213,8 @@ export function readWalk(body: unknown): FolderWalk | null {
   for (const e of b.entries.slice(0, FOLDER_LIST.walk) as (Record<string, unknown> | null)[]) {
     const p = typeof e?.path === "string" ? e.path : "";
     if (!p || p.length > 1000 || /[\0\n\r]/.test(p) || p.startsWith("/") || p.split("/").includes("..")) continue;
-    entries.push(e!.dir === true ? { path: p, dir: true } : { path: p, size: Number.isSafeInteger(e!.size) && (e!.size as number) >= 0 ? (e!.size as number) : 0 });
+    const mtime = Number.isFinite(e!.mtime) && (e!.mtime as number) > 0 ? { mtime: e!.mtime as number } : {};
+    entries.push(e!.dir === true ? { path: p, dir: true } : { path: p, size: Number.isSafeInteger(e!.size) && (e!.size as number) >= 0 ? (e!.size as number) : 0, ...mtime });
   }
   const deeper = Number.isSafeInteger(b.deeper) && (b.deeper as number) >= 0 ? (b.deeper as number) : 0;
   const unreadable = Number.isSafeInteger(b.unreadable) && (b.unreadable as number) > 0 ? (b.unreadable as number) : 0;
