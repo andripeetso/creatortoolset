@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
-import { hostsOriginals, hostsProxies, uploadSent, type LibrarySummary } from "@contracts/library";
+import { uploadSent, type LibrarySummary } from "@contracts/library";
 import { folderName } from "@/components/LibraryProcessing";
 import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type StorageFolder, type StorageView } from "@contracts/storage";
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
 import { allGranted, folderGrant, listMediaFolders, macReadFolders, readWhereTheyAre } from "@/lib/local-files";
-import { indexOnMac, quickPrint } from "@/lib/onMac";
+import { addFromMac, indexOnMac, quickPrint } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
 import { importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { WORDS } from "@/lib/wording";
@@ -78,21 +78,22 @@ export async function chatWhereTheyAre(paths: string[], ask: () => Promise<"ok" 
 }
 
 /**
- * A chat's send to the Media Library of a file dropped on this Mac, on a server elsewhere: indexed where this Mac reads
- * it, never uploaded. A file outside every read folder (Downloads, a camera card) is copied once into the first Media
- * folder's Imports/ by the import rule (importPlace) and read there. The clip's id, or null to upload it as before (a
- * library that keeps originals or proxies, no Media folder, or the copy or index failed).
+ * A chat's send to the Media Library of a file dropped on this Mac, on a server that hosts the library: added from where
+ * this Mac reads it, as the Media Library page adds a file (addFromMac: the server gets a proxy or the file only as the
+ * library's Upload setting says, sent by this Mac). A file outside every read folder (Downloads, a camera card) is
+ * copied once into the first Media folder's Imports/ by the import rule (importPlace) and read there. The clip's id,
+ * or null when it could not be added (no Media folder, the copy or the add failed).
  */
 export async function chatAddInPlace(file: File, at: string): Promise<string | null> {
   if (!macImports()) return null;
   const lib = (await listLibraries().catch(() => []))[0];
   const sent = lib && uploadSent(lib.settings);
-  if (!lib || !sent || hostsOriginals(sent) || hostsProxies(sent)) return null;
-  // undefined: a file the library has already, found by its print (the index answers with that clip)
+  if (!lib || !sent) return null;
+  // undefined: a file the library has already, found by its print (the add answers with that clip)
   const where = await importPlace(lib.id, file).catch(() => null);
   if (where === null) return null;
   // a file dropped in a chat is kept as filmed (api/assistant-files.ts useFile); the server decides who may
-  const r = await indexOnMac(lib.id, file, where ?? at, undefined, undefined, !!lib.settings.blurFaces, true).catch(() => null);
+  const r = await addFromMac(lib.id, file, where ?? at, undefined, sent, !!lib.settings.blurFaces, true).catch(() => null);
   return r?.assetId ?? r?.duplicateOf ?? null;
 }
 

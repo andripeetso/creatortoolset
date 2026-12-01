@@ -240,13 +240,13 @@ export async function indexOnMac(libraryId: string, file: File | MacFile, path: 
  * A file on this Mac into `libraryId` as the upload setting `upload` says: read in place with nothing sent ("none"), or
  * this Mac sends its proxy, and the file too for "all" (the server's send job). { assetId } or { duplicateOf }.
  */
-export async function addFromMac(libraryId: string, file: MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload): Promise<{ assetId?: string; duplicateOf?: string }> {
+export async function addFromMac(libraryId: string, file: File | MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload, blur = false, asFilmed = false): Promise<{ assetId?: string; duplicateOf?: string }> {
   const fromDevice = hostsOriginals(upload) || hostsProxies(upload) ? await deviceHere() : undefined;
   if (fromDevice) {
     const r = await fetch(`/api/library/${libraryId}/uploads`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ filename: file.name, size: file.size, collectionId, fromPath: path, fromDevice, quick: file.quick, send: true }),
+      body: JSON.stringify({ filename: file.name, size: file.size, collectionId, fromPath: path, fromDevice, quick: file instanceof File ? await quickPrint(file) : file.quick, send: true }),
     });
     const body = (await r.json().catch(() => ({}))) as { id?: string; sent?: true; assetId?: string; duplicateOf?: string; error?: string };
     if (!r.ok) throw new Error(body.error ?? "Could not add the file");
@@ -254,7 +254,7 @@ export async function addFromMac(libraryId: string, file: MacFile, path: string,
     // ponytail: this Mac can't send it (an older Mac app): read in place, nothing sent; the byte upload needs the File
     if (body.id) void fetch(`/api/library/uploads/${body.id}`, { method: "DELETE" }).catch(() => {});
   }
-  return indexOnMac(libraryId, file, path, collectionId);
+  return indexOnMac(libraryId, file, path, collectionId, undefined, blur, asFilmed);
 }
 
 /**

@@ -7,13 +7,13 @@ import type { PlacesReport } from "@contracts/places";
 import { EmptyDrop } from "./EmptyDrop";
 import { CantRead, chatAddInPlace, chatWhereTheyAre, copyAvailable, copyInto, importPlace, lookedLine, keepWhereTheyAre, lookForNew, sourceRowsHere, useImportQuestion, useWaitingFolders, waitingFolders } from "./Import";
 
-const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), chooseDialog: vi.fn(), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
+const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), addFromMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), chooseDialog: vi.fn(), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
 vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), importScan: m.importScan, importPrint: m.importPrint, importCopy: m.importCopy, pathOnMac: m.pathOnMac }));
 vi.mock("@/lib/library", async (orig) => ({ ...(await orig<typeof import("@/lib/library")>()), checkUpload: m.checkUpload, versionPlaces: m.versionPlaces, reportPlaces: m.reportPlaces, listLibraries: m.listLibraries, getWatch: m.getWatch }));
 vi.mock("@/lib/local-files", async (orig) => ({ ...(await orig<typeof import("@/lib/local-files")>()), listMediaFolders: m.listMediaFolders, folderGrant: m.folderGrant, macReadFolders: m.macReadFolders, readWhereTheyAre: m.readWhereTheyAre }));
 vi.mock("@/lib/dialogs", () => ({ chooseDialog: m.chooseDialog }));
 vi.mock("@/lib/providers", async (orig) => ({ ...(await orig<typeof import("@/lib/providers")>()), useProviders: () => ({ data: { devices: m.devices } }) }));
-vi.mock("@/lib/onMac", async (orig) => ({ ...(await orig<typeof import("@/lib/onMac")>()), indexOnMac: m.indexOnMac }));
+vi.mock("@/lib/onMac", async (orig) => ({ ...(await orig<typeof import("@/lib/onMac")>()), indexOnMac: m.indexOnMac, addFromMac: m.addFromMac }));
 
 // Adding files asks nothing: the stored answer decides. Copies go under the first Source media row on this computer.
 
@@ -265,13 +265,13 @@ describe("videos dropped in the chat", () => {
     m.macReadFolders.mockReset();
   });
 
-  it("a send to the Media Library is indexed where this Mac reads it, a file from outside copied into Imports first; a library that keeps files uploads", async () => {
+  it("a send to the Media Library is added where this Mac reads it, a file from outside copied into Imports first, as the library's Upload setting says", async () => {
     m.macReadFolders.mockResolvedValue({ folders: ["/Volumes/Card"], reads: ["/Volumes/Card"], readGiven: true });
-    m.indexOnMac.mockResolvedValue({ assetId: "ast_1" });
+    m.addFromMac.mockResolvedValue({ assetId: "ast_1" });
     const f = new File(["x"], "b.mov");
     m.pathOnMac.mockResolvedValue("/Volumes/Card/b.mov");
     expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toBe("ast_1");
-    expect(m.indexOnMac.mock.calls.at(-1)!.slice(0, 3)).toEqual(["lib", f, "/Volumes/Card/b.mov"]);
+    expect(m.addFromMac.mock.calls.at(-1)!.slice(0, 3)).toEqual(["lib", f, "/Volumes/Card/b.mov"]);
     // from Downloads: copied once into the Media folder's Imports/, read there
     storage([{ path: "/Volumes/Tiny/Footage" }]);
     m.pathOnMac.mockResolvedValue("/Users/tiny/Downloads/b.mov");
@@ -279,12 +279,14 @@ describe("videos dropped in the chat", () => {
     m.importCopy.mockImplementation(async (_id: string, pairs: { from: string; to: string }[]) => ({ copied: pairs, failed: [] }));
     expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBe("ast_1");
     expect(m.importCopy.mock.calls.at(-1)![1][0].from).toBe("/Users/tiny/Downloads/b.mov");
-    expect(m.indexOnMac.mock.calls.at(-1)![2]).toMatch(/^\/Volumes\/Tiny\/Footage\/Imports\//);
-    // no Media folder to copy into: uploads as before
+    expect(m.addFromMac.mock.calls.at(-1)![2]).toMatch(/^\/Volumes\/Tiny\/Footage\/Imports\//);
+    // a library that keeps the files on the server: still added from this Mac, which sends them by that setting
+    m.listLibraries.mockResolvedValueOnce([{ ...lib, settings: { upload: "all" } }]);
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBe("ast_1");
+    expect(m.addFromMac.mock.calls.at(-1)![4]).toBe("all");
+    // no Media folder to copy into: not added
     storage([]);
     expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBeNull();
-    m.listLibraries.mockResolvedValueOnce([{ ...lib, settings: { upload: "all" } }]);
-    expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toBeNull();
     m.macReadFolders.mockReset();
   });
 });
