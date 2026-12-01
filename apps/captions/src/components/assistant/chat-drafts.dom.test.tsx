@@ -1,13 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAuth } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
 import { useWorkspace } from "@/lib/workspace";
 import { AssistantDock } from "./AssistantDock";
 import { useChatDrafts } from "./chat-drafts";
+import { keptChatPages } from "./useChatPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -36,7 +37,13 @@ function setTextarea(el: HTMLTextAreaElement, value: string) {
 
 const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 15))));
 
-function setupApi(opts?: { sendFails?: boolean }) {
+type ApiOpts = {
+  sendFails?: boolean;
+  startEmpty?: boolean;
+  waitDelete?: () => Promise<void>;
+};
+
+function setupApi(opts?: ApiOpts) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const chatA = {
     id: "chat-a",
@@ -53,7 +60,9 @@ function setupApi(opts?: { sendFails?: boolean }) {
     pending: null,
     navigate: null,
   };
-  let current = chatA;
+  let current = opts?.startEmpty
+    ? { ...chatA, id: "chat-empty", workspace: undefined as unknown as string, messages: [] }
+    : chatA;
   let clearedCount = 0;
 
   const chatsList = () => [
@@ -76,6 +85,7 @@ function setupApi(opts?: { sendFails?: boolean }) {
 
     if (url === "/api/assistant" && method === "GET") return Response.json(current);
     if (url === "/api/assistant" && method === "DELETE") {
+      if (opts?.waitDelete) await opts.waitDelete();
       clearedCount++;
       current = {
         ...chatA,
@@ -109,9 +119,16 @@ function setupApi(opts?: { sendFails?: boolean }) {
   return { calls };
 }
 
-async function mountChatMode(opts?: { sendFails?: boolean }) {
+function RouteSpy({ onPath }: { onPath: (p: string) => void }) {
+  const { pathname, search } = useLocation();
+  onPath(pathname + search);
+  return null;
+}
+
+async function mountChatMode(opts?: ApiOpts) {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
   const api = setupApi(opts);
+  const route = { current: "/" };
   useWorkspace.setState({
     projects: [
       { id: "ws-a", name: "Studio Alpha", owner: "", audience: "", voice: "", cta: "", notes: "", createdAt: 1, updatedAt: 1 },
@@ -127,12 +144,13 @@ async function mountChatMode(opts?: { sendFails?: boolean }) {
   await act(async () => {
     root!.render(
       <MemoryRouter initialEntries={["/"]}>
+        <RouteSpy onPath={(p) => (route.current = p)} />
         <AssistantDock />
       </MemoryRouter>,
     );
   });
   await flush();
-  return api;
+  return { ...api, route };
 }
 
 describe("chat drafts in AssistantDock", () => {
@@ -235,6 +253,117 @@ describe("chat drafts in AssistantDock", () => {
     expect(useChatDrafts.getState().drafts).toHaveLength(0);
     expect(useChatDrafts.getState().activeDraftId).toBeNull();
     expect(document.body.textContent).toContain("Cut the weekend reel");
+  });
+
+  it("restores a draft's picked page across switches and remembers it on the new chat when sent", async () => {
+    const { route } = await mountChatMode();
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    await flush();
+    const draftId = useChatDrafts.getState().activeDraftId!;
+    await act(async () => {
+      useChatDrafts.getState().updateDraft(draftId, { workspaceId: "ws-b", pagePath: "/workshop/sessions/reel-1" });
+      setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Tighten this hook");
+    });
+    await flush();
+
+    // Switch to existing Studio Alpha chat
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Alpha launch"]')!.click());
+    await flush();
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-a");
+
+    // Reopen parked draft -> restores split view, route, and ws-b
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`li[data-chat-draft="${draftId}"] button[aria-label^="Draft: "]`)!.click();
+    });
+    await flush();
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
+    expect(useChatMode.getState().bare).toBe(false);
+    expect(useChatMode.getState().page).toBe(true);
+    expect(route.current).toBe("/workshop/sessions/reel-1");
+
+    // Send -> new server chat inherits the remembered page for ws-b
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    await flush();
+    expect(keptChatPages().get("chat-new-1")).toEqual({ path: "/workshop/sessions/reel-1", ws: "ws-b" });
+  });
+
+  it("auto-promotes an empty server chat to a local draft when typing in chat mode", async () => {
+    await mountChatMode({ startEmpty: true });
+    expect(useChatDrafts.getState().drafts).toHaveLength(0);
+
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Draft from empty chat"));
+    await flush();
+
+    const activeId = useChatDrafts.getState().activeDraftId;
+    expect(activeId).toBeTruthy();
+    expect(document.querySelector(`li[data-chat-draft="${activeId}"]`)?.textContent).toContain("Draft from empty chat");
+  });
+
+  it("parks an active draft when leaving chat mode so the floating assistant shows the real chat", async () => {
+    await mountChatMode();
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    await flush();
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Unfinished draft"));
+    await flush();
+    expect(useChatDrafts.getState().activeDraftId).toBeTruthy();
+
+    // Leave chat mode -> draft stays parked in store, activeDraftId clears, floating dock is not trapped on the draft
+    await act(async () => useChatMode.setState({ on: false }));
+    await flush();
+    expect(useChatDrafts.getState().activeDraftId).toBeNull();
+    expect(useChatDrafts.getState().drafts).toHaveLength(1);
+    expect(useChatDrafts.getState().drafts[0]?.draft.text).toBe("Unfinished draft");
+  });
+
+  it("keeps the draft visible while starting a chat and does not yank focus if the user switches mid-send", async () => {
+    let releaseDelete!: () => void;
+    const waitDelete = () => new Promise<void>((r) => (releaseDelete = r));
+    await mountChatMode({ sendFails: true, waitDelete });
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    await flush();
+    const draftId = useChatDrafts.getState().activeDraftId!;
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Slow send draft"));
+    await flush();
+
+    // Start sending while DELETE /api/assistant is still in flight -> draft stays on screen (old chat does not flash)
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());
+    expect(useChatDrafts.getState().activeDraftId).toBe(draftId);
+    expect(document.body.textContent).toContain("What should we make?");
+    expect(document.body.textContent).not.toContain("Launch plan");
+
+    // User switches to existing chat mid-send before DELETE /api/assistant resolves
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Alpha launch"]')!.click());
+    await flush();
+    expect(useChatDrafts.getState().activeDraftId).toBeNull();
+    expect(document.body.textContent).toContain("Launch plan");
+
+    // Release DELETE -> sendTurn fails in background -> user stays on Alpha launch with no error banner, draft is parked
+    await act(async () => {
+      releaseDelete();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(useChatDrafts.getState().activeDraftId).toBeNull();
+    expect(document.body.textContent).toContain("Launch plan");
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(useChatDrafts.getState().drafts.some((d) => d.id === draftId && d.draft.text === "Slow send draft")).toBe(true);
+  });
+
+  it("hides starter suggestion chips once a draft has typed content", async () => {
+    await mountChatMode();
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    await flush();
+    expect(document.body.textContent).toContain("What should we make?");
+    // Starter suggestions appear on an empty new chat
+    const before = document.querySelectorAll("button").length;
+
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "My own prompt"));
+    await flush();
+    const after = document.querySelectorAll("button").length;
+    expect(after).toBeLessThan(before);
   });
 
   it("restores the draft on send failure and lets the user dismiss the error", async () => {

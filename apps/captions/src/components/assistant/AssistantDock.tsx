@@ -239,11 +239,15 @@ export function AssistantDock() {
   }, [real, load]);
 
   const chatDrafts = useChatDrafts((s) => s.drafts);
-  const activeDraftId = useChatDrafts((s) => s.activeDraftId);
+  const activeDraftId = useChatDrafts((s) => (chatMode ? s.activeDraftId : null));
   const replyDrafts = useChatDrafts((s) => s.replyDrafts);
   const activeDraft = activeDraftId ? (chatDrafts.find((d) => d.id === activeDraftId) ?? null) : null;
   const viewRef = useRef(view);
   viewRef.current = view;
+  // local sidebar drafts live in chat mode: exiting chat mode parks any non-empty draft so the floating dock stays on the real chat
+  useEffect(() => {
+    if (!chatMode && useChatDrafts.getState().activeDraftId) useChatDrafts.getState().leaveDraft();
+  }, [chatMode]);
 
   const last = view?.messages.at(-1);
   const viewThinking = last?.status === "thinking";
@@ -287,14 +291,14 @@ export function AssistantDock() {
     })();
   }, [search, real, pathname, navigate]);
 
-  // a page the assistant opened: move there once, then clear it on the server
+  // a page the assistant opened: move there once, then clear it on the server (wait while the user is composing a draft)
   useEffect(() => {
-    if (!view?.navigate) return;
+    if (!view?.navigate || activeDraft) return;
     navigate(view.navigate);
     void navigated().then((r) => r.ok && setView(r.data));
     // `navigate` changes with the page, which ran this twice: two history entries, and Back reopened a dialog the link had opened
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view?.navigate]);
+  }, [view?.navigate, !!activeDraft]);
 
   // docked and open: the page moves over to make room
   const docked = !collapsed && place.mode === "dock" && !chatMode;
@@ -441,7 +445,8 @@ export function AssistantDock() {
       if (r.data.id === openId.current) setView(r.data);
       else reloadChats();
     } else {
-      setError(r.error);
+      const shown = !it.chat || (!useChatDrafts.getState().activeDraftId && openId.current === it.chat);
+      if (shown) setError(r.error);
       if (r.code === "NO_PROVIDER") void load();
     }
     return r.ok;
@@ -464,14 +469,14 @@ export function AssistantDock() {
   const setDraft = useCallback(
     (updater: Draft | ((cur: Draft) => Draft)) => {
       const store = useChatDrafts.getState();
-      if (store.activeDraftId) {
+      if (useChatMode.getState().on && store.activeDraftId) {
         store.updateDraft(store.activeDraftId, { draft: updater });
         return;
       }
       const curView = viewRef.current;
       if (!curView) return;
-      // typing or attaching into an empty server chat promotes it to a local draft so switching away keeps it parked
-      if (!curView.messages.length && !curView.pending) {
+      // in chat mode, typing or attaching into an empty server chat promotes it to a local draft so switching away keeps it parked
+      if (useChatMode.getState().on && !curView.messages.length && !curView.pending) {
         const next = typeof updater === "function" ? updater(EMPTY_DRAFT) : updater;
         if (draftEmpty(next)) return;
         const cm = useChatMode.getState();
@@ -709,49 +714,87 @@ export function AssistantDock() {
       clips: withClips(cur.clips, it.clips ?? []),
   });
   // the pending highlighted text goes with this message and leaves the box
-  const submit = ({ files, folders, clips, ...d }: Draft) => {
+  const submit = ({ files, folders, clips, ...d }: Draft, opts?: { keepDraft?: boolean }) => {
     follow();
     const store = useChatDrafts.getState();
-    const curDraft = store.activeDraftId ? (store.drafts.find((x) => x.id === store.activeDraftId) ?? null) : null;
-    const usedQuote = curDraft ? curDraft.quote : quote;
+    const rawDraft = useChatMode.getState().on && store.activeDraftId ? (store.drafts.find((x) => x.id === store.activeDraftId) ?? null) : null;
+    const keepDraft = Boolean(opts?.keepDraft && rawDraft && hasDraftContent(rawDraft));
+    const curDraft = keepDraft ? null : rawDraft;
+    const usedQuote = curDraft ? curDraft.quote : keepDraft ? null : quote;
     const it: Queued = {
       id: `${Date.now()}-${queue.length}`,
-      ...(!curDraft && view?.id ? { chat: view.id } : {}),
-      ...(curDraft?.workspaceId ? { workspace: curDraft.workspaceId } : {}),
+      ...(!rawDraft && view?.id ? { chat: view.id } : {}),
+      ...(rawDraft?.workspaceId ? { workspace: rawDraft.workspaceId } : {}),
       ...d,
       ...(files.some((f) => !f.path) ? { files: files.filter((f) => !f.path).map((f) => ({ id: f.id!, name: f.name })) } : {}),
       ...(files.some((f) => f.path) ? { local: files.flatMap((f) => (f.path ? [f.path] : [])) } : {}),
       ...(folders.length ? { folders } : {}),
       ...(clips.length ? { clips } : {}),
       ...(usedQuote ? { quote: usedQuote } : {}),
-      ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
+      ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : !keepDraft && view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
     };
     // the chat on screen is still the other workspace's one being left (leavesChat): the message waits in the box
     if (leaving) return putBack(it);
     // the first thing sent ends the welcome and any notice a tool left
     set({ notice: null });
     welcome.end("sent");
-    if (curDraft) {
-      const snap: NewChatDraft = { ...curDraft, draft: { files, folders, clips, ...d } };
-      store.removeDraft(snap.id);
+    if (rawDraft) {
+      if (busy) return;
+      if (keepDraft) {
+        // a chip clicked while a draft already has content keeps that draft parked instead of wiping it
+        const baseViewId = viewRef.current?.id;
+        store.leaveDraft();
+        void (async () => {
+          let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
+          setBusy(true);
+          if (!targetId) {
+            landing.current.on = true;
+            const fresh = await startOver();
+            landing.current.on = false;
+            const stillHere = !useChatDrafts.getState().activeDraftId && viewRef.current?.id === baseViewId;
+            if (!fresh.ok) {
+              setBusy(false);
+              if (stillHere) setError(fresh.error);
+              return;
+            }
+            targetId = fresh.data.id;
+            if (stillHere) {
+              openId.current = targetId;
+              chatWas.current = targetId;
+              keyWas.current = targetId;
+              setView(fresh.data);
+            }
+          }
+          const ok = await send({ ...it, chat: targetId });
+          if (!ok && !useChatDrafts.getState().activeDraftId && openId.current === targetId) putBack(it);
+        })();
+        return;
+      }
+      const snap: NewChatDraft = { ...rawDraft, draft: { files, folders, clips, ...d } };
       void (async () => {
         let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
+        setBusy(true);
         if (!targetId) {
           landing.current.on = true;
           const fresh = await startOver();
           landing.current.on = false;
+          const focused = useChatDrafts.getState().activeDraftId === snap.id;
           if (!fresh.ok) {
-            keyWas.current = `draft:${snap.id}`;
-            useChatDrafts.getState().restoreDraft(snap);
-            setError(fresh.error);
+            setBusy(false);
+            if (focused) setError(fresh.error);
             return;
           }
           targetId = fresh.data.id;
-          openId.current = targetId;
-          chatWas.current = targetId;
-          keyWas.current = targetId;
-          setView(fresh.data);
+          useChatDrafts.getState().removeDraft(snap.id);
+          if (focused) {
+            openId.current = targetId;
+            chatWas.current = targetId;
+            keyWas.current = targetId;
+            setView(fresh.data);
+          }
         } else {
+          useChatDrafts.getState().removeDraft(snap.id);
+          openId.current = targetId;
           chatWas.current = targetId;
           keyWas.current = targetId;
         }
@@ -760,8 +803,9 @@ export function AssistantDock() {
         }
         const ok = await send({ ...it, chat: targetId });
         if (!ok) {
-          keyWas.current = `draft:${snap.id}`;
-          useChatDrafts.getState().restoreDraft(snap);
+          const stillHere = !useChatDrafts.getState().activeDraftId && openId.current === targetId;
+          if (stillHere) keyWas.current = `draft:${snap.id}`;
+          useChatDrafts.getState().restoreDraft(snap, stillHere);
         }
       })();
       return;
@@ -773,7 +817,7 @@ export function AssistantDock() {
     else void send(it).then((ok) => !ok && putBack(it));
   };
   /** A notice's chip: its words go out as a message. */
-  const chipSend = (text: string) => submit({ ...EMPTY_DRAFT, text });
+  const chipSend = (text: string) => submit({ ...EMPTY_DRAFT, text }, { keepDraft: true });
   const stop = () => {
     // the reply Stop ends (the one being written, else the first that waits, as the server picks): the uploads it waits
     // for stop too (the server deletes what reached it: nothing will use them)
@@ -914,15 +958,26 @@ export function AssistantDock() {
     if (layout) washTo(layout, null, { also: show });
     else show();
   };
-  const newChat = () => {
+  const newChat = async () => {
     stopSpeaking();
     setError(null);
     sendWhenUp.current = null;
     const cm = useChatMode.getState();
-    const ws = (cm.on ? chatFilterNow() : null) ?? useWorkspace.getState().currentProjectId;
-    if (cm.on) followWorkspace(ws);
+    if (!cm.on) {
+      landing.current.on = true;
+      const r = await startOver();
+      if (!r.ok) {
+        landing.current.on = false;
+        setError(r.error);
+        return;
+      }
+      land(r.data, null, null);
+      return;
+    }
+    const ws = chatFilterNow() ?? useWorkspace.getState().currentProjectId;
+    followWorkspace(ws);
     useChatDrafts.getState().startDraft({ workspaceId: ws, pagePath: null });
-    if (cm.on && !cm.bare) washTo({ bare: true });
+    if (!cm.bare) washTo({ bare: true });
   };
   const openChat = async (id: string) => {
     setError(null);
@@ -987,10 +1042,10 @@ export function AssistantDock() {
     if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);
   };
   const pickDraftWork = (path: string) => {
-    const store = useChatDrafts.getState();
-    if (store.activeDraftId) store.updateDraft(store.activeDraftId, { pagePath: path });
-    else if (view && !view.messages.length && !view.pending) store.startDraft({ workspaceId: useWorkspace.getState().currentProjectId, pagePath: path });
     const cm = useChatMode.getState();
+    const store = useChatDrafts.getState();
+    if (cm.on && store.activeDraftId) store.updateDraft(store.activeDraftId, { pagePath: path });
+    else if (cm.on && view && !view.messages.length && !view.pending) store.startDraft({ workspaceId: useWorkspace.getState().currentProjectId, pagePath: path });
     if (cm.on && (cm.bare || !cm.page)) washTo({ page: true, bare: false });
   };
   const clearDraftWork = () => {
@@ -1020,7 +1075,7 @@ export function AssistantDock() {
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => submit({ ...EMPTY_DRAFT, text: s })}
+                    onClick={() => submit({ ...EMPTY_DRAFT, text: s }, { keepDraft: true })}
                     className={cn(
                       "group flex w-fit max-w-full items-center gap-2 rounded-2xl border bg-background px-3.5 py-2 text-left text-sm transition-all duration-200",
                       "hover:-translate-y-0.5 hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:shadow-md active:translate-y-0",
@@ -1392,8 +1447,10 @@ export function AssistantDock() {
       {/* a new chat's suggestions under the box; as tall as the room above it, so the box sits in the middle */}
       {centred && (
         <div className="min-h-0 flex-1 overflow-y-auto px-[max(1.5rem,calc((100%-46rem)/2))] pb-4">
-          {/* not while the welcome writes; then a different three for each new chat, side by side (owner, 11-14) */}
-          {welcome.stage !== "typing" && <StartSuggestions seed={activeDraft?.id ?? view.id} disabled={busy || leaving} onPick={(text) => submit({ ...EMPTY_DRAFT, text })} />}
+          {/* not while the welcome writes or once the user started drafting; then a different three for each new chat, side by side (owner, 11-14) */}
+          {welcome.stage !== "typing" && (!activeDraft || !hasDraftContent(activeDraft)) && (
+            <StartSuggestions seed={activeDraft?.id ?? view.id} disabled={busy || leaving} onPick={(text) => submit({ ...EMPTY_DRAFT, text }, { keepDraft: true })} />
+          )}
         </div>
       )}
       </div>

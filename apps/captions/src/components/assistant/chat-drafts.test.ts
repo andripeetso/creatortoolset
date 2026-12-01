@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_DRAFT } from "./draft";
-import { draftPreview, hasDraftContent, useChatDrafts } from "./chat-drafts";
+import { draftPreview, flushChatDrafts, hasDraftContent, useChatDrafts } from "./chat-drafts";
 
 function memoryStorage() {
   const map = new Map<string, string>();
@@ -18,6 +18,7 @@ describe("chat drafts", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     useChatDrafts.getState().reset();
     vi.unstubAllGlobals();
   });
@@ -46,6 +47,44 @@ describe("chat drafts", () => {
     expect(a).not.toBe(b);
   });
 
+  it("debounces keystroke persistence to localStorage and flushes on demand", () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    const setSpy = vi.spyOn(storage, "setItem");
+    vi.stubGlobal("localStorage", storage);
+    useChatDrafts.getState().reset();
+
+    const id = useChatDrafts.getState().startDraft({ workspaceId: "ws-a" });
+    setSpy.mockClear();
+
+    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "H" } });
+    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "He" } });
+    useChatDrafts.getState().updateDraft(id, { draft: { ...EMPTY_DRAFT, text: "Hello" } });
+    expect(setSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(250);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(storage.getItem("ct-chat-drafts")).toContain("Hello");
+
+    setSpy.mockClear();
+    useChatDrafts.getState().setReplyDraft("chat-1", { ...EMPTY_DRAFT, text: "Pending reply" });
+    expect(setSpy).not.toHaveBeenCalled();
+    flushChatDrafts();
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(storage.getItem("ct-chat-drafts")).toContain("Pending reply");
+  });
+
+  it("can restore a failed draft into the sidebar without stealing focus", () => {
+    const a = useChatDrafts.getState().startDraft({ workspaceId: "ws-a", draft: { ...EMPTY_DRAFT, text: "Draft A" } });
+    const snap = useChatDrafts.getState().drafts[0]!;
+    useChatDrafts.getState().removeDraft(a);
+    const b = useChatDrafts.getState().startDraft({ workspaceId: "ws-b", draft: { ...EMPTY_DRAFT, text: "Draft B" } });
+
+    useChatDrafts.getState().restoreDraft(snap, false);
+    expect(useChatDrafts.getState().activeDraftId).toBe(b);
+    expect(useChatDrafts.getState().drafts.map((d) => d.id)).toEqual([a, b]);
+  });
+
   it("persists non-empty drafts and reply drafts across reloads while keeping Mac file paths", async () => {
     const storage = memoryStorage();
     vi.stubGlobal("localStorage", storage);
@@ -63,6 +102,7 @@ describe("chat drafts", () => {
       },
     });
     useChatDrafts.getState().setReplyDraft("chat-1", { ...EMPTY_DRAFT, text: "Unsent reply" });
+    flushChatDrafts();
 
     // in-memory state keeps the browser File handle during the session
     expect(useChatDrafts.getState().drafts[0]!.draft.files).toHaveLength(2);

@@ -137,8 +137,8 @@ interface ChatDraftsState extends Stored {
   updateDraft: (id: string, patch: DraftPatch) => void;
   /** Remove a draft (sent or discarded). */
   removeDraft: (id: string) => void;
-  /** Put a failed-to-send draft back into the store and make it active. */
-  restoreDraft: (entry: NewChatDraft) => void;
+  /** Put a failed-to-send draft back into the store (`activate: false` parks it without taking focus). */
+  restoreDraft: (entry: NewChatDraft, activate?: boolean) => void;
   /** Update the unsent reply box for an already-started chat. */
   setReplyDraft: (chatId: string, updater: Draft | ((cur: Draft) => Draft)) => void;
   /** Clear the unsent reply box for an already-started chat. */
@@ -147,8 +147,40 @@ interface ChatDraftsState extends Stored {
   reset: () => void;
 }
 
+const SAVE_DELAY = 250;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSave: Stored | null = null;
+
+/** Flush any debounced draft write to localStorage right away (called on pagehide and in tests). */
+export function flushChatDrafts(): void {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (!pendingSave) return;
+  const data = pendingSave;
+  pendingSave = null;
+  writeStored(data);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", flushChatDrafts);
+}
+
 const commit = (s: Stored): Stored => {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  pendingSave = null;
   writeStored(s);
+  return s;
+};
+
+const commitLazy = (s: Stored): Stored => {
+  pendingSave = s;
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushChatDrafts, SAVE_DELAY);
   return s;
 };
 
@@ -211,7 +243,7 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
           updatedAt: Date.now(),
         };
       });
-      return changed ? commit({ drafts, activeDraftId: s.activeDraftId, replyDrafts: s.replyDrafts }) : s;
+      return changed ? commitLazy({ drafts, activeDraftId: s.activeDraftId, replyDrafts: s.replyDrafts }) : s;
     }),
   removeDraft: (id) =>
     set((s) =>
@@ -221,11 +253,11 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
         replyDrafts: s.replyDrafts,
       }),
     ),
-  restoreDraft: (entry) =>
+  restoreDraft: (entry, activate = true) =>
     set((s) =>
       commit({
-        drafts: [entry, ...s.drafts.filter((d) => d.id !== entry.id && hasDraftContent(d))],
-        activeDraftId: entry.id,
+        drafts: [entry, ...s.drafts.filter((d) => d.id !== entry.id && (d.id === s.activeDraftId || hasDraftContent(d)))],
+        activeDraftId: activate ? entry.id : s.activeDraftId,
         replyDrafts: s.replyDrafts,
       }),
     ),
@@ -236,7 +268,7 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
       const replyDrafts = { ...s.replyDrafts };
       if (draftEmpty(next)) delete replyDrafts[chatId];
       else replyDrafts[chatId] = next;
-      return commit({ drafts: s.drafts, activeDraftId: s.activeDraftId, replyDrafts });
+      return commitLazy({ drafts: s.drafts, activeDraftId: s.activeDraftId, replyDrafts });
     }),
   clearReplyDraft: (chatId) =>
     set((s) => {
@@ -246,6 +278,11 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
       return commit({ drafts: s.drafts, activeDraftId: s.activeDraftId, replyDrafts });
     }),
   reset: () => {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    pendingSave = null;
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
