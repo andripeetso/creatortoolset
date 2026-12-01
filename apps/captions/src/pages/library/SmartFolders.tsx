@@ -172,6 +172,8 @@ export function FolderSettingsDialog({
 }) {
   const [name, setName] = useState("");
   const [rule, setRule] = useState("");
+  // a rule is never a side effect of a text box (owner, 2026-12-01): filing is a choice turned on, its rule under it
+  const [auto, setAuto] = useState(false);
   const [blurs, setBlurs] = useState(true);
   const [keeps, setKeeps] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -179,6 +181,7 @@ export function FolderSettingsDialog({
   useEffect(() => {
     setName(folder?.name ?? "");
     setRule(folder?.rule ?? "");
+    setAuto(!!folder?.rule);
     setBlurs(blur ?? true);
     setKeeps(offline ?? false);
     setError(null);
@@ -189,7 +192,8 @@ export function FolderSettingsDialog({
     if (!folder) return;
     const changes: FolderChanges = {};
     if (nameShown && name.trim() !== folder.name) changes.name = name.trim();
-    if (ruleShown && rule.trim() !== (folder.rule ?? "")) changes.rule = rule.trim() || null;
+    const wanted = auto ? rule.trim() || null : null;
+    if (ruleShown && wanted !== (folder.rule ?? null)) changes.rule = wanted;
     if (blur !== undefined && blurs !== blur) changes.blur = blurs;
     if (offline !== undefined && keeps !== offline) changes.offline = keeps;
     if (changes.blur === false && !(await confirmDialog({ title: "Turn off Blur faces?", body: "Clips in this folder will not be blurred. Faces will show in previews and to your team.", ok: "Turn off" }))) return;
@@ -215,10 +219,18 @@ export function FolderSettingsDialog({
             </label>
           )}
           {ruleShown && (
+            <label className="flex items-start gap-2.5 text-sm">
+              <Checkbox className="mt-0.5" checked={auto} onCheckedChange={(v) => setAuto(v === true)} />
+              <span className="flex flex-col gap-0.5">
+                <span className="font-medium">Automatic filing</span>
+                <span className="text-xs text-zinc-500">Clips from the whole library that fit the rule are added to this folder, now and when new ones come in.</span>
+              </span>
+            </label>
+          )}
+          {ruleShown && auto && (
             <label className="flex flex-col gap-1.5 text-sm font-medium">
               Rule
-              <span className="text-xs font-normal text-zinc-500">Clips that fit the rule are filed in this folder, now and when new ones are added.</span>
-              <Textarea rows={3} value={rule} maxLength={600} onChange={(e) => setRule(e.target.value)} placeholder="Describe the clips for this folder" />
+              <Textarea required rows={3} value={rule} maxLength={600} onChange={(e) => setRule(e.target.value.trimStart())} placeholder="Describe the clips for this folder" />
             </label>
           )}
           {blur !== undefined && (

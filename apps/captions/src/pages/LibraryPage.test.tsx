@@ -1072,6 +1072,18 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed.some((c) => (c as unknown[])[0] === "rule")).toBe(false);
   });
 
+  it("Folder settings shows a rule only once Automatic filing is checked", async () => {
+    localStorage.setItem("library:view", "gallery");
+    server.folders = folders;
+    const host = await mount();
+    await act(async () => void rightClick(tab(host, "col_m")!));
+    await act(async () => menuItem("Folder settings")!.click());
+    expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
+    const auto = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Automatic filing"))!;
+    await act(async () => auto.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+    expect(document.querySelector('[role="dialog"] textarea')).not.toBeNull();
+  });
+
   it("Folder settings turns Blur faces off for a folder only once the person agrees", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
@@ -1082,7 +1094,8 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     const save = async () => {
       await act(async () => void rightClick(tab(host, "col_m")!));
       await act(async () => menuItem("Folder settings")!.click());
-      await act(async () => document.querySelector<HTMLElement>('[role="dialog"] [role="checkbox"]')!.click());
+      const blur = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Blur faces"))!;
+      await act(async () => blur.querySelector<HTMLElement>('[role="checkbox"]')!.click());
       await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
       await settle();
     };
