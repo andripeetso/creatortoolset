@@ -125,19 +125,29 @@ function startAgent(rt: AgyRuntime, profile: string, browser?: string): Agent {
       }
     }
   });
+  let spawnError: string | null = null;
   child.stderr?.resume(); // its log; never read, but drained so it can't fill the pipe
   child.stdin?.on("error", () => {}); // a child that died early must not crash the server
-  child.on("error", () => {});
+  child.on("error", (err) => {
+    spawnError = err.message || "the program failed to start";
+    for (const fn of [...waiting.values()]) fn({ error: { message: spawnError } });
+  });
   const request: Agent["request"] = (method, params, ms) =>
     new Promise((resolve) => {
+      if (spawnError) return resolve({ error: { message: spawnError } });
       const id = ++next;
+      let settled = false;
       const done = (m: { result?: Record<string, unknown>; error?: { message?: string } }) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        child.off("exit", onExit);
         waiting.delete(id);
         resolve(m);
       };
+      const onExit = () => done({ error: { message: "the program stopped" } });
       const timer = setTimeout(() => done({ error: { message: `no answer to ${method} in ${Math.round(ms / 1000)} s` } }), ms);
-      child.once("exit", () => done({ error: { message: "the program stopped" } }));
+      child.once("exit", onExit);
       waiting.set(id, done);
       child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
@@ -167,7 +177,8 @@ export function agyModelIdsFromSession(result: Record<string, unknown> | undefin
 }
 
 const MODELS_TTL_MS = 5 * 60_000;
-const MODELS_PROBE_MS = 30_000;
+const MODELS_PROBE_MS = 15_000;
+const MODELS_FAIL_BACKOFF_MS = 60_000;
 interface CachedModels {
   version: string;
   tokenMtime: number;
@@ -176,6 +187,7 @@ interface CachedModels {
 }
 const modelCache = new Map<string, CachedModels>();
 const modelInflight = new Map<string, Promise<string[]>>();
+const modelFailedAt = new Map<string, number>();
 
 const tokenMtimeOf = (root: string): number | null => {
   try {
@@ -220,25 +232,37 @@ function saveModelsCache(root: string, custom: string | undefined, entry: Cached
 
 export function clearAgyModelsCache(root = agyRoot()): void {
   for (const k of modelCache.keys()) if (k.startsWith(`${root}\0`)) modelCache.delete(k);
+  for (const k of modelFailedAt.keys()) if (k.startsWith(`${root}\0`)) modelFailedAt.delete(k);
   rmSync(path.join(root, "models.json"), { force: true });
 }
 
 const sameMtime = (a: number, b: number) => Math.abs(a - b) < 2;
 
+function cachedModelsEntry(root: string, custom: string | undefined, tokenMtime: number, freshFor?: { version: string; ttlMs: number }): CachedModels | null {
+  const key = cacheKey(root, custom);
+  const mem = modelCache.get(key);
+  const memValid = !!mem && sameMtime(mem.tokenMtime, tokenMtime);
+  const memFresh = memValid && (!freshFor || (mem.version === freshFor.version && Date.now() - mem.at < freshFor.ttlMs && mem.models.length > 0));
+  if (!memFresh && !custom) {
+    const disk = readModelsFile(root);
+    if (disk && sameMtime(disk.tokenMtime, tokenMtime) && (!memValid || disk.at > mem.at)) {
+      modelCache.set(key, disk);
+      return disk;
+    }
+  }
+  return memValid ? mem : null;
+}
+
 /** Last live Antigravity model list read for the current sign-in (sync; empty when signed out or not read yet). */
 export function agyModelsCached(root = agyRoot(), custom?: string): string[] {
   const tokenMtime = tokenMtimeOf(root);
   if (tokenMtime === null) return [];
-  const key = cacheKey(root, custom);
-  const hit = modelCache.get(key) ?? (!custom ? readModelsFile(root) : null);
-  if (!hit || !sameMtime(hit.tokenMtime, tokenMtime)) return [];
-  if (!modelCache.has(key)) modelCache.set(key, hit);
-  return hit.models;
+  return cachedModelsEntry(root, custom, tokenMtime)?.models ?? [];
 }
 
 /**
  * Live model ids from Antigravity's ACP `session/new` for the signed-in Google account.
- * Cached for five minutes per sign-in token and runtime version; concurrent callers share one probe.
+ * Cached for five minutes per sign-in token and runtime version; concurrent callers share one probe and failed probes back off 60 s.
  */
 export async function agyModels(root = agyRoot(), custom?: string, opts: { force?: boolean; timeoutMs?: number } = {}): Promise<string[]> {
   const tokenMtime = tokenMtimeOf(root);
@@ -246,25 +270,34 @@ export async function agyModels(root = agyRoot(), custom?: string, opts: { force
   const rt = agyRuntimeFor(root, custom);
   if (!rt) return [];
   const key = cacheKey(root, custom);
-  const hit = modelCache.get(key) ?? (!custom ? readModelsFile(root) : null);
-  if (!opts.force && hit && sameMtime(hit.tokenMtime, tokenMtime) && hit.version === rt.version && Date.now() - hit.at < MODELS_TTL_MS && hit.models.length > 0) {
-    modelCache.set(key, hit);
+  const hit = cachedModelsEntry(root, custom, tokenMtime, { version: rt.version, ttlMs: MODELS_TTL_MS });
+  if (!opts.force && hit && hit.version === rt.version && Date.now() - hit.at < MODELS_TTL_MS && hit.models.length > 0) {
     return hit.models;
   }
+  const failedAt = modelFailedAt.get(key);
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < MODELS_FAIL_BACKOFF_MS) return hit?.models ?? [];
   const existing = modelInflight.get(key);
   if (existing) return existing;
   const run = (async () => {
     const profile = path.join(root, "profile");
-    const ms = opts.timeoutMs ?? MODELS_PROBE_MS;
+    const deadline = Date.now() + (opts.timeoutMs ?? MODELS_PROBE_MS);
     const agent = startAgent(rt, profile, "true");
+    const fail = () => {
+      modelFailedAt.set(key, Date.now());
+      return hit?.models ?? [];
+    };
     try {
-      const init = await agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, ms);
-      if (init.error) return hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
-      const created = await agent.request("session/new", { cwd: profile, mcpServers: [] }, ms);
-      if (created.error) return hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
+      const init = await agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, Math.max(1, deadline - Date.now()));
+      if (init.error) return fail();
+      const created = await agent.request("session/new", { cwd: profile, mcpServers: [] }, Math.max(1, deadline - Date.now()));
+      if (created.error) return fail();
       const models = agyModelIdsFromSession(created.result);
-      if (models.length > 0) saveModelsCache(root, custom, { version: rt.version, tokenMtime, at: Date.now(), models });
-      return models.length > 0 ? models : hit && sameMtime(hit.tokenMtime, tokenMtime) ? hit.models : [];
+      if (models.length > 0) {
+        modelFailedAt.delete(key);
+        saveModelsCache(root, custom, { version: rt.version, tokenMtime, at: Date.now(), models });
+        return models;
+      }
+      return fail();
     } finally {
       agent.child.kill();
     }

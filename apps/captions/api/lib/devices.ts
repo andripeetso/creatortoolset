@@ -361,8 +361,10 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   }
   if (d.report?.homes?.length) {
     const prior = new Map(d.report.homes.map((x) => [`${x.driver}\0${x.home}`, x.models]));
+    const driverState = new Map(r.drivers.map((x) => [x.driver, x]));
     r.homes = r.homes.map((x) => {
-      if (x.models?.length) return x;
+      const ds = driverState.get(x.driver);
+      if (x.models?.length || (ds && (!ds.installed || ds.signedIn === false))) return x;
       const keptModels = prior.get(`${x.driver}\0${x.home}`);
       return keptModels?.length ? { ...x, models: keptModels } : x;
     });

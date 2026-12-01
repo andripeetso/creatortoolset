@@ -65,8 +65,11 @@ private struct AntigravityModelCache {
 }
 
 private let antigravityModelsTtlMs: Double = 5 * 60_000
+private let antigravityModelsFailBackoffMs: Double = 60_000
 private let antigravityModelsLock = NSLock()
 private var antigravityModelsMemory: [String: AntigravityModelCache] = [:]
+private var antigravityModelsFailedAt: [String: Double] = [:]
+private var antigravityModelsInflight: [String: DispatchGroup] = [:]
 
 private func antigravityTokenMtimeMs(root: URL) -> Double? {
     let path = root.appendingPathComponent("profile/antigravity-acp/acp_token.json").path
@@ -87,10 +90,29 @@ private func readAntigravityModelsFile(root: URL) -> AntigravityModelCache? {
     return AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: at, models: models)
 }
 
-private func writeAntigravityModelsCache(_ entry: AntigravityModelCache, root: URL, custom: String) {
-    let key = "\(root.path)\0\(custom)"
-    antigravityModelsLock.withLock { antigravityModelsMemory[key] = entry }
-    guard custom.isEmpty else { return }
+private func cachedAntigravityModels(root: URL, tokenMtime: Double, freshVersion: String? = nil, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> AntigravityModelCache? {
+    let key = root.path
+    let mem = antigravityModelsLock.withLock { antigravityModelsMemory[key] }
+    let memValid = mem.map { sameMtimeMs($0.tokenMtime, tokenMtime) && !$0.models.isEmpty } ?? false
+    let memFresh = memValid && (freshVersion == nil || (mem!.version == freshVersion && nowMs - mem!.at < antigravityModelsTtlMs))
+    if !memFresh, let disk = readAntigravityModelsFile(root: root),
+       sameMtimeMs(disk.tokenMtime, tokenMtime), !disk.models.isEmpty,
+       !memValid || disk.at > mem!.at {
+        antigravityModelsLock.withLock {
+            antigravityModelsMemory[key] = disk
+            antigravityModelsFailedAt.removeValue(forKey: key)
+        }
+        return disk
+    }
+    return memValid ? mem : nil
+}
+
+private func writeAntigravityModelsCache(_ entry: AntigravityModelCache, root: URL) {
+    let key = root.path
+    antigravityModelsLock.withLock {
+        antigravityModelsMemory[key] = entry
+        antigravityModelsFailedAt.removeValue(forKey: key)
+    }
     let body: [String: Any] = [
         "version": entry.version,
         "tokenMtime": entry.tokenMtime,
@@ -104,40 +126,58 @@ private func writeAntigravityModelsCache(_ entry: AntigravityModelCache, root: U
 }
 
 /// Records the live model ids observed from a real Antigravity session or sign-in so reports reuse them without probing.
-func recordAntigravityModels(_ models: [String], root: URL = antigravityRoot, custom: String = "") {
+func recordAntigravityModels(_ models: [String], root: URL = antigravityRoot) {
     guard !models.isEmpty, let tokenMtime = antigravityTokenMtimeMs(root: root) else { return }
-    let version = antigravityRuntime(custom: custom, root: root)?.version ?? (custom.isEmpty ? "" : "custom")
+    let version = antigravityRuntime(root: root)?.version ?? ""
     let entry = AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: Date().timeIntervalSince1970 * 1000, models: models)
-    writeAntigravityModelsCache(entry, root: root, custom: custom)
+    writeAntigravityModelsCache(entry, root: root)
 }
 
 /// Live model ids advertised by Antigravity for the signed-in Google account. Cached 5 min in memory and in
-/// `<root>/models.json` keyed on `acp_token.json` mtime and runtime version. With `probe: false`, returns only cached models.
-func antigravityModels(root: URL = antigravityRoot, custom: String = "", force: Bool = false, probe: Bool = true) -> [String] {
+/// `<root>/models.json` keyed on `acp_token.json` mtime and runtime version; concurrent probes share one run and
+/// failures back off 60 s. With `probe: false`, returns only cached models.
+func antigravityModels(root: URL = antigravityRoot, force: Bool = false, probe: Bool = true) -> [String] {
     guard let tokenMtime = antigravityTokenMtimeMs(root: root),
-          let runtime = antigravityRuntime(custom: custom, root: root) else { return [] }
-    let version = runtime.version ?? "custom"
-    let key = "\(root.path)\0\(custom)"
+          let runtime = antigravityRuntime(root: root) else { return [] }
+    let version = runtime.version ?? ""
+    let key = root.path
     let nowMs = Date().timeIntervalSince1970 * 1000
-    let hit = antigravityModelsLock.withLock { antigravityModelsMemory[key] } ?? (custom.isEmpty ? readAntigravityModelsFile(root: root) : nil)
-    if let hit, sameMtimeMs(hit.tokenMtime, tokenMtime), !hit.models.isEmpty {
-        antigravityModelsLock.withLock { antigravityModelsMemory[key] = hit }
-        if !probe || (!force && hit.version == version && nowMs - hit.at < antigravityModelsTtlMs) {
-            return hit.models
-        }
+    let hit = cachedAntigravityModels(root: root, tokenMtime: tokenMtime, freshVersion: probe ? version : nil, nowMs: nowMs)
+    if let hit, !probe || (!force && hit.version == version && nowMs - hit.at < antigravityModelsTtlMs) {
+        return hit.models
     }
     guard probe else { return [] }
+    if !force, let failedAt = antigravityModelsLock.withLock({ antigravityModelsFailedAt[key] }), nowMs - failedAt < antigravityModelsFailBackoffMs {
+        return hit?.models ?? []
+    }
+    let waitGroup: DispatchGroup? = antigravityModelsLock.withLock {
+        if let existing = antigravityModelsInflight[key] { return existing }
+        let g = DispatchGroup()
+        g.enter()
+        antigravityModelsInflight[key] = g
+        return nil
+    }
+    if let waitGroup {
+        waitGroup.wait()
+        return cachedAntigravityModels(root: root, tokenMtime: tokenMtime)?.models ?? []
+    }
+    defer {
+        let g = antigravityModelsLock.withLock { antigravityModelsInflight.removeValue(forKey: key) }
+        g?.leave()
+    }
     let profile = root.appendingPathComponent("profile", isDirectory: true)
     let env = driverEnv(base: ProcessInfo.processInfo.environment).merging(antigravityEnv(runtime, root: root, browser: false)) { _, own in own }
     guard let run = try? AcpRun(command: AcpCommand(executable: runtime.program, arguments: [], cwd: profile, environment: env)) else {
-        return hit.flatMap { sameMtimeMs($0.tokenMtime, tokenMtime) ? $0.models : nil } ?? []
+        antigravityModelsLock.withLock { antigravityModelsFailedAt[key] = Date().timeIntervalSince1970 * 1000 }
+        return hit?.models ?? []
     }
     defer { run.close() }
-    if let models = try? run.listModels(timeout: 30), !models.isEmpty {
-        writeAntigravityModelsCache(AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: Date().timeIntervalSince1970 * 1000, models: models), root: root, custom: custom)
+    if let models = try? run.listModels(timeout: 15), !models.isEmpty {
+        writeAntigravityModelsCache(AntigravityModelCache(version: version, tokenMtime: tokenMtime, at: Date().timeIntervalSince1970 * 1000, models: models), root: root)
         return models
     }
-    return hit.flatMap { sameMtimeMs($0.tokenMtime, tokenMtime) ? $0.models : nil } ?? []
+    antigravityModelsLock.withLock { antigravityModelsFailedAt[key] = Date().timeIntervalSince1970 * 1000 }
+    return hit?.models ?? []
 }
 
 /// The provider page's Sign in button on this Mac (Shell.signIn): the program is asked to sign in with a Google account
@@ -161,8 +201,8 @@ final class AntigravityLogin {
             Thread {
                 do {
                     try run.signIn(method: "oauth-personal", timeout: 5 * 60)
-                    if let models = try? run.listModels(timeout: 30), !models.isEmpty {
-                        recordAntigravityModels(models, root: root, custom: custom)
+                    if let models = try? run.listModels(timeout: 15), !models.isEmpty {
+                        recordAntigravityModels(models, root: root)
                     }
                 } catch {
                     AppLog.write("sign in: antigravity \(error)")

@@ -185,14 +185,21 @@ final class LimitsTests: XCTestCase {
         XCTAssertEqual(on.first { $0["driver"] as? String == "claude" }?["signedIn"] as? Bool, true)
 
         try? fm.removeItem(at: log)
+        try fm.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
         let off = driverReport(home: home, signIn: false)
         let offCalls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
         XCTAssertTrue(offCalls.contains("--version"), "the fake CLIs did not run, so the check below would prove nothing")
         XCTAssertFalse(offCalls.contains("auth status"))
         XCTAssertFalse(offCalls.contains("login status"))
+        XCTAssertFalse(offCalls.contains("stream-json"), "model probe must not touch Claude Keychain when signIn is off")
         let claude = off.first { $0["driver"] as? String == "claude" }
         XCTAssertEqual(claude?["installed"] as? Bool, true)
         XCTAssertNil(claude?["signedIn"])
         XCTAssertNil(claude?["plan"])
+
+        try? fm.removeItem(at: log)
+        _ = macReport(home: home, signIn: false)
+        let reportOffCalls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        XCTAssertFalse(reportOffCalls.contains("stream-json"), "macReport must not probe Claude homes when signIn is off")
     }
 }

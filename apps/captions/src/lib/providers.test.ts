@@ -127,10 +127,10 @@ describe("modelsOf: reads scoped live model lists from ProvidersView", () => {
     expect(modelsOf(view, ownInst)).toEqual(["gemini-4-hydrogen"]);
   });
 
-  it("falls back to direct key, view.using scope, and empty list for drivers with no hardcoded models", () => {
+  it("falls back to view.using scope and empty list for drivers with no hardcoded models", () => {
     const inst = agy("antigravity");
-    expect(modelsOf(baseView({ models: { antigravity: ["gemini-4-neon"] } }), inst)).toEqual(["gemini-4-neon"]);
     expect(modelsOf(baseView({ using: "workspace", models: { "workspace:antigravity": ["gemini-4-neon"] } }), inst)).toEqual(["gemini-4-neon"]);
+    expect(modelsOf(baseView({ using: "own", models: { "alex:antigravity": ["gemini-4-carbon"] } }), inst)).toEqual(["gemini-4-carbon"]);
     expect(modelsOf(baseView(), inst)).toEqual([]);
   });
 });

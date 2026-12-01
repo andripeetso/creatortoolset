@@ -111,6 +111,15 @@ final class AntigravityTests: XCTestCase {
         let drivers = driverReport(home: temp(), signIn: false, probeModels: false, antigravity: root)
         let agyRow = try XCTUnwrap(drivers.first { ($0["driver"] as? String) == "antigravity" })
         XCTAssertEqual(agyRow["models"] as? [String], ["gemini-4-neon", "gemini-4-carbon"])
+
+        // another process updates acp_token.json and models.json on disk -> Swift refreshes from disk without probing
+        let tokUrl = root.appendingPathComponent("profile/antigravity-acp/acp_token.json")
+        let later = Date().addingTimeInterval(10)
+        try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: tokUrl.path)
+        let mtimeMs = ((try FileManager.default.attributesOfItem(atPath: tokUrl.path)[.modificationDate]) as! Date).timeIntervalSince1970 * 1000
+        let updatedCache = #"{"version":"1.4.5","tokenMtime":\#(mtimeMs),"at":\#(Date().timeIntervalSince1970 * 1000),"models":["gemini-4-from-node"]}"#
+        try Data(updatedCache.utf8).write(to: root.appendingPathComponent("models.json"))
+        XCTAssertEqual(antigravityModels(root: root, probe: false), ["gemini-4-from-node"])
     }
 
     func testCodexAndClaudeModelDiscovery() throws {
@@ -132,6 +141,11 @@ final class AntigravityTests: XCTestCase {
             ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"]
         )
 
+        let workHome = dir.appendingPathComponent(".claude-work")
+        try FileManager.default.createDirectory(at: workHome, withIntermediateDirectories: true)
+        try Data(#"{"env":{"ANTHROPIC_BASE_URL":"https://gw.example","ANTHROPIC_API_KEY":"strip-me"}}"#.utf8)
+            .write(to: workHome.appendingPathComponent("settings.json"))
+
         let fakeClaude = dir.appendingPathComponent("fake-claude")
         let claudeScript = """
         #!/usr/bin/python3
@@ -139,14 +153,21 @@ final class AntigravityTests: XCTestCase {
         for line in sys.stdin:
             m = json.loads(line)
             if m.get("type") == "control_request" and m.get("request", {}).get("subtype") == "initialize":
-                models = [{"value":"default","resolvedModel":"claude-sonnet-5-5"}] if os.environ.get("CLAUDE_CONFIG_DIR") else [{"value":"default","resolvedModel":"claude-opus-5-5"},{"value":"fable","resolvedModel":"claude-fable-5-2"}]
+                if os.environ.get("ANTHROPIC_API_KEY"):
+                    models = [{"value":"default","resolvedModel":"leaked-key"}]
+                elif os.environ.get("CLAUDE_CONFIG_DIR"):
+                    models = [{"value":"default","resolvedModel":"gateway-sonnet" if os.environ.get("ANTHROPIC_BASE_URL") == "https://gw.example" else "missing-gw"}]
+                else:
+                    models = [{"value":"default","resolvedModel":"claude-opus-5-5"},{"value":"fable","resolvedModel":"claude-fable-5-2"}]
                 sys.stdout.write(json.dumps({"type":"control_response","response":{"request_id":m["request_id"],"response":{"models":models}}}) + "\\n")
                 sys.stdout.flush()
         """
         try Data(claudeScript.utf8).write(to: fakeClaude)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+        setenv("ANTHROPIC_API_KEY", "parent-secret", 1)
+        defer { unsetenv("ANTHROPIC_API_KEY") }
         XCTAssertEqual(claudeModels(binary: fakeClaude.path, home: nil), ["claude-opus-5-5", "claude-fable-5-2"])
-        XCTAssertEqual(claudeModels(binary: fakeClaude.path, home: dir.appendingPathComponent(".claude-work")), ["claude-sonnet-5-5"])
+        XCTAssertEqual(claudeModels(binary: fakeClaude.path, home: workHome), ["gateway-sonnet"])
     }
 }
 

@@ -114,8 +114,6 @@ export const deviceOf = (inst: ProviderInstance) => inst.device ?? "";
 
 /** Models offered for an instance: the view's live list (keyed by `${scope}:${id}`), else the driver's fallback. */
 export function modelsOf(view: ProvidersView, inst: ProviderInstance): string[] {
-  const direct = view.models[inst.id];
-  if (direct) return direct;
   const suffix = `:${inst.id}`;
   const ws = view.models[`workspace${suffix}`];
   const ownKey = Object.keys(view.models).find((k) => k !== `workspace${suffix}` && k.endsWith(suffix));

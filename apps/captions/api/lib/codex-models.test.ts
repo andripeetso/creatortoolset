@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -59,7 +59,11 @@ describe("Claude live model list", () => {
     expect(parseClaudeInitModels([{ value: "default" }, { value: "gateway-model-a" }, { value: "gateway-model-b" }])).toEqual(["gateway-model-a", "gateway-model-b"]);
   });
 
-  it("probes a Claude CLI initialize handshake and caches per home", async () => {
+  it("probes a Claude CLI initialize handshake, isolates env, reads home settings.json env, and backs off on failure", async () => {
+    const workHome = path.join(home, ".claude-work");
+    mkdirSync(workHome, { recursive: true });
+    writeFileSync(path.join(workHome, "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://gw.example", ANTHROPIC_API_KEY: "should-strip" } }));
+
     const fake = path.join(home, "claude");
     writeFileSync(
       fake,
@@ -68,27 +72,47 @@ const rl = require("node:readline").createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const m = JSON.parse(line);
   if (m.type === "control_request" && m.request?.subtype === "initialize") {
-    const custom = process.env.CLAUDE_CONFIG_DIR ? [{ value: "default", resolvedModel: "claude-sonnet-5-5" }] : [{ value: "default", resolvedModel: "claude-opus-5-5" }, { value: "fable", resolvedModel: "claude-fable-5-2" }];
+    const leaked = process.env.ANTHROPIC_API_KEY ? [{ value: "default", resolvedModel: "leaked-key" }] : null;
+    const custom = leaked ?? (process.env.CLAUDE_CONFIG_DIR
+      ? [{ value: "default", resolvedModel: process.env.ANTHROPIC_BASE_URL === "https://gw.example" ? "gateway-sonnet" : "missing-gw" }]
+      : [{ value: "default", resolvedModel: "claude-opus-5-5" }, { value: "fable", resolvedModel: "claude-fable-5-2" }]);
     process.stdout.write(JSON.stringify({ type: "control_response", response: { request_id: m.request_id, response: { models: custom } } }) + "\\n");
   }
 });
 `,
     );
     chmodSync(fake, 0o755);
-    expect(await claudeLoginModels(undefined, { bin: fake })).toEqual(["claude-opus-5-5", "claude-fable-5-2"]);
-    expect(await claudeLoginModels("/Users/alex/.claude-work", { bin: fake })).toEqual(["claude-sonnet-5-5"]);
+    const prevKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = "parent-secret";
+    try {
+      expect(await claudeLoginModels(undefined, { bin: fake })).toEqual(["claude-opus-5-5", "claude-fable-5-2"]);
+      expect(await claudeLoginModels(workHome, { bin: fake })).toEqual(["gateway-sonnet"]);
+    } finally {
+      if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevKey;
+    }
+
+    const calls = path.join(home, "claude-fail-calls.txt");
+    const bad = path.join(home, "bad-claude");
+    writeFileSync(bad, `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(calls)}, "1\\n"); process.exit(1);\n`);
+    chmodSync(bad, 0o755);
+    clearClaudeModelsCache();
+    expect(await claudeLoginModels(undefined, { bin: bad })).toEqual([]);
+    expect(await claudeLoginModels(undefined, { bin: bad })).toEqual([]);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
   });
 });
 
-describe("Mac report live models and saveReport preservation", () => {
-  it("uses reported per-home models first, then per-driver models, and preserves models across light reports", async () => {
-    delete process.env.CT_LOCAL;
+describe("Mac report live models, remote isolation, saveReport preservation, and /report sanitization", () => {
+  it("uses reported per-home models first, never probes this Mac for a remote Mac, and drops stale home models on sign-out", async () => {
+    writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "local-only-codex", visibility: "list", priority: 1 }] }));
     const { device } = pairDevice("alex", "Studio");
     saveReport(device.id, {
       at: Date.now(),
       drivers: [
         { driver: "antigravity", installed: true, signedIn: true, models: ["gemini-4-neon", "gemini-4-carbon"] },
         { driver: "claude", installed: true, signedIn: true, models: ["claude-opus-5-5", "claude-fable-5-2"] },
+        { driver: "codex", installed: true, signedIn: true },
       ],
       homes: [
         { driver: "claude", home: "/Users/alex/.claude", models: ["claude-opus-5-5", "claude-fable-5-2"] },
@@ -99,11 +123,15 @@ describe("Mac report live models and saveReport preservation", () => {
 
     const agyInst: ProviderInstance = { id: "agy", driver: "antigravity", name: "Antigravity", enabled: true, device: device.id };
     const workClaude: ProviderInstance = { id: "cw", driver: "claude", name: "Work", enabled: true, device: device.id, home: "/Users/alex/.claude-work" };
+    const remoteCodex: ProviderInstance = { id: "rc", driver: "codex", name: "Remote Codex", enabled: true, device: device.id };
     expect(reportModelsFor(agyInst)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
     expect(await liveModelsFor(agyInst)).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
     expect(reportModelsFor(workClaude)).toEqual(["claude-sonnet-5-5"]);
+    // Even with CT_LOCAL=1, a remote Mac with no reported Codex models must never fall through to this Mac's Codex cache
+    expect(modelsFor(remoteCodex)).toEqual(DRIVER_MODELS.codex);
+    expect(await liveModelsFor(remoteCodex)).toEqual(DRIVER_MODELS.codex);
 
-    // a light report omitting models preserves prior lists while still installed & signed in
+    // a light report omitting models preserves prior lists while installed & signed in, and drops them when signed out
     saveReport(device.id, {
       at: Date.now() + 1000,
       drivers: [
@@ -114,8 +142,30 @@ describe("Mac report live models and saveReport preservation", () => {
       machine: { host: "other-mac.local" },
     });
     expect(reportOf(device.id)?.drivers.find((d) => d.driver === "antigravity")?.models).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
-    // signed out driver drops stale models
     expect(reportOf(device.id)?.drivers.find((d) => d.driver === "claude")?.models).toBeUndefined();
-    expect(reportOf(device.id)?.homes.find((h) => h.home === "/Users/alex/.claude-work")?.models).toEqual(["claude-sonnet-5-5"]);
+    expect(reportOf(device.id)?.homes.find((h) => h.home === "/Users/alex/.claude-work")?.models).toBeUndefined();
+    expect(reportModelsFor(workClaude)).toEqual([]);
+  });
+
+  it("sanitizes reported model lists in POST /report (rejects bad names, dedupes, caps at 200)", async () => {
+    const { relayRoutes } = await import("./mac-claude");
+    const { device } = pairDevice("alex", "Mini");
+    const relay = relayRoutes(() => device.id);
+    const many = Array.from({ length: 210 }, (_, i) => `model-${i}`);
+    const res = await relay.request("/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        drivers: [{ driver: "antigravity", installed: true, signedIn: true, models: ["  gemini-4-neon ", "bad model!", "", 42, "gemini-4-neon", ...many] }],
+        homes: [{ driver: "claude", home: "/Users/alex/.claude", models: ["claude-opus-5-5", "bad\nname", "claude-opus-5-5"] }],
+        machine: { host: "mini.local" },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const agyModelsReported = reportOf(device.id)?.drivers.find((d) => d.driver === "antigravity")?.models ?? [];
+    expect(agyModelsReported).toHaveLength(200);
+    expect(agyModelsReported[0]).toBe("gemini-4-neon");
+    expect(agyModelsReported).not.toContain("bad model!");
+    expect(reportOf(device.id)?.homes.find((h) => h.home === "/Users/alex/.claude")?.models).toEqual(["claude-opus-5-5"]);
   });
 });

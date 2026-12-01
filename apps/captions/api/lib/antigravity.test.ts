@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -183,7 +183,47 @@ rl.on("line", (line) => {
     expect(await agyModels(dir)).toEqual(["gemini-4-hydrogen"]);
     expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(2);
 
+    // another process updates acp_token.json and models.json on disk -> memory cache refreshes from disk without probing
+    writeFileSync(tokFile, JSON.stringify({ models: ["gemini-4-from-mac"] }));
+    const evenLater = new Date(Date.now() + 10_000);
+    utimesSync(tokFile, evenLater, evenLater);
+    const newMtime = statSync(tokFile).mtimeMs;
+    writeFileSync(path.join(dir, "models.json"), JSON.stringify({ version: "1.4.5", tokenMtime: newMtime, at: Date.now(), models: ["gemini-4-from-mac"] }));
+    expect(agyModelsCached(dir)).toEqual(["gemini-4-from-mac"]);
+    expect(await agyModels(dir)).toEqual(["gemini-4-from-mac"]);
+    expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(2);
+
     clearAgyModelsCache(dir);
     expect(existsSync(path.join(dir, "models.json"))).toBe(false);
+  });
+
+  it("fails fast on a broken custom binary and backs off repeated probes", async () => {
+    const dir = root();
+    const rtDir = path.join(dir, "runtime");
+    const profDir = path.join(dir, "profile", "antigravity-acp");
+    mkdirSync(rtDir, { recursive: true });
+    mkdirSync(profDir, { recursive: true });
+    writeFileSync(path.join(profDir, "acp_token.json"), "{}");
+
+    const countFile = path.join(dir, "fail-calls.txt");
+    const failing = path.join(rtDir, "bad-agy");
+    writeFileSync(failing, `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(countFile)}, "1\\n"); process.exit(1);\n`);
+    chmodSync(failing, 0o755);
+    writeFileSync(path.join(rtDir, "localharness_external"), "ok");
+
+    const started = Date.now();
+    expect(await agyModels(dir, failing, { timeoutMs: 5_000 })).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // second call hits backoff without respawning
+    expect(await agyModels(dir, failing, { timeoutMs: 5_000 })).toEqual([]);
+    expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // non-executable custom binary fails fast on spawn error instead of waiting for timeout
+    const nonExec = path.join(rtDir, "no-exec");
+    writeFileSync(nonExec, "not-a-program");
+    chmodSync(nonExec, 0o644);
+    const t0 = Date.now();
+    expect(await agyModels(dir, nonExec, { timeoutMs: 10_000 })).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(2_000);
   });
 });

@@ -229,11 +229,14 @@ func parseClaudeInitModels(_ list: Any?) -> [String] {
 }
 
 private let claudeModelsTtl: TimeInterval = 5 * 60
+private let claudeModelsFailBackoff: TimeInterval = 60
 private let claudeModelsLock = NSLock()
 private var claudeModelsCache: [String: (changed: Date?, at: Date, models: [String])] = [:]
+private var claudeModelsFailedAt: [String: Date] = [:]
+private var claudeModelsInflight: [String: DispatchGroup] = [:]
 
 /// Queries Claude Code's `initialize` control handshake for the account's live models (0 tokens, ~0.2 s), cached 5 min
-/// per (binary, home). With `probe: false`, returns only cached models.
+/// per (binary, home). Concurrent probes share one run and failures back off 60 s. With `probe: false`, returns only cached models.
 func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> [String] {
     let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     let changed = (try? FileManager.default.attributesOfItem(atPath: real))?[.modificationDate] as? Date
@@ -244,11 +247,34 @@ func claudeModels(binary path: String, home: URL? = nil, probe: Bool = true) -> 
         if !probe || now.timeIntervalSince(hit.at) < claudeModelsTtl { return hit.models }
     }
     guard probe else { return [] }
+    if let failedAt = claudeModelsLock.withLock({ claudeModelsFailedAt[key] }), now.timeIntervalSince(failedAt) < claudeModelsFailBackoff {
+        return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    }
+    let waitGroup: DispatchGroup? = claudeModelsLock.withLock {
+        if let existing = claudeModelsInflight[key] { return existing }
+        let g = DispatchGroup()
+        g.enter()
+        claudeModelsInflight[key] = g
+        return nil
+    }
+    if let waitGroup {
+        waitGroup.wait()
+        let fresh = claudeModelsLock.withLock { claudeModelsCache[key] }
+        return fresh.flatMap { $0.changed == changed ? $0.models : nil } ?? []
+    }
+    defer {
+        let g = claudeModelsLock.withLock { claudeModelsInflight.removeValue(forKey: key) }
+        g?.leave()
+    }
     let models = probeClaudeModels(binary: path, home: home)
     if !models.isEmpty {
-        claudeModelsLock.withLock { claudeModelsCache[key] = (changed, Date(), models) }
+        claudeModelsLock.withLock {
+            claudeModelsCache[key] = (changed, Date(), models)
+            claudeModelsFailedAt.removeValue(forKey: key)
+        }
         return models
     }
+    claudeModelsLock.withLock { claudeModelsFailedAt[key] = Date() }
     return hit.flatMap { $0.changed == changed ? $0.models : nil } ?? []
 }
 
@@ -256,9 +282,8 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", ""]
-    var env = withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path)
+    var env = claudeEnv(base: withBinaryOnPath(ProcessInfo.processInfo.environment, binary: path), home: home?.path ?? "")
     env["CLAUDECODE"] = nil
-    env["CLAUDE_CONFIG_DIR"] = home?.path
     process.environment = env
     let input = Pipe()
     let output = Pipe()
@@ -337,7 +362,7 @@ func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool
                 let models = codexModels(home: home.appendingPathComponent(".codex"))
                 if !models.isEmpty { row["models"] = models }
             } else if driver.id == "claude" {
-                let models = claudeModels(binary: path, home: nil, probe: probeModels)
+                let models = claudeModels(binary: path, home: nil, probe: probeModels && signIn)
                 if !models.isEmpty { row["models"] = models }
             }
         }
@@ -397,7 +422,7 @@ func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now:
     [
         "at": Int(now.timeIntervalSince1970 * 1000),
         "drivers": driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity),
-        "homes": homeReport(home: home, probeModels: probeModels),
+        "homes": homeReport(home: home, probeModels: probeModels && signIn),
         "machine": machineReport(),
     ]
 }

@@ -361,12 +361,13 @@ final class AcpRun {
     }
 
     /// Queries the agent's live model list via `initialize` (if not already done) + `session/new` without sending any prompt.
-    func listModels(timeout: TimeInterval = 30) throws -> [String] {
+    func listModels(timeout: TimeInterval = 15) throws -> [String] {
+        let deadline = Date().addingTimeInterval(timeout)
         if !initialized {
-            _ = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: timeout)
+            _ = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: max(0.1, deadline.timeIntervalSinceNow))
             initialized = true
         }
-        let created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": []], timeout: timeout)
+        let created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": []], timeout: max(0.1, deadline.timeIntervalSinceNow))
         let models = acpModelIds(from: created)
         availableModels = models
         return models

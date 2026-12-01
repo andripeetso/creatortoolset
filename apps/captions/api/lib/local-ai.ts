@@ -794,12 +794,19 @@ export function parseClaudeInitModels(list: unknown): string[] {
 
 const CLAUDE_MODELS_TTL_MS = 5 * 60_000;
 const CLAUDE_MODELS_PROBE_MS = 8_000;
+const CLAUDE_MODELS_FAIL_BACKOFF_MS = 60_000;
 const claudeModelCache = new Map<string, { bin: string; changed: number; at: number; models: string[] }>();
 const claudeModelInflight = new Map<string, Promise<string[]>>();
+const claudeModelFailedAt = new Map<string, number>();
 
 export function clearClaudeModelsCache(home?: string): void {
-  if (home === undefined) claudeModelCache.clear();
-  else claudeModelCache.delete(home);
+  if (home === undefined) {
+    claudeModelCache.clear();
+    claudeModelFailedAt.clear();
+  } else {
+    claudeModelCache.delete(home);
+    claudeModelFailedAt.delete(home);
+  }
 }
 
 /** Last live Claude model list read on this Mac for `home` (sync; empty when not read yet). */
@@ -809,7 +816,7 @@ export function claudeModelsCached(home?: string): string[] {
 
 /**
  * The models Claude Code's own `initialize` handshake reports for `home` on this Mac. Cached 5 min per
- * (binary mtime, home), deduplicated across concurrent callers. No prompt is sent (0 tokens).
+ * (binary mtime, home), deduplicated across concurrent callers, with a 60 s backoff after failed probes. No prompt is sent (0 tokens).
  */
 export async function claudeLoginModels(home?: string, opts: { force?: boolean; bin?: string } = {}): Promise<string[]> {
   const bin = opts.bin ?? (await binFor("claude"));
@@ -818,11 +825,18 @@ export async function claudeLoginModels(home?: string, opts: { force?: boolean; 
   const changed = changedAt(bin);
   const hit = claudeModelCache.get(key);
   if (!opts.force && hit && hit.bin === bin && hit.changed === changed && Date.now() - hit.at < CLAUDE_MODELS_TTL_MS) return hit.models;
+  const failedAt = claudeModelFailedAt.get(key);
+  if (!opts.force && failedAt !== undefined && Date.now() - failedAt < CLAUDE_MODELS_FAIL_BACKOFF_MS) return hit?.models ?? [];
   const live = claudeModelInflight.get(key);
   if (live) return live;
   const probeRun = probeClaudeModels(bin, home)
     .then((models) => {
-      if (models.length) claudeModelCache.set(key, { bin, changed, at: Date.now(), models });
+      if (models.length) {
+        claudeModelFailedAt.delete(key);
+        claudeModelCache.set(key, { bin, changed, at: Date.now(), models });
+      } else {
+        claudeModelFailedAt.set(key, Date.now());
+      }
       return models.length ? models : (hit?.models ?? []);
     })
     .finally(() => {
@@ -830,6 +844,21 @@ export async function claudeLoginModels(home?: string, opts: { force?: boolean; 
     });
   claudeModelInflight.set(key, probeRun);
   return probeRun;
+}
+
+/** String env overrides from `<home>/settings.json`'s `env` object (mirrors apps/mac ClaudeRequest.swift `homeEnv`). */
+function claudeHomeEnv(home: string): Record<string, string> {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(home, "settings.json"), "utf8")) as { env?: unknown };
+    if (!raw?.env || typeof raw.env !== "object") return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.env as Record<string, unknown>)) {
+      if (typeof v === "string" && k !== "ANTHROPIC_API_KEY") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
@@ -846,8 +875,15 @@ function probeClaudeModels(bin: string, home?: string): Promise<string[]> {
       }
       resolve(models);
     };
-    const env = folderEnv("claude", home, { ...process.env, PATH: toolPath(bin) });
-    delete env.CLAUDECODE;
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: toolPath(bin) };
+    for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CONFIG_DIR"]) delete env[k];
+    env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
+    env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+    if (home) {
+      Object.assign(env, claudeHomeEnv(home));
+      env.CLAUDE_CONFIG_DIR = home;
+    }
     const child = spawn(bin, ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--setting-sources", ""], {
       env,
       stdio: ["pipe", "pipe", "ignore"],

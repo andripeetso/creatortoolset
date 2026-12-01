@@ -229,10 +229,13 @@ function localModelsCached(inst: ProviderInstance): string[] {
   return [];
 }
 
+const isLocalInstance = (inst: ProviderInstance): boolean =>
+  serverKind() === "mac" && (!inst.device || isThisMachine(inst.device));
+
 /** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback. */
 export function modelsFor(inst: ProviderInstance): string[] {
   const reported = reportModelsFor(inst);
-  if (serverKind() === "mac" && (!inst.device || isThisMachine(inst.device) || !reported.length)) {
+  if (isLocalInstance(inst)) {
     const own = localModelsCached(inst);
     if (own.length) return own;
   }
@@ -246,8 +249,7 @@ export function modelsFor(inst: ProviderInstance): string[] {
  */
 export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean } = {}): Promise<string[]> {
   const reported = reportModelsFor(inst);
-  if (inst.device && !isThisMachine(inst.device) && reported.length) return reported;
-  if (serverKind() === "mac") {
+  if (isLocalInstance(inst)) {
     let own: string[] = [];
     if (inst.driver === "codex") own = codexLoginModels(inst.home);
     else if (inst.driver === "antigravity") own = await agyModels(undefined, inst.binaryPath, opts);
