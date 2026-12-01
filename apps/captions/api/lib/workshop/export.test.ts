@@ -244,14 +244,16 @@ describe("per-account obsidian settings", () => {
   it("reads active defaults from either the generic format or a plug-in, as a template", () => {
     const fromPlugin = defaultObsidianSettings();
     expect(fromPlugin.template).toBe("change: {{date}}\ndetails:\nselector.Status: {{status}}\nselector.Media: {{media}}");
-    expect(fromPlugin.media).toEqual({ reel: "🎞️ Reel", carousel: "🎪 Carousel", ad: "📢 Ad" });
+    // a kind the plug-in has no value for takes the generic one
+    expect(fromPlugin.media).toEqual({ reel: "🎞️ Reel", carousel: "🎪 Carousel", ad: "📢 Ad", youtube: "youtube", newsletter: "newsletter", thread: "thread", article: "article", free: "draft" });
+    expect(fromPlugin.dateFormat).toBe("YYYY-MM-DD");
     expect(fromPlugin.statuses.production).toBe("🎥 Filming");
 
     setObsidianStatusLabels(null);
     setObsidianFormat(null);
     const generic = defaultObsidianSettings();
     expect(generic.template).toBe("change: {{date}}\nstatus: {{status}}\nmedia: {{media}}");
-    expect(generic.media).toEqual({ reel: "reel", carousel: "carousel", ad: "ad" });
+    expect(generic.media).toMatchObject({ reel: "reel", carousel: "carousel", ad: "ad", youtube: "youtube", free: "draft" });
     expect(generic.statuses.production).toBe("Filming");
   });
 
@@ -262,7 +264,7 @@ describe("per-account obsidian settings", () => {
 
     expect(() => parseObsidianSettings({ ...base, template: "  " })).toThrow();
     expect(() => parseObsidianSettings({ ...base, template: "---\nstatus: {{status}}" })).toThrow();
-    expect(() => parseObsidianSettings({ ...base, media: { ...base.media, ad: "   " } })).toThrow();
+    expect(parseObsidianSettings({ ...base, media: { reel: "Video", ad: "   " } }).media).toMatchObject({ reel: "Video", carousel: "carousel", ad: "ad", youtube: "youtube" });
     expect(() => parseObsidianSettings({ ...base, statuses: { ...base.statuses, production: "line1\nline2" } })).toThrow();
 
     const parsed = parseObsidianSettings({
@@ -275,11 +277,35 @@ describe("per-account obsidian settings", () => {
     const pieces = obsidianPieces({ title: "Promo", status: "production" }, [reel, carousel, ad] as never, "2026-11-30", undefined, override);
     expect(pieces[0]!.markdown).toBe("---\ntype: script\ntags:\n  - workshop\n  - Video\nstage: \"🎥 Filming\"\nupdated: 2026-11-30\n---\nScript.\n");
     expect(pieces[1]!.media).toBe("Slides");
-    const titled = obsidianOverrideFrom({ ...parsed, template: "title: {{title}}" })!;
-    expect(obsidianPieces({ title: "Promo", status: "ready" }, [reel] as never, "2026-11-30", undefined, titled)[0]!.markdown).toBe("---\ntitle: Promo\n---\nScript.\n");
     expect(pieces[2]!.markdown).toContain("  - Paid Ad\n");
     expect(obsidianStatus("production", override.statuses)).toBe("🎥 Filming");
     expect(sessionStatusOf("🎥 Filming", override.statuses)).toBe("production");
+  });
+
+  it("fills every value a template names, dates by the account's format, and quotes a title YAML would misread", () => {
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const override = obsidianOverrideFrom(
+      parseObsidianSettings({
+        ...defaultObsidianSettings(),
+        dateFormat: "DD.MM.YYYY",
+        template: "title: {{title}}\nsaved: {{date}}\ncreated: {{created}}\nbrand: {{workspace}}\nhook: {{hook}}\nwords: {{words}}\ncaption: {{caption}}",
+      }),
+    )!;
+    const piece = { ...reel, blocks: [{ id: "b1", text: "Stop scrolling.\nThree stretches.", author: "user", at: 0 }], caption: { text: "Save this\nfor later", author: "user", at: 0 } };
+    const session = { title: "Mornings: the routine", status: "ready" as const, createdAt: Date.UTC(2026, 10, 3), workspace: "Tiny Acrobatics" };
+    expect(obsidianPieces(session, [piece] as never, "2026-11-30", undefined, override)[0]!.frontmatter).toBe(
+      '---\ntitle: "Mornings: the routine"\nsaved: 30.11.2026\ncreated: 03.11.2026\nbrand: Tiny Acrobatics\nhook: Stop scrolling.\nwords: 4\ncaption: "Save this\\nfor later"\n---\n',
+    );
+  });
+
+  it("every kind of piece becomes a note, with its own media value", () => {
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const youtube = { id: "y1", kind: "youtube", title: "YouTube script", blocks: [{ id: "b1", text: "Intro.\n\nPart one.", author: "user", at: 0 }] };
+    const notes = obsidianPieces({ title: "Launch", status: "ready" }, [reel, youtube] as never, "2026-11-30");
+    expect(notes.map((n) => n.filename)).toEqual(["Launch-Reel.md", "Launch-YouTube.md"]);
+    expect(notes[1]!.markdown).toBe("---\nchange: 2026-11-30\nstatus: Ready\nmedia: youtube\n---\nIntro.\n\nPart one.\n");
   });
 
   it("turns settings saved as property names into a template", () => {
@@ -304,7 +330,8 @@ describe("per-account obsidian settings", () => {
     expect(cfg.enabled).toBe(true);
     expect(cfg.customFrontmatter).toBe(true);
     expect(cfg.format?.template).toBe("updated: {{date}}");
-    expect(cfg.format?.media).toEqual({ reel: "Video", carousel: "🎪 Carousel", ad: "📢 Ad" });
+    expect(cfg.format?.media).toMatchObject({ reel: "Video", carousel: "🎪 Carousel", ad: "📢 Ad", article: "article" });
+    expect(cfg.format?.dateFormat).toBe("YYYY-MM-DD");
     expect(cfg.format?.statuses.production).toBe("Shooting");
     expect(cfg.format?.statuses.draft).toBe("💡 Idea");
     expect(cfg.format?.statuses.toPost).toBe("📤 Ready to post");

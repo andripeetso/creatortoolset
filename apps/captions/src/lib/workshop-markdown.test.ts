@@ -112,3 +112,21 @@ describe("pictures in a field", () => {
     expect(rangesIn([[0, 2]], 5, 4)).toEqual([]);
   });
 });
+
+describe("custom frontmatter", () => {
+  it("writes a day by a pattern, [text] as written", async () => {
+    const { formatDay } = await import("./workshop-markdown");
+    expect(formatDay("2026-12-01", "YYYY-MM-DD")).toBe("2026-12-01");
+    expect(formatDay("2026-12-01", "D.M.YY")).toBe("1.12.26");
+    expect(formatDay("2026-12-01", "dddd, D MMMM YYYY")).toBe("Tuesday, 1 December 2026");
+    expect(formatDay("2026-03-05", "[Day] DD, ddd MMM")).toBe("Day 05, Thu Mar");
+  });
+
+  it("fills a template, quoting a whole value only where YAML needs it, and leaves an unknown name as written", async () => {
+    const { fillFrontmatter } = await import("./workshop-markdown");
+    const vars = { title: "Why: sleep matters", media: "🎞️ Reel", caption: "one\ntwo", hook: "", status: "✅ Published", tag: "#first" };
+    expect(fillFrontmatter("title: {{title}}\ntags:\n  - {{media}}\n  - {{tag}}\nabout: on {{title}} here\ncap: {{caption}}\nhook: {{hook}}\nbad: {{nope}}\nselector.Status: {{status}}", vars)).toBe(
+      'title: "Why: sleep matters"\ntags:\n  - 🎞️ Reel\n  - "#first"\nabout: on Why: sleep matters here\ncap: "one\\ntwo"\nhook:\nbad: {{nope}}\nselector.Status: ✅ Published',
+    );
+  });
+});

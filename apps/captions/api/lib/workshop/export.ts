@@ -1,11 +1,12 @@
 import { SESSION_STATUSES, type DocKind, type DraftKind, type DraftMeta, type Document, type ImageRef, type SessionMeta, type SessionStatus } from "./types";
-import { PICTURE_TOKEN, carouselObsidianMarkdown, frontmatterBlock, obsidianFilename, pictureIds, reelObsidianMarkdown } from "../../../src/lib/workshop-markdown";
+import { DAY_FORMAT, PICTURE_TOKEN, carouselObsidianMarkdown, fillFrontmatter, formatDay, frontmatterBlock, obsidianFilename, pictureIds, reelObsidianMarkdown, type FrontmatterValue } from "../../../src/lib/workshop-markdown";
 import { PICTURE_EXT } from "./pictures";
 
-export type ObsidianKind = "reel" | "carousel" | "ad";
-export const OBSIDIAN_KINDS: readonly ObsidianKind[] = ["reel", "carousel", "ad"];
+/** Every kind of piece becomes a note (Notes is not a piece). */
+export type ObsidianKind = Exclude<DocKind, "notes">;
+export const OBSIDIAN_KINDS: readonly ObsidianKind[] = ["reel", "carousel", "ad", "youtube", "newsletter", "thread", "article", "free"];
 
-const KIND_SUFFIX: Record<ObsidianKind, string> = { reel: "Reel", carousel: "Carousel", ad: "Ad" };
+const KIND_SUFFIX: Record<ObsidianKind, string> = { reel: "Reel", carousel: "Carousel", ad: "Ad", youtube: "YouTube", newsletter: "Newsletter", thread: "Thread", article: "Article", free: "Draft" };
 
 /**
  * The note's frontmatter: the vault's property names, the values the media property takes, and the lines in their order.
@@ -13,18 +14,20 @@ const KIND_SUFFIX: Record<ObsidianKind, string> = { reel: "Reel", carousel: "Car
  * it in Export → Edit exports….
  */
 export interface ObsidianFormat {
-  /** The media property's value for each kind of piece (`ad` falls back to `"ad"` when a plug-in omits it). */
-  media: Record<"reel" | "carousel", string> & Partial<Record<"ad", string>>;
+  /** The media property's value for each kind of piece (a kind a plug-in omits takes the generic value). */
+  media: Record<"reel" | "carousel", string> & Partial<Record<ObsidianKind, string>>;
   /** A piece's frontmatter lines in order, [property, value]; "" writes the property alone. `media` is the value for its kind. */
   frontmatter: (piece: { kind: ObsidianKind; day: string; status: string; media: string }) => Array<[string, string]>;
 }
 
 /**
  * Per-account Obsidian frontmatter settings (Settings → Content Workshop): the frontmatter as the vault writes it, with
- * {{date}}, {{status}}, {{media}} and {{title}} filled in per note, plus the values status and media take (read back on sync).
+ * its values (FRONTMATTER_VALUES: {{date}}, {{status}}, {{media}}, {{title}} …) filled in per note, how a date is written
+ * (formatDay), plus the values status and media take (read back on sync).
  */
 export interface ObsidianSettings {
   template: string;
+  dateFormat: string;
   media: Record<ObsidianKind, string>;
   statuses: Record<SessionStatus, string>;
 }
@@ -34,10 +37,13 @@ export interface ObsidianOverride {
   statuses: Map<string, string>;
   /** The account's frontmatter template; set, it replaces format.frontmatter. */
   template?: string;
+  dateFormat?: string;
 }
 
+const GENERIC_MEDIA: Record<ObsidianKind, string> = { reel: "reel", carousel: "carousel", ad: "ad", youtube: "youtube", newsletter: "newsletter", thread: "thread", article: "article", free: "draft" };
+
 const GENERIC_FORMAT: ObsidianFormat = {
-  media: { reel: "reel", carousel: "carousel", ad: "ad" },
+  media: GENERIC_MEDIA,
   frontmatter: ({ day, status, media }) => [
     ["change", day],
     ["status", status],
@@ -77,13 +83,8 @@ export function setObsidianStatusLabels(labels: Record<string, string> | null): 
 const PLACEHOLDERS = { day: "{{date}}", status: "{{status}}", media: "{{media}}" } as const;
 
 /** The template filled in for one note, as a frontmatter block. */
-export function templateHead(template: string, piece: { day: string; status: string; media: string; title: string }): string {
-  const body = template
-    .replaceAll(PLACEHOLDERS.day, piece.day)
-    .replaceAll(PLACEHOLDERS.status, piece.status)
-    .replaceAll(PLACEHOLDERS.media, piece.media)
-    .replaceAll("{{title}}", piece.title);
-  return `---\n${body}\n---\n`;
+export function templateHead(template: string, vars: Record<FrontmatterValue, string>): string {
+  return `---\n${fillFrontmatter(template, vars)}\n---\n`;
 }
 
 /** Current effective settings (plug-in format if installed, else generic), used to seed the Settings form. */
@@ -93,11 +94,8 @@ export function defaultObsidianSettings(): ObsidianSettings {
   const lines = format.frontmatter({ kind: "reel", ...PLACEHOLDERS });
   return {
     template: frontmatterBlock(lines).slice(4, -5),
-    media: {
-      reel: format.media.reel,
-      carousel: format.media.carousel,
-      ad: format.media.ad ?? GENERIC_FORMAT.media.ad!,
-    },
+    dateFormat: DAY_FORMAT,
+    media: Object.fromEntries(OBSIDIAN_KINDS.map((k) => [k, format.media[k] ?? GENERIC_MEDIA[k]])) as Record<ObsidianKind, string>,
     statuses,
   };
 }
@@ -131,12 +129,9 @@ export function parseObsidianSettings(raw: unknown): ObsidianSettings {
   if (template.length > 4000) throw new Error("Frontmatter is too long");
   if (/^---\s*$/m.test(template)) throw new Error("Leave out the --- lines");
   const rawMedia = (r.media && typeof r.media === "object" ? r.media : {}) as Record<string, unknown>;
-  const media = {} as Record<ObsidianKind, string>;
-  for (const kind of OBSIDIAN_KINDS) {
-    const v = cleanVal(rawMedia[kind]);
-    if (!v) throw new Error("Fill in a media value for reel, carousel and ad");
-    media[kind] = v;
-  }
+  // a kind left empty (or one a page from before it existed never sent) keeps its default
+  const media = defaultObsidianSettings().media;
+  for (const kind of OBSIDIAN_KINDS) media[kind] = cleanVal(rawMedia[kind]) || media[kind];
   const rawStatuses = (r.statuses && typeof r.statuses === "object" ? r.statuses : {}) as Record<string, unknown>;
   const statuses = {} as Record<SessionStatus, string>;
   for (const s of SESSION_STATUSES) {
@@ -144,7 +139,7 @@ export function parseObsidianSettings(raw: unknown): ObsidianSettings {
     if (!v) throw new Error("Fill in a value for every status");
     statuses[s] = v;
   }
-  return { template, media, statuses };
+  return { template, dateFormat: cleanVal(r.dateFormat) || DAY_FORMAT, media, statuses };
 }
 
 /** Per-account Obsidian export switches and saved custom frontmatter. */
@@ -170,7 +165,8 @@ export function normalizeObsidianConfig(raw: unknown, hasCustomExports = false):
     const statuses = { ...base.statuses };
     for (const s of SESSION_STATUSES) if (typeof f.statuses?.[s] === "string" && f.statuses[s].trim()) statuses[s] = f.statuses[s];
     const template = typeof f.template === "string" && f.template.trim() ? f.template : (legacyTemplate(f) ?? base.template);
-    format = { template, media, statuses };
+    const dateFormat = typeof f.dateFormat === "string" && f.dateFormat.trim() ? f.dateFormat : base.dateFormat;
+    format = { template, dateFormat, media, statuses };
   }
   return {
     enabled: r.enabled === true,
@@ -186,6 +182,7 @@ export function obsidianOverrideFrom(settings: ObsidianSettings | null): Obsidia
     statuses: new Map(Object.entries(settings.statuses)),
     format: { media: settings.media, frontmatter: GENERIC_FORMAT.frontmatter },
     template: settings.template,
+    dateFormat: settings.dateFormat,
   };
 }
 
@@ -209,12 +206,15 @@ export function sessionStatusOf(obsidian: string, labels?: Map<string, string>):
  */
 type ObsidianNote = { filename: string; markdown: string; pictures: Array<{ id: string; file: string; type: ImageRef["type"] }> };
 
+/** What a note is made from: the project's title and status, and for a template's {{created}} and {{workspace}} its start and its workspace's name. */
+type NoteSession = Pick<SessionMeta, "title" | "status"> & { createdAt?: number; workspace?: string };
+
 /**
- * The session's pieces as Obsidian notes, one file each: the first reel, carousel and ad with words.
+ * The session's pieces as Obsidian notes, one file each: the first of each kind (reel, carousel, ad, YouTube script …) with words.
  * One piece: `<title>.md`. Several: `<title>-Reel.md`, `<title>-Carousel.md`, `<title>-Ad.md`.
  */
 export function obsidianExports(
-  session: Pick<SessionMeta, "title" | "status">,
+  session: NoteSession,
   docs: Document[],
   day: string,
   types: Map<string, ImageRef["type"]> = new Map(),
@@ -229,7 +229,7 @@ export type ObsidianPiece = ObsidianNote & { kind: ObsidianKind; media: string; 
 const FRONTMATTER = /^---\n[\s\S]*?\n---\n/;
 
 export function obsidianPieces(
-  session: Pick<SessionMeta, "title" | "status">,
+  session: NoteSession,
   docs: Document[],
   day: string,
   types: Map<string, ImageRef["type"]> = new Map(),
@@ -256,22 +256,38 @@ export function obsidianPieces(
     }
     // a picture that is gone leaves nothing behind
     const swap = (text: string) => text.replace(PICTURE_TOKEN, (_all, _alt: string, id: string) => (embed.has(id) ? `![[${embed.get(id)}]]` : ""));
-    const media = activeFormat.media[kind] ?? GENERIC_FORMAT.media[kind]!;
-    const piece = { kind, day, status: obsidianStatus(session.status, activeStatuses), media };
-    const head = override?.template ? templateHead(override.template, { ...piece, title: session.title }) : frontmatterBlock(activeFormat.frontmatter(piece));
+    const media = activeFormat.media[kind] ?? GENERIC_MEDIA[kind];
+    const status = obsidianStatus(session.status, activeStatuses);
     const blocks = doc.blocks.map((b) => ({ text: swap(b.text) }));
-    // carousel slides and ad versions both separate blocks with --- (a single version writes no ---)
+    const caption = doc.caption?.text.trim() ?? "";
+    let head: string;
+    if (override?.template) {
+      const dateFormat = override.dateFormat ?? DAY_FORMAT;
+      const plain = texts.map((t) => t.replace(PICTURE_TOKEN, "").trim()).filter(Boolean);
+      head = templateHead(override.template, {
+        date: formatDay(day, dateFormat),
+        created: formatDay(session.createdAt ? new Date(session.createdAt).toISOString().slice(0, 10) : day, dateFormat),
+        status,
+        media,
+        title: session.title,
+        workspace: session.workspace ?? "",
+        hook: plain[0]?.split("\n")[0] ?? "",
+        caption,
+        words: String(plain.join(" ").split(/\s+/).filter(Boolean).length),
+      });
+    } else head = frontmatterBlock(activeFormat.frontmatter({ kind, day, status, media }));
+    // carousel slides and ad versions both separate blocks with --- (a single version writes no ---); every other kind is its paragraphs
     const markdown =
-      kind === "reel"
-        ? reelObsidianMarkdown({ head, hooks: doc.hooks ? doc.hooks.map((h) => ({ text: swap(h.text) })) : null, blocks })
-        : carouselObsidianMarkdown({ head, blocks });
-    return { filename: `${stem}.md`, markdown, pictures, kind, media, caption: doc.caption?.text.trim() ?? "", body: markdown.replace(FRONTMATTER, ""), frontmatter: head };
+      kind === "carousel" || kind === "ad"
+        ? carouselObsidianMarkdown({ head, blocks })
+        : reelObsidianMarkdown({ head, hooks: kind === "reel" && doc.hooks ? doc.hooks.map((h) => ({ text: swap(h.text) })) : null, blocks });
+    return { filename: `${stem}.md`, markdown, pictures, kind, media, caption, body: markdown.replace(FRONTMATTER, ""), frontmatter: head };
   });
 }
 
 /** The reel's note alone (one-piece sessions name it `<title>.md`). */
 export function obsidianReelExport(
-  session: Pick<SessionMeta, "title" | "status">,
+  session: NoteSession,
   docs: Document[],
   day: string,
   types: Map<string, ImageRef["type"]> = new Map(),

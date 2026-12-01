@@ -64,9 +64,12 @@ Code: `api/workshop.ts` (routes), `api/lib/workshop/notes.ts` (rules, templates,
 - Settings → Content Workshop (`GET/PUT/DELETE /api/workshop/obsidian-format`, `$DATA_DIR/workshop/exports/<user>.obsidian.json`):
   **Obsidian exports** (off by default; on if custom exports already exist) switches the Workshop Export menu from plain
   Markdown (`export.md`) to Obsidian Markdown (`obsidian.md`) plus custom exports (`Edit exports…`). **Custom frontmatter**
-  (off by default) is the frontmatter written as is, any YAML, with `{{date}}`, `{{status}}`, `{{media}}` and `{{title}}` filled in (chips insert them by click or drag), plus the
-  value each status and kind (Reel, Carousel, Ad) takes; Obsidian Markdown, `{{frontmatter}}` in custom exports and plugin
-  status sync use it. Settings saved before the template become one (`legacyTemplate`).
+  (off by default) is the frontmatter written as is, any YAML, with the values of `FRONTMATTER_VALUES` filled in (`{{date}}`,
+  `{{created}}`, `{{status}}`, `{{media}}`, `{{title}}`, `{{workspace}}`, `{{hook}}`, `{{caption}}`, `{{words}}`; chips insert
+  them by click or drag, and a whole value is quoted where YAML needs it, `fillFrontmatter`). A chip's arrow opens what the
+  value takes: the date format (`formatDay`), the value of each status, and of each kind of piece. Obsidian Markdown,
+  `{{frontmatter}}` in custom exports and plugin status sync use it. Every kind of piece with words becomes a note, not
+  only a reel, carousel or ad. Settings saved before the template become one (`legacyTemplate`).
 - Exports (Export → Edit exports…, `$DATA_DIR/workshop/exports/<user>.json`): the built-in Obsidian Markdown first, then the
   account's own, each with a name, target (`download` or `plugin`), folder, file name pattern and template.
   Placeholders `{{title}} {{status}} {{media}} {{frontmatter}} {{body}} {{caption}} {{date}}`.

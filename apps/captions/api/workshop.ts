@@ -4373,6 +4373,8 @@ const storedObsidianConfig = async (username: string): Promise<ObsidianAccountCo
   const existing = (await readJson<WorkshopExport[]>(exportsFile(username))) ?? [];
   return normalizeObsidianConfig(null, existing.length > 0);
 };
+/** The name of the session's workspace, for a frontmatter template's {{workspace}}. */
+const workspaceName = async (meta: SessionMeta, user: SessionUser) => (meta.projectId ? ((await readProject(meta.projectId, user))?.name ?? "") : "");
 const obsidianOverrideFor = async (username: string) => {
   const cfg = await storedObsidianConfig(username);
   return cfg.enabled && cfg.customFrontmatter && cfg.format ? obsidianOverrideFrom(cfg.format) : undefined;
@@ -4389,12 +4391,12 @@ workshopApp.get("/sessions/:id/obsidian.md", async (c) => {
   // one note per piece (reel, carousel, ad): `part` picks one; without it, a session with several says how many
   const types = await pieceTypes(meta.id, docs);
   const override = await obsidianOverrideFor(user.username);
-  if (!obsidianExports(meta, docs, day, types, override).length) return c.json({ error: "This project has no reel, carousel or ad with words" }, 400);
+  if (!obsidianExports(meta, docs, day, types, override).length) return c.json({ error: "This project has no piece with words" }, 400);
   // the note says what a share would make it (In Production, not the Ready it had in the Workshop); this read shows
   // that without moving the session: the share route does the move
   const stored = meta.status ?? "draft";
   const status: SessionStatus = ["draft", "writing", "ready"].includes(stored) ? "production" : stored;
-  const notes = obsidianExports({ ...meta, status }, docs, day, types, override);
+  const notes = obsidianExports({ ...meta, status, workspace: await workspaceName(meta, user) }, docs, day, types, override);
   const part = Number(c.req.query("part") ?? (notes.length > 1 ? NaN : 0));
   if (!Number.isInteger(part)) return c.json({ parts: notes.map((n) => n.filename) });
   const out = notes[part];
@@ -4454,7 +4456,7 @@ async function sessionFromNote(
   notePath: string,
   mtime: number,
   status: SessionStatus | undefined,
-  mediaLabels?: Partial<Record<"reel" | "carousel" | "ad", string>>,
+  mediaLabels?: Partial<Record<Exclude<DocKind, "notes">, string>>,
 ): Promise<SessionMeta> {
   const now = Date.now();
   const id = randomUUID();
@@ -4516,7 +4518,7 @@ workshopApp.put("/notes", async (c) => {
       { touch: false },
     );
   } else if (body?.create === "send" || (status && SYNCED_STATUSES.includes(status))) {
-    meta = await sessionFromNote(user, body!, notePath, mtime, status, override?.format.media);
+    meta = await sessionFromNote(user, body!, notePath, mtime, status, override?.format.media ?? defaultObsidianSettings().media);
   }
   // no session for this note (it is not one of the synced statuses, and nobody pressed send): nothing made
   if (!meta) return c.json({ id: null, url: null });
@@ -4622,9 +4624,9 @@ workshopApp.post("/sessions/:id/export/:exportId", async (c) => {
   const docs = await listDocs(meta.id);
   const types = await pieceTypes(meta.id, docs);
   const override = await obsidianOverrideFor(user.username);
-  if (!obsidianPieces(meta, docs, day, types, override).length) return c.json({ error: "This project has no reel, carousel or ad with words" }, 400);
+  if (!obsidianPieces(meta, docs, day, types, override).length) return c.json({ error: "This project has no piece with words" }, 400);
   const status = await sharedForProduction(meta);
-  const files = obsidianPieces({ ...meta, status }, docs, day, types, override).map((piece) => {
+  const files = obsidianPieces({ ...meta, status, workspace: await workspaceName(meta, user) }, docs, day, types, override).map((piece) => {
     const vars = exportVars(piece, status, day, override?.statuses);
     const name = exportFile(exp, vars);
     // the built-in is the note itself (its frontmatter comes from the vault's format); a custom export fills its template

@@ -1,59 +1,73 @@
-import { useEffect, useRef, useState } from "react";
-import { RotateCcw } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { localDay } from "@/components/workshop/ExportMarkdown";
 import {
+  DOC_KINDS,
   getObsidianFormat,
   resetObsidianFormat,
   saveObsidianFormat,
   SESSION_STATUSES,
   type ObsidianFormatResponse,
   type ObsidianFormatSettings,
-  type ObsidianKind,
 } from "@/lib/workshop";
+import { fillFrontmatter, formatDay, FRONTMATTER_VALUES, type FrontmatterValue } from "@/lib/workshop-markdown";
 import { Card, LoadingRow, markSave, Notice, Row, saveFailed, Section } from "./ui";
 import { msg } from "./helpers";
 
-const KINDS: Array<{ id: ObsidianKind; label: string }> = [
-  { id: "reel", label: "Reel" },
-  { id: "carousel", label: "Carousel" },
-  { id: "ad", label: "Ad" },
-];
+/** The chip of each value a note fills in. */
+const VALUE_LABEL: Record<FrontmatterValue, string> = {
+  date: "Date",
+  created: "Created",
+  status: "Status",
+  media: "Media",
+  title: "Title",
+  workspace: "Workspace",
+  hook: "Hook",
+  caption: "Post description",
+  words: "Words",
+};
+const TOKEN_RE = new RegExp(`(\\{\\{(?:${FRONTMATTER_VALUES.join("|")})\\}\\})`, "g");
+const DATE_FORMATS = ["YYYY-MM-DD", "DD.MM.YYYY", "DD/MM/YYYY", "MM/DD/YYYY", "D MMMM YYYY", "MMM D, YYYY"];
 
 /** One label beside its value: Workshop word on the left, the vault's word on the right. */
 function ValueRow({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   return (
     <label className="contents">
       <span className="truncate text-xs text-muted-foreground">{label}</span>
-      <Input value={value} onChange={(ev) => onChange(ev.target.value)} required aria-label={label} className="h-7 text-xs" />
+      <Input value={value} onChange={(ev) => onChange(ev.target.value)} aria-label={label} className="h-7 text-xs" />
     </label>
   );
 }
 
-/** The values a note fills in: the token, its chip, and the sample the preview shows. */
-const TOKENS = [
-  { token: "{{date}}", label: "Date" },
-  { token: "{{status}}", label: "Status" },
-  { token: "{{media}}", label: "Media" },
-  { token: "{{title}}", label: "Title" },
-] as const;
-const TOKEN_RE = /(\{\{(?:date|status|media|title)\}\})/g;
-
 /** The template as one note would get it: a reel being filmed, saved today. */
 function previewOf(f: ObsidianFormatSettings): string {
-  const sample: Record<string, string> = {
-    "{{date}}": new Date().toISOString().slice(0, 10),
-    "{{status}}": f.statuses.production,
-    "{{media}}": f.media.reel,
-    "{{title}}": "Morning routine",
+  const today = formatDay(localDay(), f.dateFormat);
+  const sample: Record<FrontmatterValue, string> = {
+    date: today,
+    created: today,
+    status: f.statuses.production,
+    media: f.media.reel,
+    title: "Morning routine",
+    workspace: "Tiny Acrobatics",
+    hook: "Three stretches before breakfast",
+    caption: "Three stretches before breakfast. Save it for tomorrow morning.",
+    words: "142",
   };
-  return `---\n${f.template.replace(TOKEN_RE, (t) => sample[t] ?? t)}\n---`;
+  return `---\n${fillFrontmatter(f.template, sample)}\n---`;
 }
 
-/** The template field: values go in by click (at the cursor) or by drag, and show as marked chips in the text. */
-function TemplateField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+const CHIP = "bg-violet-500/10 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300";
+
+/**
+ * The template field: values go in by click (at the cursor) or by drag, and show marked in the text. A value with
+ * something to set (`options`) opens it from the arrow on its chip.
+ */
+function TemplateField({ value, onChange, options }: { value: string; onChange: (v: string) => void; options: Partial<Record<FrontmatterValue, { title: string; body: ReactNode }>> }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const insert = (token: string) => {
     const el = ref.current;
@@ -70,19 +84,37 @@ function TemplateField({ value, onChange }: { value: string; onChange: (v: strin
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-1.5">
-        {TOKENS.map((t) => (
-          <button
-            key={t.token}
-            type="button"
-            draggable
-            onDragStart={(ev) => ev.dataTransfer.setData("text/plain", t.token)}
-            onClick={() => insert(t.token)}
-            title={`Insert ${t.token}`}
-            className="cursor-grab rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 hover:bg-violet-500/20 dark:text-violet-300 active:cursor-grabbing"
-          >
-            {t.label}
-          </button>
-        ))}
+        {FRONTMATTER_VALUES.map((name) => {
+          const token = `{{${name}}}`;
+          const opts = options[name];
+          return (
+            <span key={name} className="inline-flex items-stretch overflow-hidden rounded-full border border-violet-500/30">
+              <button
+                type="button"
+                draggable
+                onDragStart={(ev) => ev.dataTransfer.setData("text/plain", token)}
+                onClick={() => insert(token)}
+                title={`Insert ${token}`}
+                className={`cursor-grab py-0.5 pl-2 active:cursor-grabbing ${opts ? "pr-1.5" : "pr-2"} ${CHIP}`}
+              >
+                {VALUE_LABEL[name]}
+              </button>
+              {opts && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button type="button" aria-label={opts.title} title={opts.title} className={`border-l border-violet-500/30 pl-1 pr-1.5 ${CHIP}`}>
+                      <ChevronDown className="size-3" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-80 space-y-2 p-3">
+                    <div className="text-xs font-medium text-foreground">{opts.title}</div>
+                    {opts.body}
+                  </PopoverContent>
+                </Popover>
+              )}
+            </span>
+          );
+        })}
       </div>
       <div className="relative rounded-md bg-background dark:bg-input/30">
         <div aria-hidden className={`pointer-events-none absolute inset-0 overflow-hidden rounded-md border border-transparent text-foreground ${box}`}>
@@ -210,21 +242,54 @@ export function ObsidianSettings() {
                   saveFormat();
                 }}
               >
-                <TemplateField value={draft.template} onChange={(template) => edit({ ...draft, template })} />
-                <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
-                  <div className="grid grid-cols-[7rem_1fr] items-center gap-x-2 gap-y-1">
-                    <span className="col-span-2 text-xs font-medium text-foreground">{"{{status}}"}</span>
-                    {SESSION_STATUSES.map((s) => (
-                      <ValueRow key={s.id} label={s.label} value={draft.statuses[s.id]} onChange={(v) => edit({ ...draft, statuses: { ...draft.statuses, [s.id]: v } })} />
-                    ))}
-                  </div>
-                  <div className="grid grid-cols-[7rem_1fr] content-start items-center gap-x-2 gap-y-1">
-                    <span className="col-span-2 text-xs font-medium text-foreground">{"{{media}}"}</span>
-                    {KINDS.map((k) => (
-                      <ValueRow key={k.id} label={k.label} value={draft.media[k.id]} onChange={(v) => edit({ ...draft, media: { ...draft.media, [k.id]: v } })} />
-                    ))}
-                  </div>
-                </div>
+                <TemplateField
+                  value={draft.template}
+                  onChange={(template) => edit({ ...draft, template })}
+                  options={{
+                    date: {
+                      title: "Date format",
+                      body: (
+                        <>
+                          <Input value={draft.dateFormat} onChange={(ev) => edit({ ...draft, dateFormat: ev.target.value })} spellCheck={false} aria-label="Date format" className="h-7 font-mono text-xs" />
+                          <div className="grid grid-cols-2 gap-1">
+                            {DATE_FORMATS.map((f) => (
+                              <button
+                                key={f}
+                                type="button"
+                                aria-pressed={draft.dateFormat === f}
+                                onClick={() => edit({ ...draft, dateFormat: f })}
+                                className="rounded-md border border-border px-2 py-1 text-left text-xs text-foreground hover:bg-muted aria-pressed:border-violet-500 aria-pressed:bg-violet-500/10"
+                              >
+                                {formatDay(localDay(), f)}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">YYYY year, MM month, DD day, MMMM month name, dddd weekday.</p>
+                        </>
+                      ),
+                    },
+                    status: {
+                      title: "Status values",
+                      body: (
+                        <div className="grid grid-cols-[7rem_1fr] items-center gap-x-2 gap-y-1">
+                          {SESSION_STATUSES.map((s) => (
+                            <ValueRow key={s.id} label={s.label} value={draft.statuses[s.id]} onChange={(v) => edit({ ...draft, statuses: { ...draft.statuses, [s.id]: v } })} />
+                          ))}
+                        </div>
+                      ),
+                    },
+                    media: {
+                      title: "Media values",
+                      body: (
+                        <div className="grid grid-cols-[7rem_1fr] items-center gap-x-2 gap-y-1">
+                          {DOC_KINDS.map((k) => (
+                            <ValueRow key={k.id} label={k.label} value={draft.media[k.id]} onChange={(v) => edit({ ...draft, media: { ...draft.media, [k.id]: v } })} />
+                          ))}
+                        </div>
+                      ),
+                    },
+                  }}
+                />
                 <div className="space-y-1">
                   <span className="block text-xs font-medium text-foreground">Preview</span>
                   <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs leading-5 text-foreground">{previewOf(draft)}</pre>

@@ -6,7 +6,7 @@ import { exportUrl, fetchExportMarkdown, getObsidianFormat, listExports, OBSIDIA
 import { ExportsEditor } from "./ExportsEditor";
 
 /** Today in the owner's time zone, for the note's frontmatter. */
-function localDay(): string {
+export function localDay(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;

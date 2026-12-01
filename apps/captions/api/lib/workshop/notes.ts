@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { DraftKind, SessionStatus } from "./types";
+import type { DocKind, SessionStatus } from "./types";
 import { blocksFromMarkdown } from "./doc";
 import { okId } from "./validate";
 import { OBSIDIAN_TEMPLATE } from "../../../src/lib/workshop-markdown";
 
 /** Obsidian sync and custom exports: the pure parts (the routes are in api/workshop.ts). */
+
+type PieceKind = Exclude<DocKind, "notes">;
 
 /** A note with one of these statuses makes its session without a click; any other needs "send" (the plugin's button). */
 export const SYNCED_STATUSES: SessionStatus[] = ["ready", "production", "editing"];
@@ -78,24 +80,23 @@ export interface PendingExport {
 }
 
 /**
- * The Workshop piece a note becomes, from its text (frontmatter dropped) and its media property: Reel is a reel (its
- * leading `// hook` lines are hooks, the rest the script), Carousel a carousel (slides apart by `---`), Ad an ad
- * (versions apart by `---`), anything else a free piece (paragraphs). `blocks` are the texts as they go in.
+ * The Workshop piece a note becomes, from its text (frontmatter dropped) and its media property: the kind whose media value
+ * it is (`mediaLabels`), else by its word: Reel is a reel (its leading `// hook` lines are hooks, the rest the script),
+ * Carousel a carousel (slides apart by `---`), Ad an ad (versions apart by `---`), anything else a free piece. Every other
+ * kind is its paragraphs. `blocks` are the texts as they go in.
  */
 export function pieceFromNote(
   markdown: string,
   media: string,
-  mediaLabels?: Partial<Record<"reel" | "carousel" | "ad", string>>,
-): { kind: DraftKind; hooks: string[]; blocks: string[] } {
+  mediaLabels?: Partial<Record<PieceKind, string>>,
+): { kind: PieceKind; hooks: string[]; blocks: string[] } {
   const trimmed = media.trim();
-  const byLabel = trimmed
-    ? (["reel", "carousel", "ad"] as const).find((k) => mediaLabels?.[k]?.trim() === trimmed)
-    : undefined;
-  const kind: DraftKind =
+  const byLabel = trimmed ? (Object.keys(mediaLabels ?? {}) as PieceKind[]).find((k) => mediaLabels?.[k]?.trim() === trimmed) : undefined;
+  const kind: PieceKind =
     byLabel ?? (/reel/i.test(media) ? "reel" : /carousel/i.test(media) ? "carousel" : /\bad\b/i.test(media) ? "ad" : "free");
   const body = markdown.replace(/\r\n/g, "\n").replace(/^---\n(?:[\s\S]*?\n)??---\n/, "").trim();
   if (kind === "carousel" || kind === "ad") return { kind, hooks: [], blocks: body.split(/\n\s*---\s*\n/).map((s) => s.trim()).filter(Boolean) };
-  if (kind === "free") return { kind, hooks: [], blocks: blocksFromMarkdown(body) };
+  if (kind !== "reel") return { kind, hooks: [], blocks: blocksFromMarkdown(body) };
   const [first = "", ...rest] = body.split(/\n\s*\n/);
   const hooked = first.startsWith("// ") && first.split("\n").every((l) => l.startsWith("// "));
   const hooks = hooked ? first.split("\n").map((l) => l.slice(3).trim()).filter(Boolean) : [];

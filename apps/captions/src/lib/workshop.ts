@@ -534,11 +534,12 @@ export interface WorkshopExport {
   filename: string;
   template: string;
 }
-export type ObsidianKind = "reel" | "carousel" | "ad";
+export type ObsidianKind = Exclude<DocKind, "notes">;
 
 /** Per-account Obsidian frontmatter: the template ({{date}}, {{status}}, {{media}}) and the values status and media take. */
 export interface ObsidianFormatSettings {
   template: string;
+  dateFormat: string;
   media: Record<ObsidianKind, string>;
   statuses: Record<SessionStatus, string>;
 }

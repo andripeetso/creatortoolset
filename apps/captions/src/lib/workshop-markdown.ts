@@ -144,6 +144,54 @@ export function frontmatterBlock(lines: Array<[string, string]>): string {
   return `---\n${lines.map(([key, value]) => (value ? `${key}: ${value}` : `${key}:`)).join("\n")}\n---\n`;
 }
 
+/** The values a custom frontmatter template can name, as `{{name}}`. */
+export const FRONTMATTER_VALUES = ["date", "created", "status", "media", "title", "workspace", "hook", "caption", "words"] as const;
+export type FrontmatterValue = (typeof FRONTMATTER_VALUES)[number];
+
+export const DAY_FORMAT = "YYYY-MM-DD";
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/** A day (YYYY-MM-DD) written by a pattern: YYYY YY MMMM MMM MM M DD D dddd ddd, and [text] as written. */
+export function formatDay(day: string, pattern: string): string {
+  const [y = 0, m = 1, d = 1] = day.split("-").map(Number);
+  const month = MONTHS[m - 1] ?? "";
+  const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] ?? "";
+  const parts: Record<string, string> = {
+    YYYY: String(y),
+    YY: String(y).slice(-2),
+    MMMM: month,
+    MMM: month.slice(0, 3),
+    MM: String(m).padStart(2, "0"),
+    M: String(m),
+    DD: String(d).padStart(2, "0"),
+    D: String(d),
+    dddd: weekday,
+    ddd: weekday.slice(0, 3),
+  };
+  return pattern.replace(/\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd/g, (t, text?: string) => text ?? parts[t]!);
+}
+
+/** A property's whole value: quoted only when YAML would read the plain text as something else. */
+const yamlValue = (v: string) => (/^[-?:,[\]{}#&*!|>'"%@`]|:\s|:$|\s#|\n/.test(v) ? JSON.stringify(v) : v);
+
+/**
+ * A frontmatter template filled in: `{{name}}` from `vars`; a name with no value stays as written, so a typo shows.
+ * A value that is a property's whole value (`key: {{title}}`, `- {{title}}`) is quoted when it needs it.
+ */
+export function fillFrontmatter(template: string, vars: Record<string, string>): string {
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(vars, k);
+  return template
+    .split("\n")
+    .map((line) => {
+      const whole = /^(\s*(?:-\s+)?(?:[^:#]+:[ \t]+)?)\{\{(\w+)\}\}[ \t]*$/.exec(line);
+      if (whole && has(whole[2]!)) return (whole[1]! + yamlValue(vars[whole[2]!]!.trim())).trimEnd();
+      // shortcut: a value inside a longer line goes in as written, so a title with a colon there needs the template's own quotes
+      return line.replace(/\{\{(\w+)\}\}/g, (all, k: string) => (has(k) ? oneLine(vars[k]!) : all));
+    })
+    .join("\n");
+}
+
 /**
  * An Obsidian script note: the frontmatter block `head` (see frontmatterBlock), the hook lines (// each), then the script's
  * paragraphs. Nothing else.

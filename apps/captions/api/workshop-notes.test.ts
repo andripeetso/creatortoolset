@@ -199,7 +199,8 @@ describe("Per-account Obsidian format", () => {
     customFrontmatter: boolean;
     format: {
       template: string;
-      media: { reel: string; carousel: string; ad: string };
+      dateFormat: string;
+      media: Record<string, string>;
       statuses: Record<string, string>;
     };
   };
@@ -220,7 +221,8 @@ describe("Per-account Obsidian format", () => {
     const custom = {
       ...initial.format,
       template: "updated: {{date}}\nnote_kind:\nstage: {{status}}\nformat: {{media}}",
-      media: { reel: "Video", carousel: "Slides", ad: "Paid Ad" },
+      dateFormat: "DD.MM.YYYY",
+      media: { reel: "Video", carousel: "Slides", ad: "Paid Ad", youtube: "Long video" },
       statuses: { ...initial.format.statuses, production: "Shooting" },
     };
     const saved = await json<ObsidianRes>(await call("PUT", "/api/workshop/obsidian-format", { customFrontmatter: true, format: custom }, "alex"));
@@ -243,8 +245,13 @@ describe("Per-account Obsidian format", () => {
     const dl = await call("GET", `/api/workshop/sessions/${adSession.id}/obsidian.md?day=2026-11-30`, undefined, "alex");
     expect(dl.status).toBe(200);
     expect(await dl.text()).toBe(
-      "---\nupdated: 2026-11-30\nnote_kind:\nstage: Shooting\nformat: Paid Ad\n---\nHook one\n\n---\n\nHook two\n",
+      "---\nupdated: 30.11.2026\nnote_kind:\nstage: Shooting\nformat: Paid Ad\n---\nHook one\n\n---\n\nHook two\n",
     );
+
+    // a kind beyond reel, carousel and ad comes back from its media value too
+    const long = await put({ path: "Videos/Deep.md", title: "Deep", status: "Shooting", mtime: T0, markdown: "---\n---\nIntro\n\nPart one", media: "Long video", create: "send" }, "alex");
+    const longDocs = await json<Doc[]>(await call("GET", `/api/workshop/sessions/${long.id}/docs`, undefined, "alex"));
+    expect(longDocs.some((d) => d.kind === "youtube")).toBe(true);
 
     // custom media labels that don't contain "reel" / "carousel" still map back to their Workshop piece kind
     const slides = await put(
