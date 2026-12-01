@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -167,5 +167,26 @@ describe("Mac report live models, remote isolation, saveReport preservation, and
     expect(agyModelsReported[0]).toBe("gemini-4-neon");
     expect(agyModelsReported).not.toContain("bad model!");
     expect(reportOf(device.id)?.homes.find((h) => h.home === "/Users/alex/.claude")?.models).toEqual(["claude-opus-5-5"]);
+  });
+});
+
+describe("Antigravity's model list on a Server", () => {
+  it("reads the server's own Antigravity models, not only on This Mac", () => {
+    const app = mkdtempSync(path.join(os.tmpdir(), "agy-app-"));
+    const root = path.join(app, "antigravity");
+    const tokenDir = path.join(root, "profile", "antigravity-acp");
+    mkdirSync(tokenDir, { recursive: true });
+    writeFileSync(path.join(tokenDir, "acp_token.json"), "{}");
+    const tokenMtime = statSync(path.join(tokenDir, "acp_token.json")).mtimeMs;
+    writeFileSync(path.join(root, "models.json"), JSON.stringify({ version: "x", tokenMtime, at: Date.now(), models: ["gemini-a", "gemini-b"] }));
+    process.env.CT_APP_FOLDER = app;
+    delete process.env.CT_LOCAL;
+    try {
+      const agy: ProviderInstance = { id: "agy", driver: "antigravity", name: "Antigravity", enabled: true };
+      expect(modelsFor(agy)).toEqual(["gemini-a", "gemini-b"]);
+    } finally {
+      delete process.env.CT_APP_FOLDER;
+      rmSync(app, { recursive: true, force: true });
+    }
   });
 });

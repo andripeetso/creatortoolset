@@ -229,8 +229,9 @@ function localModelsCached(inst: ProviderInstance): string[] {
   return [];
 }
 
+// Antigravity is installed by the server itself (antigravity.ts), so a Server reads its own copy's models too
 const isLocalInstance = (inst: ProviderInstance): boolean =>
-  serverKind() === "mac" && (!inst.device || isThisMachine(inst.device));
+  (serverKind() === "mac" || (serverKind() === "server" && inst.driver === "antigravity")) && (!inst.device || isThisMachine(inst.device));
 
 /** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback. */
 export function modelsFor(inst: ProviderInstance): string[] {
