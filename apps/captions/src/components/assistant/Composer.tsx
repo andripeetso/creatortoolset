@@ -196,15 +196,20 @@ export function Composer({
                 type="button"
                 onClick={() => setOpenPaste((o) => (o === i ? null : i))}
                 className={cn(
-                  "flex h-14 items-center gap-1.5 rounded-lg border bg-muted px-2.5 text-left text-[11px] hover:border-foreground/30",
+                  "flex h-14 max-w-52 items-center gap-1.5 rounded-lg border bg-muted px-2.5 text-left text-[11px] hover:border-foreground/30",
                   openPaste === i && "border-[color-mix(in_srgb,var(--tint)_60%,transparent)]",
                 )}
-                title="Show text"
+                title={p.name}
               >
                 <FileText className="size-4 shrink-0 text-[var(--tint)]" aria-hidden />
-                <span>
-                  <span className="block font-medium">{p.name}</span>
-                  <span className="block text-muted-foreground tabular-nums">{lineCount(p.text).toLocaleString("en-US")} lines</span>
+                <span className="min-w-0">
+                  <span className="block truncate font-medium">{p.name}</span>
+                  <span className="block text-muted-foreground tabular-nums">
+                    {(() => {
+                      const n = lineCount(p.text);
+                      return `${n.toLocaleString("en-US")} ${n === 1 ? "line" : "lines"}`;
+                    })()}
+                  </span>
                 </span>
               </button>
               <button
@@ -263,7 +268,6 @@ export function Composer({
             <input
               ref={pick}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,video/*,audio/*"
               multiple
               hidden
               onChange={(e) => {
@@ -277,7 +281,7 @@ export function Composer({
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    disabled={writing || shooting || draft.images.length >= MAX_PICTURES}
+                    disabled={writing || shooting}
                     className={cn(iconBtn, "text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40")}
                     aria-label="Attach"
                     title="Attach"
@@ -290,6 +294,7 @@ export function Composer({
                     <Paperclip /> Files
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    disabled={draft.images.length >= MAX_PICTURES}
                     onSelect={() => {
                       setShooting(true);
                       void attachScreen()
@@ -305,7 +310,7 @@ export function Composer({
               <button
                 type="button"
                 onClick={() => pick.current?.click()}
-                disabled={writing || draft.images.length >= MAX_PICTURES}
+                disabled={writing}
                 className={cn(iconBtn, "text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40")}
                 aria-label="Attach"
                 title="Attach"

@@ -101,3 +101,15 @@ it("Send goes with a video not sent yet (the dock uploads it then), and waits wh
   act(() => root!.render(box()));
   expect(host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
 });
+
+it("the file picker accepts any file type and stays enabled even at the picture limit", () => {
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  const noop = () => {};
+  const images = Array.from({ length: 6 }, (_, i) => ({ name: `p${i}.png`, type: "image/png" as const, data: "AA==" }));
+  act(() => root!.render(<Composer draft={{ ...EMPTY_DRAFT, images }} setDraft={noop} onSend={noop} onStop={noop} onFiles={noop} onPaste={() => false} quote={null} onDropQuote={noop} waiting={false} />));
+  const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+  expect(input.getAttribute("accept")).toBeNull();
+  expect(host.querySelector<HTMLButtonElement>('button[aria-label="Attach"]')!.disabled).toBe(false);
+});

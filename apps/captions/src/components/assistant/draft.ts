@@ -16,6 +16,10 @@ export const MAX_FILES = 5;
 /** At most this many folders go with one message (MAX_PATHS in api/assistant.ts). */
 export const MAX_FOLDERS = 5;
 
+/** At most this many text/document files and total characters go with one message (MAX_PASTES, MAX_PASTED in api/assistant.ts). */
+export const MAX_PASTES = 5;
+export const MAX_PASTED = 200_000;
+
 /**
  * A drop's files, with each dropped folder opened (and its folders) into the files inside it. In the Mac app a folder
  * comes as its path instead (`dropped` gives the drop's Finder items, nothing uploads), and each loose file has its path
@@ -147,13 +151,94 @@ export function removeUpload(f: DraftFile, uploads: Map<string, Upload>): void {
 /** A video or a recording's sound (by type, or by name when the type is missing). */
 export const isMediaFile = (f: File) => /^(video|audio)\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv|avi|mp3|m4a|wav|aac|ogg)$/i.test(f.name);
 
-/** A screenshot dragged from the corner preview can arrive without a type: the name says it's a picture. */
-export const isPicture = (f: File) => f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(f.name);
+/** A screenshot dragged from the corner preview can arrive without a type: the name says it's a picture. SVG goes as text. */
+export const isPicture = (f: File) => f.type !== "image/svg+xml" && !/\.svg$/i.test(f.name) && (f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(f.name));
 
 /** A paste this long or with this many lines becomes a file chip instead of filling the box. */
 export const isLongPaste = (t: string) => t.length >= PASTE_AS_FILE || t.split("\n").length > 25;
 
 export const lineCount = (t: string) => t.split("\n").length;
+
+const TEXT_EXT = /\.(md|markdown|mdx|txt|text|csv|tsv|json|jsonl|ndjson|srt|vtt|ass|ssa|sbv|html?|xml|svg|fcpxml|edl|otio|ya?ml|toml|ini|cfg|conf|env|log|rtf|tex|rst|org|css|scss|less|m?c?[jt]sx?|py|rb|sh|bash|zsh|fish|sql|swift|rs|go|java|kt|c|h|cpp|hpp|cs|php|lua|r|pl|exs?|hs|clj|scala|vue|svelte|astro|gql|graphql|proto|diff|patch)$/i;
+const TEXT_MIMES = new Set(["image/svg+xml", "application/json", "application/ld+json", "application/xml", "application/xhtml+xml", "application/yaml", "application/x-yaml", "application/toml", "application/javascript", "application/typescript", "application/x-sh", "application/sql", "application/graphql", "application/x-subrip", "application/rtf"]);
+const MAX_PDF_BYTES = 50 * 1024 * 1024;
+const MAX_DOC_BYTES = 20 * 1024 * 1024;
+
+const isKnownText = (f: File) => f.type.startsWith("text/") || TEXT_MIMES.has(f.type) || TEXT_EXT.test(f.name);
+export const isPdf = (f: File) => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+const isOfficeDoc = (f: File) => /\.(docx|odt|epub)$/i.test(f.name);
+
+function hasBinaryBytes(bytes: Uint8Array, strict: boolean): boolean {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    if (b === 0) return true;
+    if (strict && (b < 0x09 || (b > 0x0d && b < 0x20))) return true;
+  }
+  return false;
+}
+
+/** Drop a trailing incomplete UTF-8 sequence when sniffing a fixed-size slice. */
+function trimUtf8Tail(bytes: Uint8Array): Uint8Array {
+  let i = bytes.length - 1;
+  while (i >= 0 && i >= bytes.length - 4 && (bytes[i]! & 0xc0) === 0x80) i--;
+  if (i < 0) return bytes;
+  const lead = bytes[i]!;
+  const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  return i + need > bytes.length ? bytes.subarray(0, i) : bytes;
+}
+
+function decodeTextBytes(bytes: Uint8Array, known: boolean): string | null {
+  if (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))) {
+    return new TextDecoder(bytes[0] === 0xff ? "utf-16le" : "utf-16be").decode(bytes);
+  }
+  if (hasBinaryBytes(bytes, !known)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return known ? new TextDecoder("utf-8").decode(bytes) : null;
+  }
+}
+
+export type ContextFileResult = { kind: "text"; name: string; text: string } | { kind: "images"; images: AssistantImage[] } | { kind: "unsupported" };
+
+/**
+ * Any non-picture, non-media file the AI can read as context: PDFs (text, or scanned pages as images), Word/ODT/EPUB
+ * documents, and any plain text / Markdown / code / structured text file (sniffed as UTF-8 when the extension is unknown).
+ */
+export async function readContextFile(file: File, imageRoom: number): Promise<ContextFileResult> {
+  const name = file.name || "File";
+  if (isPdf(file)) {
+    if (file.size > MAX_PDF_BYTES) throw new Error(`"${name}" is too big to read here (over 50 MB)`);
+    const { pdfText, onlyPageMarks, pdfPages } = await import("@/lib/pdf-text");
+    const text = await pdfText(file);
+    if (!onlyPageMarks(text)) return { kind: "text", name, text };
+    if (imageRoom <= 0) throw new Error(`Send up to ${MAX_PICTURES} pictures at a time`);
+    const pages = await pdfPages(file, imageRoom);
+    const base = name.replace(/\.pdf$/i, "") || "Document";
+    return { kind: "images", images: pages.map((data, i) => ({ name: `${base} p${i + 1}.jpg`, type: "image/jpeg", data })) };
+  }
+  if (isOfficeDoc(file)) {
+    if (file.size > MAX_DOC_BYTES) throw new Error(`"${name}" is too big to read here (over 20 MB)`);
+    const { docText } = await import("@/lib/doc-text");
+    return { kind: "text", name, text: await docText(file, MAX_PASTED) };
+  }
+  const known = isKnownText(file);
+  if (file.size === 0) {
+    if (known) throw new Error(`"${name}" is empty`);
+    return { kind: "unsupported" };
+  }
+  if (file.size > MAX_PASTED * 4) {
+    if (known) throw new Error(`"${name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
+    const head = trimUtf8Tail(new Uint8Array(await file.slice(0, 8192).arrayBuffer()));
+    if (decodeTextBytes(head, false) !== null) throw new Error(`"${name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
+    return { kind: "unsupported" };
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const text = decodeTextBytes(bytes, known);
+  if (text === null) return { kind: "unsupported" };
+  if (!text.trim()) throw new Error(`"${name}" is empty`);
+  return { kind: "text", name, text };
+}
 
 /** A picture ready to send: at most 2000 px on the long side; a screenshot stays PNG unless that's over 4 MB, a photo goes as JPEG. */
 export async function toPicture(file: File): Promise<AssistantImage> {

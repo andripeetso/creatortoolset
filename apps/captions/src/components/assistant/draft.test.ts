@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { addVideo, cancelUpload, droppedByPath, droppedFiles, EMPTY_DRAFT, filesPending, removeUpload, startUploads, type Upload } from "./draft";
+import { addVideo, cancelUpload, droppedByPath, droppedFiles, EMPTY_DRAFT, filesPending, isPicture, MAX_PASTED, readContextFile, removeUpload, startUploads, type Upload } from "./draft";
 
 const file = (name: string) => ({ isFile: true, isDirectory: false, name, file: (ok: (f: File) => void) => ok(new File(["x"], name)) });
 // a folder whose reader hands its entries over in batches of two, then an empty one
@@ -111,3 +111,61 @@ describe("a video in the box", () => {
     expect(fetch).toHaveBeenCalledWith("/api/assistant/files/0b6a2f4e-1d2c-4e5f-8a9b-0c1d2e3f4a5b", { method: "DELETE" });
   });
 });
+
+describe("readContextFile", () => {
+  it("reads Markdown, SVG, extensionless UTF-8 text, and UTF-16 text files", async () => {
+    const md = new File(["# Notes\n- Idea one"], "brief.md", { type: "text/markdown" });
+    expect(await readContextFile(md, 6)).toEqual({ kind: "text", name: "brief.md", text: "# Notes\n- Idea one" });
+
+    const svg = new File(['<svg><text>Hi</text></svg>'], "diagram.svg", { type: "image/svg+xml" });
+    expect(isPicture(svg)).toBe(false);
+    expect(await readContextFile(svg, 6)).toEqual({ kind: "text", name: "diagram.svg", text: "<svg><text>Hi</text></svg>" });
+
+    const readme = new File(["Run pnpm dev to start."], "README");
+    expect(await readContextFile(readme, 6)).toEqual({ kind: "text", name: "README", text: "Run pnpm dev to start." });
+
+    // UTF-16LE with BOM ("Hi")
+    const utf16 = new File([new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00])], "export.txt", { type: "text/plain" });
+    expect(await readContextFile(utf16, 6)).toEqual({ kind: "text", name: "export.txt", text: "Hi" });
+  });
+
+  it("refuses binary files as unsupported and reports empty or oversized text files", async () => {
+    const bin = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff])], "archive.zip", { type: "application/zip" });
+    expect(await readContextFile(bin, 6)).toEqual({ kind: "unsupported" });
+
+    await expect(readContextFile(new File([""], "empty.md", { type: "text/markdown" }), 6)).rejects.toThrow(/empty/);
+    await expect(readContextFile(new File(["a".repeat(MAX_PASTED * 4 + 10)], "huge.txt", { type: "text/plain" }), 6)).rejects.toThrow(/too long/);
+    // unknown-extension huge binary is still classified unsupported rather than "too long"
+    const bigBin = new File([new Uint8Array(MAX_PASTED * 4 + 10)], "disk.dmg");
+    expect(await readContextFile(bigBin, 6)).toEqual({ kind: "unsupported" });
+  });
+
+  it("extracts text from PDFs and falls back to page images for scanned PDFs", async () => {
+    const pdfText = vi.fn<() => Promise<string>>();
+    const pdfPages = vi.fn<() => Promise<string[]>>();
+    vi.doMock("@/lib/pdf-text", () => ({
+      pdfText,
+      pdfPages,
+      onlyPageMarks: (t: string) => !t.replace(/\[page \d+\]/g, "").trim(),
+    }));
+    const pdf = new File(["%PDF-1.4"], "brief.pdf", { type: "application/pdf" });
+    pdfText.mockResolvedValueOnce("[page 1]\nHello from PDF");
+    expect(await readContextFile(pdf, 4)).toEqual({ kind: "text", name: "brief.pdf", text: "[page 1]\nHello from PDF" });
+
+    pdfText.mockResolvedValueOnce("[page 1]\n");
+    pdfPages.mockResolvedValueOnce(["AAAA", "BBBB"]);
+    expect(await readContextFile(pdf, 4)).toEqual({
+      kind: "images",
+      images: [
+        { name: "brief p1.jpg", type: "image/jpeg", data: "AAAA" },
+        { name: "brief p2.jpg", type: "image/jpeg", data: "BBBB" },
+      ],
+    });
+    expect(pdfPages).toHaveBeenCalledWith(pdf, 4);
+
+    pdfText.mockResolvedValueOnce("[page 1]\n");
+    await expect(readContextFile(pdf, 0)).rejects.toThrow(/up to 6 pictures/);
+    vi.doUnmock("@/lib/pdf-text");
+  });
+});
+
