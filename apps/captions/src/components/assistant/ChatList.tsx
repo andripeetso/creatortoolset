@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
-import { AlarmClock, AlarmClockOff, Check, ChevronDown, CircleAlert, Clock, FolderPlus, Loader2, Pin, PinOff, Search, Trash2, Undo2, X } from "lucide-react";
+import { AlarmClock, AlarmClockOff, Check, ChevronDown, CircleAlert, Clock, FolderPlus, Loader2, Pin, PinOff, Search, SquarePen, Trash2, Undo2, X } from "lucide-react";
 import { Link } from "react-router";
 import type { AssistantChat } from "@contracts/assistant";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -13,6 +13,7 @@ import { localInput, snoozeChoices, snoozeLeft } from "@/lib/snooze";
 import { onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
+import { draftPreview, hasDraftContent, type NewChatDraft } from "./chat-drafts";
 import { WorkingFor } from "./WorkCards";
 import { WORK_ICONS } from "./work-icons";
 import { ChatFilterButton, useChatFilter, useWorkspaceMarks, WorkspaceBadge } from "./Workspaces";
@@ -112,13 +113,21 @@ const rowBtn = "flex items-center rounded-md px-1.5 text-muted-foreground hover:
  */
 export function ChatList({
   chats,
+  drafts,
+  activeDraftId,
   onOpen,
+  onOpenDraft,
+  onDiscardDraft,
   onNew,
   reload,
   newButton,
 }: {
   chats: AssistantChat[] | null;
+  drafts?: NewChatDraft[];
+  activeDraftId?: string | null;
   onOpen: (id: string) => Promise<unknown> | void;
+  onOpenDraft?: (id: string) => void;
+  onDiscardDraft?: (id: string) => void;
   onNew: () => Promise<unknown> | void;
   reload: () => void;
   /** New chat, at the end of the search row. */
@@ -138,6 +147,17 @@ export function ChatList({
   const [custom, setCustom] = useState<AssistantChat | null>(null);
   const box = useRef<HTMLInputElement>(null);
   const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query), [chats, query, filter]);
+  const shownDrafts = useMemo(() => {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    return (drafts ?? []).filter((d) => {
+      if (!hasDraftContent(d)) return false;
+      if (filter && d.workspaceId && d.workspaceId !== filter) return false;
+      if (!words.length) return true;
+      const wsName = d.workspaceId ? (byId.get(d.workspaceId)?.name ?? "") : "";
+      const hay = `${wsName} ${draftPreview(d)}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }, [drafts, filter, query, byId]);
   // while searching, the folded chats are in the list too: a search finds everything
   const searching = !!query.trim();
   const snoozedOpen = showSnoozed || searching;
@@ -149,7 +169,7 @@ export function ChatList({
 
   /** The chat to show once `gone` leaves the list: the next one that is neither folded away nor it, else a new chat. */
   const moveOn = async (gone: AssistantChat) => {
-    if (!gone.open) return;
+    if (!gone.open || activeDraftId) return;
     const next = groups.flatMap((g) => g.chats).find((c) => c.id !== gone.id);
     await (next ? onOpen(next.id) : onNew());
   };
@@ -259,13 +279,14 @@ export function ChatList({
         )}
       </>
     );
+    const isOpen = !!c.open && !activeDraftId;
     return (
       <ContextMenu key={c.id} onOpenChange={(o) => setMenuOf(o ? c.id : null)}>
         <ContextMenuTrigger asChild>
           <li
             data-menu={menuOf === c.id || undefined}
             onDoubleClick={() => setRenaming(c.id)}
-            className={cn("chat-row relative rounded-lg", c.open ? "bg-zinc-500/15" : marked || menuOf === c.id ? "bg-zinc-500/10" : "hover:bg-zinc-500/10")}
+            className={cn("chat-row relative rounded-lg", isOpen ? "bg-zinc-500/15" : marked || menuOf === c.id ? "bg-zinc-500/10" : "hover:bg-zinc-500/10")}
           >
             {/* the whole row opens the chat; what stands on it (the pin, the buttons, the name's box) is over this */}
             <button
@@ -273,7 +294,7 @@ export function ChatList({
               // (the second press of a double-click is the rename's, not another opening)
               onClick={(e) => e.detail < 2 && void onOpen(c.id)}
               onKeyDown={(e) => e.key === "F2" && setRenaming(c.id)}
-              aria-current={c.open || undefined}
+              aria-current={isOpen || undefined}
               aria-label={title}
               className="absolute inset-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[rgb(var(--violet-600))]"
             />
@@ -448,6 +469,59 @@ export function ChatList({
       </div>
       {/* keeps its bar's room at all times: a list that starts to scroll moves nothing; scrolling it never scrolls the page */}
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-scroll overscroll-contain py-2 pr-2 pl-2 bars:pr-0">
+        {!!shownDrafts.length && (
+          <ul className="flex flex-col gap-1.5" aria-label="Draft chats">
+            {shownDrafts.map((d) => {
+              const active = activeDraftId === d.id;
+              const ws = d.workspaceId ? byId.get(d.workspaceId) : undefined;
+              const preview = draftPreview(d);
+              return (
+                <li
+                  key={d.id}
+                  data-chat-draft={d.id}
+                  className={cn(
+                    "group/draft relative rounded-lg border transition-colors",
+                    active ? "border-border bg-zinc-500/15" : "border-border/60 bg-zinc-500/[0.06] hover:bg-zinc-500/12",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenDraft?.(d.id)}
+                    aria-current={active || undefined}
+                    aria-label={`Draft: ${preview}`}
+                    className="absolute inset-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[rgb(var(--violet-600))]"
+                  />
+                  <div className="pointer-events-none relative flex min-w-0 flex-col gap-1 px-2.5 py-2">
+                    <span className="flex h-4 min-w-0 items-center gap-1.5">
+                      <SquarePen className="size-3 shrink-0 text-amber-500" aria-hidden />
+                      {many && ws ? (
+                        <>
+                          <WorkspaceBadge ws={ws} />
+                          <span className="min-w-0 truncate text-[11px] text-muted-foreground">{ws.name}</span>
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">Draft</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDiscardDraft?.(d.id);
+                        }}
+                        aria-label={`Discard draft "${preview}"`}
+                        title="Discard draft"
+                        className="pointer-events-auto ml-auto flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground focus-visible:opacity-100 group-hover/draft:opacity-100 [@media(hover:none)]:opacity-100"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                    <span className="min-w-0 truncate text-[13px] font-medium text-foreground">{preview}</span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
         {groups.map((g) => (
           <section key={g.name}>
             <h3 className={head}>
@@ -457,7 +531,7 @@ export function ChatList({
             <ul className="flex flex-col gap-px">{g.chats.map(row)}</ul>
           </section>
         ))}
-        {!rows.length && !snoozed.length && !settled.length && <p className="px-2.5 py-1 text-[13px] text-muted-foreground">{searching ? "No chats found" : filter && byId.get(filter) ? `No chats in ${byId.get(filter)!.name}` : "No chats"}</p>}
+        {!shownDrafts.length && !rows.length && !snoozed.length && !settled.length && <p className="px-2.5 py-1 text-[13px] text-muted-foreground">{searching ? "No chats found" : filter && byId.get(filter) ? `No chats in ${byId.get(filter)!.name}` : "No chats"}</p>}
         {fold("Snoozed", snoozed, snoozedOpen, () => setShowSnoozed((v) => !v))}
         {fold("Settled", settled, settledOpen, () => setShowSettled((v) => !v))}
       </div>

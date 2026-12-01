@@ -48,6 +48,14 @@ describe("switching project", () => {
     await expect(switching).rejects.toThrow("Not found");
     expect(useWorkspace.getState().currentProjectId).toBe("tiny-acrobatics");
   });
+
+  it("view() switches only this window without PATCHing the server default", () => {
+    const fetches = vi.fn(() => held().response);
+    vi.stubGlobal("fetch", fetches);
+    useWorkspace.getState().view("tiny-homes");
+    expect(useWorkspace.getState().currentProjectId).toBe("tiny-homes");
+    expect(fetches).not.toHaveBeenCalled();
+  });
 });
 
 describe("projects from the server", () => {

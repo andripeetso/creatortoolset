@@ -12,7 +12,7 @@ import { ago } from "./ChatList";
  * (a video edit, a Workshop session) and its page opens beside the chat; the page is what says which one it is, so
  * moving on to another page changes it here too. Nothing picked is something new: only the chats, as the screen starts.
  */
-export function WorkPicker() {
+export function WorkPicker({ onPickWork, onSomethingNew }: { onPickWork?: (path: string) => void; onSomethingNew?: () => void } = {}) {
   const items = useRecentWork();
   const navigate = useNavigate();
   const { pathname } = useLocation();
@@ -36,10 +36,23 @@ export function WorkPicker() {
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="center" className="w-80">
-        <WorkItems items={items} onPick={(w) => w !== picked && navigate(w.open ?? w.to)} />
+        <WorkItems
+          items={items}
+          onPick={(w) => {
+            if (w === picked) return;
+            const to = w.open ?? w.to;
+            onPickWork?.(to);
+            navigate(to);
+          }}
+        />
         <DropdownMenuSeparator />
         {/* nothing beside the chat (whatever page stands there now is put away): it is told what to make */}
-        <DropdownMenuItem onSelect={() => beside && washTo({ bare: true })}>
+        <DropdownMenuItem
+          onSelect={() => {
+            onSomethingNew?.();
+            if (beside) washTo({ bare: true });
+          }}
+        >
           <Plus className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="flex-1">Something new</span>
         </DropdownMenuItem>

@@ -22,6 +22,8 @@ interface WorkspaceState extends Workspace {
   loaded: boolean;
   load: () => Promise<void>;
   select: (id: string | null) => Promise<void>;
+  /** Switch this window's workspace without changing the account's default on the server. */
+  view: (id: string | null) => void;
   reset: () => void;
 }
 
@@ -95,6 +97,12 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       if (asked === switches) set({ currentProjectId: before });
       throw e;
     }
+  },
+  view: (id) => {
+    if (id === get().currentProjectId) return;
+    ++switches;
+    openedIn = null;
+    set({ currentProjectId: id });
   },
   reset: () => set({ currentProjectId: null, projects: [], pluginsOff: {}, loaded: false }),
 }));

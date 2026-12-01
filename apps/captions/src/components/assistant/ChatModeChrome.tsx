@@ -7,6 +7,7 @@ import { PlanLimitPill } from "@/components/PlanLimitPill";
 import { UserMenu } from "@/components/UserMenu";
 import { LIST_MAX, LIST_MIN, LIST_W, MIN_CHAT, MIN_PAGE, chatWidthAt, dragChatEdge, useChatMode, washTo, type ChatLayout } from "@/lib/chat-mode";
 import { cn } from "@/lib/utils";
+import type { NewChatDraft } from "./chat-drafts";
 import { ChatList } from "./ChatList";
 import { ChatModeButton } from "./ChatModeButton";
 
@@ -60,7 +61,11 @@ function ListEdge({ most, onDrag }: { most: number; onDrag: (w: number | null) =
  */
 export function ChatsAside({
   chats,
+  drafts,
+  activeDraftId,
   onOpen,
+  onOpenDraft,
+  onDiscardDraft,
   onNew,
   canNew,
   reload,
@@ -68,9 +73,13 @@ export function ChatsAside({
   layout,
 }: {
   chats: AssistantChat[] | null;
+  drafts?: NewChatDraft[];
+  activeDraftId?: string | null;
   onOpen: (id: string) => Promise<unknown> | void;
+  onOpenDraft?: (id: string) => void;
+  onDiscardDraft?: (id: string) => void;
   onNew: () => Promise<unknown> | void;
-  /** Off while the open chat is still empty: it is the new chat. */
+  /** Off while the open chat is still an empty new chat. */
   canNew: boolean;
   reload: () => void;
   onClose?: () => void;
@@ -109,7 +118,17 @@ export function ChatsAside({
             </button>
           )}
         </header>
-        <ChatList chats={chats} onOpen={pick(onOpen)} onNew={onNew} reload={reload} newButton={<NewChatButton onNew={() => void pick(onNew)()} disabled={!canNew} />} />
+        <ChatList
+          chats={chats}
+          drafts={drafts}
+          activeDraftId={activeDraftId}
+          onOpen={pick(onOpen)}
+          onOpenDraft={onOpenDraft ? pick(onOpenDraft) : undefined}
+          onDiscardDraft={onDiscardDraft}
+          onNew={onNew}
+          reload={reload}
+          newButton={<NewChatButton onNew={() => void pick(onNew)()} disabled={!canNew} />}
+        />
         {/* what belongs to the whole app, not to the page beside the chats, on one line: the account (its picture; the
             name is in its menu) and Activity. No workspace picker: chats of every workspace are in the list, each with
             its mark, and the open chat says which one the page shows (owner, 11-14). The plan warning has the line above */}

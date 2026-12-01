@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { pageWorkspace } from "@/lib/page-workspace";
@@ -43,6 +43,14 @@ export function keepChatPages(pages: Map<string, ChatPage>): void {
   }
 }
 
+let livePages: Map<string, ChatPage> | null = null;
+const chatPages = () => (livePages ??= keptChatPages());
+
+/** Remember `page` as `id`'s page (e.g. when a draft with a picked page is sent and becomes a server chat). */
+export function rememberChatPage(id: string, page: ChatPage): void {
+  keepChatPages(chatPages().set(id, page));
+}
+
 /**
  * In chat mode the page beside the chats belongs to the open chat. Opening another chat puts this one's page aside
  * (remembered for as long as the tab is open, through a reload too) and brings that chat's back: where you left it, else the newest thing
@@ -60,7 +68,7 @@ export function useChatPage(active: boolean, shown: boolean, chat: string | unde
   const { pathname, search } = useLocation();
   const here = useRef("");
   here.current = pathname + search;
-  const [pages] = useState(keptChatPages);
+  const pages = chatPages();
   const was = useRef<{ chat: string; card?: string } | null>(null);
   const shownWas = useRef(shown);
   useEffect(() => {

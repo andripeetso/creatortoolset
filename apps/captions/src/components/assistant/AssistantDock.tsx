@@ -42,6 +42,7 @@ import { ChatPicture } from "@/components/chat/ChatPicture";
 import { AiPicker } from "./AiPicker";
 import { CLIP_CARDS, readClips, withClips, type DraggedClip } from "@/lib/chat-clips";
 import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPicture, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
+import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useThrow } from "./useThrow";
 import { WorkCards, WorkingFor } from "./WorkCards";
@@ -51,7 +52,7 @@ import { StartSuggestions, WorkPicker } from "./WorkPicker";
 import { useWorkspace } from "@/lib/workspace";
 import { leftForWorkspace } from "@/lib/page-workspace";
 import { chatFilterNow, NewChatWorkspace } from "./Workspaces";
-import { useChatPage } from "./useChatPage";
+import { rememberChatPage, useChatPage } from "./useChatPage";
 import { Steps } from "@/components/chat/Steps";
 import { QueuedRow } from "@/components/chat/QueuedRow";
 import { useFollowEnd } from "@/components/chat/useFollowEnd";
@@ -82,7 +83,7 @@ const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-
 
 const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; chat?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; quote?: string; ai?: Selection | null };
+export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; quote?: string; ai?: Selection | null };
 const storedQueue = (): Queued[] => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
@@ -129,10 +130,10 @@ export function quietLimit(all: AssistantMessage[], i: number): boolean {
   return !(before?.status === "error" && before.limit);
 }
 
-/** Make `id` the app's current workspace, when it is one of the person's and not already it. */
+/** Show `id` in this window when it is one of the person's workspaces (without changing the account default). */
 function followWorkspace(id: string | null | undefined) {
   const w = useWorkspace.getState();
-  if (id && id !== w.currentProjectId && w.projects.some((p) => p.id === id)) void w.select(id);
+  if (id && id !== w.currentProjectId && w.projects.some((p) => p.id === id)) w.view(id);
 }
 
 /**
@@ -237,8 +238,16 @@ export function AssistantDock() {
     return () => window.removeEventListener("focus", again);
   }, [real, load]);
 
+  const chatDrafts = useChatDrafts((s) => s.drafts);
+  const activeDraftId = useChatDrafts((s) => s.activeDraftId);
+  const replyDrafts = useChatDrafts((s) => s.replyDrafts);
+  const activeDraft = activeDraftId ? (chatDrafts.find((d) => d.id === activeDraftId) ?? null) : null;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
   const last = view?.messages.at(-1);
-  const thinking = last?.status === "thinking";
+  const viewThinking = last?.status === "thinking";
+  const thinking = !activeDraft && viewThinking;
   // a reply is written on the server from the Mac's answer, and a scheduled task may post in the chat any time: the
   // server says when the conversation changed (api/assistant.ts) and it is read again then, never on a timer. Also
   // in a hidden window: a reply that finishes there is still read aloud
@@ -255,7 +264,7 @@ export function AssistantDock() {
     }
   }, [last]);
   // the reply asks to do something on the Mac: the closed bubble nudges until it's answered
-  const asking = thinking && !!last?.approvals?.some((a) => a.status === "waiting");
+  const asking = viewThinking && !!last?.approvals?.some((a) => a.status === "waiting");
   const unread = asking || (collapsed && seenId !== undefined && last?.role === "assistant" && last.status === "done" && last.id !== seenId);
 
   // ?chat=<id> on any page (a scheduled task's run, the inbox): open that chat, then take the id out of the address
@@ -267,6 +276,8 @@ export function AssistantDock() {
     q.delete("chat");
     navigate({ pathname, search: q.toString() ? `?${q}` : "" }, { replace: true });
     void (async () => {
+      useChatDrafts.getState().leaveDraft();
+      setError(null);
       const fresh = await getAssistant();
       const r = fresh.ok && fresh.data.id !== chat && fresh.data.past.some((p) => p.id === chat) ? await openPast(chat) : fresh;
       if (!r.ok) return setError(r.error);
@@ -301,9 +312,10 @@ export function AssistantDock() {
   const showChatMode = real && chatMode;
   const layout = useChatModeLayout(showChatMode);
   useChatModeKey(real);
+  const currentKey = activeDraft ? `draft:${activeDraft.id}` : view?.id;
   // The newest message in view (useFollowEnd). After the chat-mode layout above, which gives the list its width, and so
   // its height
-  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${view?.id}`, [view?.messages.length, last?.text, last?.steps?.length, view?.pending]);
+  const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, view?.pending]);
   // the list folded away opens over the chat from its button, until a chat is picked
   const [listOpen, setListOpen] = useState(false);
   // the page beside the chats is the open chat's own (useChatPage): its newest card or video is what it works on
@@ -313,40 +325,43 @@ export function AssistantDock() {
     .at(-1);
   const pageWanted = useChatMode((s) => s.page);
   // chat mode turned on while the open chat is another workspace's (the newest one, maybe started on another device):
-  // the window stays in its workspace and a new chat is started in it (leavesChat). Until that one is on screen, that
-  // chat is shown as a new chat already (so the wave's picture is the right screen) and the page does not take it
+  // the window stays in its workspace and a new draft is started in it (leavesChat)
   const onWas = useRef(chatMode);
   const elsewhere = useRef<string | null>(null);
   const wsLoaded = useWorkspace((s) => s.loaded);
   const wsNow = useWorkspace((s) => (s.loaded ? s.currentProjectId : null));
-  if (view && leavesChat({ was: onWas.current, on: chatMode, started: !!view.messages.length, chatWs: view.workspace, ws: wsNow })) elsewhere.current = view.id;
-  else if (elsewhere.current && view?.id !== elsewhere.current) elsewhere.current = null;
+  if (!activeDraft && view && leavesChat({ was: onWas.current, on: chatMode, started: !!view.messages.length, chatWs: view.workspace, ws: wsNow })) elsewhere.current = view.id;
+  else if (elsewhere.current && (activeDraft || view?.id !== elsewhere.current)) elsewhere.current = null;
   // chat mode turned on before the workspaces are known counts as coming on once they are
   if (wsLoaded) onWas.current = chatMode;
-  const leaving = !!view && view.id === elsewhere.current;
-  useChatPage(showChatMode && !layout.forced && pageWanted, !layout.full, leaving ? undefined : view?.id, view?.workspace, newest && { id: newest.id, href: newest.href }, () => {
+  const leaving = !activeDraft && !!view && view.id === elsewhere.current;
+  const openWs = activeDraft ? activeDraft.workspaceId : view?.workspace;
+  const pageCard = activeDraft
+    ? (activeDraft.pagePath ? { id: `draft:${activeDraft.pagePath}`, href: activeDraft.pagePath } : undefined)
+    : newest && { id: newest.id, href: newest.href };
+  useChatPage(showChatMode && !layout.forced && pageWanted, !layout.full, leaving ? undefined : currentKey, openWs ?? undefined, pageCard, () => {
     if (useChatMode.getState().bare) washTo({ bare: false });
   });
-  // a new chat has no page (lib/chat-mode.ts `bare`): chat mode shows it as only chats, the question and the message
-  // box in the middle, until it makes something, a link is followed or the page is asked for. Sending does not end
-  // that. Outside chat mode a chat is about the page on screen, so only a chat nothing was said in has none
-  const unsent = !!view && (leaving || (!view.messages.length && !view.pending));
+  // a new chat without a picked page has no page beside it (`bare`), until it picks one, makes something, or a link is followed
+  const wantsBare = activeDraft ? !activeDraft.pagePath : !!view && (leaving || (!view.messages.length && !view.pending));
   const chatWas = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!view) return;
+    if (!currentKey) return;
     const cm = useChatMode.getState();
-    const another = chatWas.current !== undefined && chatWas.current !== view.id;
-    chatWas.current = view.id;
-    const bare = bareNow(cm.bare, { chatMode: showChatMode, another, unsent });
+    const another = chatWas.current !== undefined && chatWas.current !== currentKey;
+    chatWas.current = currentKey;
+    const bare = bareNow(cm.bare, { chatMode: showChatMode, another, unsent: wantsBare });
     if (bare === cm.bare) return;
     // another chat put on show from elsewhere (another device, a link to a chat): the layout follows with the wash
     if (showChatMode && another) washTo({ bare });
     else cm.set({ bare });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showChatMode, view?.id, unsent]);
+  }, [showChatMode, currentKey, wantsBare]);
   // the page is not on show (only chats, or a new chat's start) and a link is followed (a card, the app's name, a page
   // the assistant opens): the page shows
   const route = pathname + search;
+  const routeRef = useRef(route);
+  routeRef.current = route;
   // the page's address, as last seen (null until the first one that is not a dialog's)
   const routeWas = useRef<string | null>(null);
   const forcedFull = useRef(false);
@@ -362,6 +377,9 @@ export function AssistantDock() {
     if (was === null || was === route || leftForWorkspace(routeState)) return;
     const cm = useChatMode.getState();
     if (!cm.on) return;
+    // keep the active draft's picked page in step with navigation beside it
+    const curDraftId = useChatDrafts.getState().activeDraftId;
+    if (curDraftId) useChatDrafts.getState().updateDraft(curDraftId, { pagePath: route });
     // a window with no room for the page beside the chats: the page is what was asked for, the assistant floats over it
     if (forcedFull.current) {
       cm.set({ on: false });
@@ -369,9 +387,9 @@ export function AssistantDock() {
     } else if (!cm.page || cm.bare) washTo({ page: true, bare: false });
   }, [route]);
   // the chat on screen is seen: what ended in it is not marked Done in the list (here or on another device)
-  const visible = showChatMode || !collapsed;
+  const visible = (showChatMode || !collapsed) && !activeDraft;
   useEffect(() => {
-    if (!visible || !view?.id || !view.chats || last?.status === "thinking") return;
+    if (!visible || !view?.id || !view.chats || viewThinking) return;
     const look = () => document.visibilityState === "visible" && void seenChat(view.id);
     look();
     document.addEventListener("visibilitychange", look);
@@ -379,26 +397,18 @@ export function AssistantDock() {
     // again when the newest message changes or ends
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, view?.id, last?.id, last?.status]);
-  // in chat mode the page shows the open chat's workspace: on opening a chat, on a reload, on turning chat mode on (only
-  // that: what a page does when its own picker changes is not done)
-  const openWs = view?.workspace;
+  // in chat mode the window follows the open chat's or draft's workspace (window-local, never overwriting other drafts or the account default)
   useEffect(() => {
     if (!chatMode || !wsLoaded) return;
-    if (!leaving) return followWorkspace(openWs);
-    landing.current.on = true;
-    void startOver().then((r) => {
-      if (r.ok) {
-        // what was typed meanwhile is the new chat's (the box below), not the left chat's
-        handBox.current = true;
-        return land(r.data, null, null);
-      }
-      // no new chat: the open one shows as itself again, so nothing is written into it thinking it is new
-      landing.current.on = false;
+    if (leaving) {
       elsewhere.current = null;
-      void load();
-    });
+      useChatDrafts.getState().startDraft({ workspaceId: wsNow, pagePath: null });
+      if (!useChatMode.getState().bare) washTo({ bare: true });
+      return;
+    }
+    followWorkspace(openWs);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatMode, view?.id, openWs, wsLoaded]);
+  }, [chatMode, currentKey, openWs, wsLoaded, leaving]);
   // a reply that starts, ends or asks changes the list's groups
   useEffect(() => {
     if (chatMode) reloadChats();
@@ -412,16 +422,17 @@ export function AssistantDock() {
     unlockAudio();
     setBusy(true);
     setError(null);
+    const targetWs = it.workspace ?? useWorkspace.getState().currentProjectId;
     const input = {
       ...turnOf(it),
       context: { ...pageContext(), ...(it.quote ? { selection: it.quote } : {}) },
       // a new chat is filed in the workspace picked for it (a chat that has one keeps it)
-      ...(useWorkspace.getState().currentProjectId ? { workspace: useWorkspace.getState().currentProjectId! } : {}),
+      ...(targetWs ? { workspace: targetWs } : {}),
       ...(it.ai !== undefined ? { ai: it.ai } : {}),
       ...(again ? { again } : {}),
     };
     // a message goes to the chat it was written in, even when another one is open by now
-    const r = it.chat && view?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
+    const r = it.chat && viewRef.current?.chats ? await sendTurnTo(it.chat, input) : await sendTurn(input);
     setBusy(false);
     // the server has the chat's AI now: its view says it from here on
     const chat = it.chat;
@@ -436,33 +447,66 @@ export function AssistantDock() {
     return r.ok;
   };
 
-  // The queue, as in the Workshop's chat: Enter while a reply runs adds the message here, and the first one sends
-  // when the reply is done. Steer stops the reply and sends that one now; Edit puts it back in the box.
-  const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   // the AI picked in a chat's message box (null: back to the default), by chat, until a message takes it to the server
   const [picks, setPicks] = useState<Record<string, Selection | null>>({});
+  const picksRef = useRef(picks);
+  picksRef.current = picks;
+  const draft = activeDraft ? activeDraft.draft : view?.id ? (replyDrafts[view.id] ?? EMPTY_DRAFT) : EMPTY_DRAFT;
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  // Each chat keeps its own unsent box: switching chats puts this one's aside and brings the other's back (kept for as
-  // long as the window is open). `openId` is the chat on screen now, for replies that come back after a switch.
-  const openId = useRef<string | undefined>(undefined);
-  const drafts = useRef(new Map<string, Draft>());
-  const handBox = useRef(false);
+  const activeQuote = activeDraft ? activeDraft.quote : quote;
+  // an external quote ("Ask assistant") while a local draft is open attaches to that draft instead of leaking across chats
   useEffect(() => {
-    const id = view?.id;
-    if (!id || openId.current === id) return;
-    const was = openId.current;
-    openId.current = id;
-    // the first chat loaded keeps whatever was typed while it loaded; so does a new chat started in place of one left
-    // for another workspace (leavesChat)
-    if (was === undefined) return;
-    if (handBox.current) return void (handBox.current = false);
-    // a Send waiting on its uploads stays with its box: it goes when Send is pressed there again
-    sendWhenUp.current = false;
-    drafts.current.set(was, draftRef.current);
-    setDraft(drafts.current.get(id) ?? EMPTY_DRAFT);
-    drafts.current.delete(id);
+    if (!quote || !activeDraftId) return;
+    useChatDrafts.getState().updateDraft(activeDraftId, { quote });
+    setQuote(null);
+  }, [quote, activeDraftId, setQuote]);
+  const setDraft = useCallback(
+    (updater: Draft | ((cur: Draft) => Draft)) => {
+      const store = useChatDrafts.getState();
+      if (store.activeDraftId) {
+        store.updateDraft(store.activeDraftId, { draft: updater });
+        return;
+      }
+      const curView = viewRef.current;
+      if (!curView) return;
+      // typing or attaching into an empty server chat promotes it to a local draft so switching away keeps it parked
+      if (!curView.messages.length && !curView.pending) {
+        const next = typeof updater === "function" ? updater(EMPTY_DRAFT) : updater;
+        if (draftEmpty(next)) return;
+        const cm = useChatMode.getState();
+        const beside = cm.on && cm.page && !cm.bare;
+        const q = useAssistant.getState().quote;
+        store.startDraft({
+          workspaceId: useWorkspace.getState().currentProjectId,
+          pagePath: beside ? routeRef.current : null,
+          draft: next,
+          quote: q,
+          ...(curView.id in picksRef.current ? { ai: picksRef.current[curView.id] } : {}),
+        });
+        if (q) setQuote(null);
+        return;
+      }
+      store.setReplyDraft(curView.id, updater);
+    },
+    [setQuote],
+  );
+  // `openId` is the server chat on screen now, for replies that come back after a switch
+  const openId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (view?.id) openId.current = view.id;
   }, [view?.id]);
+  // switching between chats or drafts clears stale composer errors and pending upload-then-send waits
+  const keyWas = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!currentKey || keyWas.current === currentKey) return;
+    const prev = keyWas.current;
+    keyWas.current = currentKey;
+    if (prev !== undefined) {
+      sendWhenUp.current = null;
+      setError(null);
+    }
+  }, [currentKey]);
   const [queue, setQueue] = useState<Queued[]>(storedQueue);
   // a queued message the server refused waits for a click (no retry loop), and holds back the ones after it in its own
   // chat only: another chat's messages still go
@@ -487,32 +531,43 @@ export function AssistantDock() {
   // Pictures and long pastes: dropped on the card, pasted, picked with the paperclip, or handed over from
   // elsewhere in the app (a screenshot of this screen). Each one is shrunk here to stay well under the server's cap.
   const [dropping, setDropping] = useState<false | "files" | "clips">(false);
-  const addPictures = useCallback((imgs: AssistantImage[]) => {
-    setDraft((d) => {
-      if (d.images.length + imgs.length > MAX_PICTURES) setError(`Send up to ${MAX_PICTURES} pictures at a time`);
-      return { ...d, images: [...d.images, ...imgs].slice(0, MAX_PICTURES) };
-    });
-  }, []);
-  const patchFile = (key: string) => (p: Partial<Draft["files"][number]>) =>
-    setDraft((d) => ({ ...d, files: d.files.map((x) => (x.key === key ? { ...x, ...p } : x)) }));
+  const addPictures = useCallback(
+    (imgs: AssistantImage[]) => {
+      setDraft((d) => {
+        if (d.images.length + imgs.length > MAX_PICTURES) setError(`Send up to ${MAX_PICTURES} pictures at a time`);
+        return { ...d, images: [...d.images, ...imgs].slice(0, MAX_PICTURES) };
+      });
+    },
+    [setDraft],
+  );
+  const patchFile = (key: string, target?: { kind: "draft" | "chat"; id: string }) => (p: Partial<Draft["files"][number]>) => {
+    const patch = (d: Draft): Draft => ({ ...d, files: d.files.map((x) => (x.key === key ? { ...x, ...p } : x)) });
+    if (!target) return setDraft(patch);
+    const store = useChatDrafts.getState();
+    if (target.kind === "draft") store.updateDraft(target.id, { draft: patch });
+    else store.setReplyDraft(target.id, patch);
+  };
   // Send with videos still in the box: they upload, and the message goes once each has its id (the server waits for
   // the rest). A failed one ends the wait: its chip says so and the words stay.
-  const sendWhenUp = useRef(false);
+  const sendWhenUp = useRef<{ kind: "draft" | "chat"; id: string } | null>(null);
   useEffect(() => {
-    if (!sendWhenUp.current) return;
+    const waiting = sendWhenUp.current;
+    if (!waiting) return;
+    if ((waiting.kind === "draft" && waiting.id !== activeDraftId) || (waiting.kind === "chat" && (activeDraftId || waiting.id !== view?.id))) return;
     if (draftEmpty(draft) || draft.files.some((f) => f.error)) {
-      sendWhenUp.current = false;
+      sendWhenUp.current = null;
       return;
     }
     // one added while the others upload goes too
-    startUploads(draft, uploads.current, patchFile);
+    startUploads(draft, uploads.current, (k) => patchFile(k, waiting));
     if (!draft.files.every((f) => f.id || f.path)) return;
-    sendWhenUp.current = false;
-    setDraft(EMPTY_DRAFT);
-    submit({ ...draft, text: draft.text.trim() });
+    sendWhenUp.current = null;
+    const ready = { ...draft, text: draft.text.trim() };
+    if (waiting.kind === "chat") useChatDrafts.getState().clearReplyDraft(waiting.id);
+    submit(ready);
     // submit is a fresh function each render; only the box decides when
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft]);
+  }, [draft, activeDraftId, view?.id]);
   const addFiles = useCallback(
     async (files: File[], folder = false, paths?: Map<File, string>) => {
       const pics = files.filter(isPicture);
@@ -633,8 +688,8 @@ export function AssistantDock() {
   /** A message (and the highlighted text it asks about) back in the box, after what's there. */
   const putBack = (it: Queued) => {
     // a message written in another chat goes back to that chat's box
-    if (it.chat && openId.current && it.chat !== openId.current) {
-      drafts.current.set(it.chat, withMessage(drafts.current.get(it.chat) ?? EMPTY_DRAFT, it));
+    if (it.chat && (useChatDrafts.getState().activeDraftId || (openId.current && it.chat !== openId.current))) {
+      useChatDrafts.getState().setReplyDraft(it.chat, (cur) => withMessage(cur, it));
       return;
     }
     setDraft((cur) => withMessage(cur, it));
@@ -656,23 +711,62 @@ export function AssistantDock() {
   // the pending highlighted text goes with this message and leaves the box
   const submit = ({ files, folders, clips, ...d }: Draft) => {
     follow();
+    const store = useChatDrafts.getState();
+    const curDraft = store.activeDraftId ? (store.drafts.find((x) => x.id === store.activeDraftId) ?? null) : null;
+    const usedQuote = curDraft ? curDraft.quote : quote;
     const it: Queued = {
       id: `${Date.now()}-${queue.length}`,
-      ...(view?.id ? { chat: view.id } : {}),
+      ...(!curDraft && view?.id ? { chat: view.id } : {}),
+      ...(curDraft?.workspaceId ? { workspace: curDraft.workspaceId } : {}),
       ...d,
       ...(files.some((f) => !f.path) ? { files: files.filter((f) => !f.path).map((f) => ({ id: f.id!, name: f.name })) } : {}),
       ...(files.some((f) => f.path) ? { local: files.flatMap((f) => (f.path ? [f.path] : [])) } : {}),
       ...(folders.length ? { folders } : {}),
       ...(clips.length ? { clips } : {}),
-      ...(quote ? { quote } : {}),
-      ...(view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
+      ...(usedQuote ? { quote: usedQuote } : {}),
+      ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
     };
     // the chat on screen is still the other workspace's one being left (leavesChat): the message waits in the box
     if (leaving) return putBack(it);
-    setQuote(null);
     // the first thing sent ends the welcome and any notice a tool left
     set({ notice: null });
     welcome.end("sent");
+    if (curDraft) {
+      const snap: NewChatDraft = { ...curDraft, draft: { files, folders, clips, ...d } };
+      store.removeDraft(snap.id);
+      void (async () => {
+        let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
+        if (!targetId) {
+          landing.current.on = true;
+          const fresh = await startOver();
+          landing.current.on = false;
+          if (!fresh.ok) {
+            keyWas.current = `draft:${snap.id}`;
+            useChatDrafts.getState().restoreDraft(snap);
+            setError(fresh.error);
+            return;
+          }
+          targetId = fresh.data.id;
+          openId.current = targetId;
+          chatWas.current = targetId;
+          keyWas.current = targetId;
+          setView(fresh.data);
+        } else {
+          chatWas.current = targetId;
+          keyWas.current = targetId;
+        }
+        if (snap.pagePath) {
+          rememberChatPage(targetId, { path: snap.pagePath, ws: snap.workspaceId ?? useWorkspace.getState().currentProjectId });
+        }
+        const ok = await send({ ...it, chat: targetId });
+        if (!ok) {
+          keyWas.current = `draft:${snap.id}`;
+          useChatDrafts.getState().restoreDraft(snap);
+        }
+      })();
+      return;
+    }
+    setQuote(null);
     // a reply being written doesn't hold it: the server queues it behind that reply
     if (busy || queue.length) setQueue((q) => [...q, it]);
     // refused or failed: it comes back to the box rather than being lost
@@ -820,17 +914,28 @@ export function AssistantDock() {
     if (layout) washTo(layout, null, { also: show });
     else show();
   };
-  const newChat = async () => {
+  const newChat = () => {
     stopSpeaking();
-    landing.current.on = true;
-    const r = await startOver();
-    if (!r.ok) return void (landing.current.on = false);
-    // in chat mode a new chat is its own screen: no page beside it yet; with the list narrowed to one workspace, it is for that one
-    if (useChatMode.getState().on) followWorkspace(chatFilterNow());
-    land(r.data, null, useChatMode.getState().on ? { bare: true } : null);
+    setError(null);
+    sendWhenUp.current = null;
+    const cm = useChatMode.getState();
+    const ws = (cm.on ? chatFilterNow() : null) ?? useWorkspace.getState().currentProjectId;
+    if (cm.on) followWorkspace(ws);
+    useChatDrafts.getState().startDraft({ workspaceId: ws, pagePath: null });
+    if (cm.on && !cm.bare) washTo({ bare: true });
   };
   const openChat = async (id: string) => {
-    if (id === view?.id) return;
+    setError(null);
+    sendWhenUp.current = null;
+    const hadDraft = !!useChatDrafts.getState().activeDraftId;
+    if (id === view?.id && !hadDraft) return;
+    useChatDrafts.getState().leaveDraft();
+    const cm = useChatMode.getState();
+    if (id === view?.id && view) {
+      followWorkspace(view.workspace);
+      if (cm.on && cm.bare && view.messages.length) washTo({ bare: false });
+      return;
+    }
     landing.current.on = true;
     const r = await openPast(id);
     if (!r.ok) {
@@ -838,8 +943,59 @@ export function AssistantDock() {
       return setError(r.error);
     }
     // from the new-chat screen to a chat that was started: its page comes back beside it
-    const cm = useChatMode.getState();
     land(r.data, r.data.messages.at(-1)?.id ?? null, cm.on && cm.bare && r.data.messages.length ? { bare: false } : null);
+  };
+  const openDraft = (id: string) => {
+    setError(null);
+    sendWhenUp.current = null;
+    const found = useChatDrafts.getState().openDraft(id);
+    if (!found) return;
+    const cm = useChatMode.getState();
+    if (cm.on) {
+      followWorkspace(found.workspaceId);
+      if (found.pagePath) {
+        if (cm.bare || !cm.page) washTo({ page: true, bare: false });
+        if (found.pagePath !== routeRef.current) navigate(found.pagePath);
+      } else if (!cm.bare) {
+        washTo({ bare: true });
+      }
+    }
+  };
+  const discardDraft = (id: string) => {
+    const store = useChatDrafts.getState();
+    const found = store.drafts.find((d) => d.id === id);
+    if (found) for (const f of found.draft.files) removeUpload(f, uploads.current);
+    const wasActive = store.activeDraftId === id;
+    store.removeDraft(id);
+    if (wasActive) {
+      setError(null);
+      sendWhenUp.current = null;
+      const cm = useChatMode.getState();
+      const ws = (cm.on ? chatFilterNow() : null) ?? useWorkspace.getState().currentProjectId;
+      store.startDraft({ workspaceId: ws, pagePath: null });
+      if (cm.on && !cm.bare) washTo({ bare: true });
+    }
+  };
+  const pickDraftWorkspace = (id: string) => {
+    const store = useChatDrafts.getState();
+    if (store.activeDraftId) {
+      const cur = store.drafts.find((d) => d.id === store.activeDraftId);
+      const switched = cur?.workspaceId !== id;
+      store.updateDraft(store.activeDraftId, { workspaceId: id, ...(switched ? { pagePath: null } : {}) });
+      if (switched && useChatMode.getState().on && !useChatMode.getState().bare) washTo({ bare: true });
+    }
+    if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);
+  };
+  const pickDraftWork = (path: string) => {
+    const store = useChatDrafts.getState();
+    if (store.activeDraftId) store.updateDraft(store.activeDraftId, { pagePath: path });
+    else if (view && !view.messages.length && !view.pending) store.startDraft({ workspaceId: useWorkspace.getState().currentProjectId, pagePath: path });
+    const cm = useChatMode.getState();
+    if (cm.on && (cm.bare || !cm.page)) washTo({ page: true, bare: false });
+  };
+  const clearDraftWork = () => {
+    const store = useChatDrafts.getState();
+    if (store.activeDraftId) store.updateDraft(store.activeDraftId, { pagePath: null });
   };
   /** A new chat holding the one on screen up to a reply, opened in its place (the one it came from stays in the list). */
   const branchFrom = async (from: string) => {
@@ -849,10 +1005,11 @@ export function AssistantDock() {
     await openChat(r.data.id);
   };
   /** The queued messages written in the chat on screen (one from before chats were told apart shows everywhere). */
-  const shownQueue = queue.filter((q) => !q.chat || q.chat === view?.id);
+  const shownQueue = activeDraft ? [] : queue.filter((q) => !q.chat || q.chat === view?.id);
   const chatting = connected;
-  const empty = chatting && (leaving || !view.messages.length);
-  const pending = !leaving && view?.pending;
+  const empty = chatting && (!!activeDraft || leaving || !view.messages.length);
+  const pending = !activeDraft && !leaving && view?.pending;
+  const canNew = activeDraft ? hasDraftContent(activeDraft) : !!view?.messages.length && !leaving;
   const headBtn = "flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40";
   // a new chat in chat mode: the question and the message box in the middle of the column, the suggestions under the box
   const centred = chatMode && empty && !pending;
@@ -945,21 +1102,21 @@ export function AssistantDock() {
           {dropping === "clips" ? "Drop clips to add them to the message" : "Drop pictures, videos or a folder"}
         </div>
       )}
-      {chatMode && layout.list && <ChatsAside chats={chats} onOpen={openChat} onNew={newChat} canNew={!!view?.messages.length && !leaving} reload={reloadChats} layout={layout} />}
-      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} onOpen={openChat} onNew={newChat} canNew={!!view?.messages.length && !leaving} reload={reloadChats} onClose={() => setListOpen(false)} />}
+      {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} layout={layout} />}
+      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} onClose={() => setListOpen(false)} />}
       <div className={cn("flex min-w-0 flex-1 flex-col", !chatMode && "contents")}>
       {chatMode ? (
         <ChatHeader
           layout={layout}
-          title={!view ? "" : view.messages.length && !leaving ? (chats?.find((c) => c.open)?.title ?? "Assistant") : chatTitle({ title: "", count: 0 })}
-          dot={!!view?.messages.length && !leaving && (
+          title={!view ? "" : !activeDraft && view.messages.length && !leaving ? (chats?.find((c) => c.open)?.title ?? "Assistant") : chatTitle({ title: "", count: 0 })}
+          dot={!activeDraft && !!view?.messages.length && !leaving && (
             <span className="relative flex size-2.5 shrink-0" aria-hidden>
               {thinking && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
               <span className={cn("relative size-2.5 rounded-full", thinking ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
             </span>
           )}
           onNew={() => void newChat()}
-          canNew={!!view?.messages.length && !leaving}
+          canNew={canNew}
           onList={() => setListOpen(true)}
         >
           <NoToolsNote view={view} />
@@ -991,7 +1148,7 @@ export function AssistantDock() {
             <VolumeX className="size-4" />
           </button>
         )}
-        {!!view?.messages.length && (
+        {canNew && (
           <button type="button" className={headBtn} onClick={() => void newChat()} aria-label="New chat" title="New chat">
             <SquarePen className="size-4" />
           </button>
@@ -1063,8 +1220,8 @@ export function AssistantDock() {
                 <div className="flex flex-col items-center pb-5">
                   <h3 className="text-center text-3xl font-normal tracking-tight text-balance">What should we make?</h3>
                   <div className="mt-2 flex h-7 max-w-full items-center gap-2">
-                    <NewChatWorkspace />
-                    <WorkPicker />
+                    <NewChatWorkspace value={activeDraft?.workspaceId} onPick={pickDraftWorkspace} />
+                    <WorkPicker onPickWork={pickDraftWork} onSomethingNew={clearDraftWork} />
                   </div>
                 </div>
               )
@@ -1145,9 +1302,17 @@ export function AssistantDock() {
         )}
 
         {error && (
-          <p role="alert" className="mt-3 text-xs text-destructive motion-safe:animate-in motion-safe:fade-in">
-            {error}
-          </p>
+          <div role="alert" className="mt-3 flex items-start gap-2 text-xs text-destructive motion-safe:animate-in motion-safe:fade-in">
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              className="shrink-0 rounded p-0.5 text-destructive/70 transition-colors hover:bg-destructive/10 hover:text-destructive"
+            >
+              <X className="size-3.5" aria-hidden />
+            </button>
+          </div>
         )}
         <div ref={bottom} />
         <ScrollToEnd show={away} onClick={toEnd} />
@@ -1166,8 +1331,8 @@ export function AssistantDock() {
               <Button type="button" size="sm" variant="outline" onClick={() => whereAsk("other")}>Copy to Media Library</Button>
             </div>
           )}
-          <ApprovalCards approvals={view?.messages.flatMap((m) => m.approvals ?? []).filter((x) => x.status === "waiting")} />
-          <ConfirmCards confirms={view?.messages.flatMap((m) => m.confirms ?? []).filter((x) => x.status === "waiting")} onView={setView} />
+          {!activeDraft && <ApprovalCards approvals={view?.messages.flatMap((m) => m.approvals ?? []).filter((x) => x.status === "waiting")} />}
+          {!activeDraft && <ConfirmCards confirms={view?.messages.flatMap((m) => m.confirms ?? []).filter((x) => x.status === "waiting")} onView={setView} />}
           {shownQueue.length > 0 && (
             <ul className="mb-1.5 flex flex-col gap-1">
               {shownQueue.map((it) => (
@@ -1176,7 +1341,7 @@ export function AssistantDock() {
             </ul>
           )}
           {/* the newest reply was stopped by a usage limit: when it resets, and what happens then */}
-          {view && last?.status === "error" && last.limit && !busy && (
+          {!activeDraft && view && last?.status === "error" && last.limit && !busy && (
             <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} />
           )}
           {/* a Review video beside the chats: the box can be its comment box instead (lib/review-feedback) */}
@@ -1188,24 +1353,36 @@ export function AssistantDock() {
             onSend={(d) => {
               // videos still in the box upload now; the message goes when each has its id (sendWhenUp)
               if (d.files.some((f) => f.file)) {
-                sendWhenUp.current = true;
-                startUploads(d, uploads.current, patchFile);
+                const target = activeDraftId
+                  ? { kind: "draft" as const, id: activeDraftId }
+                  : view?.id
+                  ? { kind: "chat" as const, id: view.id }
+                  : null;
+                sendWhenUp.current = target;
+                startUploads(d, uploads.current, (k) => patchFile(k, target ?? undefined));
                 return;
               }
-              setDraft(EMPTY_DRAFT);
+              if (!activeDraftId && view?.id) useChatDrafts.getState().clearReplyDraft(view.id);
               submit(d);
             }}
             onStop={stop}
             onFiles={(fs) => void addFiles(fs)}
             onRemoveFile={removeFile}
             onPaste={handlePaste}
-            quote={quote}
-            onDropQuote={() => setQuote(null)}
-            waiting={busy || thinking}
+            quote={activeQuote}
+            onDropQuote={() => (activeDraftId ? useChatDrafts.getState().updateDraft(activeDraftId, { quote: null }) : setQuote(null))}
+            waiting={activeDraft ? busy : busy || thinking}
             autoFocus
             aiPicker={
               view && view.provider !== "none" ? (
-                <AiPicker ai={view.id in picks ? (picks[view.id] ?? undefined) : view.ai} fallback={view.defaultAi} onChange={(ai) => setPicks((p) => ({ ...p, [view.id]: ai }))} />
+                <AiPicker
+                  ai={activeDraft ? (activeDraft.ai !== undefined ? (activeDraft.ai ?? undefined) : view.ai) : view.id in picks ? (picks[view.id] ?? undefined) : view.ai}
+                  fallback={view.defaultAi}
+                  onChange={(ai) => {
+                    if (activeDraft) useChatDrafts.getState().updateDraft(activeDraft.id, { ai });
+                    else setPicks((p) => ({ ...p, [view.id]: ai }));
+                  }}
+                />
               ) : null
             }
           />}
@@ -1216,7 +1393,7 @@ export function AssistantDock() {
       {centred && (
         <div className="min-h-0 flex-1 overflow-y-auto px-[max(1.5rem,calc((100%-46rem)/2))] pb-4">
           {/* not while the welcome writes; then a different three for each new chat, side by side (owner, 11-14) */}
-          {welcome.stage !== "typing" && <StartSuggestions seed={view.id} disabled={busy || leaving} onPick={(text) => submit({ ...EMPTY_DRAFT, text })} />}
+          {welcome.stage !== "typing" && <StartSuggestions seed={activeDraft?.id ?? view.id} disabled={busy || leaving} onPick={(text) => submit({ ...EMPTY_DRAFT, text })} />}
         </div>
       )}
       </div>

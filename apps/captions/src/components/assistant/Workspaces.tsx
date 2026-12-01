@@ -137,12 +137,13 @@ export function ChatFilterButton({ filter, onFilter }: { filter: string | null; 
  * On the new-chat screen: the workspace this chat is for. Its first message files the chat there for good, and its
  * tools work there whatever is open later. Picking one makes it the app's current one too, so the page beside shows it.
  */
-export function NewChatWorkspace() {
+export function NewChatWorkspace({ value, onPick }: { value?: string | null; onPick?: (id: string) => void } = {}) {
   const loaded = useWorkspace((s) => s.loaded);
   const projects = useWorkspace((s) => s.projects);
   const current = useWorkspace(currentProject);
   const select = useWorkspace((s) => s.select);
   if (!loaded || !projects.length) return null;
+  const shown = (value ? projects.find((p) => p.id === value) : null) ?? current;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -151,14 +152,14 @@ export function NewChatWorkspace() {
           title="Workspace for this chat"
           className="flex h-7 max-w-[min(16rem,100%)] items-center gap-1.5 rounded-md border px-2 text-xs text-foreground outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent"
         >
-          {current && <WorkspaceBadge ws={current} />}
-          <span className="min-w-0 truncate">{current?.name ?? "No workspace"}</span>
+          {shown && <WorkspaceBadge ws={shown} />}
+          <span className="min-w-0 truncate">{shown?.name ?? "No workspace"}</span>
           <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="center" className="w-64">
         <DropdownMenuLabel className="text-[10px] font-normal tracking-wider text-muted-foreground uppercase">Workspace</DropdownMenuLabel>
-        <WorkspaceItems picked={current?.id ?? null} onPick={(id) => id !== current?.id && void select(id)} />
+        <WorkspaceItems picked={shown?.id ?? null} onPick={(id) => (onPick ? onPick(id) : id !== shown?.id && void select(id))} />
         <DropdownMenuSeparator />
         {!isPhoneHub() && (
           <DropdownMenuItem asChild>
