@@ -5,24 +5,28 @@ import { constants, copyFile, link, mkdir, readdir, readFile, realpath, rename, 
 import os from "node:os";
 import path from "node:path";
 import type { AuthVars } from "../auth";
-import { LIBRARY_WORDS, RAW_FILE, type Blur, type WatchFolder, type WatchStatus } from "../../contracts/library";
+import { hostsOriginals, hostsProxies, LIBRARY_WORDS, RAW_FILE, type Blur, type WatchFolder, type WatchStatus } from "../../contracts/library";
+import { FOLDER_IMPORT_KIND } from "../../contracts/devices";
 import { env, isCloud } from "../lib/env";
 import { freeBytes, sha256File } from "../lib/uploads";
 import { addRole, ensureLibrary, givenLibrary, librariesHere, libraryChanged, libraryRole } from "./access";
-import { blobs, libraryDb, type ProxyAnswer } from "./db";
+import { blobs, blursFaces, libraryDb, type ProxyAnswer } from "./db";
 import { enqueueJob, folderWalks, takingClips, watchedFolders } from "./jobs";
 import { kindOf, recordVersion } from "./routes";
-import { copyFilesOn, knownCopy, librariesOf, mediaFoldersOf, mediaForLibrary, settleLeft, settleSilent } from "./report";
+import { copyFilesOn, keptOut, knownCopy, leftOutFor, librariesOf, mediaFoldersOf, mediaForLibrary, settleLeft, settleSilent, useOf } from "./report";
+import { sendLater, sendsFromComputer } from "./derived";
+import { indexOnMac } from "./on-mac";
 import { pointSource } from "./locate";
 import { showHidden } from "./trash";
-import { blurAtIntake } from "./upload-gate";
+import { blurAtIntake, uploadFor } from "./upload-gate";
 import { findUser, type SessionUser } from "../users";
-import { isThisMachine, listDevices } from "../lib/devices";
+import { isOnline, isThisMachine, listDevices } from "../lib/devices";
+import { importFolderOnMac } from "../lib/folder-import";
 import { parseStorageFile, storageFilePath } from "../lib/storage";
-import { changeStorage, leaveRows, placedIn, placesOf } from "../devices-storage";
+import { changeStorage, leaveRows, placedIn, placesOf, storageOf } from "../devices-storage";
 import { projectOf } from "../lib/project-of";
 import { quickPrint } from "../work/files";
-import { editorDirsOf, folderIn, leftOutBy, LIBRARY_NAME, LIBRARY_SUBFOLDERS, notFootage, sourcesOf, THIS_COMPUTER, type StorageFolder } from "../../contracts/storage";
+import { editorDirsOf, EVERY_WORKSPACE, folderIn, importTarget, leftOutBy, LIBRARY_NAME, LIBRARY_SUBFOLDERS, notFootage, sourcesOf, THIS_COMPUTER, underFolder, type StorageFolder } from "../../contracts/storage";
 
 // a watched folder is a Source media row read where it is (UNIFIED-PRD §4.3); copying is for drops, and the migration
 // turned the old copy watches into rows read in place (§4.6 item 1)
@@ -387,8 +391,116 @@ export const IMPORT_WAIT_MS = 40_000;
 watchApp.post("/import-folder", async (c) => {
   const user = c.get("user");
   if (user.role === "visitor") return c.json({ error: "Not for guests", code: "forbidden" }, 403);
-  if (!watchAllowed(user.username)) return c.json({ error: "This server is not on your computer, so it cannot read your folders. Upload the files instead.", code: "forbidden" }, 403);
-  const body = ((await c.req.json().catch(() => null)) ?? {}) as { path?: unknown; since?: unknown; libraryId?: unknown; collectionId?: unknown };
+  const body = ((await c.req.json().catch(() => null)) ?? {}) as { path?: unknown; since?: unknown; libraryId?: unknown; collectionId?: unknown; device?: unknown };
+  if (!watchAllowed(user.username)) {
+    const devices = listDevices((d) => d.owner === user.username);
+    if (!devices.length) {
+      return c.json({ error: "This server is not on your computer, so it cannot read your folders. Upload the files instead.", code: "forbidden" }, 403);
+    }
+    const libraryId = typeof body.libraryId === "string" ? body.libraryId : await ensureLibrary(user.username);
+    if (!libraryId || !libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
+    const rawPath = typeof body.path === "string" ? body.path.trim() : "";
+    if (!rawPath || (!rawPath.startsWith("/") && !rawPath.startsWith("~/")) || rawPath.split("/").includes("..") || /[\0\n\r]/.test(rawPath)) {
+      return c.json({ error: "Path must be an absolute path", code: "invalid" }, 400);
+    }
+    const collectionId = typeof body.collectionId === "string" && body.collectionId ? body.collectionId : undefined;
+    if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ?").get(collectionId, libraryId)) {
+      return c.json({ error: "Collection not found in this library", code: "invalid" }, 400);
+    }
+    const want = typeof body.device === "string" && devices.some((d) => d.id === body.device) ? body.device : undefined;
+    const rank = (d: (typeof devices)[number]) => (isOnline(d.id) ? 4 : 0) + (d.kinds?.includes(FOLDER_IMPORT_KIND) ? 2 : 0);
+    const dev = want
+      ? devices.find((d) => d.id === want)!
+      : [...devices].sort((a, b) => rank(b) - rank(a) || (b.lastSeen ?? 0) - (a.lastSeen ?? 0))[0]!;
+    const st = await storageOf(user.username);
+    const of = await ofUser(user.username);
+    const ws = workspaceOf(libraryId) ?? of?.(undefined);
+    const inWs = (f: StorageFolder) => !ws || folderIn(f, (w) => (of ? of(w) : w) === ws);
+    const pathOn = (f: StorageFolder) => (f.origin.host === dev.id ? f.mountPath ?? f.origin.path : f.reach[dev.id]?.path);
+    const wsMedia = st.folders
+      .filter((f) => useOf(f) === "media" && inWs(f))
+      .sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE))
+      .map(pathOn)
+      .filter((p): p is string => !!p);
+    const mediaRootsOn = (f: StorageFolder) =>
+      f.origin.host === dev.id ? [f.origin.path, ...(f.mountPath ? [f.mountPath] : [])] : f.reach[dev.id]?.path ? [f.reach[dev.id]!.path] : [];
+    const allMedia = [...new Set(st.folders.filter((f) => useOf(f) === "media").flatMap(mediaRootsOn))];
+    const leaveOutPaths = st.folders
+      .filter((f) => useOf(f) === "media" && f.leaveOut?.length)
+      .flatMap((f) => mediaRootsOn(f).flatMap((root) => f.leaveOut!.map((name) => `${root.replace(/(.)\/+$/, "$1")}/${name}`)));
+    const keepOut = [...new Set([...keptOut(st, dev.id), ...leaveOutPaths])];
+    if (keepOut.some((k) => underFolder(rawPath, k))) return c.json({ error: LIBRARY_WORDS.notFootage, code: "invalid" }, 400);
+    const cleanPath = rawPath.replace(/(.)\/+$/, "$1");
+    const isStorageRoot = st.folders.some((f) => {
+      const p = pathOn(f);
+      return p && p.replace(/(.)\/+$/, "$1") === cleanPath;
+    });
+    const isMountedDisk = (dev.report?.machine?.disks ?? []).some(
+      (dk) => dk.path.startsWith("/Volumes/") && dk.path.replace(/(.)\/+$/, "$1") === cleanPath,
+    );
+    const copyTo = importTarget(wsMedia, path.basename(cleanPath)) ?? "";
+    const blur = blurAtIntake(user.username, libraryId, undefined, collectionId);
+    const needsBlur = (blur ?? (blursFaces(libraryId) ? "yes" : "no")) === "yes";
+    const upload = uploadFor({ id: libraryId, collectionId, ...(blur ? { blur } : {}) });
+    const send: "all" | "proxies" | "" = hostsOriginals(upload) ? "all" : hostsProxies(upload) ? "proxies" : "";
+    const since = typeof body.since === "number" && Number.isFinite(body.since) ? body.since : 0;
+    let res;
+    try {
+      res = await importFolderOnMac(
+        user.username,
+        { path: rawPath, since, copyTo, inPlace: allMedia, keepOut, blur: needsBlur, send, drive: isStorageRoot || isMountedDisk },
+        dev.id,
+      );
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e), code: "invalid" }, 400);
+    }
+    const leftOut = await leftOutFor(user.username, libraryId, res.device);
+    const imported: { file: string; versionId?: string; error?: string }[] = [];
+    const currentOf = (assetId: string) =>
+      (db().prepare("SELECT current_version_id FROM assets WHERE id = ?").get(assetId) as { current_version_id: string | null } | undefined)?.current_version_id ?? undefined;
+    for (const f of res.files) {
+      if (leftOut(f.path) || (f.from && leftOut(f.from))) continue;
+      if (keepOut.some((k) => underFolder(f.path, k))) continue;
+      try {
+        if (sendsFromComputer(libraryId, f.name, collectionId, blur)) {
+          const trashed = db()
+            .prepare(
+              `SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+               WHERE a.library_id = ? AND a.trashed_at IS NOT NULL AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (? IN (v.mac_path, v.from_path) AND v.bytes = ?)) LIMIT 1`,
+            )
+            .get(libraryId, `mac:${f.quick}`, f.quick, f.size, f.path, f.size);
+          if (trashed) {
+            imported.push({ file: f.path, error: "In the trash in the Media Library: restore it there to use it" });
+            continue;
+          }
+          const r = sendLater(libraryId, user.username, {
+            filename: f.name,
+            size: f.size,
+            fromPath: f.path,
+            device: res.device,
+            quick: f.quick,
+            collectionId,
+            blur,
+          });
+          const versionId = "versionId" in r ? r.versionId : currentOf(r.duplicateOf);
+          imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
+        } else {
+          const r = await indexOnMac(libraryId, user.username, { ...f, device: res.device, collectionId, blur });
+          if ("versionId" in r) imported.push({ file: f.path, versionId: r.versionId });
+          else if ("duplicateOf" in r) {
+            const versionId = currentOf(r.duplicateOf);
+            imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
+          } else {
+            imported.push({ file: f.path, error: "In the trash in the Media Library: restore it there to use it" });
+          }
+        }
+      } catch (e) {
+        imported.push({ file: f.path, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    for (const err of res.errors) imported.push(err);
+    return c.json({ libraryId, imported, scripts: res.scripts, working: res.working, copying: res.copying });
+  }
   const libraryId = typeof body.libraryId === "string" ? body.libraryId : await ensureLibrary(user.username);
   if (!libraryId || !libraryRole(user.username, libraryId)) return c.json({ error: "Not found", code: "not_found" }, 404);
   const f = await checkFolder(libraryId, { path: expandHome(typeof body.path === "string" ? body.path.trim() : ""), mode: "reference", collectionId: body.collectionId }, user.username);

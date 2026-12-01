@@ -246,7 +246,7 @@ final class Imports: @unchecked Sendable {
     /// One file, 8 MB at a time, into a hidden part file (partPath), renamed to `to` once whole; neither may exist yet
     /// (O_EXCL, RENAME_EXCL: nothing is overwritten, a link there is refused). Cancelled or failed: the part file is
     /// removed. The copy keeps the original's modification date.
-    private func copyFile(_ from: String, to: String, id: String) throws {
+    static func copyOne(from: String, to: String, cancelled: () -> Bool = { false }, onBytes: (Int64) -> Void = { _ in }) throws {
         let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: from))
         defer { try? input.close() }
         let part = Self.partPath(to)
@@ -256,10 +256,10 @@ final class Imports: @unchecked Sendable {
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             while true {
-                if with(id, { $0.cancelled }) == true { throw CancellationError() }
+                if cancelled() { throw CancellationError() }
                 guard let chunk = try input.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
                 try output.write(contentsOf: chunk)
-                _ = with(id) { $0.bytes += Int64(chunk.count) }
+                onBytes(Int64(chunk.count))
             }
             try output.close()
             // the date first, so the file never shows under its name with today's
@@ -272,6 +272,15 @@ final class Imports: @unchecked Sendable {
             unlink(part)
             throw error
         }
+    }
+
+    private func copyFile(_ from: String, to: String, id: String) throws {
+        try Self.copyOne(
+            from: from,
+            to: to,
+            cancelled: { self.with(id) { $0.cancelled } == true },
+            onBytes: { n in _ = self.with(id) { $0.bytes += n } }
+        )
     }
 
     /// Renames `from` to `to`, never over a file there. A share that can't refuse in the rename itself (SMB, some exFAT)

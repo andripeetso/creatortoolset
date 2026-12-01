@@ -557,6 +557,8 @@ describe("Creator Toolset as a remote MCP server", () => {
     // dropped in the chat goes into Finals as the project's final when it is ready to post)
     // 18613 -> 18755: editor_create is only for a video with no edit yet: footage sent for one already started goes into
     // it with editor_update add_sources (a chat made a second edit for B-roll sent after the first and asked to trash it)
-    expect(Buffer.byteLength(JSON.stringify(TOOLS))).toBe(18755);
+    // 18755 -> 18816: media_import_folder works on the user's computer (copied into Imports/ when outside a Media folder,
+    // mounted camera cards/external drives, .srt/.vtt script files)
+    expect(Buffer.byteLength(JSON.stringify(TOOLS))).toBe(18816);
   });
 });

@@ -41,7 +41,7 @@ import { Composer } from "./Composer";
 import { ChatPicture } from "@/components/chat/ChatPicture";
 import { AiPicker } from "./AiPicker";
 import { CLIP_CARDS, readClips, withClips, type DraggedClip } from "@/lib/chat-clips";
-import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPicture, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
+import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPdf, isPicture, readContextFile, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
 import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useThrow } from "./useThrow";
@@ -538,6 +538,7 @@ export function AssistantDock() {
   const [dropping, setDropping] = useState<false | "files" | "clips">(false);
   const addPictures = useCallback(
     (imgs: AssistantImage[]) => {
+      setError(null);
       setDraft((d) => {
         if (d.images.length + imgs.length > MAX_PICTURES) setError(`Send up to ${MAX_PICTURES} pictures at a time`);
         return { ...d, images: [...d.images, ...imgs].slice(0, MAX_PICTURES) };
@@ -575,15 +576,14 @@ export function AssistantDock() {
   }, [draft, activeDraftId, view?.id]);
   const addFiles = useCallback(
     async (files: File[], folder = false, paths?: Map<File, string>) => {
+      setError(null);
       const pics = files.filter(isPicture);
       let media = files.filter((f) => !isPicture(f) && isMediaFile(f));
-      // a folder's other files (a camera's sidecars, notes) are passed over without a word
-      const other = files.find((f) => !isPicture(f) && !isMediaFile(f));
-      if (folder ? !pics.length && !media.length : other)
-        setError(folder ? "That folder has no pictures, videos or recordings" : `"${other?.name}" was not added: only pictures, videos and recordings can be attached`);
+      const rest = files.filter((f) => !isPicture(f) && !isMediaFile(f));
+      const problems: string[] = [];
       const room = MAX_FILES - draftRef.current.files.length;
       if (media.length > room) {
-        setError(`Send up to ${MAX_FILES} videos at a time: the first ${Math.max(room, 0)} were added`);
+        problems.push(`Send up to ${MAX_FILES} videos at a time: the first ${Math.max(room, 0)} were added`);
         media = media.slice(0, Math.max(room, 0));
       }
       // dropped in the Mac app, a video goes as its path and nothing uploads. Otherwise it waits in the box and uploads
@@ -593,24 +593,102 @@ export function AssistantDock() {
         setDraft((d) => ({ ...d, files: [...d.files, { key, name: f.name || "Recording", size: f.size, pct: 0 }] }));
         addVideo(f, paths?.get(f), patchFile(key));
       }
-      if (!pics.length) return;
-      try {
-        addPictures(await Promise.all(pics.map(toPicture)));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+      let imageRoom = Math.max(0, MAX_PICTURES - draftRef.current.images.length);
+      let picsAdded = 0;
+      const commitImages = (imgs: AssistantImage[]) => {
+        if (!imgs.length) return;
+        setDraft((d) => {
+          if (d.images.length + imgs.length > MAX_PICTURES) problems.push(`Send up to ${MAX_PICTURES} pictures at a time`);
+          const next = [...d.images, ...imgs].slice(0, MAX_PICTURES);
+          imageRoom = Math.max(0, MAX_PICTURES - next.length);
+          return { ...d, images: next };
+        });
+      };
+      if (pics.length) {
+        try {
+          const converted = await Promise.all(pics.map(toPicture));
+          picsAdded = converted.length;
+          commitImages(converted);
+        } catch (e) {
+          problems.push(e instanceof Error ? e.message : String(e));
+        }
       }
+      let addedContext = 0;
+      let pasteCount = draftRef.current.pasted.length;
+      let pasteChars = draftRef.current.pasted.reduce((n, p) => n + p.text.length, 0);
+      const texts: Draft["pasted"] = [];
+      const pdfImages: AssistantImage[] = [];
+      let unsupported: string | undefined;
+      for (const f of rest) {
+        if (pasteCount >= MAX_PASTES && (!isPdf(f) || imageRoom <= 0)) {
+          if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
+          if (imageRoom <= 0) break;
+          continue;
+        }
+        try {
+          const got = await readContextFile(f, imageRoom);
+          if (got.kind === "unsupported") {
+            unsupported ??= f.name;
+          } else if (got.kind === "images") {
+            pdfImages.push(...got.images);
+            imageRoom = Math.max(0, imageRoom - got.images.length);
+            addedContext++;
+          } else if (pasteCount >= MAX_PASTES) {
+            if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
+          } else if (pasteChars + got.text.length > MAX_PASTED) {
+            if (!folder) problems.push(`"${got.name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
+          } else {
+            texts.push({ name: got.name, text: got.text });
+            pasteCount++;
+            pasteChars += got.text.length;
+            addedContext++;
+          }
+        } catch (e) {
+          if (!folder) problems.push(e instanceof Error ? e.message : String(e));
+        }
+      }
+      if (texts.length) {
+        setDraft((d) => {
+          const next = [...d.pasted];
+          let chars = next.reduce((n, p) => n + p.text.length, 0);
+          for (const t of texts) {
+            if (next.length >= MAX_PASTES) {
+              if (!folder) problems.push(`Send up to ${MAX_PASTES} text files at a time`);
+              break;
+            }
+            if (chars + t.text.length > MAX_PASTED) {
+              if (!folder) problems.push(`"${t.name}" is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`);
+              continue;
+            }
+            next.push(t);
+            chars += t.text.length;
+          }
+          return next.length === d.pasted.length ? d : { ...d, pasted: next };
+        });
+      }
+      commitImages(pdfImages);
+      // a folder's other files (a camera's sidecars, binaries) are passed over unless nothing in it was readable
+      if (folder ? !picsAdded && !media.length && !addedContext : unsupported) {
+        problems.push(folder ? "That folder has no files the assistant can read" : `"${unsupported}" was not added: attach pictures, videos, recordings, PDFs, documents or text files`);
+      }
+      if (problems.length) setError([...new Set(problems)].join(". "));
     },
-    [addPictures],
+    [setDraft],
   );
   const handlePaste = useCallback(
     (data: DataTransfer): boolean => {
-      const pics = Array.from(data.files).filter(isPicture);
-      if (pics.length) {
-        void addFiles(pics);
+      const files = Array.from(data.files);
+      if (files.length) {
+        void addFiles(files);
         return true;
       }
       const t = data.getData("text/plain");
       if (!isLongPaste(t)) return false;
+      const cur = draftRef.current.pasted;
+      if (cur.length >= MAX_PASTES) return (setError(`Send up to ${MAX_PASTES} text files at a time`), true);
+      if (cur.reduce((n, p) => n + p.text.length, 0) + t.length > MAX_PASTED)
+        return (setError(`The pasted text is too long: up to ${MAX_PASTED.toLocaleString("en-US")} characters in all`), true);
+      setError(null);
       setDraft((d) => ({ ...d, pasted: [...d.pasted, { name: d.pasted.length ? `Pasted text ${d.pasted.length + 1}` : "Pasted text", text: t }] }));
       return true;
     },
@@ -677,19 +755,28 @@ export function AssistantDock() {
         sends.current.set(reply, upload());
         continue;
       }
-      // a file this Mac reads where it is goes into the Media Library in place, never uploaded (Use where they are)
+      // a file this Mac reads goes into the Media Library from here (in place or copied into Imports/), never raw-uploaded
       sends.current.set(reply, null);
       const path = m.send.path;
-      void chatAddInPlace(file, path).then((added) => {
-        if (!added) return void sends.current.set(reply, upload());
-        void sendAnswer(reply, { added }).then((r) => {
-          if (!r.ok) return void sends.current.set(reply, upload());
+      const ws = view?.workspace;
+      void chatAddInPlace(file, path, ws).then((res) => {
+        if ("fallback" in res) return void sends.current.set(reply, upload());
+        if ("error" in res) {
+          at({ pct: 0, error: res.error });
+          void sendAnswer(reply, { error: res.error }).then((r) => r.ok && setView(r.data));
+          return;
+        }
+        void sendAnswer(reply, { added: res.assetId }).then((r) => {
+          if (!r.ok) {
+            at({ pct: 0, error: r.error });
+            return;
+          }
           at({ pct: 100 });
           setView(r.data);
         });
       });
     }
-  }, [view?.messages]);
+  }, [view?.messages, view?.workspace]);
   /** A message (and the highlighted text it asks about) back in the box, after what's there. */
   const putBack = (it: Queued) => {
     // a message written in another chat goes back to that chat's box
@@ -1154,7 +1241,7 @@ export function AssistantDock() {
     >
       {dropping && (
         <div className="pointer-events-none absolute inset-1.5 z-10 flex items-center justify-center rounded-[14px] border-2 border-dashed border-[var(--tint)] bg-[color-mix(in_srgb,var(--tint)_10%,transparent)] text-sm font-medium text-[var(--tint)] motion-safe:animate-in motion-safe:fade-in">
-          {dropping === "clips" ? "Drop clips to add them to the message" : "Drop pictures, videos or a folder"}
+          {dropping === "clips" ? "Drop clips to add them to the message" : "Drop files or a folder"}
         </div>
       )}
       {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} layout={layout} />}

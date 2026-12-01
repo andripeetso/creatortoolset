@@ -28,12 +28,13 @@ import { needsAttention, type Attention } from "./lib/attention";
 import { currentProject, memoryBlock } from "./lib/memory";
 import { inProjectOf, projectOf } from "./lib/project-of";
 import { readFile } from "node:fs/promises";
-import { deviceOf, isThisMachine } from "./lib/devices";
+import { deviceOf, isOnline, isThisMachine, listDevices } from "./lib/devices";
 import { storageOf } from "./devices-storage";
 import { FOLDER_LIST, folderHere, knownDurations, listing, walkFolder, walkOnMac } from "./lib/folder-list";
 import { watchAllowed } from "./library/watch";
-import { clipsHere, librariesHere, libraryRole } from "./library/access";
+import { clipsHere, librariesHere, libraryChanged, libraryRole } from "./library/access";
 import { libraryDb } from "./library/db";
+import { indexAsset } from "./library/query";
 import { intakeOf } from "./library/held";
 // from its own file, never the library's routes: those and this file import each other (library/upload-done.ts)
 import { onUploadDone } from "./library/upload-done";
@@ -41,7 +42,7 @@ import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { exportsOf, FOLDER_LABELS, folderIn, sourcesOf, THIS_COMPUTER, type StorageFolder } from "../contracts/storage";
 import { onChatMoves, resolveProjectId, workspaceScope } from "./lib/workshop/workspace";
 import { readWorkPrefs, writeWorkPrefs } from "./work-prefs";
-import { LIBRARY_WORDS, RETRY, type ActionNeeded, type Intake } from "../contracts/library";
+import { LIBRARY_WORDS, RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView } from "../contracts/assistant";
 
@@ -82,7 +83,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - report_bug: when the user says something in the app doesn't work, is stuck or is missing, or asks for a feature, it is a report for the Creator Toolset team. Help if you can, and offer to report it; look into it first (setup_status, the page they are on) and put everything you found in the report. It puts a Send report card under your reply: say in two lines what the report says and end your reply. It goes only when they press Send report.
 - The workshop_* tools (workspaces (workshop_projects), projects (workshop_sessions), pieces, a project's sources, the workspace the app is in; the API calls a workspace a project and a project a session), list_reviews, get_review, resolve_comment, review_set_approval and review_share (a video's public share link) work on the user's own content. review_comment writes a comment or a reply on a video, review_update renames or files it, review_folders lists or makes folders, review_trash bins it.
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
-- media_import_folder brings a folder on this computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
+- media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
 - editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is editor_feedback on that edit, never a new edit: it keeps that edit's footage, notes and Review video. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. The user's notes on a cut go to editor_feedback in their own words, never into the brief: the next version is made from the last one. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
@@ -92,7 +93,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - A name in your reply opens its page when it is a markdown link to a path of this app: [its title](/review/<id>?v=<n>), [its name](/editor/<id>), [its title](/workshop/sessions/<id>), and a piece in a session [its title](/workshop/sessions/<id>?doc=<piece id>), so the session opens on that piece. When you list reviews, edits, Workshop projects or pieces the user can open, link each that way (a tool's link or href ends in that path).
 - show_video plays a Review video (or an Editor draft's preview) inside the chat, with a link to its page.
 - Editor commands (nle_state, nle_run) edit the timeline the user has open, and come only with a message sent from a draft's timeline page: to use them, navigate to the draft first.
-- use_file sends a video or recording (dropped in the chat, or by its path on this computer when the server runs here) to Video Notes (transcript, summary, takeaways, an action plan, chapters), Review (a video page with comments and a share link), Caption Studio (captions on the video) or the Media Library (footage to keep, sorted into A-roll and B-roll; several dropped files in one call; a folder on this computer goes in with media_import_folder). notes_get follows a Video Note until it's ready and reads what it found. With version_of (a Review video's link) the file becomes that video's next version instead of a new video. notes_list lists the user's Video Notes; notes_get with add writes the takeaways, the action plan or the quotes a note does not have yet. After use_file to captions the captions are made in the background and the chat says when they are ready; the project (/captions?project=<id>) can be opened meanwhile. Read them with captions_get, find projects with captions_list. captions_export renders the video with its captions burned in by itself, and the chat says when the file is ready.
+- use_file sends a video or recording (dropped in the chat, or by its path on the user's computer) to Video Notes (transcript, summary, takeaways, an action plan, chapters), Review (a video page with comments and a share link), Caption Studio (captions on the video) or the Media Library (footage to keep, sorted into A-roll and B-roll; several dropped files in one call; a folder on the user's computer goes in with media_import_folder). notes_get follows a Video Note until it's ready and reads what it found. With version_of (a Review video's link) the file becomes that video's next version instead of a new video. notes_list lists the user's Video Notes; notes_get with add writes the takeaways, the action plan or the quotes a note does not have yet. After use_file to captions the captions are made in the background and the chat says when they are ready; the project (/captions?project=<id>) can be opened meanwhile. Read them with captions_get, find projects with captions_list. captions_export renders the video with its captions burned in by itself, and the chat says when the file is ready.
 - offer_choices puts 2 to 4 short answers under your reply as buttons; a press sends that answer as the user's next message. When they write something else instead (a question, "what happened"), answer that in words first; offer buttons again only if a choice is still open, never as the whole reply.
 - When they say something is there (a file, a song, a folder), look with your tools before asking what it is called or saying you can't see it. When a tool can't make what they asked, say plainly what it can't do yet; never offer doing the job by hand (record something, cut it yourself, a shot list) as the way out unless they ask.
 - ask_folder puts a Choose a folder button under your reply when you need a folder from their computer (in the Mac app; elsewhere it tells you to ask for a drop or a typed path). The folder they choose comes with their next message.
@@ -100,7 +101,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - ask_secret asks the user for one API key. The app shows a secure box in the chat; the key goes straight to the app and never to you. Never ask the user to paste a key, token or password into the chat, and never repeat one back.
 
 A folder the user dropped comes as its path on their computer. Asked to edit it, keep it to a tap or two:
-1. Find what it is: a script file in the folder (look in the folder yourself when you run on their computer; media_import_folder returns the script files' text where the server is on that computer, and refuses elsewhere: then go by the other clues), a Workshop project or piece whose title or script fits the folder's name, or an edit already made from it (editor_list). Nothing fits by name and the editor can sort footage first: start it sorting, say you are reading the clips, and match what is said in them (the editor tool says how). If one fits, say which in one line and offer_choices "Yes, that's it" / "No, it's a new video".
+1. Find what it is: a script file in the folder (look in the folder yourself when you run on their computer; media_import_folder returns the script files' text from their computer), a Workshop project or piece whose title or script fits the folder's name, or an edit already made from it (editor_list). Nothing fits by name and the editor can sort footage first: start it sorting, say you are reading the clips, and match what is said in them (the editor tool says how). If one fits, say which in one line and offer_choices "Yes, that's it" / "No, it's a new video".
 2. Then offer_choices "Start with my usual setup" / "Change the setup". The usual setup is how their newest edit was set up. Change the setup = navigate to the Editor's New edit with the footage chosen (/editor?new=1&folder=<Media Library folder id>&name=<name>, unless the editor tool says another link).
 After the go, start the edit at once and say where to follow it.
 
@@ -108,18 +109,17 @@ The keys the app takes, and what each one is for:
 ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
 
 /**
- * Link downloads (yt-dlp) run on the person's computer, in the shell of the AI that answers there, never on the server:
- * only where the server is that computer too (CT_LOCAL=1), so use_file takes the download by its path and nothing uploads.
+ * Link downloads (yt-dlp) run on the person's computer, in the shell of the AI that answers there, never on the server.
+ * Saved into the workspace's Media folder's Imports/<chat name> so use_file or media_import_folder takes it where it is.
  */
-const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
-const LINK_AWAY = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is not downloaded here: a download runs on the user's computer, never on the server, and this server is not on their computer. Say so in a line: the chat in the Creator Toolset app with its own server on their computer fetches links.`;
+const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
 /** Added for the dock's turns, where Claude also has the user's Mac (answerWithTools onAsk). */
 export const MAC_NOTE = `
 
 You also run on the user's own Mac, in a folder of your own there (the current folder), with Claude Code's tools: Bash, Read, Glob, Grep, Edit and Write. What Claude Code treats as safe runs at once; anything else (a command that changes something, a file write, a read outside your folder) is asked of the user in the chat first, and they allow or deny it. When they deny something, don't try it another way: say what you wanted to do and ask.
 
-${serverKind() === "mac" ? LINK_LOCAL : LINK_AWAY}
+${LINK_LOCAL}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
@@ -131,9 +131,35 @@ Look at the user's files with folder_list and the app's tools, never with Bash (
  * turnKnows). `workspace`: the chat's (one from before workspaces kept their own folders is the first brand's,
  * project-of.ts).
  */
+const cleanPath = (p: string) => p.normalize("NFC").replace(/(.)\/+$/, "$1");
+/** `p` is `parent` or inside it (both "/"-separated absolute paths). */
+const within = (p: string, parent: string) => p === parent || p.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
+
+/**
+ * Mounted external drives (/Volumes/...) on online Macs of `username` that do not already hold any configured Storage
+ * folder (so a camera card is accessible for ingest, while a shared external SSD holding workspace folders stays scoped).
+ */
+function openVolumes(username: string, allStorage: readonly StorageFolder[]): { deviceId: string; deviceName: string; path: string; clean: string }[] {
+  const storageRoots = allStorage.flatMap((f) => [f.origin.path, ...(f.mountPath ? [f.mountPath] : []), ...Object.values(f.reach).map((r) => r.path)]).map(cleanPath);
+  const seen = new Set<string>();
+  return listDevices((d) => d.owner === username && isOnline(d.id)).flatMap((d) =>
+    (d.report?.machine?.disks ?? [])
+      .filter((dk) => {
+        if (dk.network || dk.away) return false;
+        const clean = cleanPath(dk.path);
+        if (!clean.startsWith("/Volumes/") || seen.has(`${d.id}:${clean}`)) return false;
+        if (storageRoots.some((r) => within(r, clean))) return false;
+        seen.add(`${d.id}:${clean}`);
+        return true;
+      })
+      .map((dk) => ({ deviceId: d.id, deviceName: d.name, path: dk.path, clean: cleanPath(dk.path) })),
+  );
+}
+
 export async function foldersNote(username: string, workspace?: string): Promise<string> {
   const inWs = await inProjectOf({ username } as SessionUser, workspace);
-  const all = (await storageOf(username)).folders.filter((f) => folderIn(f, inWs));
+  const allStorage = (await storageOf(username)).folders;
+  const all = allStorage.filter((f) => folderIn(f, inWs));
   const mine = sourcesOf(all);
   const lib = exportsOf(all);
   const on = (f: StorageFolder) => (f.origin.host === THIS_COMPUTER ? "" : ` (on ${deviceOf(f.origin.host)?.name ?? "another computer"})`);
@@ -141,7 +167,9 @@ export async function foldersNote(username: string, workspace?: string): Promise
     ...mine.filter((f) => f.role === "footage").map((f) => `- ${FOLDER_LABELS.footage}: ${f.origin.path}${on(f)}`),
     ...(lib ? [`- ${FOLDER_LABELS.library} (finished videos): ${lib.origin.path}${on(lib)}`] : []),
   ];
-  return lines.length ? `\n\nThis workspace's folders:\n${lines.join("\n")}` : "";
+  if (!lines.length) return "";
+  const volumes = openVolumes(username, allStorage).map((v) => `- Connected drive: ${v.path} (on ${v.deviceName})`);
+  return `\n\nThis workspace's folders:\n${[...lines, ...volumes].join("\n")}`;
 }
 
 /**
@@ -249,6 +277,8 @@ interface Held {
   fit?: string;
   /** A reply that carries on once a file on the user's computer is on this server (askSend): the tool it goes to. */
   send?: AssistantFileUse;
+  /** When send is "library" for a song or sound effect (use_file sound), file it into Music or Sound effects. */
+  sound?: Sound;
   /** The send answered by the dock with the file read where it is on the user's computer (a Media Library clip's version):
    *  nothing uploads (POST /sends/:reply { added }). */
   added?: string;
@@ -1557,7 +1587,7 @@ function attend(username: string, reply: string, kind: Attention["kind"], body: 
  * video never arrived, the file it was to send isn't in the window any more (gone), or a Media Library add of its message
  * is not in the library (removed: its upload failed or was dropped, or its clip was deleted). The next one may start.
  */
-function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled", removed: string[] = []): void {
+function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled" | "failed", removed: string[] = [], detail?: string): void {
   const conv = load(username);
   const h = conv.held?.[m.id];
   const asked = everyChat(conv).flat().find((x) => x.id === h?.ask);
@@ -1568,16 +1598,18 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
   const text =
     how === "stopped"
       ? "*Stopped.*"
-      : how === "stalled"
-      ? "This message got no reply: send it again."
-      : how === "removed"
-      ? `${removed.map((n) => `"${n}"`).join(" and ")} ${removed.length > 1 ? "are" : "is"} not in the Media Library, so this message got no reply: add ${removed.length > 1 ? "them" : "it"} again and send the message again.`
-      : how === "gone"
-        ? `${lost[0]} was not sent (the page was reloaded): drop it in the chat again.`
-        : m.send
-          ? `${lost[0]} was not uploaded: drop it in the chat again.`
-          : `${lost.length > 1 ? `${lost.join(" and ")} were not uploaded` : `${lost[0] ?? "A video"} was not uploaded`}, so this message got no reply: add ${lost.length > 1 ? "them" : "it"} again and send the message again.`;
-  Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" ? "error" : "done", text, wait: undefined });
+      : how === "failed"
+        ? detail || `${lost[0] ?? "The file"} could not be sent.`
+        : how === "stalled"
+          ? "This message got no reply: send it again."
+          : how === "removed"
+            ? `${removed.map((n) => `"${n}"`).join(" and ")} ${removed.length > 1 ? "are" : "is"} not in the Media Library, so this message got no reply: add ${removed.length > 1 ? "them" : "it"} again and send the message again.`
+            : how === "gone"
+              ? `${lost[0]} was not sent (the page was reloaded): drop it in the chat again.`
+              : m.send
+                ? `${lost[0]} was not uploaded: drop it in the chat again.`
+                : `${lost.length > 1 ? `${lost.join(" and ")} were not uploaded` : `${lost[0] ?? "A video"} was not uploaded`}, so this message got no reply: add ${lost.length > 1 ? "them" : "it"} again and send the message again.`;
+  Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" || how === "failed" ? "error" : "done", text, wait: undefined });
   sayLater(username, m.id);
   save(username);
   tell(username);
@@ -1890,11 +1922,15 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
     const f = imageFile(username, im.id);
     return f ? [{ name: im.name, type: f.type, data: readFileSync(f.file).toString("base64"), bytes: Buffer.alloc(0) }] : [];
   });
+  const landed = reply.send?.path;
+  const local = (asked.localFiles ?? []).filter((p) => p !== landed);
   const sent = h.added
-    ? `"${reply.send?.name ?? "The file"}" is in the Media Library now, read where it is on the user's computer (version_id ${h.added}): don't use_file it again; carry on with the rest of what the user asked.`
-    : h.send && files[0] ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}, then the rest of what the user asked.` : undefined;
+    ? `"${reply.send?.name ?? "The file"}" is in the Media Library now${h.sound ? ` (in ${SOUNDS[h.sound].folder})` : ""}, read where it is on the user's computer (version_id ${h.added}): don't use_file it again; carry on with the rest of what the user asked.`
+    : h.send && files[0]
+      ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}${h.sound ? ` (sound: ${h.sound})` : ""}, then the rest of what the user asked.`
+      : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
-  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local: asked.localFiles ?? [], clipIds: [], clips: asked.clips ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
+  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
@@ -1919,7 +1955,7 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
  * dock uploads that one file and names its upload (POST /sends/:reply). Its name; null when no chat has that reply or
  * nobody is at it (a scheduled run): the tool then answers as it would without a chat.
  */
-export async function askSend(user: SessionUser, turn: string, url: string, p: string, to: AssistantFileUse): Promise<string | null> {
+export async function askSend(user: SessionUser, turn: string, url: string, p: string, to: AssistantFileUse, sound?: Sound): Promise<string | null> {
   const conv = load(user.username);
   const list = everyChat(conv).find((l) => l.some((m) => m.id === turn));
   const i = list?.findIndex((m) => m.id === turn) ?? -1;
@@ -1939,6 +1975,7 @@ export async function askSend(user: SessionUser, turn: string, url: string, p: s
     admin: user.role === "admin",
     at: reply.at,
     send: to,
+    ...(sound ? { sound } : {}),
     ai: chatWith(conv, turn)?.ai,
   };
   save(user.username);
@@ -2152,11 +2189,9 @@ assistantApp.get("/", (c) => {
   return c.json(view(u.username, u.role === "admin"));
 });
 
-/** `p` is `parent` or inside it (both "/"-separated absolute paths). */
-const within = (p: string, parent: string) => p === parent || p.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
 /** `p` written in `text` as a whole path: followed by nothing, a space or a stop, never by more of a name ("/A" in "/A/B" or "/AB" is not). */
 const typedIn = (text: string, p: string) => {
-  for (let i = text.indexOf(p); i >= 0; i = text.indexOf(p, i + 1)) if (/^\/?([\s.,;:!?)"'`\]]|$)/.test(text.slice(i + p.length))) return true;
+  for (let i = text.indexOf(p); i >= 0; i = text.indexOf(p, i + 1)) if (/^\/?(?:[\s,;!?)"'`\]]|\.(?=[\s,;!?)"'`\]]|$)|$)/.test(text.slice(i + p.length))) return true;
   return false;
 };
 
@@ -2184,12 +2219,16 @@ assistantApp.post("/folder-list", async (c) => {
   const turn = jobTurn(c.req.header("authorization"));
   const ws = await workspaceOfTurn(u.username, turn);
   const inWs = ws ? await inProjectOf(u, ws) : await inCurrentWorkspace(u);
-  const kept = (await storageOf(u.username)).folders.filter((f) => folderIn(f, inWs));
+  const allStorage = (await storageOf(u.username)).folders;
+  const kept = allStorage.filter((f) => folderIn(f, inWs));
   const gave = turn ? chatGave(u.username, turn) : null;
   const own = kept.find((f) => within(asked, full(f.origin.path)));
+  // Connected external drives (/Volumes/...) on online Macs that hold no workspace Storage folder: allowed once this
+  // workspace has Settings → Folders (e.g. a camera card plugged in for ingest), never before setup or across workspaces.
+  const openDisk = kept.length ? openVolumes(u.username, allStorage).find((v) => within(asked, full(v.path))) : undefined;
   // a path the person typed: it, or a folder it is in, written whole in their words
   const named = asked.split("/").some((_, i, parts) => i > 1 && !!gave?.said.some((t) => typedIn(t.normalize("NFC"), parts.slice(0, i + 1).join("/"))));
-  if (!own && !gave?.folders.some((f) => within(asked, full(f))) && !named) {
+  if (!own && !openDisk && !gave?.folders.some((f) => within(asked, full(f))) && !named) {
     return c.json(
       {
         error: kept.length
@@ -2199,10 +2238,10 @@ assistantApp.post("/folder-list", async (c) => {
       400,
     );
   }
-  // a workspace's own Storage folder may be a drive's own top folder; nothing else may
-  const drive = !!own && full(own.origin.path) === asked;
+  // a workspace's own Storage folder or mounted external drive may be a drive's own top folder; nothing else may
+  const drive = (!!own && full(own.origin.path) === asked) || (!!openDisk && full(openDisk.path) === asked);
   // a plug-in's folder may name its computer in its own words: then any Mac of theirs that is on walks it
-  const host = own && (own.origin.host === THIS_COMPUTER || isThisMachine(own.origin.host) || deviceOf(own.origin.host)) ? own.origin.host : undefined;
+  const host = own && (own.origin.host === THIS_COMPUTER || isThisMachine(own.origin.host) || deviceOf(own.origin.host)) ? own.origin.host : openDisk?.deviceId;
   try {
     if (here && (!host || host === THIS_COMPUTER || isThisMachine(host))) {
       const f = await folderHere(asked, drive);
@@ -2305,11 +2344,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.clips.length ? { clips: input.clips } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
   };
-  // a file dropped in the Mac app, on a server elsewhere: the app adds it to the Media Library before the AI starts
-  // (the dock's send, askSend), so the AI gets its clip and never moves the file itself
-  // shortcut: the first dropped file only; the AI sends any others with use_file. A chain per file when people drop several.
-  const drop = !again && serverKind() !== "mac" ? input.local[0] : undefined;
-  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ...(drop ? { send: { path: drop, name: path.basename(drop), to: USE_NAMES.library } } : {}) };
+  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(...(again ? [] : [asked]), reply);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
     const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name)];
@@ -2328,7 +2363,6 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(fit || about ? { fit: [fit, about].filter(Boolean).join("\n") } : {}),
     ...(input.later ? { later: true as const } : {}),
     ...(chat.ai ? { ai: chat.ai } : {}),
-    ...(drop ? { send: "library" as const } : {}),
   };
   save(u.username);
   await pump(u.username);
@@ -2678,22 +2712,48 @@ assistantApp.post("/saved", async (c) => {
 
 /**
  * The dock's answer to a reply's send (askSend): { id } is the upload it started for that file (the reply carries on once it
- * is in), { gone: true } says the file isn't in that window any more (it was reloaded), and the reply says to drop it again.
- * { added: assetId }: a send to the Media Library of a file on the reading list, indexed where it is on that Mac instead
- * (a clip of a library this account has, new or already there).
+ * is in), { gone: true } says the file isn't in that window any more (it was reloaded), { error } says adding on the Mac
+ * failed (e.g. disconnected drive or no Media folder), and { added: assetId } says a send to the Media Library was added
+ * directly on that Mac without uploading from the chat.
  */
 assistantApp.post("/sends/:reply", async (c) => {
   const u = c.get("user");
-  const b = (await c.req.json().catch(() => null)) as { id?: unknown; gone?: unknown; added?: unknown } | null;
+  const b = (await c.req.json().catch(() => null)) as { id?: unknown; gone?: unknown; added?: unknown; error?: unknown } | null;
   const conv = load(u.username);
   const reply = c.req.param("reply");
   const h = conv.held?.[reply];
   const m = messageOf(u.username, reply);
   if (!h?.send || !m?.send || m.send.id) return c.json({ error: "No message is waiting for that file" }, 404);
   if (b?.gone === true) endHeld(u.username, m, "gone");
+  else if (typeof b?.error === "string" && b.error.trim()) endHeld(u.username, m, "failed", [], b.error.trim().slice(0, 500));
   else if (typeof b?.added === "string") {
-    const a = libraryDb().prepare("SELECT library_id AS l, current_version_id AS v FROM assets WHERE id = ?").get(b.added) as { l: string; v: string | null } | undefined;
+    const d = libraryDb();
+    const a = d.prepare("SELECT library_id AS l, current_version_id AS v FROM assets WHERE id = ?").get(b.added) as { l: string; v: string | null } | undefined;
     if (h.send !== "library" || !a?.v || !libraryRole(u.username, a.l)) return c.json({ error: "Clip not found" }, 400);
+    if (h.sound) {
+      const want = SOUNDS[h.sound];
+      const other = h.sound === "music" ? SOUNDS.effect : SOUNDS.music;
+      d.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND tag = ?").run(b.added, other.tag);
+      d.prepare(
+        `DELETE FROM collection_items WHERE asset_id = ? AND collection_id IN (
+           SELECT id FROM collections WHERE library_id = ? AND parent_id IS NULL AND kind = 'manual' AND name = ?
+         )`,
+      ).run(b.added, a.l, other.folder);
+      const found = d
+        .prepare("SELECT id FROM collections WHERE library_id = ? AND parent_id IS NULL AND kind = 'manual' AND name = ? ORDER BY created_at, id LIMIT 1")
+        .get(a.l, want.folder) as { id: string } | undefined;
+      const colId = found?.id ?? `col_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      if (!found) {
+        d.prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, created_at, created_by) VALUES (?, ?, NULL, ?, 'manual', ?, ?)").run(colId, a.l, want.folder, Date.now(), u.username);
+      }
+      d.prepare(
+        `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
+         SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
+      ).run(colId, b.added, u.username, colId);
+      d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'user')").run(b.added, want.tag);
+      indexAsset(d, b.added);
+      libraryChanged(a.l);
+    }
     h.added = a.v;
     m.send.id = a.v;
     save(u.username);

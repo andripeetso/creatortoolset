@@ -365,7 +365,7 @@ final class RelayRunner {
     /// script in, a transcript with a speech model when it has the link to them.
     /// Shot descriptions of this Mac's own files need the app's ffmpeg (a build with its server).
     private var takes: [String] {
-        (cannotDraw ? [] : [cardsKind]) + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind] + (speech == nil ? [] : [transcribeKind])
+        (cannotDraw ? [] : [cardsKind]) + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderImportKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind] + (speech == nil ? [] : [transcribeKind])
             + (HelperCheckJob.ffmpeg == nil ? [] : [libraryLookKind])
     }
 
@@ -482,6 +482,9 @@ final class RelayRunner {
                 (end, more) = LookAwayJob(api: api, step: step, proxies: work.appendingPathComponent("work/proxies"), granted: MediaFiles.granted(server: MediaFiles.serverKey(api.base), workspace: nil), stopped: { [weak self] in self?.isStopped ?? true }).run()
             } else if step.kind == folderListKind {
                 (end, more) = FolderListJob(api: api, step: step).run()
+            } else if step.kind == folderImportKind {
+                startImport(step)
+                (end, more) = (.done, false)
             } else if step.kind == folderBrowseKind {
                 (end, more) = FolderBrowseJob(api: api, step: step).run()
             } else if step.kind == helperCheckKind {
@@ -497,7 +500,7 @@ final class RelayRunner {
                 (end, more) = CardJob(api: api, id: step.id, folder: work.appendingPathComponent("cards/\(step.id)"),
                                       stopped: { [weak self] in self?.isStopped ?? true }).run()
             }
-            if case .failed(let why) = end { AppLog.write("\(step.kind == cutoutKind ? "cut-out" : step.kind == splitKind ? "split" : step.kind == transcribeKind ? "transcript" : step.kind == faceBlurAutoKind ? "face blur" : step.kind == folderListKind ? "folder list" : step.kind == folderBrowseKind ? "folder browse" : step.kind == helperCheckKind ? "computer check" : step.kind == lookAwayKind ? "look-away" : "cards"): step \(step.id) failed: \(why)") }
+            if case .failed(let why) = end { AppLog.write("\(step.kind == cutoutKind ? "cut-out" : step.kind == splitKind ? "split" : step.kind == transcribeKind ? "transcript" : step.kind == faceBlurAutoKind ? "face blur" : step.kind == folderListKind ? "folder list" : step.kind == folderImportKind ? "folder import" : step.kind == folderBrowseKind ? "folder browse" : step.kind == helperCheckKind ? "computer check" : step.kind == lookAwayKind ? "look-away" : "cards"): step \(step.id) failed: \(why)") }
             if case .cannot = end { cannot = true }
             // without that word from the site the next step is seen on a later poll (the one in flight listed no kind)
             next = more && !cannot && !isStopped ? claimStep() : nil
@@ -534,6 +537,18 @@ final class RelayRunner {
             }
         }
         thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    /// Bringing a folder on this Mac into a remote Media Library (FolderImportJob.swift) runs on its own thread so copying
+    /// camera clips does not hold up folder listings or other steps.
+    private func startImport(_ step: EditorJob) {
+        let thread = Thread { [self] in
+            if case .failed(let why) = FolderImportJob(api: api, step: step, stopped: { [weak self] in self?.isStopped ?? true }).run().end {
+                AppLog.write("folder import: step \(step.id) failed: \(why)")
+            }
+        }
+        thread.qualityOfService = .userInitiated
         thread.start()
     }
 

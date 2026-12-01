@@ -100,6 +100,16 @@ export const FOLDER_BROWSE_KIND = "folder-browse";
 export type FolderBrowse = { device: string; deviceName: string; path: string; parent: string | null; roots: { name: string; path: string }[]; dirs: { name: string; path: string }[] };
 
 /**
+ * The kind that brings a folder on the person's own Mac into the Media Library on a server elsewhere
+ * (api/lib/folder-import.ts; the Mac app's FolderImportJob.swift), for media_import_folder. A folder inside one of the
+ * workspace's Media folders (or this Mac's reading list) is read where it is; a folder from outside (a camera card,
+ * Downloads) is copied once into the workspace's first Media folder's Imports/ first, never uploaded from chat.
+ *   POST job/folder-import/:id        FolderImportResult → DeviceEnded
+ *   POST job/folder-import/:id/fail   { error } → DeviceEnded
+ */
+export const FOLDER_IMPORT_KIND = "folder-import";
+
+/**
  * The kind that writes the Media Library's shot descriptions of a file kept on a Mac with nothing uploaded
  * (api/library/mac-look.ts; the Mac app's LibraryLookJob.swift, a Linux computer's worker: api/work/look.ts). Claimed on
  * the road above by a computer of the account that added it that reaches the file (the Mac it is on, or one that connects

@@ -216,7 +216,7 @@ export const deviceHere = async () => ((await thisMacBridge()?.postMessage("stat
  * the file's blur answer is no (contracts Blur). `askBlur`: Blur faces ticked for this import where the library doesn't blur:
  * its answer is yes.
  */
-export async function indexOnMac(libraryId: string, file: File | MacFile, path: string, collectionId?: string, signal?: AbortSignal, blur = false, asFilmed = false, askBlur = false, proxy?: "yes" | "no"): Promise<{ assetId?: string; duplicateOf?: string; duplicate?: true }> {
+export async function indexOnMac(libraryId: string, file: File | MacFile, path: string, collectionId?: string, signal?: AbortSignal, blur = false, asFilmed = false, askBlur = false, proxy?: "yes" | "no", workspace?: string): Promise<{ assetId?: string; duplicateOf?: string; duplicate?: true }> {
   const [quick, read, device, sha256] = await Promise.all([
     file instanceof File ? quickPrint(file) : file.quick,
     readIndex(file, signal, path),
@@ -227,7 +227,7 @@ export async function indexOnMac(libraryId: string, file: File | MacFile, path: 
   const index = blur ? { ...read, thumb: undefined, sprite: undefined } : read;
   const r = await fetch(`/api/library/${libraryId}/on-mac`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
     body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...index, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}) }),
     signal,
   });
@@ -240,21 +240,22 @@ export async function indexOnMac(libraryId: string, file: File | MacFile, path: 
  * A file on this Mac into `libraryId` as the upload setting `upload` says: read in place with nothing sent ("none"), or
  * this Mac sends its proxy, and the file too for "all" (the server's send job). { assetId } or { duplicateOf }.
  */
-export async function addFromMac(libraryId: string, file: File | MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload, blur = false, asFilmed = false): Promise<{ assetId?: string; duplicateOf?: string }> {
-  const fromDevice = hostsOriginals(upload) || hostsProxies(upload) ? await deviceHere() : undefined;
+export async function addFromMac(libraryId: string, file: File | MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload, blur = false, asFilmed = false, workspace?: string): Promise<{ assetId?: string; duplicateOf?: string }> {
+  const skipSend = (blur && !asFilmed) || (!hostsOriginals(upload) && PICTURE_FILE.test(file.name));
+  const fromDevice = !skipSend && (hostsOriginals(upload) || hostsProxies(upload)) ? await deviceHere() : undefined;
   if (fromDevice) {
     const r = await fetch(`/api/library/${libraryId}/uploads`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ filename: file.name, size: file.size, collectionId, fromPath: path, fromDevice, quick: file instanceof File ? await quickPrint(file) : file.quick, send: true }),
+      headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
+      body: JSON.stringify({ filename: file.name, size: file.size, collectionId, fromPath: path, fromDevice, quick: file instanceof File ? await quickPrint(file) : file.quick, send: true, ...(asFilmed ? { blur: false } : {}) }),
     });
     const body = (await r.json().catch(() => ({}))) as { id?: string; sent?: true; assetId?: string; duplicateOf?: string; error?: string };
     if (!r.ok) throw new Error(body.error ?? "Could not add the file");
     if (body.sent || body.duplicateOf) return body;
     // ponytail: this Mac can't send it (an older Mac app): read in place, nothing sent; the byte upload needs the File
-    if (body.id) void fetch(`/api/library/uploads/${body.id}`, { method: "DELETE" }).catch(() => {});
+    if (body.id) void fetch(`/api/library/uploads/${body.id}`, { method: "DELETE", ...(workspace ? { headers: { "X-CT-Workspace": workspace } } : {}) }).catch(() => {});
   }
-  return indexOnMac(libraryId, file, path, collectionId, undefined, blur, asFilmed);
+  return indexOnMac(libraryId, file, path, collectionId, undefined, blur, asFilmed, false, undefined, workspace);
 }
 
 /**

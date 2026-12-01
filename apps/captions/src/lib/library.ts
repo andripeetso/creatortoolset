@@ -201,12 +201,16 @@ export function listSources(libraryId: string): Promise<{ id: string; label: str
     .then((d) => d.sources);
 }
 
-const send = <T,>(url: string, method: string, body?: unknown): Promise<T> =>
-  fetch(url, {
+const send = <T,>(url: string, method: string, body?: unknown, workspace?: string): Promise<T> => {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (workspace) headers["X-CT-Workspace"] = workspace;
+  return fetch(url, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body === undefined ? undefined : JSON.stringify(body),
   }).then((r) => json<T>(r));
+};
 
 export const listCollections = (libraryId: string) =>
   send<{ collections: Collection[] }>(`/api/library/${libraryId}/collections`, "GET").then((x) => x.collections);
@@ -316,8 +320,8 @@ export const libraryZipUrl = (libraryId: string, assetIds: string[]) => `/api/li
  * Before an upload: whether a clip of this size is here (`maybe`), or with its sha256 which clip it is (api/library/routes.ts);
  * with the quick fingerprint too, also a version of that size and fingerprint, and which version.
  */
-export const checkUpload = (libraryId: string, size: number, sha256?: string, quick?: string) =>
-  send<{ maybe?: boolean; duplicateOf?: string; versionId?: string }>(`/api/library/${libraryId}/uploads/check`, "POST", { size, sha256, quick });
+export const checkUpload = (libraryId: string, size: number, sha256?: string, quick?: string, workspace?: string) =>
+  send<{ maybe?: boolean; duplicateOf?: string; versionId?: string }>(`/api/library/${libraryId}/uploads/check`, "POST", { size, sha256, quick }, workspace);
 
 /** The paths a computer of the caller's tries for each version (api/library/places.ts; at most PLACES_MAX). */
 export const versionPlaces = (libraryId: string, device: string, versions: string[]) =>

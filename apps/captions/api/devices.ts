@@ -30,6 +30,7 @@ import { resolveGranted } from "./lib/packs";
 import { storageApp } from "./devices-storage";
 import { pluginDeviceJobs } from "./lib/plugin";
 import { folderListJob } from "./lib/folder-list";
+import { folderImportJob } from "./lib/folder-import";
 import { browseOn, folderBrowseJob } from "./lib/folder-browse";
 import { checkComputer, helperCheckJob } from "./lib/helper-check";
 import { lookSheetsClaim, macLookJob } from "./library/mac-look";
@@ -70,7 +71,7 @@ export const devicesApp = new Hono<{ Variables: AuthVars }>();
  * (lib/helper-check.ts), shot descriptions of a file on a Mac (library/mac-look.ts) and the Media Library's copies
  * (library/copies.ts), then each plug-in's.
  */
-const deviceJobs = () => [folderListJob, folderBrowseJob, helperCheckJob, macLookJob, copyJob, ...pluginDeviceJobs()];
+const deviceJobs = () => [folderListJob, folderImportJob, folderBrowseJob, helperCheckJob, macLookJob, copyJob, ...pluginDeviceJobs()];
 
 /** The device behind a ctd_ token on an editor route; a 401 when there is none. Keeps the device here (it is alive). */
 function deviceCaller(c: Context): Device | null {

@@ -7,6 +7,7 @@ import { useAuth } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
 import { persistChatBubble } from "@/lib/settings";
 import { AssistantDock } from "./AssistantDock";
+import { useChatDrafts } from "./chat-drafts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +18,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useAuth.setState({ me: null });
   useChatMode.setState({ on: false, bare: false, page: true });
+  useChatDrafts.setState({ drafts: [], activeDraftId: null, replyDrafts: {} });
   persistChatBubble(true);
 });
 
@@ -76,3 +78,79 @@ it("Control-click on Mac does not grab the bubble to drag", async () => {
   act(() => void el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: true, pointerId: 1 })));
   expect(capture).not.toHaveBeenCalled();
 });
+
+it("attaches Markdown files as context chips and rejects binary archives", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  expect(input).not.toBeNull();
+  const pick = async (files: File[]) => {
+    Object.defineProperty(input, "files", { configurable: true, value: files });
+    await act(async () => {
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  };
+  await pick([new File(["# Script\nLine two"], "notes.md", { type: "text/markdown" })]);
+  expect(document.body.textContent).toContain("notes.md");
+  expect(document.body.textContent).toContain("2 lines");
+  await pick([new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff])], "archive.zip", { type: "application/zip" })]);
+  expect(document.body.textContent).toContain('"archive.zip" was not added');
+});
+
+it("attaches pasted files and enforces the 5-file and 200,000-character limits", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
+  const box = document.querySelector<HTMLTextAreaElement>("textarea")!;
+  expect(box).not.toBeNull();
+  const paste = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+  Object.defineProperty(paste, "clipboardData", {
+    value: { files: [new File(["hello"], "pasted.md", { type: "text/markdown" })], getData: () => "" },
+  });
+  await act(async () => {
+    box.dispatchEvent(paste);
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(document.body.textContent).toContain("pasted.md");
+
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const pick = async (files: File[]) => {
+    Object.defineProperty(input, "files", { configurable: true, value: files });
+    await act(async () => {
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  };
+  await pick([
+    new File(["1"], "a.txt", { type: "text/plain" }),
+    new File(["2"], "b.txt", { type: "text/plain" }),
+    new File(["3"], "c.txt", { type: "text/plain" }),
+    new File(["4"], "d.txt", { type: "text/plain" }),
+    new File(["5"], "e.txt", { type: "text/plain" }),
+  ]);
+  expect(document.body.textContent).toContain("d.txt");
+  expect(document.body.textContent).not.toContain("e.txt");
+  expect(document.body.textContent).toContain("Send up to 5 text files at a time");
+});
+
+it("enforces the 200,000-character total cap even across back-to-back drops", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({ id: "r", role: "assistant", text: "Hello", at: 2, status: "done" });
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const f1 = new File(["a".repeat(120_000)], "part1.md", { type: "text/markdown" });
+  const f2 = new File(["b".repeat(120_000)], "part2.md", { type: "text/markdown" });
+  // Fire both change events synchronously before either finishes reading
+  await act(async () => {
+    Object.defineProperty(input, "files", { configurable: true, value: [f1] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    Object.defineProperty(input, "files", { configurable: true, value: [f2] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  expect(document.querySelector('button[aria-label="Remove part1.md"]')).not.toBeNull();
+  expect(document.querySelector('button[aria-label="Remove part2.md"]')).toBeNull();
+  expect(document.body.textContent).toContain('"part2.md" is too long: up to 200,000 characters in all');
+});
+
+
+

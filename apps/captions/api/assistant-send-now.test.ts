@@ -521,24 +521,23 @@ describe("the phone's contract", () => {
 });
 
 describe("a video dropped in the Mac app goes as its path", () => {
-  it("the app sends the first dropped file to the Media Library before the AI starts; the AI never moves it", async () => {
+  it("nothing uploads: the reply starts at once and is told where the video is", async () => {
     const p = await person("pia");
     const r = await p.send({ text: "Edit these", localFiles: ["/Users/tiny/Movies/walkthru-1.mp4"] });
     expect(r.status).toBe(202);
     const v = (await r.json()) as View;
     expect(v.messages.at(-2)).toMatchObject({ text: "Edit these", localFiles: ["/Users/tiny/Movies/walkthru-1.mp4"] });
     expect(v.messages.at(-2)!.files).toBeUndefined();
-    expect(v.messages.at(-1)).toMatchObject({ send: { path: "/Users/tiny/Movies/walkthru-1.mp4", to: "Media Library" }, wait: { for: "videos" } });
-    // no AI turn while the file is on its way
-    expect(await stillWaiting(p.claim())).toBe(true);
-    const gone = await app.request(`/api/assistant/sends/${v.messages.at(-1)!.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) });
-    expect(((await gone.json()) as View).messages.at(-1)).toMatchObject({ status: "done" });
+    expect(v.messages.at(-1)!.wait).toBeUndefined();
+    const job = await p.claim();
+    expect(job.user).toContain(`The user dropped a file from their computer: "/Users/tiny/Movies/walkthru-1.mp4" (its path there).`);
+    await p.answer(job.id, "On it.");
     expect(existsSync(path.join(process.env.DATA_DIR!, "assistant", "files", "pia"))).toBe(false);
   });
 
   it("use_file with its path on a server elsewhere asks the dock to send that one file; the reply carries on once it lands", async () => {
     const p = await person("rae");
-    await p.send({ text: "Put it in Review" });
+    await p.send({ text: "Put it in Review", localFiles: ["/Users/tiny/Movies/walkthru-2.mp4"] });
     const job = await p.claim();
     const asked = JSON.parse((await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/walkthru-2.mp4", to: "review" })).text) as { sending: string; note: string };
     expect(asked.sending).toBe("walkthru-2.mp4");
@@ -559,6 +558,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await clip.part();
     const carry = await next;
     expect(carry.user).toContain(`"walkthru-2.mp4" is on this server now, file id ${clip.id}: carry on, use_file with it to review`);
+    expect(carry.user).not.toContain(`The user dropped a file from their computer:`);
     expect(carry.user).toContain("Put it in Review");
     const used = JSON.parse((await tool(carry.mcp.token, "use_file", { file: clip.id, to: "review" })).text) as { href: string };
     expect(used.href).toMatch(/^\/review\//);
@@ -567,9 +567,64 @@ describe("a video dropped in the Mac app goes as its path", () => {
     expect(v.messages.at(-1)).toMatchObject({ id: sendReply.id, text: "In Review.", status: "done" });
   });
 
+  it("a Media Library send with sound files the Mac-added clip into Music and tags it, without repeating the dropped-file note", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { ensureLibrary } = await import("./library/access");
+    const { libraryDb } = await import("./library/db");
+    const p = await person("mel");
+    const libId = await ensureLibrary("mel");
+    libraryDb().prepare(`UPDATE libraries SET settings = '{"upload":"proxies","setupAt":"2026-12-01T00:00:00Z"}' WHERE id = ?`).run(libId);
+    mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
+    writeFileSync(path.join(process.env.DATA_DIR!, "storage", "mel.json"), JSON.stringify({ schemaVersion: 3, folders: [{ id: "f1", role: "footage", name: "Media", origin: { host: "this-computer", path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }] }));
+    const now = Date.now();
+    libraryDb().prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, ?, 'audio', ?, 'ver_song', 'mel', ?)").run("ast_song", libId, "cafe bday.wav", now);
+    // simulate auto-filing putting a short song into Sound effects before POST /sends/:reply applies the user's sound="music"
+    libraryDb().prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, created_at, created_by) VALUES ('col_sfx', ?, NULL, 'Sound effects', 'manual', ?, 'mel')").run(libId, now);
+    libraryDb().prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_sfx', 'ast_song', 1, 'mel')").run();
+    libraryDb().prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('ast_song', 'sound effect', 'ai')").run();
+    await p.send({ text: "Add this song to music", localFiles: ["/Users/tiny/Downloads/cafe bday.wav"] });
+    const job = await p.claim();
+    await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Downloads/cafe bday.wav", to: "library", sound: "music" });
+    await p.answer(job.id, "Adding to Music.");
+    const reply = (await p.view()).messages.at(-1)!;
+    const next = p.claim();
+    const res = await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ added: "ast_song" }, { cookie: p.cookie }) });
+    expect(res.status).toBe(200);
+    const carry = await next;
+    expect(carry.user).toContain(`"cafe bday.wav" is in the Media Library now (in Music), read where it is on the user's computer (version_id ver_song)`);
+    expect(carry.user).not.toContain(`The user dropped a file from their computer:`);
+    const folders = libraryDb()
+      .prepare("SELECT c.name FROM collection_items ci JOIN collections c ON c.id = ci.collection_id WHERE ci.asset_id = ?")
+      .all("ast_song") as { name: string }[];
+    const tags = libraryDb().prepare("SELECT tag FROM asset_tags WHERE asset_id = ?").all("ast_song") as { tag: string }[];
+    expect(folders.map((f) => f.name)).toEqual(["Music"]);
+    expect(tags.map((t) => t.tag)).toEqual(["music"]);
+    await p.answer(carry.id, "Added to Music.");
+  });
+
+  it("a send answered with an error ends the reply cleanly with that reason", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { ensureLibrary } = await import("./library/access");
+    const { libraryDb } = await import("./library/db");
+    const p = await person("ned");
+    const libId = await ensureLibrary("ned");
+    libraryDb().prepare(`UPDATE libraries SET settings = '{"upload":"proxies","setupAt":"2026-12-01T00:00:00Z"}' WHERE id = ?`).run(libId);
+    mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
+    writeFileSync(path.join(process.env.DATA_DIR!, "storage", "ned.json"), JSON.stringify({ schemaVersion: 3, folders: [{ id: "f1", role: "footage", name: "Media", origin: { host: "this-computer", path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }] }));
+    await p.send({ text: "Add to library", localFiles: ["/Users/tiny/Downloads/clip.mov"] });
+    const job = await p.claim();
+    await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Downloads/clip.mov", to: "library" });
+    await p.answer(job.id, "Adding it.");
+    const reply = (await p.view()).messages.at(-1)!;
+    const res = await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ error: "Add a Media folder in Settings → Folders" }, { cookie: p.cookie }) });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as View).messages.at(-1)).toMatchObject({ status: "error", text: "Add a Media folder in Settings → Folders" });
+    expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
+  });
+
   it("a send answered as read where it is takes only a Media Library send of a clip of this account's", async () => {
     const p = await person("ula");
-    await p.send({ text: "Captions please" });
+    await p.send({ text: "Captions please", localFiles: ["/Volumes/Card/flip.mov"] });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Volumes/Card/flip.mov", to: "captions" });
     await p.answer(job.id, "Sending it first.");
@@ -581,7 +636,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
 
   it("a send whose file isn't in the window any more says in one line to drop it again", async () => {
     const p = await person("sid");
-    await p.send({ text: "Captions please" });
+    await p.send({ text: "Captions please", localFiles: ["/Users/tiny/Movies/old.mov"] });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/old.mov", to: "captions" });
     await p.answer(job.id, "Sending it first.");

@@ -35,8 +35,8 @@ export const copyInto = (dir: string, file: File): string => `${dir.replace(/\/+
 
 /** The Source media folders on this computer: the workspace's own first, then one every workspace uses (as a save on a
  *  computer picks, api/library/routes.ts saveOnComputer), each in the order the folder list has them. */
-export async function sourceRowsHere(): Promise<string[]> {
-  return (await sourceFoldersHere()).map((f) => f.origin.path);
+export async function sourceRowsHere(workspace?: string): Promise<string[]> {
+  return (await sourceFoldersHere(workspace)).map((f) => f.origin.path);
 }
 
 /**
@@ -44,8 +44,8 @@ export async function sourceRowsHere(): Promise<string[]> {
  * where it is from (`inPlace`): those rows and the folders allowed on this Mac in its open panel (Allow folder, Settings
  * → Folders' Allowed folders). A drop or a pick (a card, Downloads) is not one of them: its files are copied.
  */
-export async function readFoldersHere(): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
-  const [rows, mac] = await Promise.all([sourceRowsHere(), macReadFolders()]);
+export async function readFoldersHere(workspace?: string): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
+  const [rows, mac] = await Promise.all([sourceRowsHere(workspace), macReadFolders()]);
   return { rows, inPlace: [...rows, ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
 }
 
@@ -77,30 +77,42 @@ export async function chatWhereTheyAre(paths: string[], ask: () => Promise<"ok" 
   if ((await ask()) === "ok") await readWhereTheyAre(outside);
 }
 
+export type ChatAddResult = { assetId: string } | { fallback: true } | { error: string };
+
 /**
  * A chat's send to the Media Library of a file dropped on this Mac, on a server that hosts the library: added from where
  * this Mac reads it, as the Media Library page adds a file (addFromMac: the server gets a proxy or the file only as the
  * library's Upload setting says, sent by this Mac). A file outside every read folder (Downloads, a camera card) is
- * copied once into the first Media folder's Imports/ by the import rule (importPlace) and read there. The clip's id,
- * or null when it could not be added (no Media folder, the copy or the add failed).
+ * copied once into the first Media folder's Imports/ by the import rule (importPlace) and read there.
+ * Returns { assetId } on success, { fallback: true } when Mac-side indexing isn't applicable (older Mac app, team
+ * member's read-only library), or { error } when Mac-side copy/add failed (never silently raw-uploading from chat).
  */
-export async function chatAddInPlace(file: File, at: string): Promise<string | null> {
-  if (!macImports()) return null;
-  const lib = (await listLibraries().catch(() => []))[0];
+export async function chatAddInPlace(file: File, at: string, workspace?: string): Promise<ChatAddResult> {
+  if (!macImports()) return { fallback: true };
+  const lib = (await listLibraries(workspace).catch(() => []))[0];
   const sent = lib && uploadSent(lib.settings);
-  if (!lib || !sent) return null;
+  if (!lib || lib.readOnly || !sent) return { fallback: true };
   // undefined: a file the library has already, found by its print (the add answers with that clip)
-  const where = await importPlace(lib.id, file).catch(() => null);
-  if (where === null) return null;
+  let where: string | undefined;
+  try {
+    where = await importPlace(lib.id, file, undefined, at, workspace);
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : "Could not copy the file" };
+  }
   // a file dropped in a chat is kept as filmed (api/assistant-files.ts useFile); the server decides who may
-  const r = await addFromMac(lib.id, file, where ?? at, undefined, sent, !!lib.settings.blurFaces, true).catch(() => null);
-  return r?.assetId ?? r?.duplicateOf ?? null;
+  try {
+    const r = await addFromMac(lib.id, file, where ?? at, undefined, sent, !!lib.settings.blurFaces, true, workspace);
+    const assetId = r?.assetId ?? r?.duplicateOf;
+    return assetId ? { assetId } : { error: "Could not add the file to the Media Library" };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : "Could not add the file" };
+  }
 }
 
 /** The same rows whole: their Folders left out too (leftOutBy). */
-async function sourceFoldersHere(): Promise<StorageFolder[]> {
+async function sourceFoldersHere(workspace?: string): Promise<StorageFolder[]> {
   const me = thisMacDevice();
-  const r = me ? await fetch("/api/devices/storage").catch(() => null) : null;
+  const r = me ? await fetch("/api/devices/storage", workspace ? { headers: { "X-CT-Workspace": workspace } } : undefined).catch(() => null) : null;
   const view = r?.ok ? ((await r.json()) as StorageView) : null;
   const here = (view?.folders ?? []).filter((f) => f.role === "footage" && f.origin.host === me);
   return [...here].sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE));
@@ -112,12 +124,12 @@ async function sourceFoldersHere(): Promise<StorageFolder[]> {
  * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws when a
  * file from outside has no Media folder to go to, or the copy fails (its drive isn't connected).
  */
-export async function importPlace(libraryId: string, file: File, name?: string): Promise<string | undefined> {
-  const at = macImports() ? await pathOnMac(file) : undefined;
+export async function importPlace(libraryId: string, file: File, name?: string, knownAt?: string, workspace?: string): Promise<string | undefined> {
+  const at = knownAt ?? (macImports() ? await pathOnMac(file) : undefined);
   if (!at) return undefined;
-  const { rows, inPlace } = await readFoldersHere();
+  const { rows, inPlace } = await readFoldersHere(workspace);
   if (inPlace.some((r) => underFolder(at, r))) return at;
-  if ((await checkUpload(libraryId, file.size, `mac:${await quickPrint(file)}`).catch(() => null))?.duplicateOf) return undefined;
+  if ((await checkUpload(libraryId, file.size, `mac:${await quickPrint(file)}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
   const dir = importTarget(rows, name);
   if (!dir) throw new Error("Add a Media folder in Settings → Folders");
   const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }]);

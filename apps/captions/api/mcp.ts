@@ -30,7 +30,7 @@ import { NLE_TOOLS } from "./mcp-tools/nle";
 import { nleHere } from "./editor/nle-bridge";
 import { mainSourceFor } from "./library/access";
 import { setupNeeded } from "./library/access";
-import { ACTION_NEEDED, actionCard, SOUNDS, type ActionNeeded, type AssetCard } from "../contracts/library";
+import { ACTION_NEEDED, actionCard, SOUNDS, type ActionNeeded, type AssetCard, type Sound } from "../contracts/library";
 import { rollCount, rollLine } from "./library/roll";
 import { cardFor, cardResource, cardResourceList, cardToolMeta, hasCard, mediaLinks } from "./mcp-cards";
 
@@ -278,7 +278,7 @@ export const TOOLS = [
   {
     name: "media_import_folder",
     description:
-      "Bring a folder on this computer into the Media Library now (read in place, nothing copied): its videos, photos and sound changed on or after since (an ISO date-time with the user's offset, like 2026-11-10T00:00:00+02:00 for today; leave out for all). Returns each file's version_id (for editor_create), said (the line to tell the user: clips added, A-roll and B-roll) and the text of the script files at the top of that folder (.txt, .md, .docx, .rtf, .pages). Never a whole disk or home folder: the folder the files are in. folder = a Media Library folder id to file them in. Only where the app runs on the user's own computer.",
+      "Bring a folder on the user's computer into the Media Library now (read in place when inside a Media folder, else copied once into Imports/): its videos, photos and sound changed on or after since (an ISO date-time with the user's offset, like 2026-11-10T00:00:00+02:00 for today; leave out for all). Returns each file's version_id (for editor_create), said (the line to tell the user: clips added, A-roll and B-roll) and the text of the script files at the top of that folder (.txt, .md, .docx, .rtf, .pages, .srt, .vtt). Never a whole disk or home folder: the folder the files are in (a mounted camera card or external drive works too). folder = a Media Library folder id to file them in.",
     inputSchema: { type: "object", properties: { path: str, since: str, folder: str }, required: ["path"] },
   },
   {
@@ -366,7 +366,7 @@ const ASSISTANT_DEFS = [
   },
   {
     name: "use_file",
-    description: "Send a video or recording to a tool: file = the id of one dropped in the chat, or path = a file on this computer (when the server runs on it; not for library footage: media_import_folder reads its folder in place). to: notes = Video Notes (transcript, summary, chapters; follow it with notes_get, which also writes takeaways, an action plan and quotes), review = a Review video (then review_share for a link; with version_of = a Review video's link or id, as get_review takes, the file becomes that video's next version instead), captions = a Caption Studio project whose captions are made at once (the chat says when they are ready; captions_get reads them), library = the Media Library, where each clip sorts itself as A-roll or B-roll (files = several dropped ids at once; tell the user the answer's said line). sound = music (a song) or effect (a sound effect), with to: library: filed in the library's Music or Sound effects folder, with no transcript and no AI description; path works for it too. name = a title for it (default the file's name). The same file can go to several.",
+    description: "Send a video or recording to a tool: file = the id of one dropped in the chat, or path = a file on the user's computer (for a whole folder of footage, use media_import_folder). to: notes = Video Notes (transcript, summary, chapters; follow it with notes_get, which also writes takeaways, an action plan and quotes), review = a Review video (then review_share for a link; with version_of = a Review video's link or id, as get_review takes, the file becomes that video's next version instead), captions = a Caption Studio project whose captions are made at once (the chat says when they are ready; captions_get reads them), library = the Media Library, where each clip sorts itself as A-roll or B-roll (files = several dropped ids at once; tell the user the answer's said line). sound = music (a song) or effect (a sound effect), with to: library: filed in the library's Music or Sound effects folder, with no transcript and no AI description; path works for it too. name = a title for it (default the file's name). The same file can go to several.",
     inputSchema: { type: "object", properties: { file: str, files: { type: "array", items: str }, path: str, to: { type: "string", enum: [...FILE_USES] }, name: str, version_of: str, sound: { type: "string", enum: Object.keys(SOUNDS) } }, required: ["to"] },
   },
   {
@@ -667,7 +667,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     }
     // a file dropped in the Mac app, from the dock, on a server that isn't on that computer: the dock sends that one file
     const turn = jobTurn(auth.get("authorization") ?? undefined);
-    const name = a.path && turn && serverKind() !== "mac" ? await askSend(user, turn, `${origin}/api/mcp`, String(a.path), a.to as AssistantFileUse) : null;
+    const sound = a.sound && Object.hasOwn(SOUNDS, String(a.sound)) ? (a.sound as Sound) : undefined;
+    const name = a.path && turn && serverKind() !== "mac" ? await askSend(user, turn, `${origin}/api/mcp`, String(a.path), a.to as AssistantFileUse, sound) : null;
     if (name) return { sending: name, note: "It has to be on this server first, and the chat is sending it now: say so in one line and end your reply. The chat carries on with it once it is here." };
     if (a.to === "library") return toLibrary(a);
     if (!a.file && !a.path) throw new ToolError("Give the dropped file's id, or a path on this computer.");
@@ -1209,7 +1210,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     get_work_prefs: async () => json("/api/work-prefs"),
     upload_file: async (a) => {
       // the app's own chat sends a dropped file with use_file by its path (the Mac app sends it), never a shell command
-      if (isJob(auth)) throw new ToolError("Not in this chat: use_file with the file's path sends it.");
+      if (isJob(auth)) throw new ToolError("Not in this chat: use_file with the file's path (or media_import_folder for a folder) handles it on the user's computer.");
       const p = String(a.path ?? "");
       if (!p.startsWith("/")) throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov.");
       const name = p.split("/").pop()!;

@@ -12,6 +12,7 @@ process.env.LIBRARY_WATCH_FOLDERS = "1";
 process.env.LIBRARY_DISK_RESERVE_GB = "0";
 const { libraryDb } = await import("./db");
 const { watchApp, scanWatchFolders, SETTLE_MS, QUICK_SETTLE_MS } = await import("./watch");
+const { devicesApp } = await import("../devices");
 
 afterAll(() => {
   delete process.env.LIBRARY_WATCH_FOLDERS;
@@ -21,10 +22,11 @@ afterAll(() => {
 
 const app = new Hono<{ Variables: AuthVars }>();
 app.use(async (c, next) => {
-  c.set("user", { username: c.req.header("x-user") ?? "", role: "member" } as never);
+  if (!c.req.path.startsWith("/api/devices/relay/")) c.set("user", { username: c.req.header("x-user") ?? "", role: "member" } as never);
   return next();
 });
 app.route("/api/library", watchApp);
+app.route("/api/devices", devicesApp);
 
 const put = (user: string, folders: unknown[]) =>
   app.request("/api/library/lib_w/watch", {
@@ -420,6 +422,166 @@ describe("a folder brought in for the AI (POST /api/library/import-folder)", () 
       expect(row).toEqual({ blur: "no" });
     } finally {
       libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.blurFaces') WHERE id = 'lib_w'`).run();
+    }
+  });
+
+  it("sendsFromComputer handles audio under proxies/all and images under all only", async () => {
+    const { sendsFromComputer } = await import("./derived");
+    const setUpload = (upload: string) =>
+      libraryDb().prepare(`UPDATE libraries SET settings = json_set(IFNULL(settings, '{}'), '$.upload', ?) WHERE id = 'lib_w'`).run(upload);
+    try {
+      setUpload("proxies");
+      expect(sendsFromComputer("lib_w", "clip.mp4")).toBe(true);
+      expect(sendsFromComputer("lib_w", "cafe bday.wav")).toBe(true);
+      expect(sendsFromComputer("lib_w", "photo.jpg")).toBe(false);
+      setUpload("all");
+      expect(sendsFromComputer("lib_w", "cafe bday.wav")).toBe(true);
+      expect(sendsFromComputer("lib_w", "photo.jpg")).toBe(true);
+      setUpload("none");
+      expect(sendsFromComputer("lib_w", "cafe bday.wav")).toBe(false);
+      expect(sendsFromComputer("lib_w", "photo.jpg")).toBe(false);
+    } finally {
+      libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.upload') WHERE id = 'lib_w'`).run();
+    }
+  });
+
+  it("on a hosted server with a paired Mac, import-folder dispatches folder-import to the Mac and records send/indexed files", async () => {
+    const { pairDevice, saveReport } = await import("../lib/devices");
+    const mac = pairDevice("owner-mac", "Studio Mac");
+    saveReport(mac.device.id, {
+      drivers: [],
+      homes: [],
+      at: Date.now(),
+      machine: { host: "studio-mac.local", cpus: 8, memGb: 16, disks: [{ path: "/Volumes/SDCARD", name: "SDCARD", totalGb: 64, freeGb: 32 }] },
+    });
+    writeFileSync(
+      path.join(process.env.DATA_DIR!, "storage", "owner-mac.json"),
+      JSON.stringify({
+        schemaVersion: 3,
+        folders: [{ id: "m1", role: "footage", name: "Media", origin: { host: mac.device.id, path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }],
+      }),
+    );
+    libraryDb()
+      .prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_mac', 'owner-mac', 'Mac Lib', 'local', '{"upload":"proxies"}', 0)`)
+      .run();
+
+    const as = { authorization: `Bearer ${mac.token}`, "content-type": "application/json" };
+    const claim = async () =>
+      ((await (await app.request("/api/devices/relay/editor/claim", { method: "POST", headers: as, body: JSON.stringify({ kinds: ["folder-import"] }) })).json()) as {
+        job: { id: string; kind: string; options: Record<string, string> } | null;
+      }).job;
+    expect(await claim()).toBeNull(); // registers that this Mac accepts folder-import
+
+    process.env.LIBRARY_WATCH_FOLDERS = "0";
+    try {
+      const asked = importFolder("owner-mac", { path: "/Volumes/SDCARD", libraryId: "lib_mac" });
+      let job: { id: string; kind: string; options: Record<string, string> } | null = null;
+      for (let i = 0; i < 50 && !job; i++) {
+        job = await claim();
+        if (!job) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(job).toMatchObject({ kind: "folder-import", options: { path: "/Volumes/SDCARD", send: "proxies", disk: "1" } });
+      expect(job!.options.copyTo).toMatch(/^\/Volumes\/Work\/Media\/Imports\//);
+
+      const quickA = "a".repeat(64);
+      const quickB = "b".repeat(64);
+      const posted = await app.request(`/api/devices/relay/job/folder-import/${job!.id}`, {
+        method: "POST",
+        headers: as,
+        body: JSON.stringify({
+          files: [
+            { path: "/Volumes/Work/Media/Imports/2026-12-01/cafe bday.wav", name: "cafe bday.wav", size: 44100, quick: quickA },
+            { path: "/Volumes/Work/Media/Imports/2026-12-01/cover.jpg", name: "cover.jpg", size: 2048, quick: quickB, width: 1200, height: 800 },
+          ],
+          scripts: [{ file: "/Volumes/SDCARD/DCIM/notes.txt", text: "Shot list" }],
+          copying: ["/Volumes/SDCARD/DCIM/writing.mp4"],
+        }),
+      });
+      expect(posted.status).toBe(200);
+
+      const res = await asked;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { libraryId: string; imported: { file: string; versionId?: string; error?: string }[]; scripts: { file: string; text: string }[]; copying: string[] };
+      expect(body.libraryId).toBe("lib_mac");
+      expect(body.copying).toEqual(["/Volumes/SDCARD/DCIM/writing.mp4"]);
+      expect(body.scripts).toEqual([{ file: "/Volumes/SDCARD/DCIM/notes.txt", text: "Shot list" }]);
+      expect(body.imported).toHaveLength(2);
+      expect(body.imported.every((x) => !!x.versionId && !x.error)).toBe(true);
+      // audio queued a send job (sendLater), image was indexed in place (indexOnMac)
+      const audioJobs = libraryDb().prepare("SELECT kind FROM jobs WHERE version_id = ?").all(body.imported[0]!.versionId!) as { kind: string }[];
+      expect(audioJobs.map((j) => j.kind)).toContain("send");
+      const photoRow = libraryDb().prepare("SELECT state, probe FROM asset_versions WHERE id = ?").get(body.imported[1]!.versionId!) as { state: string; probe: string };
+      expect(photoRow.state).toBe("ready");
+      expect(JSON.parse(photoRow.probe)).toMatchObject({ width: 1200, height: 800 });
+    } finally {
+      process.env.LIBRARY_WATCH_FOLDERS = "1";
+    }
+  });
+
+  it("remote import-folder sends blur=1 under Blur faces, includes leaveOut in keepOut, prefers workspace Media folder, and forwards working", async () => {
+    const { pairDevice, saveReport } = await import("../lib/devices");
+    const { EVERY_WORKSPACE } = await import("../../contracts/storage");
+    libraryDb()
+      .prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES (?, ?, ?, 'local', ?, ?)")
+      .run("lib_blur_mac", "owner-blur", "Blur Mac", JSON.stringify({ upload: "proxies", blurFaces: true, setupAt: "2026-12-01T00:00:00Z" }), Date.now());
+    const mac = pairDevice("owner-blur", "Blur Mac");
+    saveReport(mac.device.id, {
+      drivers: [],
+      homes: [],
+      at: Date.now(),
+      machine: { host: "blur-mac.local", cpus: 8, memGb: 16, disks: [{ path: "/Volumes/SDCARD", name: "SDCARD", freeGb: 32, totalGb: 64 }] },
+    });
+    mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
+    writeFileSync(
+      path.join(process.env.DATA_DIR!, "storage", "owner-blur.json"),
+      JSON.stringify({
+        schemaVersion: 3,
+        folders: [
+          // shared EVERY_WORKSPACE folder listed first; workspace-specific Media folder must win for copyTo
+          { id: "f_shared", role: "footage", name: "Shared", workspace: EVERY_WORKSPACE, origin: { host: mac.device.id, path: "/Volumes/Shared/Media" }, make: true, createdAt: 0, reach: {} },
+          { id: "f_ws", role: "footage", name: "Work", origin: { host: mac.device.id, path: "/Volumes/Work/Media" }, leaveOut: ["Private"], make: true, createdAt: 1, reach: {} },
+        ],
+      }),
+    );
+    const as = { authorization: `Bearer ${mac.token}`, "content-type": "application/json" };
+    const claim = async () =>
+      ((await (await app.request("/api/devices/relay/editor/claim", { method: "POST", headers: as, body: JSON.stringify({ kinds: ["folder-import"] }) })).json()) as {
+        job: { id: string; kind: string; options: Record<string, string> } | null;
+      }).job;
+    expect(await claim()).toBeNull();
+
+    process.env.LIBRARY_WATCH_FOLDERS = "0";
+    try {
+      const asked = importFolder("owner-blur", { path: "/Volumes/SDCARD", libraryId: "lib_blur_mac" });
+      let job: { id: string; kind: string; options: Record<string, string> } | null = null;
+      for (let i = 0; i < 50 && !job; i++) {
+        job = await claim();
+        if (!job) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(job).toMatchObject({ kind: "folder-import", options: { path: "/Volumes/SDCARD", blur: "1", send: "", disk: "1" } });
+      expect(job!.options.copyTo).toMatch(/^\/Volumes\/Work\/Media\/Imports\//);
+      expect(JSON.parse(job!.options.keepOut)).toContain("/Volumes/Work/Media/Private");
+
+      const posted = await app.request(`/api/devices/relay/job/folder-import/${job!.id}`, {
+        method: "POST",
+        headers: as,
+        body: JSON.stringify({
+          files: [{ path: "/Volumes/Work/Media/Imports/SDCARD/a.mov", name: "a.mov", size: 5000, quick: "c".repeat(64), sha256: "d".repeat(64) }],
+          scripts: [],
+          copying: [],
+          working: 3,
+        }),
+      });
+      expect(posted.status).toBe(200);
+      const res = await asked;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { working: number; imported: { versionId?: string }[] };
+      expect(body.working).toBe(3);
+      expect(body.imported[0]?.versionId).toBeTruthy();
+      const row = libraryDb().prepare("SELECT full_sha256 FROM asset_versions WHERE id = ?").get(body.imported[0]!.versionId!) as { full_sha256: string | null };
+      expect(row.full_sha256).toBe("d".repeat(64));
+    } finally {
+      process.env.LIBRARY_WATCH_FOLDERS = "1";
     }
   });
 });

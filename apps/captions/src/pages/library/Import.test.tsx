@@ -269,24 +269,34 @@ describe("videos dropped in the chat", () => {
     m.macReadFolders.mockResolvedValue({ folders: ["/Volumes/Card"], reads: ["/Volumes/Card"], readGiven: true });
     m.addFromMac.mockResolvedValue({ assetId: "ast_1" });
     const f = new File(["x"], "b.mov");
-    m.pathOnMac.mockResolvedValue("/Volumes/Card/b.mov");
-    expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toBe("ast_1");
+    // pathOnMac returns undefined for a dropped File whose drop entry was already consumed: chatAddInPlace uses `at` directly
+    m.pathOnMac.mockResolvedValue(undefined);
+    expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toEqual({ assetId: "ast_1" });
     expect(m.addFromMac.mock.calls.at(-1)!.slice(0, 3)).toEqual(["lib", f, "/Volumes/Card/b.mov"]);
-    // from Downloads: copied once into the Media folder's Imports/, read there
+    // from Downloads (audio file too): copied once into the Media folder's Imports/, read there
     storage([{ path: "/Volumes/Tiny/Footage" }]);
-    m.pathOnMac.mockResolvedValue("/Users/tiny/Downloads/b.mov");
+    const wav = new File(["riff"], "cafe bday.wav");
     m.checkUpload.mockResolvedValue({});
     m.importCopy.mockImplementation(async (_id: string, pairs: { from: string; to: string }[]) => ({ copied: pairs, failed: [] }));
-    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBe("ast_1");
-    expect(m.importCopy.mock.calls.at(-1)![1][0].from).toBe("/Users/tiny/Downloads/b.mov");
-    expect(m.addFromMac.mock.calls.at(-1)![2]).toMatch(/^\/Volumes\/Tiny\/Footage\/Imports\//);
+    expect(await chatAddInPlace(wav, "/Users/tiny/Downloads/cafe bday.wav", "ws_2")).toEqual({ assetId: "ast_1" });
+    expect(m.listLibraries).toHaveBeenLastCalledWith("ws_2");
+    expect(m.importCopy.mock.calls.at(-1)![1][0].from).toBe("/Users/tiny/Downloads/cafe bday.wav");
+    expect(m.addFromMac.mock.calls.at(-1)![2]).toMatch(/^\/Volumes\/Tiny\/Footage\/Imports\/.*cafe bday\.wav$/);
+    expect(m.addFromMac.mock.calls.at(-1)![7]).toBe("ws_2");
     // a library that keeps the files on the server: still added from this Mac, which sends them by that setting
     m.listLibraries.mockResolvedValueOnce([{ ...lib, settings: { upload: "all" } }]);
-    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBe("ast_1");
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toEqual({ assetId: "ast_1" });
     expect(m.addFromMac.mock.calls.at(-1)![4]).toBe("all");
-    // no Media folder to copy into: not added
+    // team member's read-only library: falls back to normal upload
+    m.listLibraries.mockResolvedValueOnce([{ ...lib, readOnly: true, canAdd: true }]);
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toEqual({ fallback: true });
+    // no Media folder to copy into: returns error (never silently falls back to raw upload)
     storage([]);
-    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toBeNull();
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toEqual({ error: "Add a Media folder in Settings → Folders" });
+    // addFromMac failure: returns error, not fallback
+    storage([{ path: "/Volumes/Tiny/Footage" }]);
+    m.addFromMac.mockRejectedValueOnce(new Error("Drive disconnected"));
+    expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toEqual({ error: "Drive disconnected" });
     m.macReadFolders.mockReset();
   });
 });

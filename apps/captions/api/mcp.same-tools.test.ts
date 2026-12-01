@@ -34,9 +34,11 @@ const toolsOf = async (authorization: string) =>
 
 const file = path.join(import.meta.dirname, "golden", "assistant-no-style.json");
 /** The tools every account gets since: the list is main's with these in it and nothing else moved. */
-const ADDED = ["upload_file", "workspace_files", "workshop_project_update", "channel_posts", "find_sound_effects", "editor_feedback", "editor_cut", "editor_timeline", "editor_style_save", "editor_style_propose", "animation_style_save", "voice_make", "design_get", "design_make", "design_update", "carousel_style_save"];
+const ADDED = ["workspace_files", "workshop_project_update", "channel_posts", "find_sound_effects", "editor_feedback", "editor_cut", "editor_timeline", "editor_style_save", "editor_style_propose", "animation_style_save", "voice_make", "design_get", "design_make", "design_update", "carousel_style_save"];
 /** The tools only the app's own assistant gets since: an outside AI key is never given them, so its list does not move. */
 const DOCK_ADDED = ["folder_list", "chats_list", "chat_read"];
+/** The tools only an outside AI key gets since: the dock never gets them (upload_file would upload raw files from a chat). */
+const OUTSIDE_ADDED = ["upload_file"];
 /** The assistant's tools an outside AI key gets since, with the same definition as the dock's. */
 const OPENED = ["use_file"];
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
@@ -52,7 +54,7 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     await app.request(`/api/devices/relay/${job.id}/done`, json({ text: "Done." }, { authorization: `Bearer ${mac.token}` }));
 
     const main = (list: Tool[]) => list.filter((t) => !ADDED.includes(t.name) && !DOCK_ADDED.includes(t.name));
-    const mainOutside = (list: Tool[]) => main(list).filter((t) => !OPENED.includes(t.name));
+    const mainOutside = (list: Tool[]) => main(list).filter((t) => !OPENED.includes(t.name) && !OUTSIDE_ADDED.includes(t.name));
     if (process.env.UPDATE_GOLDEN) writeFileSync(file, `${JSON.stringify({ system: job.system, user: job.user, dock: main(dock), outside: mainOutside(outside).map((t) => t.name) } satisfies Golden, null, 1)}\n`);
     const golden = JSON.parse(readFileSync(file, "utf8")) as Golden;
 
@@ -70,6 +72,9 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // and these for the app's own assistant alone
     expect(dock.filter((t) => DOCK_ADDED.includes(t.name)).map((t) => t.name)).toEqual(DOCK_ADDED);
     expect(outside.some((t) => DOCK_ADDED.includes(t.name))).toBe(false);
+    // and these for an outside key alone
+    expect(outside.filter((t) => OUTSIDE_ADDED.includes(t.name)).map((t) => t.name)).toEqual(OUTSIDE_ADDED);
+    expect(dock.some((t) => OUTSIDE_ADDED.includes(t.name))).toBe(false);
     // folder_list looks through folders on the person's computer: an outside key can't call it either
     const called = await (await app.request("/api/mcp", json({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "folder_list", arguments: { path: "/tmp" } } }, { authorization: fullKey }))).text();
     expect(called).toContain("folder_list is for the assistant only.");
@@ -116,9 +121,9 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // editor_style_propose adds 483 (a style suggested from a reference video, pictures or finished edits, which only the
     // person keeps: its description, from_video, pictures and from_finished)
     // editor_timeline adds 378 (make a timeline directly with optional sources laid end to end on v1, no AI cut: its
-    // 203-byte description, name and sources)
-    expect(bytes(dock) - bytes(main(dock))).toBe(11055);
-    // an outside key gets those and use_file (1465, as the dock lists it, with its sound for a song or a sound effect): a file its AI sent with upload_file goes on from there
-    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(10991);
+    // 203-byte description, name and sources); upload_file moved to OUTSIDE_ADDED (dock drops 240 bytes)
+    expect(bytes(dock) - bytes(main(dock))).toBe(10815);
+    // an outside key gets those and use_file (1427, as the dock lists it, with its sound for a song or a sound effect): a file its AI sent with upload_file goes on from there
+    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(10953);
   });
 });

@@ -141,4 +141,57 @@ describe("folder_list with a studio's folder (one list, the computer's id)", () 
     await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "MUSIC", dir: true }, { path: "MUSIC/theme.m4a", size: 3 }], deeper: 0 }, as);
     expect(((await (await asked).json()) as { entries: unknown[] }).entries).toEqual([{ path: "MUSIC/theme.m4a", type: "file", kind: "audio", size: 3 }]);
   });
+
+  it("allows a mounted external /Volumes drive when the workspace has a folder in Settings → Folders, and refuses it when none are set", async () => {
+    process.env.CT_MODE = "hosted";
+    const { saveReport } = await import("./lib/devices");
+    const mac = pairDevice("ana", "Ana's Drive Mac");
+    saveReport(mac.device.id, {
+      drivers: [],
+      homes: [],
+      at: Date.now(),
+      machine: {
+        host: "ana-drive-mac.local",
+        cpus: 8,
+        memGb: 16,
+        disks: [
+          { path: "/Volumes/SDCARD", name: "SDCARD", freeGb: 32, totalGb: 64 },
+          { path: "/Volumes/Tiny", name: "Tiny", freeGb: 500, totalGb: 1000 },
+        ],
+      },
+    });
+    const as = { authorization: `Bearer ${mac.token}` };
+    const claim = async () => ((await (await post("/api/devices/relay/editor/claim", { kinds: ["folder-list"] }, as)).json()) as { job: DeviceJob | null }).job;
+    expect(await claim()).toBeNull();
+    // with no Settings -> Folders rows, mounted external drives are NOT exposed either
+    keep([]);
+    const denied = await list({ path: "/Volumes/SDCARD/DCIM" });
+    expect(denied.status).toBe(400);
+    expect(((await denied.json()) as { error: string }).error).toMatch(/no folders in Settings → Folders yet/);
+    // once Settings -> Folders has a folder on /Volumes/Tiny, a sibling folder on /Volumes/Tiny is STILL refused
+    // (workspace isolation), while an unconfigured camera card /Volumes/SDCARD walks with disk=1
+    keep([{ host: mac.device.id, path: "/Volumes/Tiny/SHOOT" }]);
+    const siblingDenied = await list({ path: "/Volumes/Tiny/PrivateTaxes" });
+    expect(siblingDenied.status).toBe(400);
+    // an offline Mac whose stale report also lists /Volumes/SDCARD does not hijack the online Mac
+    const offline = pairDevice("ana", "Offline Laptop");
+    saveReport(offline.device.id, {
+      drivers: [],
+      homes: [],
+      at: Date.now() - 86_400_000,
+      machine: { host: "offline-laptop.local", cpus: 8, memGb: 16, disks: [{ path: "/Volumes/SDCARD", name: "SDCARD", freeGb: 10, totalGb: 64 }] },
+    });
+    const askedRoot = list({ path: "/Volumes/SDCARD" });
+    let job: DeviceJob | null = null;
+    for (let i = 0; i < 50 && !job; i++) {
+      job = await claim();
+      if (!job) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/SDCARD", disk: "1" } });
+    await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "DCIM", dir: true }, { path: "DCIM/C0001.MP4", size: 1200 }], deeper: 0 }, as);
+    expect(((await (await askedRoot).json()) as { entries: unknown[] }).entries).toEqual([
+      { path: "DCIM", type: "folder" },
+      { path: "DCIM/C0001.MP4", type: "file", kind: "video", size: 1200 },
+    ]);
+  });
 });
