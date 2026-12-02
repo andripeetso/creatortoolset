@@ -34,7 +34,7 @@ import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { inProjectOf } from "./lib/project-of";
 import { canMove, type Moves } from "./lib/transition";
 import { addToFinals, belowHd, finalsItemName, libraryOf as libraryFor } from "./library/finals";
-import { addRole, ensureLibrary, homeOf, servedByPlugin } from "./library/access";
+import { addRole, ensureLibrary, homeOf } from "./library/access";
 import { blursFaces } from "./library/db";
 import { mayLeave, workspaceLibrary } from "./library/upload-gate";
 import { blobs, libraryDb, serverBucket, serverStore } from "./library/db";
@@ -180,16 +180,6 @@ const waitsOnBlur = (m: Meta) => {
   const top = m.versions.at(-1);
   return !!top?.notBlurred && !top.approvedAsFilmed;
 };
-/** A version with its files plays faces nobody has blurred: a share link shows every version. */
-/** Under Blur faces: a version with its files was not filed as blurred (one from before the switch, or not declared). */
-const showsUnblurred = (m: Meta) => m.versions.some((v) => !v.blurred && !v.removed);
-/**
- * No share link or download goes on for this video: under Blur faces, a version not filed as blurred; where a plug-in
- * serves the workspace (its own footage store, before Blur faces is on there), a version filed as not blurred.
- */
-const keepsLinksOff = async (m: Meta, owner: string, workspace?: string) =>
-  (showsUnblurred(m) && (await blurFacesIn(owner, workspace))) || (m.versions.some((v) => v.notBlurred && !v.removed) && (await servedByPlugin(owner, workspace)));
-const NOT_BLURRED_SHARE = "Blur the faces first: this cut uses clips that aren't blurred yet";
 /** Blur faces is on for the workspace a cut is filed in (contracts LibrarySettings.blurFaces). */
 const blurFacesIn = async (owner: string, workspace?: string) => {
   const lib = await workspaceLibrary(owner, workspace);
@@ -997,24 +987,21 @@ const realUser = (u: SessionUser | undefined) =>
   u && u.role !== "visitor" ? u.username : undefined;
 
 /** Who may see a Review version on an owner, share or public-page route (null = not theirs). For a plug-in's routes too. */
-/** Version `n` of Review video `id` may go out on a link (an AI card's): it was filed as blurred, or Blur faces is off. */
+/** Version `n` of Review video `id` may go out on a link (an AI card's): it was filed as blurred or as filmed, or Blur faces is off. */
 export async function reviewVersionLeaves(id: string, n: number): Promise<boolean> {
   const m = await readMeta(id);
   const v = m?.versions.find((x) => x.n === n);
-  return !!m && !!v && (!!v.blurred || !(await blurFacesIn(m.owner, m.workspace)));
+  return !!m && !!v && (!!v.blurred || !!v.asFilmed || !(await blurFacesIn(m.owner, m.workspace)));
 }
 
 /**
- * Who may watch the video the request names, as viewerOf answers. Under Blur faces nobody but its owner (and the server's
- * admin) watches a video with a version not filed as blurred: a link or a teammate gets nothing of it. Its files stay.
+ * Who may watch the video the request names, as viewerOf answers. Under Blur faces a signed-in teammate sees cuts filed
+ * as blurred or as filmed; an explicit share link the owner turned on works for every version.
  */
 export async function viewer(c: Context<{ Variables: AuthVars }>): Promise<Viewer | null> {
   const v = await viewerOf(c);
-  if (!v || v.manage) return v;
-  // under Blur faces a share link sees only blurred versions; a signed-in teammate who may see the edit sees an as-filmed
-  // cut too (ruling 5: faces need not be hidden from the team), never one with nothing to say for it
-  const shared = c.req.param("token") !== undefined;
-  const hides = shared ? showsUnblurred(v.meta) : v.meta.versions.some((x) => !x.blurred && !x.asFilmed && !x.removed);
+  if (!v || v.manage || c.req.param("token") !== undefined) return v;
+  const hides = v.meta.versions.some((x) => !x.blurred && !x.asFilmed && !x.removed);
   return hides && (await blurFacesIn(v.meta.owner, v.meta.workspace)) ? null : v;
 }
 
@@ -1709,10 +1696,6 @@ reviewApp.patch("/assets/:id", async (c) => {
   if (projectId != null && !(await ownsProject(v.meta.owner, projectId))) {
     return c.json({ error: "Project not found" }, 404);
   }
-  // an existing link stays on (Review warns on it); only turning a link or its download on is refused
-  if ((share?.enabled === true || share?.download === true) && (await keepsLinksOff(v.meta, v.meta.owner, v.meta.workspace))) {
-    return c.json({ error: NOT_BLURRED_SHARE }, 409);
-  }
   let oldToken: string | undefined;
   const ws = typeof projectId === "string" ? await folderWorkspace(projectId) : undefined;
   const meta = await updateMeta(v.meta.id, (m) => {
@@ -2207,12 +2190,6 @@ reviewApp.patch("/projects/:pid", async (c) => {
   } | null;
   const name = cleanText(body?.name, 160);
   const user = c.get("user");
-  const pid = c.req.param("pid");
-  if (body?.share?.enabled === true || body?.share?.download === true) {
-    const p = (await readProjects()).find((x) => x.id === pid && x.owner === user.username);
-    for (const m of p ? (await allMetas()).filter((m) => m.projectId === pid && m.owner === user.username) : [])
-      if (await keepsLinksOff(m, user.username, p!.workspace)) return c.json({ error: NOT_BLURRED_SHARE }, 409);
-  }
   let oldToken: string | undefined;
   const project = await updateProjects((list) => {
     const p = list.find((x) => x.id === c.req.param("pid") && x.owner === user.username);
@@ -2481,8 +2458,7 @@ reviewApp.post("/notifications/read", async (c) => {
 reviewApp.get("/p/:token", async (c) => {
   const project = await sharedProject(c.req.param("token"));
   if (!project) return c.json({ error: "Not found" }, 404);
-  const blur = await blurFacesIn(project.owner, project.workspace);
-  const metas = (await allMetas()).filter((m) => m.projectId === project.id && m.owner === project.owner && (!blur || !showsUnblurred(m)));
+  const metas = (await allMetas()).filter((m) => m.projectId === project.id && m.owner === project.owner);
   metas.sort((a, b) => b.updatedAt - a.updatedAt);
   return c.json(
     { name: project.name, assets: metas.map((m) => publicAsset(m, false, project.share!.download)) },
@@ -2555,7 +2531,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const version = v?.meta.versions.find((x) => x.n === n);
     const file = c.req.param("file");
     if (!v || !version?.stems || !STEM_FILE.test(file)) return c.json({ error: "Not found" }, 404);
-    const seen = version.blurred || (c.req.param("token") === undefined && version.asFilmed);
+    const seen = version.blurred || version.asFilmed || c.req.param("token") !== undefined;
     if (!v.manage && !seen && (await blurFacesIn(v.meta.owner, v.meta.workspace))) return c.json({ error: "Not found" }, 404);
     if (version.removed) return c.json(REMOVED, 410);
     return sendFile(c, path.join(versionDir(v.meta.id, n), "stems", file), "audio/mp4");
@@ -2566,9 +2542,8 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const n = Number(c.req.param("n"));
     const version = v?.meta.versions.find((x) => x.n === n);
     if (!v || !version) return c.json({ error: "Not found" }, 404);
-    // under Blur faces nothing of a version a viewer may not see goes, a removed one's still included: on a share link a
-    // version not filed as blurred, for a teammate one neither blurred nor as filmed (viewer)
-    const seen = version.blurred || (c.req.param("token") === undefined && version.asFilmed);
+    // under Blur faces a teammate route only serves versions filed as blurred or as filmed; an explicit share link serves every version
+    const seen = version.blurred || version.asFilmed || c.req.param("token") !== undefined;
     if (!v.manage && !seen && (await blurFacesIn(v.meta.owner, v.meta.workspace))) return c.json({ error: "Not found" }, 404);
     const id = v.meta.id;
     const file = c.req.param("file");

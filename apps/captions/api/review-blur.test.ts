@@ -90,76 +90,57 @@ it("approves an unblurred cut only from its owner, as filmed", async () => {
   expect((await approve({})).status).toBe(200);
 });
 
-it("turns no share link or download on for an unblurred cut once Blur faces is on; one already on stays", async () => {
+it("allows share links and downloads on Review videos and projects even when Blur faces is on", async () => {
   const id = await cut(STORE, false);
   const share = (s: Record<string, unknown>) => app.request(`/assets/${id}`, send("PATCH", { share: s }));
   expect((await share({ enabled: true })).status).toBe(200);
-  // filed before Blur faces was on (under it, it would not be kept at all: the next test)
   await cut(STORE, true, id);
   blurFaces(true);
-  for (const s of [{ enabled: true }, { download: true }]) {
-    const r = await share(s);
-    expect(r.status).toBe(409);
-    expect((await json(r)).error).toBe("Blur the faces first: this cut uses clips that aren't blurred yet");
+  try {
+    for (const s of [{ enabled: true }, { download: true }]) {
+      const r = await share(s);
+      expect(r.status).toBe(200);
+    }
+    const on = (await asset(id)).share;
+    expect(on).toMatchObject({ enabled: true, download: true });
+    expect((await app.request(`/s/${on.token}`, { headers: { "x-as": "ben" } })).status).toBe(200);
+    expect((await app.request(`/assets/${id}`)).status).toBe(200);
+    expect((await json(share({ enabled: false }))).share.enabled).toBe(false);
+    const project = await json(app.request("/projects", { ...send("POST", { name: "Shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": STORE } }));
+    await app.request(`/assets/${id}`, send("PATCH", { projectId: project.id }));
+    expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(200);
+  } finally {
+    blurFaces(false);
   }
-  // the link that was on stays on (the page warns on it), and can still be turned off; under Blur faces it shows nothing
-  // of a video with a version not filed as blurred, while its owner still watches it
-  const on = (await asset(id)).share;
-  expect(on).toMatchObject({ enabled: true, download: false });
-  expect((await app.request(`/s/${on.token}`, { headers: { "x-as": "ben" } })).status).toBe(404);
-  expect((await app.request(`/assets/${id}`)).status).toBe(200);
-  expect((await json(share({ enabled: false }))).share.enabled).toBe(false);
-  // a project link with it in is refused too
-  const project = await json(app.request("/projects", { ...send("POST", { name: "Shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": STORE } }));
-  await app.request(`/assets/${id}`, send("PATCH", { projectId: project.id }));
-  expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(409);
-  blurFaces(false);
 });
 
-it("turns no share link or download on for an unblurred cut where a plug-in serves the workspace, Blur faces or not; one already on stays", async () => {
+it("allows share links and downloads where a plug-in serves the workspace", async () => {
   const id = await cut(PLUGGED, false);
   const share = (s: Record<string, unknown>) => app.request(`/assets/${id}`, send("PATCH", { share: s }));
   expect((await share({ enabled: true })).status).toBe(200);
   await cut(PLUGGED, true, id);
   for (const s of [{ enabled: true }, { download: true }]) {
     const r = await share(s);
-    expect(r.status).toBe(409);
-    expect((await json(r)).error).toBe("Blur the faces first: this cut uses clips that aren't blurred yet");
+    expect(r.status).toBe(200);
   }
-  expect((await asset(id)).share).toMatchObject({ enabled: true, download: false });
+  expect((await asset(id)).share).toMatchObject({ enabled: true, download: true });
   const project = await json(app.request("/projects", { ...send("POST", { name: "Shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": PLUGGED } }));
   await app.request(`/assets/${id}`, send("PATCH", { projectId: project.id }));
-  expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(409);
+  expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(200);
 });
 
-it("under Blur faces a video filed before it with no word on its faces is neither shared nor shown on its link", async () => {
-  const id = await cut(STORE, false, undefined, false);
-  const share = (s: Record<string, unknown>) => app.request(`/assets/${id}`, send("PATCH", { share: s }));
-  const token = (await json(share({ enabled: true }))).share.token;
-  expect((await app.request(`/s/${token}`, { headers: { "x-as": "ben" } })).status).toBe(200);
-  blurFaces(true);
-  try {
-    expect((await app.request(`/s/${token}`, { headers: { "x-as": "ben" } })).status).toBe(404);
-    expect((await share({ download: true })).status).toBe(409);
-    // a blurred cut's video is shared as before
-    const kept = await cut(STORE, false);
-    expect((await asset(kept)).versions[0].blurred).toBe(true);
-    const t2 = (await json(app.request(`/assets/${kept}`, send("PATCH", { share: { enabled: true, download: true } })))).share.token;
-    expect((await app.request(`/s/${t2}`, { headers: { "x-as": "ben" } })).status).toBe(200);
-  } finally {
-    blurFaces(false);
-  }
-});
-
-it("an AI card's signed link shows a version under Blur faces only when it was filed as blurred", async () => {
+it("an AI card's signed link shows a version under Blur faces when filed as blurred or as filmed", async () => {
   const { reviewVersionLeaves } = await import("./review");
   const old = await cut(STORE, false, undefined, false);
   const fine = await cut(STORE, false);
+  const filmed = (await addVersion(undefined, { owner: "ana", name: "Filmed.mp4", mime: "video/mp4", bytes: 1, workspace: STORE, asFilmed: true }, async (dest) => writeFileSync(dest, "x")))!.meta.id;
+  await reviewJobsDone();
   expect(await reviewVersionLeaves(old, 1)).toBe(true);
   blurFaces(true);
   try {
     expect(await reviewVersionLeaves(old, 1)).toBe(false);
     expect(await reviewVersionLeaves(fine, 1)).toBe(true);
+    expect(await reviewVersionLeaves(filmed, 1)).toBe(true);
     expect(await reviewVersionLeaves(fine, 2)).toBe(false); // no such version
   } finally {
     blurFaces(false);
@@ -193,7 +174,7 @@ it("shares an unblurred cut as before where Blur faces is off, and a blurred one
   expect((await app.request(`/assets/${blurred}/approval`, send("POST", { status: "approved" }))).status).toBe(200);
 });
 
-it("under Blur faces a teammate who may see the edit sees an as-filmed cut; a share link to it is refused", async () => {
+it("under Blur faces a teammate who may see the edit sees an as-filmed cut and a share link to it works", async () => {
   blurFaces(true);
   try {
     const added = await addVersion(undefined, { owner: "ana", name: "Team cut.mp4", mime: "video/mp4", bytes: 1, workspace: STORE, asFilmed: true, draft: { edit: "e_team", name: "v1" } }, async (dest) => writeFileSync(dest, "x"));
@@ -209,32 +190,10 @@ it("under Blur faces a teammate who may see the edit sees an as-filmed cut; a sh
     } finally {
       vi.doUnmock("./editor/store");
     }
-    // a share link is public: only a blurred cut goes out on one
-    const r = await app.request(`/assets/${id}`, send("PATCH", { share: { enabled: true } }));
-    expect(r.status).toBe(409);
-  } finally {
-    blurFaces(false);
-  }
-});
-
-it("under Blur faces a share link serves no picture of a removed version that was not filed as blurred", async () => {
-  const id = await cut(STORE, false, undefined, false); // filed before Blur faces, with nothing said for it
-  await cut(STORE, false, id); // a blurred next version
-  const thumb = (n: number) => path.join(dataDir, "review", id, `v${n}`, "thumb.jpg");
-  for (const n of [1, 2]) {
-    mkdirSync(path.dirname(thumb(n)), { recursive: true });
-    writeFileSync(thumb(n), "jpeg");
-  }
-  const link = await json(app.request(`/assets/${id}`, send("PATCH", { share: { enabled: true } })));
-  expect((await app.request(`/assets/${id}/v/2/clear-earlier`, send("POST", {}))).status).toBe(200);
-  writeFileSync(thumb(1), "jpeg"); // a still left behind
-  blurFaces(true);
-  try {
-    expect((await app.request(`/s/${link.share.token}/v/2/thumb`, { headers: { "x-as": "ben" } })).status).toBe(200);
-    expect((await app.request(`/s/${link.share.token}/v/1/thumb`, { headers: { "x-as": "ben" } })).status).toBe(404);
-    // a versioned thumb is kept for good by its manager only; anyone else asks again, as Blur faces may hide it later
-    expect((await app.request(`/assets/${id}/v/2/thumb?c=1`)).headers.get("cache-control")).toContain("immutable");
-    expect((await app.request(`/s/${link.share.token}/v/2/thumb?c=1`, { headers: { "x-as": "ben" } })).headers.get("cache-control")).not.toContain("immutable");
+    const r = await app.request(`/assets/${id}`, send("PATCH", { share: { enabled: true, download: true } }));
+    expect(r.status).toBe(200);
+    const token = (await json(r)).share.token;
+    expect((await app.request(`/s/${token}`, { headers: { "x-as": "ben" } })).status).toBe(200);
   } finally {
     blurFaces(false);
   }
@@ -267,7 +226,7 @@ it("a teammate with manage: false can view a shared edit preview, but gets 404 o
   }
 });
 
-it("under Blur faces a shared project link (GET /p/:token) excludes unblurred videos", async () => {
+it("a shared project link (GET /p/:token) shows all videos in the project even when Blur faces is on", async () => {
   const blurredId = await cut(STORE, false);
   const unblurredId = await cut(STORE, true);
   const project = await json(app.request("/projects", { ...send("POST", { name: "Mixed shoot" }), headers: { "content-type": "application/json", "x-ct-workspace": STORE } }));
@@ -278,7 +237,7 @@ it("under Blur faces a shared project link (GET /p/:token) excludes unblurred vi
   blurFaces(true);
   try {
     const view = await json(app.request(`/p/${token}`, { headers: { "x-as": "ben" } }));
-    expect(view.assets.map((a: { id: string }) => a.id)).toEqual([blurredId]);
+    expect(view.assets.map((a: { id: string }) => a.id).sort()).toEqual([blurredId, unblurredId].sort());
   } finally {
     blurFaces(false);
   }
