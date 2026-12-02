@@ -89,6 +89,57 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
     expect(libraryDb().prepare("SELECT kind FROM pieces WHERE id = ?").get(a.pieceId)).toEqual({ kind: "carousel" });
   });
 
+  it("a multi-type project (Ad copy + Carousel) lists all pieces, routes uploads to separate Finals pieces by docId, and accepts static ad images of any size", async () => {
+    const s = (await (await call("maker", "POST", "/api/workshop/sessions", { title: "ChristmasGiftDiscount" })).json()) as { id: string };
+    const adDoc = (await (await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "ad", title: "Ad copy", text: "20% off" })).json()) as { id: string };
+    const carDoc = (await (await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "carousel", title: "Carousel", text: "Slide 1" })).json()) as { id: string };
+    const url = `/api/workshop/sessions/${s.id}/finals`;
+
+    const ask = (await (await call("maker", "GET", url)).json()) as {
+      linked: boolean;
+      libraryId: string;
+      pieces: Array<{ id: string; kind: string; title: string; linked: boolean }>;
+    };
+    expect(ask.pieces).toEqual([
+      { id: adDoc.id, kind: "ad", title: "Ad copy", linked: false },
+      { id: carDoc.id, kind: "carousel", title: "Carousel", linked: false },
+    ]);
+
+    // static ad image below 1080p is allowed (1080p guard is video-only)
+    video(ask.libraryId, "ast_ad_img", { width: 800, height: 800 }, "image");
+    video(ask.libraryId, "ast_ad_vid", { width: 1080, height: 1920 }, "video");
+    const adA = (await (await call("maker", "POST", url, { assetId: "ast_ad_img", docId: adDoc.id })).json()) as { pieceId: string };
+    const adB = (await (await call("maker", "POST", url, { assetId: "ast_ad_vid", docId: adDoc.id })).json()) as { pieceId: string };
+    expect(adB.pieceId).toBe(adA.pieceId);
+
+    video(ask.libraryId, "ast_car_1", { width: 1080, height: 1350 }, "image");
+    const carA = (await (await call("maker", "POST", url, { assetId: "ast_car_1", docId: carDoc.id })).json()) as { pieceId: string };
+    expect(carA.pieceId).not.toBe(adA.pieceId);
+
+    expect(libraryDb().prepare("SELECT label, kind, workshop_doc FROM pieces WHERE id = ?").get(adA.pieceId)).toEqual({
+      label: "ChristmasGiftDiscount",
+      kind: "ad",
+      workshop_doc: adDoc.id,
+    });
+    expect(libraryDb().prepare("SELECT label, kind, workshop_doc FROM pieces WHERE id = ?").get(carA.pieceId)).toEqual({
+      label: "ChristmasGiftDiscount · Carousel",
+      kind: "carousel",
+      workshop_doc: carDoc.id,
+    });
+
+    const after = (await (await call("maker", "GET", url)).json()) as { pieces: Array<{ id: string; linked: boolean }> };
+    expect(after.pieces.map((p) => [p.id, p.linked])).toEqual([
+      [adDoc.id, true],
+      [carDoc.id, true],
+    ]);
+
+    // a Notes tab is not a piece and cannot be targeted as docId
+    const allDocs = (await (await call("maker", "GET", `/api/workshop/sessions/${s.id}/docs`)).json()) as Array<{ id: string; kind: string }>;
+    const notesDoc = allDocs.find((d) => d.kind === "notes");
+    expect(notesDoc?.id).toBeTruthy();
+    expect((await call("maker", "POST", url, { assetId: "ast_ad_img", docId: notesDoc!.id })).status).toBe(404);
+  });
+
   it("under Blur faces, GET /sessions/:id/finals returns stored finalsUpload for an owner/admin who may keep finals as filmed", async () => {
     const s = (await (await call("maker", "POST", "/api/workshop/sessions", { title: "Blur final upload" })).json()) as { id: string };
     const url = `/api/workshop/sessions/${s.id}/finals`;

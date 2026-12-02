@@ -1113,7 +1113,16 @@ export default function WorkshopSessionPage() {
         }
       >
         {session ? <SessionPosted postings={postingsOfSession(session)} status={session.status} onChange={setPosted} readOnly={readOnly} /> : null}
-        {session && !readOnly ? <AddFinalButton id={session.id} title={session.title} status={session.status} /> : null}
+        {session && !readOnly ? (
+          <AddFinalButton
+            key={session.id}
+            id={session.id}
+            title={session.title}
+            status={session.status}
+            activeDocId={activeDocId ?? undefined}
+            docsKey={docs.filter((d) => d.kind !== "notes").map((d) => `${d.id}:${d.kind}:${d.title}`).join("|")}
+          />
+        ) : null}
         {session ? <SessionStatusSelect value={session.status} onChange={setStatus} readOnly={readOnly} /> : <Ghost className="h-8 w-[107px]" />}
         {/* no project picker here: the session works in the project chosen up top, whose
             instructions and context live in Projects */}

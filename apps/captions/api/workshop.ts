@@ -31,7 +31,7 @@ import { finalsProjectOf, watchAllowed, watchFinals } from "./library/watch";
 import { kindOf } from "./library/routes";
 import { parseStorageFile, pathOn, storageFilePath } from "./lib/storage";
 import { THIS_COMPUTER, finalsDirName, finalsFolderOf, folderIn, type StorageFolder } from "../contracts/storage";
-import type { LibraryUpload } from "../contracts/library";
+import type { LibraryUpload, PieceKind as LibraryPieceKind } from "../contracts/library";
 import type { AccountContext } from "./lib/instagram/types";
 import { perplexityComplete, type ResearchAnswer, type ResearchDepth } from "./lib/research/perplexity";
 import { keyFor } from "./my-keys";
@@ -3510,7 +3510,15 @@ async function finalsPlace(meta: SessionMeta): Promise<{ root: StorageFolder; di
   return { root, dir: kept?.finalsDir ?? dir };
 }
 
-/** What GET /sessions/:id/finals answers: whether the project has its final, where a dropped one goes, and its folder. */
+/** One non-notes piece of a Workshop project, so Add finals can let the user pick which type they're uploading for. */
+export interface SessionFinalPiece {
+  id: string;
+  kind: Exclude<DocKind, "notes">;
+  title: string;
+  linked: boolean;
+}
+
+/** What GET /sessions/:id/finals answers: whether the project has its final, where a dropped one goes, its folder, and its piece types. */
 export interface SessionFinals {
   linked: boolean;
   /** the library a final the user drops goes to (null: no Media Library for this account) */
@@ -3522,25 +3530,47 @@ export interface SessionFinals {
   folder?: string;
   /** the server reads that folder itself (it is on its own disk): a file put there comes in with nothing more to do */
   reads?: boolean;
-  /** the project's main piece is a carousel: its final is the slides (images, videos or both) */
+  /** the project's main piece is a carousel: kept for older callers; new callers read `pieces` */
   carousel: boolean;
+  /** every non-notes piece in this project, in tab order, with whether it has finals linked yet */
+  pieces: SessionFinalPiece[];
 }
 
+/** The Finals piece kind for a Workshop doc kind: carousel, ad and reel are kept explicitly; other doc kinds stay automatic. */
+const finalsKindOf = (kind?: DocKind | null): LibraryPieceKind | null =>
+  kind === "carousel" || kind === "ad" || kind === "reel" ? kind : null;
+
 /**
- * Whether a final video is in Finals for this session yet (a library piece, or one a plug-in keeps, or a video in its
- * folder in the Finals folder), and where a final goes. The Workshop asks for the final at Ready to post. On a server
+ * Whether a final is in Finals for this session yet (a library piece, or one a plug-in keeps, or a file in its
+ * folder in the Finals folder), where a final goes, and each piece tab the session holds. On a server
  * that reads the person's folders the project's folder is made and read from now on (library/watch.ts watchFinals), and
  * what the library took from it is linked here (a file it had already, or one read before a restart).
  * `device`: the computer asking, for the folder's place there.
  */
 export async function sessionFinals(meta: SessionMeta, device?: string, _actor = meta.owner): Promise<SessionFinals> {
-  const main = await mainPiece(meta.id);
+  const docs = (await listDocs(meta.id)).filter((d): d is Document & { kind: Exclude<DocKind, "notes"> } => d.kind !== "notes");
+  const main = docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null;
   const mainId = main?.id;
   const carousel = main?.kind === "carousel";
-  // a carousel's pieces linked before pieces had a kind are marked now, so Finals stops showing them as reels
-  if (carousel) libraryDb().prepare("UPDATE pieces SET kind = 'carousel' WHERE workshop_session = ? AND kind IS NULL").run(meta.id);
-  const own = libraryDb().prepare("SELECT 1 FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL LIMIT 1").get(meta.id);
-  let linked = !!own || (mainId ? (await pluginFinalsVersions(meta.id, mainId, mainId)).length > 0 : false);
+  const linkedRows = libraryDb()
+    .prepare("SELECT id, workshop_doc AS doc, kind FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL")
+    .all(meta.id) as { id: string; doc: string | null; kind: string | null }[];
+  // pieces linked before pieces had a kind (or before ad was a Finals kind) are marked once
+  if (linkedRows.some((r) => r.kind === null)) {
+    const kindByDoc = new Map(docs.map((d) => [d.id, finalsKindOf(d.kind)]));
+    for (const r of linkedRows) {
+      if (r.kind !== null) continue;
+      const k = kindByDoc.get(r.doc ?? mainId ?? "");
+      if (k === "carousel" || k === "ad") libraryDb().prepare("UPDATE pieces SET kind = ? WHERE id = ? AND kind IS NULL").run(k, r.id);
+    }
+  }
+  const linkedDocs = new Set(linkedRows.map((r) => r.doc ?? mainId).filter(Boolean));
+  const pieces: SessionFinalPiece[] = [];
+  for (const d of docs) {
+    const has = linkedDocs.has(d.id) || (await pluginFinalsVersions(meta.id, d.id, mainId)).length > 0;
+    pieces.push({ id: d.id, kind: d.kind, title: d.title || KIND_TITLE[d.kind] || d.kind, linked: has });
+  }
+  let linked = linkedRows.length > 0 || pieces.some((p) => p.linked);
   const lib = await ensureLibrary(meta.owner, meta.projectId ?? "");
   // the workspace's library when this account may add to it (its own, or the team owner's on Read & write): else no
   // place for a final, so nothing is made in a library it may only look at
@@ -3549,14 +3579,14 @@ export async function sessionFinals(meta: SessionMeta, device?: string, _actor =
   // the upload goes straight into Finals, so the Media Library never lists it as footage
   const finalsId = libraryId ? finalsCollectionId(libraryId) : null;
   const upload = libraryId ? finalsUpload(libraryId) : "all";
-  const out: SessionFinals = { linked, libraryId, finalsId, upload, carousel };
+  const out: SessionFinals = { linked, libraryId, finalsId, upload, carousel, pieces };
   const place = libraryId && finalsId ? await finalsPlace(meta) : null;
   if (!place) return out;
   const { root, dir } = place;
   const local = root.origin.host === THIS_COMPUTER || isThisMachine(root.origin.host);
   const sub = local && watchAllowed(meta.owner) ? await watchFinals(meta.owner, libraryId!, root.origin.path, dir, meta.id, finalsId!) : null;
   if (sub) {
-    linked ||= (await readdir(sub, { recursive: true }).catch(() => [] as string[])).some((f) => (kindOf(f) === "video" || (carousel && kindOf(f) === "image")) && !f.split(path.sep).some((s) => s.startsWith(".")));
+    linked ||= (await readdir(sub, { recursive: true }).catch(() => [] as string[])).some((f) => (kindOf(f) === "video" || kindOf(f) === "image") && !f.split(path.sep).some((s) => s.startsWith(".")));
     const taken = libraryDb()
       .prepare(
         `SELECT s.version_id AS v FROM watch_seen s WHERE s.library_id = ? AND substr(s.path, 1, ?) = ? AND s.version_id IS NOT NULL
@@ -3569,31 +3599,71 @@ export async function sessionFinals(meta: SessionMeta, device?: string, _actor =
   return { ...out, linked, ...(at ? { folder: `${at.replace(/\/+$/, "")}/${dir}`, reads: !!sub } : {}) };
 }
 
-/** Whether the session's piece (`docId`, else its main one) is a carousel: its Finals piece is marked one. */
-const isCarousel = async (sessionId: string, docId?: string) => ((docId ? await readDoc(sessionId, docId) : await mainPiece(sessionId))?.kind ?? null) === "carousel";
+/** The Finals piece kind for the session's piece (`docId`, else its main one). */
+const finalsKind = async (sessionId: string, docId?: string) => finalsKindOf((docId ? await readDoc(sessionId, docId) : await mainPiece(sessionId))?.kind);
 
 /**
- * A library video (an asset's current version, or one version) into Finals as this session's final: the piece named as
- * the project, linked to it (`docId`: one of its pieces). `who` must own the library. 202 while the library still reads it.
+ * A library clip/image (an asset's current version, or one version) into Finals as this session's final: the piece named
+ * as the project (or "<project> · <tab>" for a second piece type), linked to it (`docId`: one of its pieces).
+ * `who` must own the library. 202 while the library still reads it.
  */
 async function finalFromVersion(meta: SessionMeta, who: string, video: string, docId?: string): Promise<{ code: 200 | 202 | 404 | 409; body: Record<string, unknown> }> {
   const row = libraryDb()
     .prepare(
-      `SELECT a.library_id AS lib, a.title, v.id AS version, v.state, json_extract(v.probe, '$.width') AS w, json_extract(v.probe, '$.height') AS h
+      `SELECT a.library_id AS lib, a.title, a.kind AS assetKind, v.id AS version, v.state, json_extract(v.probe, '$.width') AS w, json_extract(v.probe, '$.height') AS h
          FROM assets a JOIN asset_versions v ON v.asset_id = a.id
         WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND (v.id = ? OR (a.id = ? AND v.id = a.current_version_id))`,
     )
-    .get(video, video) as { lib: string; title: string | null; version: string; state: string; w: number | null; h: number | null } | undefined;
-  // a video of the session's workspace library: the account's own, or its team owner's (addToFinals then asks Read & write)
+    .get(video, video) as { lib: string; title: string | null; assetKind: string; version: string; state: string; w: number | null; h: number | null } | undefined;
+  // a file of the session's workspace library: the account's own, or its team owner's (addToFinals then asks Read & write)
   if (!row || !(await addRole(who, row.lib))) return { code: 404, body: { error: "No such video of yours" } };
   if (row.state === "failed" || row.state === "missing") return { code: 409, body: { error: "The library could not read this video" } };
   if (!row.w || !row.h) return { code: 202, body: { waiting: true } };
+  const docs = (await listDocs(meta.id)).filter((d) => d.kind !== "notes");
+  const main = docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null;
+  const target = (docId ? docs.find((d) => d.id === docId) : null) ?? main;
+  const targetId = target?.id;
+  const finalsId = finalsCollectionId(row.lib);
+  // reuse an existing live Finals piece already linked to this session+doc (or a legacy un-scoped piece for the main doc)
+  const existing = targetId
+    ? (libraryDb()
+        .prepare(
+          `SELECT id FROM pieces
+            WHERE library_id = ? AND collection_id = ? AND workshop_session = ? AND trashed_at IS NULL
+              AND (workshop_doc = ? OR (workshop_doc IS NULL AND ? = 1))
+            ORDER BY CASE WHEN workshop_doc = ? THEN 0 ELSE 1 END, created_at, id LIMIT 1`,
+        )
+        .get(row.lib, finalsId, meta.id, targetId, Number(targetId === main?.id), targetId) as { id: string } | undefined)
+    : undefined;
+  const baseLabel = meta.title || "Untitled";
+  const takenByOtherDoc = (name: string) =>
+    !!libraryDb()
+      .prepare("SELECT 1 FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND workshop_session = ? AND trashed_at IS NULL AND workshop_doc IS NOT NULL AND workshop_doc != ? LIMIT 1")
+      .get(row.lib, finalsId, name, meta.id, targetId ?? "");
+  const suffix = target ? target.title || KIND_TITLE[target.kind] || target.kind : "";
+  let label = !existing && docs.length > 1 && target && (target.id !== main?.id || takenByOtherDoc(baseLabel)) && suffix ? `${baseLabel} · ${suffix}` : baseLabel;
+  if (!existing && takenByOtherDoc(label)) {
+    const stem = label;
+    let n = 2;
+    while (takenByOtherDoc(`${stem} ${n}`)) n++;
+    label = `${stem} ${n}`;
+  }
   const out = await addToFinals(
-    { owner: who, libraryId: row.lib, label: meta.title || "Untitled", item: row.title, kind: "export", width: row.w, height: row.h },
+    {
+      owner: who,
+      libraryId: row.lib,
+      label,
+      ...(existing ? { pieceId: existing.id } : {}),
+      item: row.title,
+      kind: "export",
+      isImage: row.assetKind === "image",
+      width: row.w,
+      height: row.h,
+    },
     { versionId: row.version },
   );
   if (!out.ok) return { code: out.code === "no_access" || out.code === "not_found" ? 404 : 409, body: { error: out.error } };
-  await linkFinalsPiece(out.pieceId, meta.id, docId, who, await isCarousel(meta.id, docId));
+  await linkFinalsPiece(out.pieceId, meta.id, targetId, who, finalsKindOf(target?.kind));
   return { code: 200, body: { linked: true, pieceId: out.pieceId } };
 }
 
@@ -3614,7 +3684,7 @@ workshopApp.get("/sessions/:id/finals", async (c) => {
   return meta ? c.json(await sessionFinals(meta, c.req.query("device") || undefined, user.username)) : c.json({ error: "Not found" }, 404);
 });
 
-/** Link a Media Library Finals piece to this session (Finals' "Workshop session" link), or put a library video in Finals
+/** Link a Media Library Finals piece to this session (Finals' "Workshop session" link), or put a library video/image in Finals
  *  as this session's final (`assetId` or `versionId`: a file the user dropped when it went to Ready to post). The account must own both.
  *  202 while the library still reads the new file (no size yet): ask again. */
 workshopApp.post("/sessions/:id/finals", async (c) => {
@@ -3623,15 +3693,18 @@ workshopApp.post("/sessions/:id/finals", async (c) => {
   if (!meta) return c.json({ error: "Not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as { pieceId?: unknown; assetId?: unknown; versionId?: unknown; docId?: unknown } | null;
   const docId = typeof body?.docId === "string" ? body.docId : undefined;
-  if (docId && !(await readDoc(meta.id, docId))) return c.json({ error: "No such piece of this project" }, 404);
+  if (docId) {
+    const doc = await readDoc(meta.id, docId);
+    if (!doc || doc.kind === "notes") return c.json({ error: "No such piece of this project" }, 404);
+  }
   const video = [body?.assetId, body?.versionId].find((x): x is string => typeof x === "string" && !!x);
   if (video) {
-    // a library video (its current version) or one version of it (what the chat's use_file gave)
+    // a library video/image (its current version) or one version of it (what the chat's use_file gave)
     const r = await finalFromVersion(meta, user.username, video, docId);
     return c.json(r.body, r.code);
   }
   if (typeof body?.pieceId !== "string" || !body.pieceId) return c.json({ error: "Send the Finals piece's id" }, 400);
-  return (await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await isCarousel(meta.id, docId))) ? c.json({ linked: true }) : c.json({ error: "No such Finals piece of yours" }, 404);
+  return (await linkFinalsPiece(body.pieceId, meta.id, docId, user.username, await finalsKind(meta.id, docId))) ? c.json({ linked: true }) : c.json({ error: "No such Finals piece of yours" }, 404);
 });
 
 workshopApp.post("/sessions/:id/docs/:docId/layouts", async (c) => {
@@ -4942,7 +5015,7 @@ export const workshopShareApp = createWorkshopShareApp({
   ownedSession,
   updateSession,
   listDocs,
-  isCarousel,
+  finalsKind,
   readChat,
   readPasted,
   readNotes,

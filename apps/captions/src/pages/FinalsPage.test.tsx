@@ -64,9 +64,10 @@ describe("Finals pieces", () => {
     ]);
   });
 
-  it("a piece its Workshop project marked a carousel is one, a single video slide too", () => {
+  it("a piece its Workshop project marked a carousel or ad keeps that kind", () => {
     const slides = { ...piece("slides", [item("v-a", { winner: true })]), kind: "carousel" as const };
-    expect(finalsTiles([slides], cards, false)[0]!.kind).toBe("carousel");
+    const ad = { ...piece("ad", [item("v-a", { winner: true })]), kind: "ad" as const };
+    expect(finalsTiles([slides, ad], cards, false).map((t) => t.kind)).toEqual(["carousel", "ad"]);
   });
 
   it("a type set by hand wins over the files: a video set as Other, two pictures set as a Reel", () => {

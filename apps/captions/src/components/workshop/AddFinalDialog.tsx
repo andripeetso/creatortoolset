@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { UploadCloud } from "lucide-react";
+import { Check, Loader2, UploadCloud } from "lucide-react";
 import { hostsOriginals, hostsProxies } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { KindTile } from "@/components/workshop/KindTile";
 import { uploadFinal } from "@/lib/library";
 import { addFromMac, deviceHere } from "@/lib/onMac";
 import { importCancel, FILE_REFUSED, importCopy, importPrint, importProgress, importScan, macImports, macMediaUrl, pathOnMac, thisMacBridge, trackImportCopy } from "@/lib/thisMac";
-import { getSessionFinals, putFinal, type SessionFinals, type SessionStatus } from "@/lib/workshop";
+import { getSessionFinals, putFinal, type SessionFinalPiece, type SessionFinals, type SessionStatus } from "@/lib/workshop";
 import { cn } from "@/lib/utils";
 import { sourceRowsHere } from "@/pages/library/Import";
 import { underFolder } from "@contracts/storage";
@@ -18,13 +19,13 @@ const IMAGE = /\.(jpe?g|png|heic|heif|webp)$/i;
 const onMac = (f: SessionFinals) => !!f.folder && macImports();
 
 /**
- * The project's finals as the ask sees them. In the Mac app with the server elsewhere, the videos in the project's folder
+ * The project's finals as the ask sees them. In the Mac app with the server elsewhere, the media in the project's folder
  * on this Mac come in first (each read where it is, sent as the Finals upload setting says), so a final put there counts.
  */
 async function finalsNow(id: string): Promise<SessionFinals> {
   const f = await getSessionFinals(id, thisMacBridge() ? await deviceHere() : undefined);
   if (f.linked || f.reads || !f.libraryId || !onMac(f)) return f;
-  const files = (await importScan(f.folder!).catch(() => [])).filter((x) => VIDEO.test(x.path) || (!!f.carousel && IMAGE.test(x.path)));
+  const files = (await importScan(f.folder!).catch(() => [])).filter((x) => VIDEO.test(x.path) || IMAGE.test(x.path));
   if (!files.length) return f;
   const prints = await importPrint(files.map((x) => x.path)).catch(() => ({}) as Record<string, string>);
   for (const x of files) {
@@ -39,7 +40,7 @@ async function finalsNow(id: string): Promise<SessionFinals> {
 }
 
 /**
- * A project set to Ready to post or Published with no final video in Finals: the finished file is asked for, made
+ * A project set to Ready to post or Published with no finals yet: the finished files are asked for, made
  * outside the app or not (owner, 2026-11-16). `ask(id, title, status)` after the status is saved; render `dialog`.
  */
 export function useAskFinal(): [(id: string, title: string, status: SessionStatus | undefined) => void, ReactNode] {
@@ -54,10 +55,25 @@ export function useAskFinal(): [(id: string, title: string, status: SessionStatu
   return [ask, open && <AddFinalDialog key={open.id} ask={open} onClose={() => setOpen(null)} />];
 }
 
-/** On a project that is ready to post or published with no final video yet: the button that asks for it (a project set
- *  to Published before, or a "Not now"). Moved there while open, by the person or the chat, it asks at once. Nothing
- *  while it has one, or when there is no Media Library. */
-export function AddFinalButton({ id, title, status }: { id: string; title: string; status: SessionStatus | undefined }) {
+/**
+ * On a project that is ready to post or published: the button to add finals (stays visible after the first upload so the
+ * user can keep adding batches or upload for other piece types in the project). Moved there while open with no finals
+ * yet, it asks at once. Nothing when there is no Media Library.
+ */
+export function AddFinalButton({
+  id,
+  title,
+  status,
+  activeDocId,
+  docsKey,
+}: {
+  id: string;
+  title: string;
+  status: SessionStatus | undefined;
+  activeDocId?: string;
+  /** changes when piece tabs are added, removed, or renamed, so the dialog's type toggle stays fresh */
+  docsKey?: string;
+}) {
   const [ask, setAsk] = useState<Ask | null>(null);
   const [open, setOpen] = useState(false);
   const due = status === "toPost" || status === "published";
@@ -69,15 +85,18 @@ export function AddFinalButton({ id, title, status }: { id: string; title: strin
     let live = true;
     finalsNow(id).then((f) => {
       if (!live) return;
-      const next = !f.linked && f.libraryId ? { id, title, libraryId: f.libraryId, finals: f } : null;
+      const next = f.libraryId ? { id, title, libraryId: f.libraryId, finals: f } : null;
       setAsk(next);
-      if (next && arrived) setOpen(true);
+      if (next && !f.linked && arrived) setOpen(true);
     }, () => {});
     return () => {
       live = false;
     };
-  }, [id, title, status, due, open]);
-  if (!due || !ask) return null;
+  }, [id, title, status, due, open, docsKey]);
+  if (!due || !ask || ask.id !== id) return null;
+  const pieces = ask.finals.pieces ?? [];
+  const singleCarousel = pieces.length === 1 ? pieces[0]!.kind === "carousel" : pieces.length === 0 && !!ask.finals.carousel;
+  const label = ask.finals.linked ? "Add more finals" : singleCarousel ? "Add final slides" : "Add finals";
   return (
     <>
       <button
@@ -85,9 +104,9 @@ export function AddFinalButton({ id, title, status }: { id: string; title: strin
         onClick={() => setOpen(true)}
         className="h-7 shrink-0 rounded-md border border-zinc-700 px-2 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-50"
       >
-        {ask.finals.carousel ? "Add final slides" : "Add final video"}
+        {label}
       </button>
-      {open && <AddFinalDialog ask={ask} onClose={() => setOpen(false)} />}
+      {open && <AddFinalDialog ask={ask} activeDocId={activeDocId} onClose={() => setOpen(false)} />}
     </>
   );
 }
@@ -122,79 +141,145 @@ export async function copyIn(file: File, folder: string, signal: AbortSignal, on
 
 const isVideo = (f: File) => f.type.startsWith("video/") || VIDEO.test(f.name);
 const isImage = (f: File) => f.type.startsWith("image/") || IMAGE.test(f.name);
+const isMedia = (f: File) => isImage(f) || isVideo(f);
 const byName = new Intl.Collator(undefined, { numeric: true }).compare;
 
 /**
- * Several finals (versions A, B, C) one after another: one that fails doesn't stop the rest, a file of the wrong kind
- * is left out, and Cancel stops the ones not started. A carousel's slides are images or videos, sent in name order
- * (2.png before 10.mp4) so Finals keeps the slide order. The lines for what didn't go in; null once cancelled.
+ * Any number of final videos/images in natural name order (2.png before 10.mp4, v1 before v20):
+ * Phase 1 uploads all valid files first so the server probes earlier files in parallel while later ones transfer;
+ * Phase 2 links each uploaded asset to Finals in order. One failure doesn't stop the rest; Cancel aborts immediately.
  */
-export async function sendEach(files: File[], one: (f: File, i: number, n: number) => Promise<void>, signal: AbortSignal, carousel = false): Promise<string[] | null> {
+export async function sendEach(
+  files: File[],
+  upload: (f: File, i: number, n: number) => Promise<string | null>,
+  link: (assetId: string, f: File, i: number, n: number) => Promise<void>,
+  signal: AbortSignal,
+): Promise<{ added: number; failed: string[] } | null> {
   const line = (f: File, why: string) => (files.length > 1 ? `${f.name}: ${why}` : why);
-  const fits = carousel ? (f: File) => isImage(f) || isVideo(f) : isVideo;
-  const videos = files.filter(fits);
-  if (carousel) videos.sort((a, b) => byName(a.name, b.name));
-  const failed = files.filter((f) => !fits(f)).map((f) => line(f, carousel ? "Not an image or video" : "Not a video"));
-  for (const [i, f] of videos.entries()) {
+  const media = files.filter(isMedia).sort((a, b) => byName(a.name, b.name));
+  const failed = files.filter((f) => !isMedia(f)).map((f) => line(f, "Not an image or video"));
+  const uploaded: Array<{ f: File; assetId: string }> = [];
+  let added = 0;
+
+  for (const [i, f] of media.entries()) {
     if (signal.aborted) return null;
     try {
-      await one(f, i, videos.length);
+      const assetId = await upload(f, i, media.length);
+      if (signal.aborted) return null;
+      if (assetId === null) added++; // server reads the local Finals folder itself
+      else uploaded.push({ f, assetId });
     } catch (e) {
       if (signal.aborted) return null;
       failed.push(line(f, e instanceof Error ? e.message : String(e)));
     }
   }
-  return signal.aborted ? null : failed;
+
+  for (const [i, item] of uploaded.entries()) {
+    if (signal.aborted) return null;
+    try {
+      await link(item.assetId, item.f, i, uploaded.length);
+      if (signal.aborted) return null;
+      added++;
+    } catch (e) {
+      if (signal.aborted) return null;
+      failed.push(line(item.f, e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  return signal.aborted ? null : { added, failed };
 }
 
-function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
+/** Pick the default piece tab to upload for: active tab if valid, else first unlinked piece, else first piece. */
+export function defaultPieceId(pieces: SessionFinalPiece[], activeDocId?: string): string | undefined {
+  if (!pieces.length) return undefined;
+  if (activeDocId && pieces.some((p) => p.id === activeDocId)) return activeDocId;
+  return (pieces.find((p) => !p.linked) ?? pieces[0])!.id;
+}
+
+export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; activeDocId?: string; onClose: () => void }) {
+  const pieces = ask.finals.pieces ?? [];
+  const [docId, setDocId] = useState<string | undefined>(() => defaultPieceId(pieces, activeDocId));
+  const [linkedNow, setLinkedNow] = useState<Set<string>>(() => new Set(pieces.filter((p) => p.linked).map((p) => p.id)));
   const [over, setOver] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [sent, setSent] = useState(0);
   const [stage, setStage] = useState<"pick" | "copy" | "upload" | "finals" | "done">("pick");
+  const [added, setAdded] = useState(0);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const stop = useRef<AbortController | null>(null);
-
   const [at, setAt] = useState({ i: 0, n: 1 });
 
-  /** One final: copied into the project's folder on this Mac where it can be, sent to the server, put in Finals. */
-  const one = async (f: File, signal: AbortSignal) => {
+  const picked = pieces.find((p) => p.id === docId) ?? pieces[0];
+  const carousel = picked ? picked.kind === "carousel" : !!ask.finals.carousel;
+  const busy = stage === "copy" || stage === "upload" || stage === "finals";
+
+  /** Phase 1 for one file: copy into the project's folder on this Mac where possible, then send to the server. */
+  const uploadOne = async (f: File, i: number, n: number, signal: AbortSignal): Promise<string | null> => {
     const { finals } = ask;
     const finalsId = finals.finalsId ?? undefined;
+    setAt({ i, n });
     setFile(f);
     setSent(0);
-    setStage(onMac(finals) ? "copy" : "upload");
+    // When the server watches the local Finals folder itself, a file copied there auto-links to the main piece without docId.
+    // Skip the watched-folder shortcut on multi-piece projects so uploadFinal + putFinal can link to the chosen piece tab.
+    const canCopy = onMac(finals) && !(finals.reads && pieces.length > 1);
+    setStage(canCopy ? "copy" : "upload");
     // in the Mac app with the project's folder on this Mac: a copy goes there, and the folder is where it is read from
-    const copied = onMac(finals) ? await copyIn(f, finals.folder!, signal, setSent) : null;
-    if (copied && finals.reads) return; // the server reads the folder itself
+    const copied = canCopy ? await copyIn(f, finals.folder!, signal, setSent) : null;
+    if (copied && finals.reads) return null; // the server reads the folder itself
     // the copy on this Mac is extra: the server still gets the final, under Upload none too (uploadFinal)
     setSent(0);
     setStage(copied && !hostsOriginals(finals.upload) && !hostsProxies(finals.upload) ? "finals" : "upload");
-    const up = await uploadFinal(ask.libraryId, f, copied, finals.upload, finalsId, (n) => setSent(n), signal);
+    const up = await uploadFinal(ask.libraryId, f, copied, finals.upload, finalsId, (bytes) => setSent(bytes), signal);
     const id = up.assetId ?? up.duplicateOf;
     if (!id) throw new Error("The upload did not finish");
+    return id;
+  };
+
+  /** Phase 2 for one file: wait for the library probe if needed and link into the chosen Finals piece. */
+  const linkOne = async (assetId: string, f: File, i: number, n: number, targetDocId: string | undefined, signal: AbortSignal) => {
+    setAt({ i, n });
+    setFile(f);
     setStage("finals");
-    await putFinal(ask.id, id);
+    await putFinal(ask.id, assetId, { docId: targetDocId, signal });
   };
 
   const send = async (files: File[]) => {
-    if (!files.length || stage !== "pick") return;
+    if (!files.length || busy) return;
     const ctl = new AbortController();
     stop.current = ctl;
+    const targetDocId = picked?.id;
     setError("");
-    const failed = await sendEach(files, (f, i, n) => (setAt({ i, n }), one(f, ctl.signal)), ctl.signal, carousel);
-    if (!failed) return;
-    setError(failed.join("\n"));
-    setStage(failed.length ? "pick" : "done");
+    setAdded(0);
+    const result = await sendEach(
+      files,
+      (f, i, n) => uploadOne(f, i, n, ctl.signal),
+      (assetId, f, i, n) => linkOne(assetId, f, i, n, targetDocId, ctl.signal),
+      ctl.signal,
+    );
+    if (!result) return;
+    setAdded(result.added);
+    if (result.added > 0 && targetDocId) setLinkedNow((prev) => new Set(prev).add(targetDocId));
+    setError(result.failed.join("\n"));
+    setStage(result.added > 0 ? "done" : "pick");
   };
+
   const close = () => {
     stop.current?.abort();
     onClose();
   };
 
-  const carousel = !!ask.finals.carousel;
+  const resetToPick = () => {
+    setStage("pick");
+    setError("");
+    setAdded(0);
+  };
+
   const pct = file?.size ? Math.min(100, Math.round((sent / file.size) * 100)) : 0;
+  const targetName = pieces.length > 1 && picked ? picked.title : ask.title || "This project";
+  const alreadyLinked = picked ? linkedNow.has(picked.id) : ask.finals.linked;
+
   return (
     <Dialog open onOpenChange={(o) => !o && close()}>
       <DialogContent
@@ -202,7 +287,7 @@ function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          setOver(true);
+          if (!busy) setOver(true);
         }}
         onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setOver(false)}
         onDrop={(e) => {
@@ -212,12 +297,41 @@ function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
           void send([...e.dataTransfer.files]);
         }}
       >
-        <DialogTitle>{carousel ? "Add the final slides" : "Add the final video"}</DialogTitle>
+        <DialogTitle>{carousel ? "Add final slides" : "Add finals"}</DialogTitle>
         <DialogDescription className="text-zinc-500">
-          {carousel
-            ? `${ask.title || "This project"} has no final slides in Finals yet. Its images and videos go there in name order, linked to this project.`
-            : `${ask.title || "This project"} has no final video in Finals yet. The finished file goes there, linked to this project.`}
+          {alreadyLinked
+            ? `Drop as many videos or images as you need for ${targetName}. New files are added to its Finals piece in name order.`
+            : `${targetName} has no finals yet. Drop as many videos or images as you need — they go to Finals in name order, linked to this project.`}
         </DialogDescription>
+        {pieces.length > 1 && (
+          <div role="radiogroup" aria-label="Upload for" className="flex flex-wrap gap-1.5">
+            {pieces.map((p) => {
+              const active = p.id === picked?.id;
+              const has = linkedNow.has(p.id);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={busy}
+                  onClick={() => {
+                    setDocId(p.id);
+                    if (stage === "done") resetToPick();
+                  }}
+                  className={cn(
+                    "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-50",
+                    active ? "border-violet-500 bg-violet-600/15 text-zinc-100" : "border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200",
+                  )}
+                >
+                  <KindTile kind={p.kind} />
+                  <span className="max-w-[150px] truncate font-medium">{p.title}</span>
+                  {has && <Check className="h-3 w-3 shrink-0 text-emerald-400" />}
+                </button>
+              );
+            })}
+          </div>
+        )}
         {ask.finals.folder && <p className="break-all font-mono text-xs text-zinc-500">{ask.finals.folder}</p>}
         {stage === "pick" ? (
           <button
@@ -229,33 +343,60 @@ function AddFinalDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
             )}
           >
             <UploadCloud className="h-6 w-6 text-zinc-500" />
-            <span className="font-medium text-zinc-200">{carousel ? "Drop all the slides here" : "Drop the final videos here"}</span>
-            <span className="text-xs text-zinc-500">or click to pick</span>
+            <span className="font-medium text-zinc-200">{carousel ? "Drop all the slides here" : "Drop videos or images here"}</span>
+            <span className="text-xs text-zinc-500">or click to pick — as many files as you want</span>
           </button>
         ) : (
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 px-3 py-2.5 text-sm">
-            <div className="truncate">{stage === "done" && at.n > 1 ? null : file?.name}</div>
-            <div className="mt-1 text-xs text-zinc-500">
-              {at.n > 1 && stage !== "done" && `${at.i + 1} of ${at.n} · `}
-              {stage === "copy" ? `Copying ${pct}%` : stage === "upload" ? `Uploading ${pct}%` : stage === "finals" ? "Adding to Finals" : at.n > 1 ? `${at.n} in Finals` : "In Finals"}
+            {stage !== "done" && file && <div className="truncate">{file.name}</div>}
+            <div className={cn("flex items-center gap-2 text-xs", stage === "done" ? "text-emerald-400" : "mt-1 text-zinc-400")}>
+              {busy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-400" /> : <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+              <span>
+                {busy && at.n > 1 && `${at.i + 1} of ${at.n} · `}
+                {stage === "copy"
+                  ? `Copying ${pct}%`
+                  : stage === "upload"
+                    ? `Uploading ${pct}%`
+                    : stage === "finals"
+                      ? "Adding to Finals…"
+                      : added === 1
+                        ? "1 file in Finals"
+                        : `${added} files in Finals`}
+              </span>
             </div>
-            {(stage === "upload" || stage === "copy") && (
+            {busy && (
               <div className="mt-2 h-1 overflow-hidden rounded bg-zinc-800">
-                <div className="h-full bg-violet-500 transition-[width]" style={{ width: `${pct}%` }} />
+                {stage === "finals" ? (
+                  <div className="h-full w-full animate-pulse bg-violet-500/75" />
+                ) : (
+                  <div className={cn("h-full bg-violet-500 transition-[width]", pct === 0 && "w-1/4 animate-pulse opacity-70")} style={pct > 0 ? { width: `${pct}%` } : undefined} />
+                )}
               </div>
             )}
           </div>
         )}
-        {error && <p className="whitespace-pre-line text-xs text-red-400">{error}</p>}
-        <div className="flex justify-end">
+        {error && <p className="max-h-32 overflow-y-auto whitespace-pre-line text-xs text-red-400">{error}</p>}
+        <div className="flex justify-end gap-2">
+          {stage === "done" && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                resetToPick();
+                input.current?.click();
+              }}
+              className="border-zinc-800 bg-transparent"
+            >
+              Add more
+            </Button>
+          )}
           <Button variant="outline" onClick={close} className="border-zinc-800 bg-transparent">
-            {stage === "done" ? "Done" : stage === "pick" ? "Not now" : "Cancel"}
+            {stage === "done" ? "Done" : stage === "pick" ? (alreadyLinked ? "Close" : "Not now") : "Cancel"}
           </Button>
         </div>
         <input
           ref={input}
           type="file"
-          accept={carousel ? "image/*,.heic,video/*,.mov,.mxf,.mkv" : "video/*,.mov,.mxf,.mkv"}
+          accept="image/*,.heic,video/*,.mov,.mxf,.mkv"
           multiple
           hidden
           onChange={(e) => {

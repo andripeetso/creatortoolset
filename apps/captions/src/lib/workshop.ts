@@ -480,6 +480,13 @@ export const getSession = (id: string) =>
   fetch(`/api/workshop/sessions/${id}`).then((r) => json<SessionRecord>(r));
 export const patchSession = (id: string, patch: SessionPatch) =>
   fetch(`/api/workshop/sessions/${id}`, jsonInit(patch, "PATCH")).then((r) => json<SessionMeta>(r));
+/** One non-notes piece of a Workshop project (e.g. Ad copy, Carousel, Reel, YouTube script, …). */
+export interface SessionFinalPiece {
+  id: string;
+  kind: PieceKind;
+  title: string;
+  linked: boolean;
+}
 /** GET /api/workshop/sessions/:id/finals (api/workshop.ts SessionFinals). */
 export interface SessionFinals {
   linked: boolean;
@@ -490,22 +497,40 @@ export interface SessionFinals {
   folder?: string;
   /** the server reads that folder itself: a file put there comes in with nothing more to do */
   reads?: boolean;
-  /** the project is a carousel: its final is the slides (images) */
+  /** the project is a carousel: kept for older callers; new callers read `pieces` */
   carousel?: boolean;
+  /** every non-notes piece in this project, in tab order */
+  pieces?: SessionFinalPiece[];
 }
-/** Whether this project has a final video in Finals yet, the library a dropped final goes to (null: no Media Library),
- *  and its folder on this computer (`device`: the Mac app's id on this server). */
+/** Whether this project has finals in Finals yet, the library a dropped final goes to (null: no Media Library),
+ *  its folder on this computer (`device`: the Mac app's id on this server), and its piece types. */
 export const getSessionFinals = (id: string, device?: string) =>
   fetch(`/api/workshop/sessions/${id}/finals${device ? `?device=${encodeURIComponent(device)}` : ""}`).then((r) => json<SessionFinals>(r));
-/** A library video (one just uploaded) into Finals as this project's final. Asked again while the library reads its size. */
-export async function putFinal(id: string, assetId: string): Promise<void> {
-  // ponytail: five minutes of asking; past that the video stays in the library to link from Finals
+const sleepAbortable = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+/** A library video/image (one just uploaded) into Finals as this project's final. Asked again while the library reads its size. */
+export async function putFinal(id: string, assetId: string, opts?: { docId?: string; signal?: AbortSignal }): Promise<void> {
+  const signal = opts?.signal;
+  const body = opts?.docId ? { assetId, docId: opts.docId } : { assetId };
+  // ponytail: five minutes of asking; past that the file stays in the library to link from Finals
   for (let i = 0; i < 150; i++) {
-    const r = await fetch(`/api/workshop/sessions/${id}/finals`, jsonInit({ assetId }));
+    signal?.throwIfAborted();
+    const r = await fetch(`/api/workshop/sessions/${id}/finals`, { ...jsonInit(body), signal });
     if (r.status !== 202) return void (await json(r));
-    await new Promise((done) => setTimeout(done, 2000));
+    await sleepAbortable(2000, signal);
   }
-  throw new Error("The library is still reading this video. It is in the Media Library: link it from Finals.");
+  throw new Error("The library is still reading this file. It is in the Media Library: link it from Finals.");
 }
 export const deleteSession = (id: string) =>
   fetch(`/api/workshop/sessions/${id}`, { method: "DELETE" }).then((r) => json<{ ok: true }>(r));

@@ -23,6 +23,7 @@ import { setSessionStatus, type Chat, type Document, type PastedRef, type Projec
 import { LIMITS } from "./lib/workshop/validate";
 import { ensureLibrary } from "./library/access";
 import { addToFinals, linkFinalsPiece } from "./library/finals";
+import { kindOf } from "./library/routes";
 import { probe as probeMedia } from "./library/media/probe";
 import { keyFor } from "./my-keys";
 import { notifyWorkshopOwner, sendFile } from "./review";
@@ -68,7 +69,7 @@ export interface WorkshopShareDeps {
     opts?: { touch?: boolean },
   ) => Promise<SessionMeta | null>;
   listDocs: (sessionId: string) => Promise<Document[]>;
-  isCarousel: (sessionId: string, docId?: string) => Promise<boolean>;
+  finalsKind: (sessionId: string, docId?: string) => Promise<import("../contracts/library").PieceKind | null>;
   readChat: (sessionId: string) => Promise<Chat>;
   readPasted: (sessionId: string, refs: PastedRef[] | undefined) => Promise<Array<PastedRef & { text: string }>>;
   readNotes: (id: string) => Promise<string>;
@@ -111,7 +112,7 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
     ownedSession,
     updateSession,
     listDocs,
-    isCarousel,
+    finalsKind,
     readChat,
     readPasted,
     readNotes,
@@ -379,7 +380,7 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
         const { width, height } = await probeMedia(file);
         const out = await addToFinals(
           // the Finals of the session's own workspace ("": the account's first library, for a session from before workspaces)
-          { owner: share.owner, libraryId: (await ensureLibrary(share.owner, meta.projectId ?? "")) ?? "", label: meta.title || share.title, item: d.name, kind: "export", width, height },
+          { owner: share.owner, libraryId: (await ensureLibrary(share.owner, meta.projectId ?? "")) ?? "", label: meta.title || share.title, item: d.name, kind: "export", isImage: kindOf(d.name) === "image", width, height },
           { file, filename: d.name, session: meta.id },
         );
         // on its way to a computer that is offline: it goes into Finals, linked to this project, once it is there
@@ -391,7 +392,7 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
         pieceId = out.pieceId;
         sent.push(d.id);
       }
-      if (pieceId) await linkFinalsPiece(pieceId, meta.id, undefined, share.owner, await isCarousel(meta.id));
+      if (pieceId) await linkFinalsPiece(pieceId, meta.id, undefined, share.owner, await finalsKind(meta.id));
     } catch (e) {
       error = errorMessage(e);
     }

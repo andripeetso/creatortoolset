@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PieceKind } from "../../contracts/library";
 import { addRole, homeOf, libraryChanged, mayWrite, READ_ONLY } from "./access";
 import { assetRef, canSee } from "./sources";
 import { libraryDb, newLibrarySettings } from "./db";
@@ -49,9 +50,13 @@ export interface FinalsAdd {
   libraryId: string;
   /** The piece's name in Finals (a Review project, an export's clip). */
   label: string;
+  /** An existing Finals piece to add into (avoids label collision when a Workshop project has multiple piece types). */
+  pieceId?: string;
   /** The version's name inside the piece (e.g. "V1A"). */
   item: string | null;
   kind: "export" | "review";
+  /** Images (carousel slides, static ads) skip the 1080p video guard. */
+  isImage?: boolean;
   width: number;
   height: number;
 }
@@ -98,8 +103,10 @@ export function finalsCollectionId(libraryId: string): string {
 
 /** Adds one finished file (or a version the library holds, or a source's item) to Finals: into the piece with this name, made when none is there. */
 export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promise<FinalsOutcome> {
-  const small = belowHd(input.width, input.height);
-  if (small) return { ok: false, code: "below_hd", error: small };
+  if (!input.isImage) {
+    const small = belowHd(input.width, input.height);
+    if (small) return { ok: false, code: "below_hd", error: small };
+  }
   // the account's own library, or its team owner's in a workspace given it on Read & write (addRole)
   const as = await addRole(input.owner, input.libraryId);
   if (as === "read") return { ok: false, code: "no_access", error: READ_ONLY };
@@ -149,9 +156,13 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
 
     const collectionId = finalsCollectionId(input.libraryId);
     // a member adds to a piece of their own only: one of the owner's with the same name is never theirs to fill or link
-    let piece = d
-      .prepare("SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1")
-      .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner) as { id: string } | undefined;
+    let piece = (input.pieceId
+      ? d
+          .prepare("SELECT id FROM pieces WHERE id = ? AND library_id = ? AND collection_id = ? AND trashed_at IS NULL AND (? OR created_by = ?)")
+          .get(input.pieceId, input.libraryId, collectionId, Number(as === "owner"), input.owner)
+      : d
+          .prepare("SELECT id FROM pieces WHERE library_id = ? AND collection_id = ? AND label = ? AND merged IS NULL AND trashed_at IS NULL AND (? OR created_by = ?) ORDER BY created_at, id LIMIT 1")
+          .get(input.libraryId, collectionId, input.label, Number(as === "owner"), input.owner)) as { id: string } | undefined;
     if (!piece) {
       const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
       d.prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
@@ -198,13 +209,13 @@ export async function addToFinals(input: FinalsAdd, source: FinalsSource): Promi
 /** Links a Finals piece to a session of the same account: its versions get post descriptions there (the piece `docId`,
  *  else the session's main one). False unless the piece is in the account's own library, or is one it made in its team
  *  owner's library while it may add there (addRole). */
-export async function linkFinalsPiece(pieceId: string, sessionId: string, docId: string | undefined, owner: string, carousel = false): Promise<boolean> {
+export async function linkFinalsPiece(pieceId: string, sessionId: string, docId: string | undefined, owner: string, kind: PieceKind | null = null): Promise<boolean> {
   const d = libraryDb();
   const row = d.prepare("SELECT library_id, created_by FROM pieces WHERE id = ?").get(pieceId) as { library_id: string; created_by: string | null } | undefined;
   const as = row ? await addRole(owner, row.library_id) : null;
   // a member links only a piece they made: the owner's pieces stay linked where the owner put them
   if (as !== "owner" && !(as === "member" && row?.created_by === owner)) return false;
-  d.prepare("UPDATE pieces SET workshop_session = ?, workshop_doc = ?, kind = CASE WHEN ? THEN 'carousel' ELSE kind END WHERE id = ?").run(sessionId, docId ?? null, Number(carousel), pieceId);
+  d.prepare("UPDATE pieces SET workshop_session = ?, workshop_doc = ?, kind = COALESCE(?, kind) WHERE id = ?").run(sessionId, docId ?? null, kind, pieceId);
   emitEvent("library.changed", {});
   announce(owner, "library");
   return true;

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, RotateCcw, Trash2 } from "lucide-react";
+import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2 } from "lucide-react";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -63,15 +63,16 @@ export interface FinalsTile {
   posted: boolean;
 }
 
-export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", carousel: "Carousel", other: "Other" };
+export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", carousel: "Carousel", ad: "Ad", other: "Other" };
 /** The Type menu's choices: Automatic (from the files) or one set by hand. */
 export const TYPE_CHOICES: { value: string; label: string }[] = [{ value: "auto", label: "Automatic" }, ...PIECE_KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))];
 export const typeOf = (value: string): PieceKind | null => PIECE_KINDS.find((k) => k === value) ?? null;
-const KIND_ICON = { reel: Clapperboard, carousel: GalleryHorizontalEnd, other: Layers } as const;
+const KIND_ICON = { reel: Clapperboard, carousel: GalleryHorizontalEnd, ad: Megaphone, other: Layers } as const;
 /** One color per kind, the same as the Media Library's Finals list. */
 export const KIND_BADGE: Record<FinalsKind, string> = {
   reel: "bg-red-600/90 text-white",
   carousel: "bg-sky-600/90 text-white",
+  ad: "bg-emerald-600/90 text-white",
   other: "bg-zinc-600/90 text-white",
 };
 
@@ -94,9 +95,9 @@ const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60))
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * The tiles for the pieces. A piece's kind: a carousel is one its Workshop project marked so, or two or more images; a reel has a video winner; anything else
- * is other (an "ad" needs a stored kind, which pieces do not have yet). With `faceted` (a plug-in facet is picked) a
- * piece is kept only when one of its versions is among `cards`, the facet's result.
+ * The tiles for the pieces. A piece's kind: one its Workshop project or the user marked, else two or more images is a
+ * carousel, a video winner is a reel, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
+ * kept only when one of its versions is among `cards`, the facet's result.
  */
 export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolean): FinalsTile[] {
   const byVersion = new Map(cards.map((c) => [c.versionId, c]));
@@ -159,11 +160,11 @@ export function FinalsView({
   const mergeList = actions ? [...pieces].sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" })) : [];
   const ordered = byName ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" })) : kept;
   const shown = sort === "newest" || sort === "name-za" ? [...ordered].reverse() : ordered;
-  const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "other"];
+  const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
 
   return (
     <>
-      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-xl sm:grid-cols-4 sm:gap-3 sm:overflow-visible">
+      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-2xl sm:grid-cols-5 sm:gap-3 sm:overflow-visible">
         {kinds.map((k) => {
           const Icon = k ? KIND_ICON[k] : LayoutGrid;
           const n = k ? all.filter((t) => t.kind === k).length : all.length;

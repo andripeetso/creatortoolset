@@ -342,8 +342,9 @@ describe("pieces", () => {
     expect((await data(call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { kind: "carousel" }))).kind).toBe("carousel");
     // a rename leaves the type as it is
     expect((await data(call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { label: "Typed 2" }))).kind).toBe("carousel");
+    expect((await data(call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { kind: "ad" }))).kind).toBe("ad");
     expect((await data(call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { kind: null }))).kind).toBeNull();
-    expect((await call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { kind: "ad" })).status).toBe(400);
+    expect((await call("owner-a", "PATCH", `/api/library/lib_a/pieces/${p.id}`, { kind: "bogus" })).status).toBe(400);
   });
 
   it("replaces an item's file and keeps its name, post description and postings", async () => {

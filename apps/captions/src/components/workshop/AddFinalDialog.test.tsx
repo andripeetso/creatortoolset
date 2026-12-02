@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({ pathOnMac: vi.fn(), importCopy: vi.fn(), rows: vi.fn(async () => [] as string[]) }));
 vi.mock("@/pages/library/Import", () => ({ sourceRowsHere: m.rows }));
 vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), pathOnMac: m.pathOnMac, importCopy: m.importCopy, importProgress: vi.fn(async () => ({ bytes: 0, of: 0 })), importCancel: vi.fn(async () => ({})) }));
-const { copyIn, sendEach } = await import("./AddFinalDialog");
+const { copyIn, defaultPieceId, sendEach } = await import("./AddFinalDialog");
 
 describe("a final dropped from this Mac (copyIn)", () => {
   const file = new File(["x"], "final.mp4");
@@ -39,31 +39,35 @@ describe("a final dropped from this Mac (copyIn)", () => {
 
 describe("several finals dropped at once (sendEach)", () => {
   const video = (name: string) => new File(["x"], name, { type: "video/mp4" });
+  const img = (name: string) => new File(["x"], name, { type: "image/png" });
 
-  it("one that fails doesn't stop the rest; a file that isn't a video is left out", async () => {
-    const sent: string[] = [];
-    const one = vi.fn(async (f: File) => {
-      if (f.name === "B.mp4") throw new Error("Could not upload");
-      sent.push(f.name);
+  it("accepts mixed videos and images in natural name order, uploads all first then links in order, and keeps going after one failure", async () => {
+    const events: string[] = [];
+    const upload = vi.fn(async (f: File) => {
+      events.push(`up:${f.name}`);
+      if (f.name === "5.mp4") throw new Error("Could not upload");
+      return `ast_${f.name}`;
     });
-    const failed = await sendEach([video("A.mp4"), video("B.mp4"), new File(["x"], "thumb.jpg", { type: "image/jpeg" }), video("C.mov")], one, new AbortController().signal);
-    expect(sent).toEqual(["A.mp4", "C.mov"]);
-    expect(failed).toEqual(["thumb.jpg: Not a video", "B.mp4: Could not upload"]);
+    const link = vi.fn(async (assetId: string) => {
+      events.push(`link:${assetId}`);
+    });
+    const res = await sendEach(
+      [img("10.png"), video("5.mp4"), img("2.png"), new File(["x"], "notes.txt", { type: "text/plain" }), video("1.mov")],
+      upload,
+      link,
+      new AbortController().signal,
+    );
+    expect(events).toEqual(["up:1.mov", "up:2.png", "up:5.mp4", "up:10.png", "link:ast_1.mov", "link:ast_2.png", "link:ast_10.png"]);
+    expect(res).toEqual({ added: 3, failed: ["notes.txt: Not an image or video", "5.mp4: Could not upload"] });
   });
 
-  it("a carousel takes images and videos in slide order (2 before 10) and leaves out anything else", async () => {
-    const sent: string[] = [];
-    const img = (name: string) => new File(["x"], name, { type: "image/png" });
-    const failed = await sendEach([img("10.png"), video("5.mp4"), img("2.png"), new File(["x"], "notes.txt", { type: "text/plain" })], async (f) => void sent.push(f.name), new AbortController().signal, true);
-    expect(sent).toEqual(["2.png", "5.mp4", "10.png"]);
-    expect(failed).toEqual(["notes.txt: Not an image or video"]);
-  });
-
-  it("Cancel while one is being added: the rest never start", async () => {
+  it("Cancel during upload or link stops the rest immediately", async () => {
     const ctl = new AbortController();
-    const one = vi.fn(async () => ctl.abort());
-    expect(await sendEach([video("A.mp4"), video("B.mp4")], one, ctl.signal)).toBeNull();
-    expect(one).toHaveBeenCalledTimes(1);
+    const upload = vi.fn(async (f: File) => `ast_${f.name}`);
+    const link = vi.fn(async () => ctl.abort());
+    expect(await sendEach([video("A.mp4"), video("B.mp4")], upload, link, ctl.signal)).toBeNull();
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(link).toHaveBeenCalledTimes(1);
   });
 
   it("a Cancel before the copy starts copies nothing", async () => {
@@ -73,5 +77,32 @@ describe("several finals dropped at once (sendEach)", () => {
     ctl.abort();
     await expect(copyIn(new File(["x"], "final.mp4"), "/Volumes/Tiny/Projects/Reel", ctl.signal, () => {})).rejects.toThrow();
     expect(m.importCopy).not.toHaveBeenCalled();
+  });
+
+  it("defaultPieceId prefers the active tab, else the first unlinked piece", () => {
+    const pieces = [
+      { id: "d_ad", kind: "ad" as const, title: "Ad copy", linked: true },
+      { id: "d_car", kind: "carousel" as const, title: "Carousel", linked: false },
+    ];
+    expect(defaultPieceId(pieces, "d_ad")).toBe("d_ad");
+    expect(defaultPieceId(pieces, "d_car")).toBe("d_car");
+    expect(defaultPieceId(pieces, "notes_id")).toBe("d_car");
+    expect(defaultPieceId(pieces)).toBe("d_car");
+  });
+
+  it("putFinal aborts immediately while waiting between 202 polls without another request", async () => {
+    const { putFinal } = await import("@/lib/workshop");
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ waiting: true }), { status: 202, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const ctl = new AbortController();
+      const pending = putFinal("s_1", "ast_1", { docId: "d_car", signal: ctl.signal });
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      ctl.abort();
+      await expect(pending).rejects.toThrow();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
