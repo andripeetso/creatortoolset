@@ -6,6 +6,16 @@ import { afterEach, expect, it, vi } from "vitest";
 import { useAuth } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
 import { persistChatBubble } from "@/lib/settings";
+const topicListeners = new Map<string, Set<() => void>>();
+vi.mock("@/lib/sync", async (real) => ({
+  ...(await real<typeof import("@/lib/sync")>()),
+  onTopic: (topic: string, fn: () => void) => {
+    let set = topicListeners.get(topic);
+    if (!set) topicListeners.set(topic, (set = new Set()));
+    set.add(fn);
+    return () => void set.delete(fn);
+  },
+}));
 import { AssistantDock } from "./AssistantDock";
 import { useChatDrafts } from "./chat-drafts";
 
@@ -150,6 +160,90 @@ it("enforces the 200,000-character total cap even across back-to-back drops", as
   expect(document.querySelector('button[aria-label="Remove part1.md"]')).not.toBeNull();
   expect(document.querySelector('button[aria-label="Remove part2.md"]')).toBeNull();
   expect(document.body.textContent).toContain('"part2.md" is too long: up to 200,000 characters in all');
+});
+
+it("shows Processing instead of a green ready dot while a work card is running, and skips marking the chat seen", async () => {
+  useChatMode.setState({ on: true });
+  const seenCalls: string[] = [];
+  const runningView = {
+    id: "c1",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    chats: true,
+    messages: [
+      { id: "u", role: "user", text: "Cut it", at: 1 },
+      { id: "r", role: "assistant", text: "Started.", at: 2, status: "done", work: [{ id: "edit:1", kind: "edit", title: "Clip", href: "/editor/1", status: "running" }] },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (String(url) === "/api/assistant") return Response.json(runningView);
+    if (String(url) === "/api/assistant/chats") return Response.json({ chats: [] });
+    if (String(url).endsWith("/seen") && init?.method === "POST") {
+      seenCalls.push(String(url));
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 10))));
+
+  expect(document.body.textContent).toContain("Processing");
+  expect(document.querySelector('[aria-label="Processing"]')).not.toBeNull();
+  expect(document.querySelector(".bg-emerald-500")).toBeNull();
+  expect(seenCalls).toEqual([]);
+});
+
+it("collapsed bubble hides the green unread dot while a work card is still running", async () => {
+  const seenView = {
+    id: "c2",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    messages: [{ id: "u1", role: "user", text: "Hi", at: 1 }, { id: "r1", role: "assistant", text: "Hello", at: 2, status: "done" }],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  const runningView = {
+    ...seenView,
+    messages: [
+      ...seenView.messages,
+      { id: "u2", role: "user", text: "Cut it", at: 3 },
+      { id: "r2", role: "assistant", text: "Started.", at: 4, status: "done", work: [{ id: "edit:2", kind: "edit", title: "Clip", href: "/editor/2", status: "running" }] },
+    ],
+  };
+  let current = seenView;
+  vi.stubGlobal("fetch", async (url: string) => (String(url) === "/api/assistant" ? Response.json(current) : new Response(null, { status: 404 })));
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 10))));
+  expect(document.querySelector("button[data-assistant-dock] .bg-emerald-400")).toBeNull();
+
+  // simulate a new reply arriving while collapsed with a still-running work card
+  current = runningView;
+  await act(async () => {
+    for (const fn of topicListeners.get("assistant") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  expect(document.querySelector("button[data-assistant-dock] .bg-emerald-400")).toBeNull();
+
+  // once the card finishes, the green unread dot appears
+  current = {
+    ...runningView,
+    messages: runningView.messages.map((m) => (m.id === "r2" ? { ...m, work: [{ id: "edit:2", kind: "edit", title: "Clip", href: "/editor/2", status: "done" }] } : m)),
+  };
+  await act(async () => {
+    for (const fn of topicListeners.get("assistant") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  expect(document.querySelector("button[data-assistant-dock] .bg-emerald-400")).not.toBeNull();
 });
 
 

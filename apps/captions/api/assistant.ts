@@ -925,11 +925,22 @@ export async function sweepWork(): Promise<void> {
     const ends = new Map<string, WorkEnd>();
     for (const id of new Set(cards(load(username)).map((w) => w.id))) {
       let end: WorkEnd | null | undefined;
+      let checked = false;
+      let threw = false;
       for (const c of checksOf()) {
         if (!cardOf(id, c.idStart)) continue;
-        end = await (async () => c.check(id, username))().catch(() => undefined);   // a check that fails says nothing
+        checked = true;
+        try {
+          end = await c.check(id, username);
+        } catch {
+          // a check that fails says nothing
+          threw = true;
+          end = undefined;
+        }
         if (end !== undefined) break;
       }
+      // every registered check for this kind ran cleanly and none recognized the job (e.g. deleted): stop it after two misses
+      if (end === undefined && checked && !threw) end = { status: "stopped", detail: "Stopped" };
       if (!end) continue;
       const key = `${username}\n${id}`;
       seen.add(key);
@@ -1120,8 +1131,14 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   };
 }
 
+const replyWorking = (c: Chat) => c.messages.some((m) => m.status === "thinking");
+const cardRunning = (c: Chat) => c.messages.some((m) => m.work?.some((w) => w.status === "running"));
 // a reply being written, or a card it started (an edit, an export) still running: the chat is not done yet
-const working = (c: Chat) => c.messages.some((m) => m.status === "thinking" || m.work?.some((w) => w.status === "running"));
+const working = (c: Chat) => replyWorking(c) || cardRunning(c);
+const workingSince = (c: Chat): number | undefined => {
+  const m = c.messages.find((x) => x.status === "thinking" || x.work?.some((w) => w.status === "running"));
+  return m ? (m.started ?? m.at) : undefined;
+};
 
 /** A reply in the chat waits for the person: an Allow / Deny, a Yes / No card, or a key's box. */
 function asking(conv: Conv, c: Chat, now = Date.now()): boolean {
@@ -1141,7 +1158,7 @@ function unread(c: Chat): boolean {
   return !!m && m.status !== "thinking" && (m.started ?? m.at) + (m.took ?? 0) > c.seen;
 }
 
-const isSettled = (conv: Conv, c: Chat) => c.settled !== undefined && (c.messages.at(-1)?.at ?? 0) <= c.settled && !working(c) && !asking(conv, c);
+const isSettled = (conv: Conv, c: Chat) => c.settled !== undefined && (c.messages.at(-1)?.at ?? 0) <= c.settled && !replyWorking(c) && !asking(conv, c);
 /**
  * Put away and still away: its time has not come, nothing in it asks the person, and no reply in it failed since.
  * A reply that ends well does not bring it back (a scheduled task posts in its chat on every run); the person's own
@@ -1164,6 +1181,8 @@ function chatList(username: string): AssistantChat[] {
   return all
     .map((c) => {
       const line = ([...c.messages].reverse().find((m) => m.text.trim())?.text ?? "").replace(/\s+/g, " ").trim();
+      const isWorking = working(c);
+      const since = isWorking ? workingSince(c) : undefined;
       return {
         id: c.id,
         title: c.title ?? titleOf(c.messages),
@@ -1171,7 +1190,7 @@ function chatList(username: string): AssistantChat[] {
         last: line.length > 140 ? `${line.slice(0, 139)}…` : line,
         count: c.messages.length,
         ...(c.id === conv.id ? { open: true as const } : {}),
-        ...(working(c) ? { working: true as const } : {}),
+        ...(isWorking ? { working: true as const, ...(!replyWorking(c) ? { processing: true as const } : {}), ...(since !== undefined ? { workingSince: since } : {}) } : {}),
         ...(asking(conv, c) ? { asks: true as const } : {}),
         ...(unread(c) ? { unread: true as const } : {}),
         ...(isSettled(conv, c) ? { settled: true as const } : {}),

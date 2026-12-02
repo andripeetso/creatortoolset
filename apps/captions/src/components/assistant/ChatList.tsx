@@ -80,7 +80,7 @@ export function groupChats(chats: AssistantChat[], query = ""): { groups: ChatGr
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const hit = (c: AssistantChat) => words.every((w) => `${c.title} ${c.last}`.toLowerCase().includes(w));
   const all = chats.filter((c) => c.count && hit(c));
-  const settled = all.filter((c) => c.settled && !c.asks && !c.working);
+  const settled = all.filter((c) => c.settled && !c.asks && (!c.working || c.processing));
   const snoozed = all.filter((c) => c.snoozed && !settled.includes(c)).sort((a, b) => a.snoozed! - b.snoozed!);
   const here = all.filter((c) => !settled.includes(c) && !snoozed.includes(c));
   const loose = here.filter((c) => !c.pinned);
@@ -271,7 +271,7 @@ export function ChatList({
             {snoozeItems(c, "dropdown")}
           </DropdownMenuContent>
         </DropdownMenu>}
-        {!c.working && (
+        {(!c.working || c.processing) && (
           <button type="button" onClick={() => settle(c, true)} className={cn(rowBtn, "-mr-1 gap-1 text-xs")} aria-label={`Settle "${title}"`} title="Settle: mark as done">
             <Check className="size-3.5" />
             Settle
@@ -326,10 +326,11 @@ export function ChatList({
                         {ago(c.at)}
                       </>
                     ) : c.working ? (
-                      // a working chat's newest message is the reply it is writing: its time is when the work started
-                      <span className="flex items-center gap-1.5 text-[rgb(var(--violet-600))]">
-                        <Loader2 className="size-3 motion-safe:animate-spin" aria-label="Working" />
-                        <WorkingFor since={c.at} compact />
+                      // counts from when the active reply or running work card started, even if follow-up messages arrived
+                      <span className="flex items-center gap-1.5 text-[rgb(var(--violet-600))]" title={c.processing ? "Processing video or background work" : "Working"}>
+                        <Loader2 className="size-3 motion-safe:animate-spin" aria-label={c.processing ? "Processing" : "Working"} />
+                        {c.processing && <span>Processing</span>}
+                        <WorkingFor since={c.workingSince ?? c.at} compact />
                       </span>
                     ) : c.limited ? (
                       <span className="flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400" title="Usage limit reached">
@@ -372,7 +373,7 @@ export function ChatList({
         <ContextMenuContent className="min-w-52" onCloseAutoFocus={(e) => e.preventDefault()}>
           <ContextMenuItem onSelect={() => void onNew()}>New chat</ContextMenuItem>
           <ContextMenuItem onSelect={() => pin(c, !c.pinned)}>{c.pinned ? "Unpin chat" : "Pin chat"}</ContextMenuItem>
-          {!c.working && <ContextMenuItem onSelect={() => settle(c, !c.settled)}>{c.settled ? "Un-settle chat" : "Settle chat"}</ContextMenuItem>}
+          {(!c.working || c.processing) && <ContextMenuItem onSelect={() => settle(c, !c.settled)}>{c.settled ? "Un-settle chat" : "Settle chat"}</ContextMenuItem>}
           {c.snoozed ? (
             <ContextMenuItem onSelect={() => snooze(c, null)}>Wake chat</ContextMenuItem>
           ) : c.asks ? null : (

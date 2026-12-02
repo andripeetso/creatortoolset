@@ -48,4 +48,12 @@ describe("groupChats", () => {
     expect(chatTitle({ title: "Conversation", count: 0 })).toBe("New chat");
     expect(chatTitle({ title: "Hooks", count: 3 })).toBe("Hooks");
   });
+  it("a settled processing-only chat stays settled, while a reply-working chat stays in Working", () => {
+    const { groups, settled } = groupChats([
+      chat("settled-processing", { settled: true, working: true, processing: true }),
+      chat("settled-reply", { settled: true, working: true }),
+    ]);
+    expect(settled.map((c) => c.id)).toEqual(["settled-processing"]);
+    expect(groups.map((g) => [g.name, g.chats.map((c) => c.id)])).toEqual([["Working", ["settled-reply"]]]);
+  });
 });

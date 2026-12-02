@@ -33,7 +33,7 @@ const wiped: string[] = [];
 const { createUser, findUser, newApiKey } = await import("./users");
 const app = (await import("./boot")).default;
 const { handle, pluginToolsOf } = await import("./mcp");
-const { checkWork, routeOf, runInChat, sweepWork, WAKE, workEnded } = await import("./assistant");
+const { checkWork, noteWork, routeOf, runInChat, sweepWork, WAKE, workEnded } = await import("./assistant");
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
@@ -305,6 +305,20 @@ describe("work the assistant started ends", () => {
     expect(await card()).toMatchObject({ status: "running" });
     alive = false;
     await sweepWork();   // the first miss: its own end may still be on its way
+    expect(await card()).toMatchObject({ status: "running" });
+    await sweepWork();
+    expect(await card()).toMatchObject({ status: "stopped", detail: "Stopped" });
+  });
+
+  it("an orphaned card that no registered check recognizes stops after two sweeps", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Start an orphaned job");
+    const reply = (await viewOf(cookie)).messages.at(-1)!.id;
+    noteWork("ana", reply, { id: "orphan:99", kind: "edit", title: "Orphaned", href: "/editor/orphan99", status: "running" });
+    await t.end();
+    checkWork("orphan", () => undefined);
+    const card = async () => (await viewOf(cookie)).messages.flatMap((m: AssistantMessage) => m.work ?? []).find((w) => w.id === "orphan:99");
+    await sweepWork();
     expect(await card()).toMatchObject({ status: "running" });
     await sweepWork();
     expect(await card()).toMatchObject({ status: "stopped", detail: "Stopped" });

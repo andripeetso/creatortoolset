@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { ArrowUpRight, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
+import { ArrowUpRight, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantView } from "@contracts/assistant";
 import { isLimitLine } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
@@ -252,8 +252,9 @@ export function AssistantDock() {
   const last = view?.messages.at(-1);
   const viewThinking = last?.status === "thinking";
   const thinking = !activeDraft && viewThinking;
-  // the dot: a reply being written, or a card it started (an edit, an export) still running, never the green "ready"
-  const busyDot = thinking || (!activeDraft && !!view?.messages.some((m) => m.work?.some((w) => w.status === "running")));
+  // background work started by a reply (an edit, an export) still running after the reply itself finished
+  const processing = !activeDraft && !viewThinking && !!view?.messages.some((m) => m.work?.some((w) => w.status === "running"));
+  const busyDot = thinking || processing;
   // a reply is written on the server from the Mac's answer, and a scheduled task may post in the chat any time: the
   // server says when the conversation changed (api/assistant.ts) and it is read again then, never on a timer. Also
   // in a hidden window: a reply that finishes there is still read aloud
@@ -271,7 +272,7 @@ export function AssistantDock() {
   }, [last]);
   // the reply asks to do something on the Mac: the closed bubble nudges until it's answered
   const asking = viewThinking && !!last?.approvals?.some((a) => a.status === "waiting");
-  const unread = asking || (collapsed && seenId !== undefined && last?.role === "assistant" && last.status === "done" && last.id !== seenId);
+  const unread = asking || (collapsed && !busyDot && seenId !== undefined && last?.role === "assistant" && last.status === "done" && last.id !== seenId);
 
   // ?chat=<id> on any page (a scheduled task's run, the inbox): open that chat, then take the id out of the address
   // (read fresh: a run may have made the chat since this view was loaded)
@@ -392,17 +393,17 @@ export function AssistantDock() {
       openAssistant();
     } else if (!cm.page || cm.bare) washTo({ page: true, bare: false });
   }, [route]);
-  // the chat on screen is seen: what ended in it is not marked Done in the list (here or on another device)
+  // the chat on screen is seen once its reply and any running work cards finish: what ended in it is not marked Done in the list
   const visible = (showChatMode || !collapsed) && !activeDraft;
   useEffect(() => {
-    if (!visible || !view?.id || !view.chats || viewThinking) return;
+    if (!visible || !view?.id || !view.chats || busyDot) return;
     const look = () => document.visibilityState === "visible" && void seenChat(view.id);
     look();
     document.addEventListener("visibilitychange", look);
     return () => document.removeEventListener("visibilitychange", look);
-    // again when the newest message changes or ends
+    // again when the newest message changes or running work ends
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, view?.id, last?.id, last?.status]);
+  }, [visible, view?.id, last?.id, last?.status, busyDot]);
   // in chat mode the window follows the open chat's or draft's workspace (window-local, never overwriting other drafts or the account default)
   useEffect(() => {
     if (!chatMode || !wsLoaded) return;
@@ -1254,15 +1255,24 @@ export function AssistantDock() {
           layout={layout}
           title={!view ? "" : !activeDraft && view.messages.length && !leaving ? (chats?.find((c) => c.open)?.title ?? "Assistant") : chatTitle({ title: "", count: 0 })}
           dot={!activeDraft && !!view?.messages.length && !leaving && (
-            <span className="relative flex size-2.5 shrink-0" aria-hidden>
-              {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
-              <span className={cn("relative size-2.5 rounded-full", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
-            </span>
+            processing ? (
+              <Loader2 className="size-3.5 shrink-0 text-[var(--tint)] motion-safe:animate-spin" aria-label="Processing" />
+            ) : (
+              <span className="relative flex size-2.5 shrink-0" aria-hidden>
+                {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
+                <span className={cn("relative size-2.5 rounded-full", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+              </span>
+            )
           )}
           onNew={() => void newChat()}
           canNew={canNew}
           onList={() => setListOpen(true)}
         >
+          {processing && (
+            <span className="shrink-0 text-[11px] font-medium text-[var(--tint)]" title="Processing video or background work">
+              Processing
+            </span>
+          )}
           <NoToolsNote view={view} />
           {readAloud.speaking && (
             <button type="button" onClick={stopSpeaking} className={cn(headBtn, "text-[var(--tint)] motion-safe:animate-pulse")} aria-label="Stop reading aloud" title="Stop reading">
@@ -1280,11 +1290,20 @@ export function AssistantDock() {
         className="flex shrink-0 cursor-grab touch-none items-center gap-2.5 px-4 pt-3 pb-2 select-none active:cursor-grabbing"
         title="Drag to move · against the right edge to dock · double-click to dock or float"
       >
-        <span className="relative flex size-2.5" aria-hidden>
-          {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
-          <span className={cn("relative size-2.5 rounded-full transition-colors duration-500", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
-        </span>
+        {processing ? (
+          <Loader2 className="size-3.5 shrink-0 text-[var(--tint)] motion-safe:animate-spin" aria-label="Processing" />
+        ) : (
+          <span className="relative flex size-2.5" aria-hidden>
+            {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
+            <span className={cn("relative size-2.5 rounded-full transition-colors duration-500", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+          </span>
+        )}
         <span className="flex-1 text-sm font-semibold tracking-tight">Assistant</span>
+        {processing && (
+          <span className="shrink-0 text-[11px] font-medium text-[var(--tint)]" title="Processing video or background work">
+            Processing
+          </span>
+        )}
         <NoToolsNote view={view} />
         {/* read-aloud is an add-on (Settings → Voice): the dock only offers to stop a reply being read */}
         {readAloud.speaking && (

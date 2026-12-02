@@ -270,7 +270,7 @@ export interface AssistantPast {
   /** When its last message was written. */
   at: number;
   count: number;
-  /** A reply is still being written, waiting for its videos or queued in it (New chat left it running). */
+  /** A reply is still being written, waiting for its videos, queued, or has a running work card (edit, export, etc.). */
   working?: true;
   /** Settled (POST /chats/:id/settle) and nothing new in it since. */
   settled?: true;
@@ -288,8 +288,12 @@ export interface AssistantChat {
   count: number;
   /** The web dock's open chat (GET /api/assistant). */
   open?: true;
-  /** A reply is being written, waits for its videos, or waits its turn in it. */
+  /** A reply is being written, waits for its videos or its turn, or a work card it started is still running. */
   working?: true;
+  /** No reply is being written; only a background work card (an edit, export, captions, etc.) is still running. */
+  processing?: true;
+  /** When the active reply or running work card's message started (ms), so WorkingFor stays accurate across follow-ups. */
+  workingSince?: number;
   /** A reply in it waits for the person: an Allow / Deny, a Yes / No card, or a key's box. */
   asks?: true;
   /** Its newest reply ended after the person last sent a message in it or looked at it (POST /chats/:id/seen). */

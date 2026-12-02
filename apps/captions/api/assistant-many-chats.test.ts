@@ -481,9 +481,48 @@ describe("a chat's menu in the list: pin, snooze, rename, mark unread, and looki
     await p.answer(job.id, "Cut.");
     await settled(p, a);
     expect((await of(p, a)).on).toEqual({ kind: "review", title: "Barefoot reel v2" });
-    // the reply ended but its edit still runs: the chat still shows as working, not done
-    expect(await of(p, a)).toMatchObject({ working: true });
+    // the reply ended but its edit still runs: the chat still shows as working (processing), not done
+    expect(await of(p, a)).toMatchObject({ working: true, processing: true });
     expect((await of(p, await answered(p, "Nothing made here"))).on).toBeUndefined();
+  });
+
+  it("a running work card keeps the chat processing with its original start time, allows settle, and clears on workEnded", async () => {
+    const p = await person("prc");
+    const a = await p.make();
+    await p.sendTo(a, { text: "Cut the clip" });
+    const first = await p.claim();
+    const reply = (await p.chat(a)).messages.at(-1)!;
+    noteWork("prc", reply.id, { id: "edit:42", kind: "edit", title: "Clip cut", href: "/editor/42", status: "running" });
+    await p.answer(first.id, "Started the cut.");
+    await settled(p, a);
+
+    const running = await of(p, a);
+    expect(running).toMatchObject({ working: true, processing: true });
+    expect(running.unread).toBeUndefined();
+    const initialSince = running.workingSince!;
+    expect(initialSince).toBeGreaterThan(0);
+
+    // follow-up message while the edit still runs advances `at` but does not reset `workingSince`
+    await tick(15);
+    await p.sendTo(a, { text: "Quick question" });
+    await p.answer((await p.claim()).id, "Sure.");
+    await settled(p, a);
+    const afterFollowUp = await of(p, a);
+    expect(afterFollowUp).toMatchObject({ working: true, processing: true, workingSince: initialSince });
+    expect(afterFollowUp.at).toBeGreaterThan(initialSince);
+
+    // a processing-only chat can still be settled (so an orphaned card never traps it)
+    expect((await post(p, a, "settle", { settled: true })).status).toBe(200);
+    expect((await of(p, a)).settled).toBe(true);
+
+    // when the edit finishes with a ready line, working/processing clear, the chat un-settles and becomes unread
+    workEnded("prc", "edit:42", { status: "done", say: "Clip cut is ready." });
+    const done = await of(p, a);
+    expect(done.working).toBeUndefined();
+    expect(done.processing).toBeUndefined();
+    expect(done.workingSince).toBeUndefined();
+    expect(done.settled).toBeUndefined();
+    expect(done.unread).toBe(true);
   });
 
   it("a new chat from a reply: the chat up to it with pictures of its own, the one it came from as it was, a work card's end in both", async () => {
