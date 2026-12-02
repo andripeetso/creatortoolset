@@ -1,6 +1,6 @@
 import { useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router";
-import { ArrowUpRight, Check } from "lucide-react";
+import { ArrowRight, ArrowUpRight } from "lucide-react";
 import type { AssistantMedia } from "@contracts/assistant";
 import { confirmDialog } from "@/lib/dialogs";
 import { usePlayFrom, type Local } from "@/lib/play-here";
@@ -28,40 +28,41 @@ export async function approveCut(cut: Pick<Cut, "asset" | "n">): Promise<string 
   return j?.finals?.error;
 }
 
-/** A ready cut's own buttons (owner, 2026-11-20): Open in Review, Open in Editor (that version's timeline), Approve. */
+/** A ready cut's own buttons: Open in Review, Open in Editor (that version's timeline), and a next-pass button only when another pass waits. Final approval stays in Review. */
 function CutButtons({ media, cut, open }: { media: AssistantMedia; cut: Cut; open: (e: MouseEvent, href: string) => void }) {
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
   const [error, setError] = useState("");
-  const approve = async () => {
+  const startNext = async () => {
     setState("busy");
     setError("");
     try {
-      const notInFinals = await approveCut(cut);
+      await approveCut(cut);
       setState("done");
-      if (notInFinals) setError(`Not in Finals: ${notInFinals}`);
     } catch (e) {
       setState("idle");
       setError((e as Error).message);
     }
   };
   const btn = "rounded-full px-3 py-1.5 text-center text-xs font-medium transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60";
-  // the links keep their words whole; Approve takes the rest, on a line of its own when the chat is too narrow
-  const outline = "shrink-0 whitespace-nowrap border hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]";
+  const outline = "whitespace-nowrap border hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]";
+  const primary = "bg-[var(--tint)] text-white hover:opacity-90";
   return (
     <div className="space-y-1 px-3 pb-2.5">
       <div className="flex flex-wrap gap-2">
-        <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${outline}`}>
+        <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${cut.next ? `shrink-0 ${outline}` : `flex-1 whitespace-nowrap ${primary}`}`}>
           Open in Review
         </a>
         {cut.editor && (
-          <a href={cut.editor} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${outline}`}>
+          <a href={cut.editor} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${cut.next ? "shrink-0" : "flex-1"} ${outline}`}>
             Open in Editor
           </a>
         )}
-        <button type="button" disabled={state !== "idle"} onClick={() => void approve()} className={`${btn} flex min-w-0 flex-1 basis-28 items-center justify-center gap-1 bg-[var(--tint)] text-white hover:opacity-90`}>
-          <Check className="size-3.5 shrink-0" aria-hidden />
-          <span className="truncate">{state === "done" ? "Approved" : cut.next ? `Approve · add ${cut.next}` : "Approve"}</span>
-        </button>
+        {cut.next && (
+          <button type="button" disabled={state !== "idle"} onClick={() => void startNext()} className={`${btn} ${primary} flex min-w-0 flex-1 basis-28 items-center justify-center gap-1`}>
+            <span className="truncate">{state === "done" ? `Adding ${cut.next}` : `Add ${cut.next}`}</span>
+            {state !== "done" && <ArrowRight className="size-3.5 shrink-0" aria-hidden />}
+          </button>
+        )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
     </div>

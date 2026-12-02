@@ -140,13 +140,13 @@ struct AssistantMedia: Decodable, Equatable, Identifiable {
     var poster: String?
     var href: String
     var duration: Double?
-    /// A cut waiting in Review (an editor's ready line): Approve and Request changes under the player act on it.
+    /// A cut waiting in Review (an editor's ready line): Request changes (and Add <next> when another pass waits) act on it; final approval stays in Review.
     var cut: Cut?
 
     struct Cut: Decodable, Equatable {
         var asset: String
         var n: Int
-        /// What approving it starts ("B-roll"): Approve reads "Approve · add B-roll".
+        /// Next pass waiting ("B-roll"): when set, chat shows "Add B-roll"; absent, no approve button in chat.
         var next: String?
     }
 }

@@ -30,9 +30,9 @@ afterEach(() => {
 });
 
 describe("a ready cut in the chat", () => {
-  it("plays with Open in Review, Open in Editor and Approve (saying what it starts); a plain video keeps Open and no buttons", () => {
+  it("plays with Open in Review, Open in Editor and next-pass button when a pass waits; a plain video keeps Open and no buttons", () => {
     const el = show([cut, { ...cut, id: "v", cut: undefined }]);
-    expect(buttons()).toEqual(["Approve · add B-roll"]);
+    expect(buttons()).toEqual(["Add B-roll"]);
     const links = [...el.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
     expect(links).toEqual([
       ["Tiny tumbles · Draft 2", "/review/a1?v=2"], ["Open in Review", "/review/a1?v=2"], ["Open in Editor", "/editor/e1/v1"],
@@ -40,13 +40,13 @@ describe("a ready cut in the chat", () => {
     ]);
   });
 
-  it("a cut without its timeline has no Open in Editor", () => {
+  it("a cut without a next pass has no Approve button, and without its timeline has no Open in Editor", () => {
     const el = show([{ ...cut, cut: { asset: "a1", n: 2 } }]);
     expect([...el.querySelectorAll("a")].map((a) => a.textContent)).toEqual(["Tiny tumbles · Draft 2", "Open in Review"]);
-    expect(buttons()).toEqual(["Approve"]);
+    expect(buttons()).toEqual([]);
   });
 
-  it("Approve approves that version itself; an unblurred cut asks first, as Review does", async () => {
+  it("the next-pass button approves that version to start the pass; an unblurred cut asks first, as Review does", async () => {
     const calls: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
@@ -57,6 +57,6 @@ describe("a ready cut in the chat", () => {
     show([cut]);
     await press(0);
     expect(calls).toEqual([{ status: "approved", version: 2 }, { status: "approved", version: 2, asFilmed: true }]);
-    expect(buttons()[0]).toBe("Approved");
+    expect(buttons()[0]).toBe("Adding B-roll");
   });
 });

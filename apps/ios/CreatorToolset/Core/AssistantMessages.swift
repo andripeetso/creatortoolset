@@ -273,10 +273,12 @@ struct AssistantVideoCard: View {
             if let cut = media.cut {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
-                        WideButton(title: approved ? "Approved" : ReviewAsset.approveTitle(cut.next), systemImage: "checkmark", busy: approving) {
-                            Task { await approve(cut) }
+                        if let next = cut.next {
+                            WideButton(title: approved ? "Adding \(next)" : "Add \(next)", systemImage: approved ? nil : "arrow.right", busy: approving) {
+                                Task { await approve(cut) }
+                            }
+                            .disabled(approved)
                         }
-                        .disabled(approved)
                         WideButton(title: "Request changes", kind: .plain) {
                             let draft = AssistantModel.shared.draft
                             draft.about = "Request changes on “\(media.title)” (Review \(media.href))"

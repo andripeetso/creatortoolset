@@ -122,9 +122,9 @@ export interface AssistantMedia {
   duration?: number;
   /**
    * A cut waiting in Review (an editor's ready line, workEnded `media`): under the player the app's own buttons, never words
-   * sent to the AI: Open in Review (`href`), Open in Editor (`editor`, that version's timeline; no button without it) and
-   * Approve, POST /api/review/assets/<asset>/approval { status: "approved", version: n }.
-   * `next`: what approving starts ("B-roll", "cards"), so Approve reads "Approve · add B-roll"; absent, plain Approve.
+   * sent to the AI: Open in Review (`href`), Open in Editor (`editor`, that version's timeline; no button without it) and,
+   * when `next` is set ("B-roll", "cards"), an "Add <next>" button that POSTs /api/review/assets/<asset>/approval to queue
+   * that pass. Without `next`, final approval stays in Review.
    */
   cut?: { asset: string; n: number; next?: string; editor?: string };
 }
