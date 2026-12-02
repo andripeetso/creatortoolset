@@ -138,6 +138,14 @@ enum CacheFolder {
         return cameraCardLayouts.contains { rel == $0 || rel.hasPrefix($0 + "/") }
     }
 
+    /// Whether `path` on `volume` is a parent of a nested camera card layout (e.g. `<volume>/PRIVATE` on Sony cards).
+    static func isCameraCardParent(_ path: String, on volume: String) -> Bool {
+        let base = volume.hasSuffix("/") ? volume : volume + "/"
+        guard path.hasPrefix(base) else { return false }
+        let rel = path.dropFirst(base.count).trimmingCharacters(in: CharacterSet(charactersIn: "/")).uppercased()
+        return !rel.isEmpty && cameraCardLayouts.contains { $0.hasPrefix(rel + "/") }
+    }
+
     /// Whether an already-read volume root holds a camera card layout on disk.
     static func isCameraCardVolume(at volumePath: String) -> Bool {
         let fm = FileManager.default
@@ -150,7 +158,7 @@ enum CacheFolder {
             guard v.external else { return false }
             let nonCard = used.filter { ($0 == v.path || $0.hasPrefix(v.path + "/")) && !isCameraCardPath($0, on: v.path) }
             guard !nonCard.isEmpty else { return false }
-            let hasSubfolder = nonCard.contains { $0.hasPrefix(v.path + "/") }
+            let hasSubfolder = nonCard.contains { $0.hasPrefix(v.path + "/") && !isCameraCardParent($0, on: v.path) }
             return hasSubfolder || !isCameraCardVolume(at: v.path)
         }.max { $0.bytes < $1.bytes }
     }

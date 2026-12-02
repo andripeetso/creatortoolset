@@ -7,6 +7,7 @@ import {
   MousePointer2,
   X,
 } from "lucide-react";
+import { backdropClose } from "@/components/ui/dialog";
 
 const isMac =
   typeof navigator !== "undefined" && /Mac|iP/.test(navigator.platform);
@@ -68,11 +69,10 @@ export function HelpDialog({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
-      onClick={onClose}
+      onPointerDown={backdropClose(onClose, true)}
     >
       <div
         className="max-h-[88vh] w-[620px] max-w-[94vw] overflow-y-auto rounded-2xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-200 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="flex items-center gap-2 text-base font-semibold">

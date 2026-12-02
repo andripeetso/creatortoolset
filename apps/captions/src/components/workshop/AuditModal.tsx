@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, ExternalLink, Loader2, ShieldCheck, X } from "lucide-react";
-import { onWindowBar, wakesWindow } from "@/components/ui/dialog";
+import { backdropClose } from "@/components/ui/dialog";
 import {
   VERDICTS,
   auditFixCount,
@@ -90,14 +90,7 @@ export function AuditModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3">
-      <div
-        className="absolute inset-0 bg-black/70"
-        onPointerDown={(e) => {
-          if (e.button !== 0 || onWindowBar(e.nativeEvent) || wakesWindow()) return;
-          e.preventDefault();
-          onClose();
-        }}
-      />
+      <div className="absolute inset-0 bg-black/70" onPointerDown={backdropClose(onClose)} />
       <div
         role="dialog"
         aria-labelledby="audit-modal-title"

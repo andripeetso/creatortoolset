@@ -57,6 +57,15 @@ if (typeof window !== "undefined") window.addEventListener("focus", () => { focu
 /** The click that brings the window to the front (from another app or window) only focuses it: it closes no dialog. */
 export const wakesWindow = () => !document.hasFocus() || performance.now() - focusedAt < 150
 
+/** Pointer-down handler for custom modal backdrops: closes on primary press, ignoring window-bar drags and window-waking clicks. */
+export const backdropClose =
+  (onClose: () => void, selfOnly = false) =>
+  (e: React.PointerEvent) => {
+    if ((selfOnly && e.target !== e.currentTarget) || e.button !== 0 || onWindowBar(e.nativeEvent) || wakesWindow()) return
+    e.preventDefault()
+    onClose()
+  }
+
 function DialogContent({
   className,
   children,

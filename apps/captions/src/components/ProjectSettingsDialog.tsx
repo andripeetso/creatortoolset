@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Settings2, Trash2, TriangleAlert, Upload, X } from "lucide-react";
 import { toast } from "sonner";
+import { backdropClose } from "@/components/ui/dialog";
 import { useStudio } from "@/lib/store";
 import { confirmDialog } from "@/lib/dialogs";
 import { deleteLocalRecoveryProject } from "@/lib/local-recovery";
@@ -133,10 +134,9 @@ export function ProjectSettingsDialog({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px]"
-      onClick={close}
+      onPointerDown={backdropClose(close, true)}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         className="max-h-[90vh] w-[460px] max-w-[92vw] overflow-y-auto rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl"
       >
         <div className="mb-4 flex items-center justify-between">

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { Check, ChevronDown, CircleCheck, ListFilter, Loader2, PanelLeftClose, PanelLeftOpen, Search, SquarePen } from "lucide-react";
+import { backdropClose } from "@/components/ui/dialog";
 import { DOC_KINDS, createSession, patchSession, sessionPath, type PieceKind } from "@/lib/workshop";
 import { groupSummaries, patchSummary, refreshSummaries, useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
 import { KIND_DOT } from "./DocumentTabs";
@@ -299,7 +300,7 @@ function Finder({ rows, onClose }: { rows: SessionSummary[]; onClose: () => void
     navigate(sessionPath(r.id));
   };
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[15vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[15vh]" onPointerDown={backdropClose(onClose, true)}>
       <div className="w-[min(32rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl">
         <input
           ref={box}

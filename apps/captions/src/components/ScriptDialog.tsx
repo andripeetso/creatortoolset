@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ScrollText, SpellCheck, X } from "lucide-react";
+import { backdropClose } from "@/components/ui/dialog";
 import { isEditorBusy, useStudio } from "@/lib/store";
 import { aiStatus, type AiStatus } from "@/lib/refine";
 import { MAX_SCRIPT_CHARS } from "@/lib/script-check";
@@ -52,10 +53,9 @@ export function ScriptDialog({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px]"
-      onClick={onClose}
+      onPointerDown={backdropClose(onClose, true)}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         className="flex max-h-[90vh] w-[560px] max-w-[92vw] flex-col rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl"
       >
         <div className="mb-2 flex items-center justify-between">

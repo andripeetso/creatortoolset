@@ -262,6 +262,16 @@ describe("videos dropped in the chat", () => {
     await chatWhereTheyAre(["/Volumes/Card/c.mov"], ask);
     expect(m.readWhereTheyAre).toHaveBeenCalledTimes(1);
     expect(ask).toHaveBeenCalledTimes(1);
+    // a self-hosted Server also reports watch.allowed for its admin, so chat drops on this Mac still ask
+    const { useAuth } = await import("@/lib/auth");
+    useAuth.setState({ kind: "server" });
+    try {
+      m.getWatch.mockResolvedValueOnce({ allowed: true });
+      await chatWhereTheyAre(["/Volumes/Card/d.mov"], ask);
+      expect(ask).toHaveBeenCalledTimes(2);
+    } finally {
+      useAuth.setState({ kind: "mac" });
+    }
     m.macReadFolders.mockReset();
   });
 

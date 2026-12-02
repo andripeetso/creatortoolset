@@ -8,6 +8,7 @@ import {
   ScrollText,
   TriangleAlert,
 } from "lucide-react";
+import { backdropClose } from "@/components/ui/dialog";
 import { useStudio, getClipSnapshot } from "@/lib/store";
 import { fmtClock } from "@/lib/ass";
 import {
@@ -157,10 +158,9 @@ export function ProjectSetupDialog() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px]"
-      onClick={() => close(false)}
+      onPointerDown={backdropClose(() => close(false), true)}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         className="w-[460px] max-w-[92vw] rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl"
       >
         <div className="mb-4 flex items-start gap-3">

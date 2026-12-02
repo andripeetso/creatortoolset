@@ -166,5 +166,16 @@ final class DownloadLocationTests: XCTestCase {
 
         // A fixed external SSD that holds a dedicated non-card folder (e.g. Footage) is still picked even if an old DCIM backup exists at its root.
         XCTAssertEqual(CacheFolder.largest([cardVol], used: [cardDir.appendingPathComponent("Footage").path]), cardVol)
+
+        // Dropping Sony's top-level PRIVATE folder never picks a card containing PRIVATE/M4ROOT, while a plain SSD with a Private folder still qualifies.
+        let sonyDir = root.appendingPathComponent("SonyCard", isDirectory: true)
+        try fm.createDirectory(at: sonyDir.appendingPathComponent("PRIVATE/M4ROOT/CLIP"), withIntermediateDirectories: true)
+        let sonyVol = CacheFolder.Volume(path: sonyDir.path, bytes: 512_000)
+        XCTAssertNil(CacheFolder.largest([sonyVol], used: [sonyDir.appendingPathComponent("PRIVATE").path]))
+
+        let ssdDir = root.appendingPathComponent("PlainSSD", isDirectory: true)
+        try fm.createDirectory(at: ssdDir.appendingPathComponent("Private"), withIntermediateDirectories: true)
+        let ssdVol = CacheFolder.Volume(path: ssdDir.path, bytes: 512_000)
+        XCTAssertEqual(CacheFolder.largest([ssdVol], used: [ssdDir.appendingPathComponent("Private").path]), ssdVol)
     }
 }

@@ -4,6 +4,7 @@ import { Camera, Clapperboard, FileText, Film, Folder, Loader2, Paperclip, Quote
 import { ICON_BTN, MicButton, SendButton, VoiceDone, VoiceError, VoiceStatus, boxClass, useChatVoice } from "@/components/chat/MessageBox";
 import { attachScreen } from "@/lib/assistant";
 import { canSnapshot } from "@/lib/page-context";
+import { backdropClose } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { MAX_PICTURES, draftEmpty, filesPending, folderName, lineCount, type Draft } from "./draft";
 import { cn } from "@/lib/utils";
@@ -343,7 +344,7 @@ export function PictureOverlay({ src, onClose }: { src: string; onClose: () => v
     <div
       role="dialog"
       aria-label="Picture"
-      onClick={onClose}
+      onPointerDown={backdropClose(onClose)}
       className="fixed inset-0 z-[60] flex cursor-zoom-out items-center justify-center bg-black/80 p-6 motion-safe:animate-in motion-safe:fade-in"
     >
       <img src={src} alt="" className="max-h-full max-w-full rounded-lg shadow-2xl" />

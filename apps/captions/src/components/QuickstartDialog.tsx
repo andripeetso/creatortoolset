@@ -8,6 +8,7 @@ import {
   Rocket,
   Type,
 } from "lucide-react";
+import { backdropClose } from "@/components/ui/dialog";
 import { useMe } from "@/lib/auth";
 
 /**
@@ -105,11 +106,10 @@ export function QuickstartDialog() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
-      onClick={dismiss}
+      onPointerDown={backdropClose(dismiss, true)}
     >
       <div
         className="w-[400px] max-w-[94vw] rounded-2xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-200 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
       >
         <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Rocket className="h-4 w-4 text-violet-400" /> Welcome, {me?.name || me?.username}
