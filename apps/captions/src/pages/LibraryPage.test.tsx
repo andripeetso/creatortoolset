@@ -1302,47 +1302,6 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
     }
   });
 
-  it("opens selected ready clips directly on a timeline via Open on timeline, and hides the button when view-only", async () => {
-    const { useAuth } = await import("@/lib/auth");
-    const prev = useAuth.getState().me;
-    const sent: { url: string; body: unknown }[] = [];
-    const origFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-      if (url === "/api/editor/empty" && init?.method === "POST") {
-        sent.push({ url, body: JSON.parse(init.body as string) });
-        return new Response(JSON.stringify({ id: "edit_multi", draft: "v1" }), { status: 201 });
-      }
-      return origFetch(url, init);
-    });
-    server.items = [{ ...clip("one"), versionId: "ver_one" }, { ...clip("two"), versionId: "ver_two" }];
-    const timelineBtn = () => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Open on timeline");
-    try {
-      // view-only account: button stays hidden even with clips selected
-      useAuth.setState({ me: { username: "viewer", role: "admin", cloud: false, off: [], viewOnly: true } });
-      let host = await mount();
-      const cards1 = [...host.querySelector("main")!.querySelectorAll<HTMLElement>("[data-keep-picked]")];
-      await click(cards1[0]!, { metaKey: true });
-      expect(timelineBtn()).toBeUndefined();
-
-      // editable account: selecting two clips reveals Open on timeline and sends both versionIds to /api/editor/empty
-      // the first page goes first: one left up would draw again after the file's last test, with no window
-      act(() => root?.unmount());
-      useAuth.setState({ me: { username: "maker", role: "admin", cloud: false, off: [] } });
-      host = await mount();
-      const cards2 = [...host.querySelector("main")!.querySelectorAll<HTMLElement>("[data-keep-picked]")];
-      await click(cards2[0]!, { metaKey: true });
-      await click(cards2[1]!, { metaKey: true });
-      const btn = timelineBtn();
-      expect(btn).toBeDefined();
-      await act(async () => btn!.click());
-      await settle();
-      expect(sent).toEqual([{ url: "/api/editor/empty", body: { sources: ["ver_one", "ver_two"] } }]);
-    } finally {
-      act(() => void useAuth.setState({ me: prev }));
-      vi.stubGlobal("fetch", origFetch);
-    }
-  });
-
   it("hides Location in the sidebar on This Mac, offers Server + exclusive Only toggles on remote servers, and preserves saved smart folder location", async () => {
     const { useAuth } = await import("@/lib/auth");
     const { withSaved } = await import("./library/Filters");

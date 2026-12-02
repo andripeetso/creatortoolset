@@ -66,3 +66,29 @@ it("a member's Show in Finder: the card is here on their computer, and its detai
   expect((await card("ana", anaMac))?.placeWord?.word).not.toBe("here"); // (e) the admin's Mac has no place for it
   expect((await detail("ana", `?device=${anaMac}`)).sourcePath).toBeUndefined();
 });
+
+it("a clip added via sendLater or uploaded with fromPath/fromDevice is immediately here and revealable on that Mac, and existing from_path rows still resolve", async () => {
+  const { sendLater } = await import("./derived");
+  const { placesFor } = await import("./places");
+  const sentPath = "/Volumes/Tiny Footage/DJI_0211.MP4";
+  const made = sendLater("lib_t", "ana", { filename: "DJI_0211.MP4", size: 42, fromPath: sentPath, device: anaMac, quick: "a".repeat(64) });
+  expect("assetId" in made).toBe(true);
+  if (!("assetId" in made)) return;
+  const sentDetail = await get<AssetDetail>("ana", `/api/library/lib_t/assets/${made.assetId}?device=${anaMac}`);
+  expect(sentDetail.placeWord?.word).toBe("here");
+  expect(sentDetail.sourcePath).toBe(sentPath);
+  expect((await get<AssetDetail>("bo", `/api/library/lib_t/assets/${made.assetId}?device=${boMac}`)).sourcePath).toBeUndefined();
+
+  // an older uploaded row whose mac_path was cleared and that never got a version_places row still resolves via from_path/from_device
+  d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_old', 'lib_t', 'video', 'Legacy upload', 'ver_old', 'ana', 0)").run();
+  d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, from_path, from_device) VALUES ('ver_old', 'ast_old', 1, 'libraries/lib_t/v/ver_old/source', 10, 'h_old', 'ready', 'ana', 0, '/Volumes/Tiny Footage/old.MP4', ?)").run(anaMac);
+  expect((await get<AssetDetail>("ana", `/api/library/lib_t/assets/ast_old?device=${anaMac}`)).sourcePath).toBe("/Volumes/Tiny Footage/old.MP4");
+  expect((await get<AssetDetail>("bo", `/api/library/lib_t/assets/ast_old?device=${boMac}`)).sourcePath).toBeUndefined();
+  expect(placesFor({ root: null, root_rel: null, mac_path: null, mac_device: null, from_path: "/Volumes/Tiny Footage/old.MP4", from_device: anaMac }, { id: anaMac })).toEqual(["/Volumes/Tiny Footage/old.MP4"]);
+  expect(placesFor({ root: null, root_rel: null, mac_path: null, mac_device: null, from_path: "/Volumes/Tiny Footage/old.MP4", from_device: anaMac }, { id: boMac })).toEqual([]);
+
+  // once that computer marks the file gone, the from_device fallback stops returning the stale path
+  d.prepare("INSERT INTO version_places (version_id, device, path, confirmed_at, checked_at, gone_at, state, source) VALUES ('ver_old', ?, '/Volumes/Tiny Footage/old.MP4', 1, 1, 1, 'gone', 'locate')").run(anaMac);
+  expect((await get<AssetDetail>("ana", `/api/library/lib_t/assets/ast_old?device=${anaMac}`)).sourcePath).toBeUndefined();
+});
+

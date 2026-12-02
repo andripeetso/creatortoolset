@@ -119,9 +119,18 @@ export function searchLibrary(libraryId: string, q: string, limit = LIMIT, fx: C
  * app shows only when the file is still there.
  */
 export function sourcePathFor(libraryId: string, versionId: string, user: Pick<SessionUser, "role"> | undefined, device?: string): string | undefined {
-  // the asker's own computer has a place for it (whereis.ts), not gone: that path
+  // the asker's own computer's place (whereis.ts), or its origin path if added from this computer before version_places recorded it (and not marked gone here)
   const own = device
-    ? (db().prepare(`SELECT ${OWN} AS path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ?`).get(device, versionId, libraryId) as { path: string | null } | undefined)?.path
+    ? (
+        db()
+          .prepare(
+            `SELECT COALESCE(${OWN},
+               CASE WHEN NOT EXISTS (SELECT 1 FROM version_places gp WHERE gp.version_id = v.id AND gp.device = ? AND gp.kind = 'original' AND gp.state = 'gone')
+                 THEN CASE WHEN v.mac_device = ? AND v.mac_path IS NOT NULL THEN v.mac_path WHEN v.from_device = ? THEN v.from_path END END) AS path
+             FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ?`,
+          )
+          .get(device, device, device, device, versionId, libraryId) as { path: string | null } | undefined
+      )?.path
     : null;
   if (own) return own;
   if (user?.role !== "admin") return undefined;

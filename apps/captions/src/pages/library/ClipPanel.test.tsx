@@ -198,36 +198,70 @@ describe("the File row", () => {
   });
 });
 
-describe("Open on timeline", () => {
-  const timelineBtn = () => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Open on timeline");
+describe("Show in Finder and action bar", () => {
+  const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
 
-  it("opens a ready clip directly on a manual timeline without running AI, and hides when view-only", async () => {
-    const sent: { url: string; body: unknown }[] = [];
-    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-      if (url === "/api/editor/empty" && init?.method === "POST") {
-        sent.push({ url, body: JSON.parse(init.body as string) });
-        return new Response(JSON.stringify({ id: "edit_manual", draft: "v1" }), { status: 201 });
-      }
-      return { ok: false, json: async () => ({}) };
-    });
+  it("shows Show in Finder (and no Open on timeline) when the live Mac check confirms the file even if server placeWord is unchecked", async () => {
+    const uncheckedCard: AssetCard = { ...card, placeWord: { word: "unchecked" } };
+    server.detail = { ...detail, placeWord: { word: "unchecked" }, sourcePath: undefined };
+    mac = { v2: { state: "here", path: BLURRED, url: "ctlocal://media/blurred" } };
 
-    // view-only user cannot create a timeline
-    useAuth.setState({ kind: "server", me: { username: "viewer", role: "admin", cloud: false, off: [], viewOnly: true } });
-    await open();
-    expect(timelineBtn()).toBeUndefined();
+    await act(async () =>
+      r.render(
+        <MemoryRouter>
+          <Sheet open>
+            <SheetContent>
+              <ClipPanel libraryId="lib" asset={uncheckedCard} startAt={0} inTrash={false} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
+            </SheetContent>
+          </Sheet>
+        </MemoryRouter>,
+      ),
+    );
+    await act(async () => void (await import("./SkinPlayer")));
+    await act(async () => {});
 
-    // editable user sees the button and clicking it posts directly to /api/editor/empty
+    expect(button("Open on timeline")).toBeUndefined();
+    expect(row("Location")?.textContent).toBe("On this computer");
+    const showBtn = button("Show in Finder");
+    expect(showBtn).toBeDefined();
+    await act(async () => showBtn!.click());
+    await act(async () => {});
+    expect(asks.map((a) => JSON.parse(a))).toEqual([{ library: "lib", asset: "a1" }]);
+    expect(errors).toEqual([]);
+  });
+
+  it("overrides stale server placeWord when the live Mac check confirms the file, and keeps Download when the folder is not granted and server has no sourcePath", async () => {
+    const staleCard: AssetCard = { ...card, placeWord: { word: "on", computer: "Other Mac" } };
+    server.detail = { ...detail, placeWord: { word: "on", computer: "Other Mac" }, sourcePath: undefined };
+    mac = { v2: { state: "here", path: BLURRED, url: "ctlocal://media/blurred" } };
+
+    const renderCard = async (a: AssetCard) => {
+      await act(async () =>
+        r.render(
+          <MemoryRouter>
+            <Sheet open>
+              <SheetContent>
+                <ClipPanel libraryId="lib" asset={a} startAt={0} inTrash={false} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
+              </SheetContent>
+            </Sheet>
+          </MemoryRouter>,
+        ),
+      );
+      await act(async () => void (await import("./SkinPlayer")));
+      await act(async () => {});
+    };
+
+    await renderCard(staleCard);
+    expect(row("Location")?.textContent).toBe("On this computer");
+    expect(button("Show in Finder")).toBeDefined();
+
+    // folder not granted yet (no url -> Places.swift has not cached confirmedHere) and server has no sourcePath: keep Download
     await act(async () => r.unmount());
     r = createRoot(host);
-    useAuth.setState({ kind: "mac", me: { username: "maker", role: "admin", cloud: false, off: [] } });
-    await open();
-    const btn = timelineBtn();
-    expect(btn).toBeDefined();
-    await act(async () => btn!.click());
-    await act(async () => {});
-    expect(sent).toEqual([{ url: "/api/editor/empty", body: { name: "Beach run", sources: ["v2"] } }]);
-    expect(errors).toEqual([]);
-    useAuth.setState({ me: null });
+    mac = { v2: { state: "here", path: BLURRED, needs: "access", folder: "/Volumes/footage" } };
+    await renderCard(staleCard);
+    expect(button("Show in Finder")).toBeUndefined();
+    expect([...document.querySelectorAll("a")].find((a) => a.textContent?.trim() === "Download")).toBeDefined();
   });
 });
 

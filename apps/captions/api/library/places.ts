@@ -34,6 +34,8 @@ export interface PlaceVersion {
   root_rel: string | null;
   mac_path: string | null;
   mac_device: string | null;
+  from_path?: string | null;
+  from_device?: string | null;
 }
 
 /**
@@ -44,10 +46,11 @@ export interface PlaceVersion {
 export function placesFor(v: PlaceVersion, c: { id: string; disks?: Disk[] }, own?: string | null, folders: StorageFolder[] = []): string[] {
   const tries = own ? [own] : [];
   if (v.root && v.root_rel !== null) for (const d of c.disks ?? []) if (!d.away && rootKey(d) === v.root) tries.push(joinRoot(d.path, v.root_rel));
-  if (v.mac_path) {
-    const there = (v.mac_device && hostPath(v.mac_path, folders, c.id, v.mac_device)) || hostPath(v.mac_path, folders, c.id);
+  for (const [p, dev] of [[v.mac_path, v.mac_device], [v.from_path ?? null, v.from_device ?? null]] as const) {
+    if (!p) continue;
+    const there = (dev && hostPath(p, folders, c.id, dev)) || hostPath(p, folders, c.id);
     if (there) tries.push(there);
-    if (v.mac_device === c.id) tries.push(v.mac_path);
+    if (dev === c.id) tries.push(p);
   }
   return [...new Set(tries)];
 }
@@ -133,7 +136,7 @@ type Row = PlaceVersion & { id: string; asset_id: string; bytes: number; quick: 
 async function versionsOf(libraryId: string, viewer: LibraryViewer, device: string, ids: string[]): Promise<Row[]> {
   const rows = libraryDb()
     .prepare(
-      `SELECT v.id, v.asset_id, v.bytes, v.quick, v.root, v.root_rel, v.mac_path, v.mac_device, a.title, ${OWN} AS own, ${GONE_AT} AS gone_at,
+      `SELECT v.id, v.asset_id, v.bytes, v.quick, v.root, v.root_rel, v.mac_path, v.mac_device, v.from_path, v.from_device, a.title, ${OWN} AS own, ${GONE_AT} AS gone_at,
          (SELECT gp.path FROM version_places gp WHERE gp.version_id = v.id AND gp.device = ? AND gp.kind = 'original' AND gp.state = 'gone' ORDER BY gp.gone_at DESC LIMIT 1) AS gone_path
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id
        WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.id IN (SELECT value FROM json_each(?))`,

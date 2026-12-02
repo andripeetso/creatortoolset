@@ -162,6 +162,12 @@ export function sendLater(
     // the computer probes it: nothing here reads a file this server does not have yet
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(versionId);
     d.prepare("UPDATE asset_versions SET mac_path = ?, mac_device = ?, quick = ? WHERE id = ?").run(x.fromPath, x.device, x.quick, versionId);
+    // the Mac read this very file for its quick fingerprint: verified there (same as on-mac.ts)
+    const now = Date.now();
+    d.prepare(
+      `INSERT OR IGNORE INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
+       VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, 'verified', 'drop')`,
+    ).run(versionId, x.device, x.fromPath, x.size, x.quick, now, now, now);
     enqueueJob(d, libraryId, versionId, "send", by);
     d.exec("COMMIT");
   } catch (e) {

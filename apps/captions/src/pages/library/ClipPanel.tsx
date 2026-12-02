@@ -8,7 +8,6 @@ import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { SheetTitle } from "@/components/ui/sheet";
 import { canChange, hasTeam, useAuth, useMe } from "@/lib/auth";
-import { createEmpty } from "@/lib/editor";
 import { useWorkspace } from "@/lib/workspace";
 import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur";
 import { clipHref } from "./folders";
@@ -18,7 +17,7 @@ import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
 import type { PlaceWord } from "@contracts/places";
-import { clock, day, factsOf, original, revealClip, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
+import { canReveal, clock, day, factsOf, original, revealClip, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
 import { ClipImage, ClipPlayer } from "./ClipPlayer";
 import { editorProxy, useHere } from "@/lib/here";
 import { revealProxy } from "@/lib/thisMac";
@@ -210,21 +209,9 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     v.currentTime = s;
     void v.play().catch(() => {});
   };
-  const [openingTimeline, setOpeningTimeline] = useState(false);
   // New edit opens with this take picked: the other takes, the style and the rest are chosen there, and no edit is
   // made before Create and run (EditorPage reads the pick from the navigation's state)
   const newEdit = () => navigate("/editor?new=1", { state: { pick: [{ versionId: a.versionId, title: a.title }] } });
-  const openOnTimeline = async () => {
-    if (openingTimeline) return;
-    setOpeningTimeline(true);
-    try {
-      const made = await createEmpty({ name: a.title, sources: [a.versionId] });
-      navigate(`/editor/${made.id}/${made.draft}`);
-    } catch (e) {
-      onError(message(e));
-      setOpeningTimeline(false);
-    }
-  };
   // the folders it is in are read again after the move: its Folder line says where it is now
   const move = (id: string | null) => void onMove(id).then(() => setReread((n) => n + 1));
   // the file's blur answer (contracts Blur): turning it on queues the blur; off needs no second ask (owner, 2026-12-01)
@@ -259,11 +246,13 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   const shown = !detail || files.length < 2 ? undefined : picked && files.includes(picked) ? picked : (currentHere && check.url) || !proxy ? currentKind : "proxy";
   const showOriginal = !!filmed && shown === "original";
   const showProxy = !!proxy && shown === "proxy";
-  const path = showOriginal ? filmed.path : detail?.sourcePath;
+  const own = detail?.sourcePath ?? (check?.state === "here" && check.url ? check.path : undefined);
+  const path = showOriginal ? filmed.path : own;
   // Frame rate is the same for every file of a clip (each copy keeps its original's); Size is the proxy's own
   const facts = factsOf(showProxy ? { ...a, width: proxy.w, height: proxy.h } : a);
-  // the file is on this Mac and Finder can show it: that is the clip's main button, and Download goes in the menu
-  const inFinder = a.state !== "missing" && !!path && revealsHere(placeWord);
+  // the file is on this Mac and Finder can show it (either the server's place row or the Mac app's live check confirms it)
+  const canShowHere = revealsHere(placeWord) || (canReveal() && currentHere);
+  const inFinder = a.state !== "missing" && !!path && canShowHere;
   const more = !inTrash && (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -329,12 +318,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     </DropdownMenu>
   );
   const inFolders = detail?.collections ?? [];
-  const revealable = a.state !== "missing" && revealsHere(placeWord);
+  const revealable = a.state !== "missing" && canShowHere;
   const tell = (problem: string | null) => void (problem && onError(problem));
   const revealFile = (p: string, id?: string) => void revealClip(libraryId, a.id, p, id).then(tell);
   // the files on this computer the Location menu shows or copies, in the chain's order: the original of a blurred copy,
   // the clip's own file, and its kept proxy once the Mac app says where that is (an older one names no path: no items)
-  const own = detail?.sourcePath;
   const kept = check?.proxyPath;
   const before = filmed?.path;
   const filesHere: { kind: FileKind; path: string; show?: () => void }[] = [
@@ -348,7 +336,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // This Mac's server is this computer: what it holds is here
   const server = kind === "mac" ? placeLine({ word: "here" }) : WORDS.server;
   // where the shown file is: the proxy on this computer or on the server, else the original's place
-  const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" })) : placeWord ? placeLine(placeWord) : (filesHere[0]?.path ?? server);
+  const effectivePlace = !showProxy && currentHere && placeWord?.word !== "needs_ok" ? ({ word: "here" } as const) : placeWord;
+  const whereLine = showProxy ? (proxy.url.startsWith("/api/") ? server : placeLine({ word: "here" })) : effectivePlace ? placeLine(effectivePlace) : (filesHere[0]?.path ?? server);
   // a server others open has a link to the clip; This Mac's own address opens on this Mac only
   const linkable = hasTeam(kind);
   // no clipboard (a server opened over plain http) and a write the browser refuses both say so
@@ -550,12 +539,6 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
-          )}
-          {playable && a.state === "ready" && canChange(me, "editor") && (
-            <Button size="sm" variant="outline" disabled={openingTimeline} onClick={() => void openOnTimeline()}>
-              <Clapperboard className="h-4 w-4" />
-              Open on timeline
-            </Button>
           )}
           {more}
         </>
