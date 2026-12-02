@@ -180,6 +180,7 @@ done
 cp "$captions/scripts/plugin-build.mjs" "$captions/scripts/plugin-host.mjs" "$src_out/scripts/"
 cp "$captions/package.json" "$captions/tailwind.config.js" "$captions/index.html" "$captions/render.html" "$src_out/"
 cp "$repo/PLUGINS.md" "$repo/AGENTS.md" "$src_out/"
+mkdir -p "$src_out/docs" && cp "$repo/docs/ui-guidelines.md" "$src_out/docs/"
 # the build's own check: the example plug-in builds with what is inside the app, and nothing else
 "$server/bin/node" "$src_out/scripts/plugin-build.mjs" check "$src_out/plugin-examples/hello"
 [ -f "$server/node_modules/playwright-core/cli.js" ] || { echo "playwright-core is missing" >&2; exit 1; }

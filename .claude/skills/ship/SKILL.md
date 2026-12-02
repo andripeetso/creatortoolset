@@ -5,7 +5,7 @@ description: Release the Mac app from main — check other agents' work, push, w
 
 # Ship a release
 
-Run only when the maintainer explicitly asked to release in this conversation. Follow `AGENTS.md` ("Releases"): **never** overwrite `/Applications/Creator Toolset.app` with an ad-hoc `build-app.sh` build or invent a fake `VERSION=` as a substitute for `release.sh` — that breaks Sparkle update checks.
+Run only when the maintainer explicitly asked to release in this conversation. Follow `AGENTS.md` ("Releases"): **never** overwrite the installed copy in `/Applications` (e.g. `/Applications/Creator Toolset/Creator Toolset.app` or `/Applications/Creator Toolset.app`) with an ad-hoc `build-app.sh` build or invent a fake `VERSION=` as a substitute for `release.sh` — that breaks Sparkle update checks.
 
 1. **Version.** Check `gh release list --limit 1`. Use `0.<minor+1>.0` if new features are included, or `0.<minor>.<patch+1>` for fixes only. Set `CRITICAL=1` only when requested or when fixing data loss, a broken server link, or a startup crash.
 2. **Check branch and other agents.** Confirm `HEAD` is on `main`. Check `git status --short` and file mtimes: recent edits are another agent's active work; older files (>30 min) may be forgotten work. List uncommitted groups and ask the maintainer which to commit vs. leave untouched. Never commit, stash, or reset another agent's files without asking.
@@ -24,5 +24,5 @@ Run only when the maintainer explicitly asked to release in this conversation. F
    ```sh
    curl -sL "https://github.com/$(gh repo view --json nameWithOwner -q .nameWithOwner)/releases/latest/download/appcast.xml" | grep -a shortVersionString
    ```
-   If a server deploys from `main`, verify its `/api/health` after restart. Once published, update `/Applications/Creator Toolset.app` from the published DMG or via Sparkle's in-app update so the installed copy matches `appcast.xml`.
+   If a server deploys from `main`, verify its `/api/health` after restart. Once published, update the existing installed copy in `/Applications` (e.g. `/Applications/Creator Toolset/Creator Toolset.app` or `/Applications/Creator Toolset.app` — replace the existing bundle rather than creating a second copy) from the published DMG or via Sparkle's in-app update so it matches `appcast.xml`.
 9. **Report.** Share the version, release URL, summary of changes, and which work shipped.

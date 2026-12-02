@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-// The app's wording is one standard (AGENTS.md, "App wording"). This reads every screen's source for the forms that kept
+// The app's wording is one standard (docs/ui-guidelines.md, "App wording"). This reads every screen's source for the forms that kept
 // coming back, so a new one fails here instead of being noticed on a screenshot. It cannot judge a sentence; it only
 // catches the mechanical ones. Settings has its own, stricter list (components/settings/settings-wording.test.ts).
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -26,7 +26,7 @@ const BANNED: Array<[RegExp, string]> = [
   [/\bby itself\b|\bshows? up\b|\bno longer here\b|\b(is|are) gone\b/i, "things do not act like people: say the state"],
 ];
 
-/** The owner's own wording, kept as it is (AGENTS.md, "App wording"): the line must hold one of these to pass. */
+/** The owner's own wording, kept as it is (docs/ui-guidelines.md, "App wording"): the line must hold one of these to pass. */
 const KEPT = ["Connect your AI", "WELCOME_", '"use from your ai"'];
 
 describe("App wording", () => {
