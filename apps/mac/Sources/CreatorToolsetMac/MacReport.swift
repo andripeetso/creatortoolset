@@ -522,13 +522,13 @@ func cField<T>(_ field: T) -> String {
     withUnsafeBytes(of: field) { raw in String(cString: raw.bindMemory(to: CChar.self).baseAddress!) }
 }
 
-/// Whether a mounted volume's device is inside this Mac (Disk Arbitration, as volumeUUID: never asking the volume); nil
-/// when it can't say.
-func volumeIsInternal(at mountPoint: String) -> Bool? {
+/// Whether a mounted volume sits on an external, non-removable disk (Disk Arbitration, as volumeUUID: never asking the
+/// volume); false when it can't say.
+func volumeIsFixedExternal(at mountPoint: String) -> Bool {
     guard let session = diskSession,
           let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, URL(fileURLWithPath: mountPoint, isDirectory: true) as CFURL),
-          let info = DADiskCopyDescription(disk) as? [CFString: Any] else { return nil }
-    return info[kDADiskDescriptionDeviceInternalKey] as? Bool
+          let info = DADiskCopyDescription(disk) as? [CFString: Any] else { return false }
+    return info[kDADiskDescriptionDeviceInternalKey] as? Bool == false && info[kDADiskDescriptionMediaRemovableKey] as? Bool != true
 }
 
 /// Every mounted file system as the kernel has it, without asking any of them (MNT_NOWAIT: a dead share's numbers are

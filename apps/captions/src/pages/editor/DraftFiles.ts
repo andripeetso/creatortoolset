@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import type { TimelineSource } from "@contracts/editor";
 import { hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import type { NleControl, NleDrop, NleFile } from "@/components/nle/NleEditor";
-import { useMe } from "@/lib/auth";
+import { useAuth, useMe } from "@/lib/auth";
 import { clipSource } from "@/lib/editor";
 import { addRefused, getAsset, getWatch, listLibraries } from "@/lib/library";
 import { addImports, retryImport, useImportQueue } from "@/lib/import-queue";
@@ -12,7 +12,7 @@ import type { NleSource, NleTimeline } from "@/lib/nle/model";
 import { pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useWorkspace } from "@/lib/workspace";
 import { faceBlurOn } from "@/pages/library/face-blur";
-import { useImportQuestion, type ImportLook } from "@/pages/library/Import";
+import { isServerHere, useImportQuestion, type ImportLook } from "@/pages/library/Import";
 import { fileLooks, importOptions, type ImportChoice, type Processing } from "@/pages/library/ImportChoices";
 import { readDropped } from "@/pages/library/LibraryDrop";
 import { summaryLine } from "@/pages/library/Placeholders";
@@ -163,7 +163,8 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     return () => void (live = false);
   }, [enabled, workspace]);
 
-  const importQ = useImportQuestion({ serverHere: !!watch?.allowed, onError: (m) => toast.error(m) });
+  const serverHere = isServerHere(useAuth((s) => s.kind), watch);
+  const importQ = useImportQuestion({ serverHere, onError: (m) => toast.error(m) });
 
   const hydrate = useCallback((tl: NleTimeline) => {
     const reg = registryRef.current;
@@ -206,7 +207,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
           }
           return { files: src, paths, holds: undefined as string | undefined };
         })()
-      : readDropped(src, !!watch?.allowed);
+      : readDropped(src, serverHere);
 
     void read.then(async ({ files, paths, holds }) => {
       if (!alive()) return;
@@ -268,7 +269,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     if (!copies) return null;
 
     const sent = library.settings ? uploadSent(library.settings) : "none";
-    const macRemote = !!thisMacBridge() && !watch?.allowed;
+    const macRemote = !!thisMacBridge() && !serverHere;
     const onMac = macRemote && !hostsOriginals(sent) && !hostsProxies(sent);
     const here = onMac || (prepared.look.paths ? prepared.look.paths.size === files.length : false);
     const o = importOptions(choice, {

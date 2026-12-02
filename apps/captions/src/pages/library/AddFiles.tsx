@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { hostsNone, hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
+import { useAuth } from "@/lib/auth";
 import { addRefused } from "@/lib/library";
 import { addImports, useImportQueue } from "@/lib/import-queue";
 import { thisMacBridge } from "@/lib/thisMac";
-import { pickCopyFolder, releaseCopyFolder, useImportQuestion } from "./Import";
+import { isServerHere, pickCopyFolder, releaseCopyFolder, useImportQuestion } from "./Import";
 import { fileLooks, ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
 
 /**
@@ -23,12 +24,13 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
 }) {
   const libId = library?.id;
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
-  const importQ = useImportQuestion({ serverHere: !!watch?.allowed, onError });
+  const serverHere = isServerHere(useAuth((s) => s.kind), watch);
+  const importQ = useImportQuestion({ serverHere, onError });
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
   // setting says so (Library settings and Settings → Media Library, UploadSelect). Read at each add: an earlier answer
   // can change the setting for the files that follow
   const sent = () => (library?.settings ? uploadSent(library.settings) : "none");
-  const macRemote = !!thisMacBridge() && !watch?.allowed;
+  const macRemote = !!thisMacBridge() && !serverHere;
   const onMacNow = () => macRemote && !hostsOriginals(sent()) && !hostsProxies(sent());
 
   // a big upload says first what preparing it takes; the sheet asks how the files come in and what they get. Resolves to

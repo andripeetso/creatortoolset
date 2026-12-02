@@ -4,6 +4,7 @@ import { folderName } from "@/components/LibraryProcessing";
 import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type AddFolderBody, type StorageFolder, type StorageView } from "@contracts/storage";
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
+import { useAuth, type ServerKind } from "@/lib/auth";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
 import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint } from "@/lib/onMac";
@@ -30,6 +31,9 @@ export const isCameraCardPath = (path: string): boolean => CAMERA_CARD_PATH.test
  * (their folder goes on the reading list), or copy them once into the first Media folder's Imports/ (copyInto), then
  * index them in place from there. Owner, 2026-11-23: "No copies of files a computer already has."
  */
+
+/** A self-hosted Server also reports watch.allowed for its admin, so only kind "mac" means the server is on this Mac. */
+export const isServerHere = (kind: ServerKind, watch?: { allowed?: boolean } | null): boolean => kind === "mac" && !!watch?.allowed;
 
 /**
  * Where files are added from: the Mac app with the server elsewhere ("mac": read on this Mac, nothing uploads unless
@@ -84,8 +88,10 @@ export async function chatWhereTheyAre(paths: string[], ask: () => Promise<"ok" 
   const outside = paths.filter((at) => !inPlace.some((r) => underFolder(at, r)));
   if (!outside.length || !readGiven) return;
   // a server on this computer reads a chat's footage where it is already (media_import_folder): nothing to ask
-  const lib = (await listLibraries().catch(() => []))[0];
-  if (lib && (await getWatch(lib.id).catch(() => null))?.allowed) return;
+  if (useAuth.getState().kind === "mac") {
+    const lib = (await listLibraries().catch(() => []))[0];
+    if (lib && (await getWatch(lib.id).catch(() => null))?.allowed) return;
+  }
   if ((await ask()) === "ok") await readWhereTheyAre(outside);
 }
 

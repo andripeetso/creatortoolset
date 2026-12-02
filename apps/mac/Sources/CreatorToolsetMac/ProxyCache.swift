@@ -52,10 +52,10 @@ enum DownloadLocation {
         if (defaults.string(forKey: key) ?? "").isEmpty {
             guard let disk = CacheFolder.largest(volumes(), used: used) else { return false }
             let to = URL(fileURLWithPath: disk.path).appendingPathComponent(defaultName, isDirectory: true)
-            // taken only once it can be written and every cache fits there
-            guard (try? fm.createDirectory(at: to, withIntermediateDirectories: true)) != nil else { return false }
             let needed = moves(to).reduce(Int64(0)) { $0 + ProxyCacheMove.size($1.0) }
-            guard needed == 0 || (free(to) ?? 0) >= needed else { return false }
+            // check space before creating the folder so a disk without room is never left with an empty folder
+            guard needed == 0 || (free(URL(fileURLWithPath: disk.path)) ?? 0) >= needed else { return false }
+            guard (try? fm.createDirectory(at: to, withIntermediateDirectories: true)) != nil else { return false }
             defaults.set(to.path, forKey: key)
             changed = true
         }
@@ -127,9 +127,32 @@ enum CacheFolder {
         ["cacheFolder": reported(defaults, volumes: volumes, used: used), "cacheFolderPicked": chosen(defaults) != nil]
     }
 
-    /// The largest external disk holding one of `used` (folders this app already reads).
+    /// Top-level folder layouts of camera media cards (SD / CFexpress): never picked as an automatic cache or download disk.
+    static let cameraCardLayouts = ["DCIM", "MP_ROOT", "XDROOT", "PRIVATE/AVCHD", "PRIVATE/M4ROOT", "PRIVATE/CLIP"]
+
+    /// Whether `path` on `volume` lies under a camera card layout (e.g. `<volume>/DCIM/...`), case-insensitive.
+    static func isCameraCardPath(_ path: String, on volume: String) -> Bool {
+        let base = volume.hasSuffix("/") ? volume : volume + "/"
+        guard path.hasPrefix(base) else { return false }
+        let rel = path.dropFirst(base.count).uppercased()
+        return cameraCardLayouts.contains { rel == $0 || rel.hasPrefix($0 + "/") }
+    }
+
+    /// Whether an already-read volume root holds a camera card layout on disk.
+    static func isCameraCardVolume(at volumePath: String) -> Bool {
+        let fm = FileManager.default
+        return cameraCardLayouts.contains { fm.fileExists(atPath: (volumePath as NSString).appendingPathComponent($0)) }
+    }
+
+    /// The largest external disk holding one of `used` (folders this app already reads), never a camera card.
     static func largest(_ volumes: [Volume], used: [String]) -> Volume? {
-        volumes.filter { v in v.external && used.contains { $0 == v.path || $0.hasPrefix(v.path + "/") } }.max { $0.bytes < $1.bytes }
+        volumes.filter { v in
+            guard v.external else { return false }
+            let nonCard = used.filter { ($0 == v.path || $0.hasPrefix(v.path + "/")) && !isCameraCardPath($0, on: v.path) }
+            guard !nonCard.isEmpty else { return false }
+            let hasSubfolder = nonCard.contains { $0.hasPrefix(v.path + "/") }
+            return hasSubfolder || !isCameraCardVolume(at: v.path)
+        }.max { $0.bytes < $1.bytes }
     }
 
     /// The internal disk always is; a folder under /Volumes only while its volume is mounted (`mounted`: the mount points).
@@ -138,7 +161,8 @@ enum CacheFolder {
     }
 
     /// The mounted volumes under /Volumes that files are kept on (diskReport's rules), never waiting on a share; whether
-    /// a local one is external comes from Disk Arbitration, never from the volume (asking it counts as reading it).
+    /// a local one is external and fixed (not removable media like an SD card) comes from Disk Arbitration, never from
+    /// the volume (asking it counts as reading it).
     static func volumes() -> [Volume] {
         mountedFileSystems().compactMap { st in
             let block = Int64(st.f_bsize)
@@ -147,7 +171,7 @@ enum CacheFolder {
                                     readOnly: st.f_flags & UInt32(MNT_RDONLY) != 0, browsable: st.f_flags & UInt32(MNT_DONTBROWSE) == 0)
             guard facts.path.hasPrefix("/Volumes/"), let report = diskReport(facts) else { return nil }
             let local = st.f_flags & UInt32(MNT_LOCAL) != 0 && report["network"] as? Bool != true
-            return Volume(path: facts.path, bytes: facts.totalBytes, external: local && volumeIsInternal(at: facts.path) == false)
+            return Volume(path: facts.path, bytes: facts.totalBytes, external: local && volumeIsFixedExternal(at: facts.path))
         }
     }
 }

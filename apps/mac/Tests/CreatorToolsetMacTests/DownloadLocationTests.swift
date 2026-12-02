@@ -117,8 +117,9 @@ final class DownloadLocationTests: XCTestCase {
         }
         XCTAssertFalse(settle(volumes: [], free: { _ in 1 << 40 }))
         XCTAssertFalse(settle(used: [], free: { _ in 1 << 40 }))   // a disk this app doesn't read yet: never picked
-        XCTAssertFalse(settle(free: { _ in 150 }))   // each fits, both don't: nothing taken, nothing moved
+        XCTAssertFalse(settle(free: { _ in 150 }))   // each fits, both don't: nothing taken, nothing moved, no empty folder left
         XCTAssertNil(d.string(forKey: DownloadLocation.key))
+        XCTAssertFalse(fm.fileExists(atPath: to.path))
         XCTAssertTrue(fm.fileExists(atPath: a.path) && fm.fileExists(atPath: b.path))
 
         // taken; the second server's move fails (its disk filled meanwhile): the first is there, the second stays put
@@ -138,5 +139,32 @@ final class DownloadLocationTests: XCTestCase {
         XCTAssertEqual(d.string(forKey: DownloadLocation.key), to.path)
         XCTAssertFalse(fm.fileExists(atPath: c.path))
         XCTAssertFalse(settle(free: { _ in 1 << 40 }))   // nothing left to move
+    }
+
+    func testCameraCardsAreNeverPickedAsCacheOrDownloadDisk() throws {
+        let base = ProcessInfo.processInfo.environment["CT_SCRATCH_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let root = base.appendingPathComponent("camera-card-tests/\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        // A volume whose only used paths are under DCIM / PRIVATE/M4ROOT is never nominated even if external=true.
+        let card = CacheFolder.Volume(path: "/Volumes/SD_Card", bytes: 512_000)
+        XCTAssertNil(CacheFolder.largest([card], used: ["/Volumes/SD_Card/DCIM/DJI_001"]))
+        XCTAssertNil(CacheFolder.largest([card], used: ["/Volumes/SD_Card/PRIVATE/M4ROOT/CLIP"]))
+
+        // A real directory with a top-level DCIM folder is never picked when only its root or DCIM path was used,
+        // and DownloadLocation.settle never creates Creator Toolset Downloads on it.
+        let cardDir = root.appendingPathComponent("SD_Card", isDirectory: true)
+        try fm.createDirectory(at: cardDir.appendingPathComponent("DCIM/DJI_001"), withIntermediateDirectories: true)
+        let cardVol = CacheFolder.Volume(path: cardDir.path, bytes: 512_000)
+        XCTAssertNil(CacheFolder.largest([cardVol], used: [cardDir.path, cardDir.appendingPathComponent("DCIM/DJI_001").path]))
+
+        let d = suite()
+        XCTAssertFalse(DownloadLocation.settle(defaults: d, volumes: { [cardVol] }, used: [cardDir.path], mounted: [], relays: [], free: { _ in 1 << 40 }))
+        XCTAssertNil(d.string(forKey: DownloadLocation.key))
+        XCTAssertFalse(fm.fileExists(atPath: cardDir.appendingPathComponent(DownloadLocation.defaultName).path))
+
+        // A fixed external SSD that holds a dedicated non-card folder (e.g. Footage) is still picked even if an old DCIM backup exists at its root.
+        XCTAssertEqual(CacheFolder.largest([cardVol], used: [cardDir.appendingPathComponent("Footage").path]), cardVol)
     }
 }

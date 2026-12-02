@@ -72,7 +72,7 @@ import { thisMacDevice } from "@/lib/providers";
 import { LibrarySettings, needsAttention } from "./library/LibrarySettings";
 import { useLibraryDrop } from "./library/LibraryDrop";
 import { EmptyDrop } from "./library/EmptyDrop";
-import { CantRead, lookForNew, lookedLine, useWaitingFolders } from "./library/Import";
+import { CantRead, isServerHere, lookForNew, lookedLine, useWaitingFolders } from "./library/Import";
 import { repairPictures, repairStrips } from "@/lib/onMac";
 import { SourceMediaItems } from "./library/SourceMediaItems";
 import { useOrganize } from "./library/Organize";
@@ -428,9 +428,11 @@ export default function LibraryPage() {
 
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
   // setting says so (Library settings and Settings → Media Library, UploadSelect)
+  const serverKind = useAuth((s) => s.kind);
+  const serverHere = isServerHere(serverKind, watch);
   const upload = useRef(library ? uploadSent(library.settings) : "none");
   upload.current = library ? uploadSent(library.settings) : "none";
-  const macRemote = !!thisMacBridge() && !watch?.allowed;
+  const macRemote = !!thisMacBridge() && !serverHere;
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
   // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
   const { add: addFilesRaw, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
@@ -453,7 +455,7 @@ export default function LibraryPage() {
 
   const saved = (l: LibrarySummary) => setLibraries((all) => all?.map((x) => (x.id === l.id ? l : x)) ?? all);
   const organize = useOrganize({ onSaved: saved, setFolders: folderList.set });
-  const drop = useLibraryDrop({ library, ignore: DRAG, readsFolders: !!watch?.allowed, addFiles, onError: setError });
+  const drop = useLibraryDrop({ library, ignore: DRAG, readsFolders: serverHere, addFiles, onError: setError });
 
   const create = async () => {
     try {
@@ -1057,7 +1059,6 @@ export default function LibraryPage() {
   // the Upload button's handler: the page's button, its right-click menu and the first screen's second way all call it
   const chooseFiles = () => picker.current?.click();
   const [instagramOpen, setInstagramOpen] = useState(false);
-  const serverKind = useAuth((s) => s.kind);
   // on This Mac, or where this Mac's files are indexed where they are, nothing is uploaded: the button doesn't say it is
   const addWord = serverKind === "mac" || onMac ? "Add files" : "Upload";
   const mayAdd = !!library && (!readOnly || (!!library.canAdd && (!me || canChange(me, "media")))) && !trash;
@@ -1065,7 +1066,7 @@ export default function LibraryPage() {
   const instagramAdd = mayAdd && me?.role === "admin" && serverKind !== "cloud";
   // Look for new files (the ⋯ menu): the server reads this computer's folders itself (This Mac, the owner), or the Mac
   // app reads its own Source media folders for a server elsewhere (the owner, or a member who may add, on their computer)
-  const serverReads = !!watch?.allowed;
+  const serverReads = !!watch?.allowed && !macRemote;
   const canLook = !!library && mayAdd && (serverReads ? !!watch : !!thisMacBridge() && !!thisMacDevice());
   const [lookLine, setLookLine] = useState<string | null>(null);
   const lookDone = useRef(0);
