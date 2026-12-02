@@ -2800,6 +2800,7 @@ function cancel(id: string): void {
   aborts.delete(id);
   dropTask("post-media", id);
   jobUsers.delete(id);
+  jobAi.delete(id);
   jobKinds.delete(id);
   jobOpts.delete(id);
   followUps.delete(id);

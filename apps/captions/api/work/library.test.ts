@@ -884,4 +884,29 @@ describe("transcribe reads the server original when no local copy or proxy exist
       await writeBalance("tiny", { on: true, weights: {} });
     }
   });
+
+  it("upgrades a Mac placeholder probe on transcribe only when reading the original, never from a downloaded proxy", async () => {
+    const file = camera("tiny-tx-probe.mp4");
+    const placeholder = { duration: 2, width: 1920, height: 1080, fps: 30, rotation: 0, format: "", vcodec: "mac", pixFmt: "", acodec: "" };
+    const basePkg: LibraryPackage = {
+      v: WORK_V,
+      job: { id: 1, kind: "transcribe", versionId: "ver_tx_probe", libraryId: "lib_p", actor: "tiny", claim: "c1" },
+      file: { id: "ver_tx_probe", title: "tiny-tx-probe.mp4", bytes: statSync(file).size, path: file },
+      probe: placeholder,
+      have: [],
+    };
+    const fakeHear = async () => ({ provider: "deepgram", language: "en", segments: [{ start: 0, end: 1, text: "hi" }], words: [{ w: "hi", s: 0, e: 1 }] });
+
+    const origDir = path.join(dir, "tx-probe-orig");
+    mkdirSync(origDir, { recursive: true });
+    const fromOriginal = await makeDerived(basePkg, file, origDir, fakeHear, undefined, true);
+    expect(fromOriginal.transcript?.words).toHaveLength(1);
+    expect(fromOriginal.probe).toMatchObject({ vcodec: "h264", acodec: "aac", width: 1920, height: 1080 });
+
+    const proxyDir = path.join(dir, "tx-probe-proxy");
+    mkdirSync(proxyDir, { recursive: true });
+    const fromProxy = await makeDerived(basePkg, file, proxyDir, fakeHear, undefined, false);
+    expect(fromProxy.transcript?.words).toHaveLength(1);
+    expect(fromProxy.probe).toBeUndefined();
+  }, 60_000);
 });

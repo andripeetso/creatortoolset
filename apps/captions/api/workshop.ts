@@ -2104,9 +2104,10 @@ async function sessionRecord(meta: SessionMeta, user: SessionUser) {
 
 workshopApp.get("/availability", async (c) => {
   const user = c.get("user");
+  const own = aiScope.getStore();
   // mac: whether the Mac this account's Workshop replies run on is reachable (its own, or the workspace's)
-  const route = routeFor(user.username, user.role === "admin", "workshop");
-  return c.json({ ai: aiOn(user), research: researchFor(user), library: await libraryCountFor(user), ...(route ? { mac: isOnline(route.device) } : {}) });
+  const route = routeFor(user.username, user.role === "admin", "workshop", own);
+  return c.json({ ai: aiOn(user), research: researchFor(user, own), library: await libraryCountFor(user), ...(route ? { mac: isOnline(route.device) } : {}) });
 });
 
 /**

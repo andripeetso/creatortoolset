@@ -44,4 +44,30 @@ describe("the Workshop banner agrees with Settings → Providers", () => {
     expect(banner("jordan", "team")).toBe(false);
     expect(providers("jordan", "team")).toBe(false);
   });
+
+  it("GET /availability reflects aiScope for research capability instead of the saved default provider", async () => {
+    const { Hono } = await import("hono");
+    const { aiScope } = await import("./ai-complete");
+    const { workshopApp } = await import("./workshop");
+    const codex = { id: "codex_alex", driver: "codex" as const, name: "Codex", enabled: true, device: alexMac };
+    await saveSettings({
+      instances: [codex, instance("claude_alex", alexMac)],
+      default: { instance: "codex_alex", model: "gpt-5-codex", effort: "high" },
+      jobs: {},
+    });
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("user" as never, { username: "alex", role: "admin" } as never);
+      return next();
+    });
+    app.route("/", workshopApp);
+
+    const outside = (await (await app.request("/availability")).json()) as { ai: boolean; research: boolean };
+    expect(outside).toMatchObject({ ai: true, research: false });
+
+    const inside = await aiScope.run({ instance: "claude_alex", model: "claude-opus-5-5", effort: "high" }, async () =>
+      (await (await app.request("/availability")).json()) as { ai: boolean; research: boolean },
+    );
+    expect(inside).toMatchObject({ ai: true, research: true });
+  }, 20_000);
 });

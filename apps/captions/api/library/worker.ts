@@ -18,7 +18,7 @@ import { hostsOriginals, hostsProxies, SOUNDS } from "../../contracts/library";
 import { tagSoundType } from "./sfx-type";
 import { farApart, isUnplayable, makeProxy, needsProxy, wantsProxy } from "./media/proxy";
 import { makeSprite, noteStrip, OLD_CELL, strayStrip, watchedAspect } from "./media/sprite";
-import { looksLikeSong, probe, type ProbeSummary } from "./media/probe";
+import { looksLikeSong, mayHaveAudio, probe, type ProbeSummary } from "./media/probe";
 import { placeUnplaced } from "./media/probe";
 import { makeThumb } from "./media/thumb";
 import { makeWave } from "./media/wave";
@@ -769,7 +769,7 @@ async function run(job: JobRow): Promise<void> {
     wakePictures();
   } else if (job.kind === "wave") {
     const file = out("json");
-    await makeWave(await src(), file, !!p.acodec);
+    await makeWave(await src(), file, mayHaveAudio(p));
     await keep("wave", file, `${base}/wave.json`);
   } else if (job.kind === "proxy") {
     // no proxy kept when it would be no smaller than the file: the lighter copy is then the original (lighter above)

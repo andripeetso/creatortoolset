@@ -1250,9 +1250,12 @@ async function workspaceNow(username: string, find: () => Chat | null | undefine
 export const workspaceOfTurn = async (username: string, turn: string | null): Promise<string | undefined> =>
   turn ? workspaceNow(username, () => chatWithTurn(username, turn)) : undefined;
 
+/** Active turn AI overrides (e.g. a scheduled task continuing an existing chat with a different AI), by reply id. */
+const runAi = new Map<string, Selection | undefined>();
+
 /** The AI picked for the chat a reply is written in, for its tools (mcp.ts) and scheduled tasks (automations.ts). */
 export const aiOfTurn = (username: string, turn: string | null): Selection | undefined =>
-  turn ? chatWithTurn(username, turn)?.ai : undefined;
+  turn ? (runAi.has(turn) ? runAi.get(turn) : chatWithTurn(username, turn)?.ai) : undefined;
 
 // a reply that switches workspace (workshop_set_project) takes its chat along: its next tools work there
 onChatMoves((username, turn, id) => {
@@ -2165,6 +2168,7 @@ export async function runInChat(
   else o.cancel?.addEventListener("abort", () => stop.abort(), { once: true });
   const chatId = chat.id; // `chat` may be the open one, whose id changes with a New chat
   runsOf(username).set(reply.id, stop);
+  runAi.set(reply.id, o.ai);
   try {
     // the task's workspace as it is now: one the account can't open any more is their first brand's (workspaceNow)
     const memory = o.workspace ? await workspaceNote(username, await workspaceNow(username, () => chatOf(load(username), chatId))) : undefined;
@@ -2193,6 +2197,7 @@ export async function runInChat(
     Object.assign(messageOf(username, reply.id) ?? {}, { took: Date.now() - reply.at });
     sayLater(username, reply.id);
     runsOf(username).delete(reply.id);
+    runAi.delete(reply.id);
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);

@@ -139,4 +139,40 @@ describe("chat-picked model scope", () => {
     });
     expect(aiFor({ username: "alex", role: "admin" }, "editor", "AI Editor").mac?.provider?.instance).toBe("claude_own");
   });
+
+  it("serveAi routes both text and preferKey vision calls through edit.ai instead of Settings default or an Anthropic API key", async () => {
+    const { Hono } = await import("hono");
+    const { aiScope } = await import("./ai-complete");
+    const { relayRoutes } = await import("./lib/mac-claude");
+    const { homeOf } = await import("./library/access");
+    const { createEdit } = await import("./editor/store");
+    const { serveAi } = await import("./work/serve");
+
+    saveMyKey("alex", "ANTHROPIC_API_KEY", "sk-ant-should-not-be-used");
+    const picked = { instance: "ag_alex", model: "gemini-4-neon", effort: "high" as const };
+    const edit = await aiScope.run(picked, () => createEdit("alex", { title: "Picked-model edit" }, true, undefined, homeOf("alex")));
+    expect(edit?.ai).toEqual(picked);
+
+    const relay = new Hono();
+    relay.route("/relay", relayRoutes(() => alexMac));
+    const answerNext = async () => {
+      const waitRes = await relay.request("/relay/wait", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const req = (await waitRes.json()) as { id: string; instance?: string; driver?: string; model?: string };
+      await relay.request(`/relay/${req.id}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "ok" }) });
+      return req;
+    };
+
+    const job = { version_id: `${edit!.id}:`, actor: "alex" } as Parameters<typeof serveAi>[0];
+
+    const [textRes, textProv] = await Promise.all([serveAi(job, { system: "s", user: "u", job: "editor" }), answerNext()]);
+    expect(textRes).toMatchObject({ text: "ok", mac: true });
+    expect(textProv).toMatchObject({ instance: "ag_alex", driver: "antigravity", model: "gemini-4-neon" });
+
+    const [visionRes, visionProv] = await Promise.all([
+      serveAi(job, { system: "s", user: "u", job: "analyzer", images: [{ jpegBase64: "AA==" }], preferKey: true }),
+      answerNext(),
+    ]);
+    expect(visionRes).toMatchObject({ text: "ok", provider: "ag_alex", mac: true });
+    expect(visionProv).toMatchObject({ instance: "ag_alex", driver: "antigravity", model: "gemini-4-neon" });
+  }, 20_000);
 });

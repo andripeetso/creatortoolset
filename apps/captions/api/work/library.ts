@@ -68,11 +68,11 @@ export const GIVE_UP_MS = (300 - 60) * 1000;
  * Makes what `lib` asks for from `src` into `dir`; `hear` turns a transcript's sound into its words (the server's /hear).
  * `signal`: the job's; each ffmpeg or ffprobe it starts is killed when it aborts (media/run.ts spawnKillable).
  */
-export function makeDerived(lib: LibraryPackage, src: string, dir: string, hear?: (sound: string) => Promise<LibraryTranscript>, signal?: AbortSignal): Promise<Made> {
-  return signal ? withSignal(signal, () => derive(lib, src, dir, hear)) : derive(lib, src, dir, hear);
+export function makeDerived(lib: LibraryPackage, src: string, dir: string, hear?: (sound: string) => Promise<LibraryTranscript>, signal?: AbortSignal, isOriginal = true): Promise<Made> {
+  return signal ? withSignal(signal, () => derive(lib, src, dir, hear, isOriginal)) : derive(lib, src, dir, hear, isOriginal);
 }
 
-async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sound: string) => Promise<LibraryTranscript>): Promise<Made> {
+async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sound: string) => Promise<LibraryTranscript>, isOriginal = true): Promise<Made> {
   const out = (name: string) => path.join(dir, name);
   const kind = lib.job.kind;
   if (kind === "send") {
@@ -125,7 +125,7 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
     const wav = lib.audio !== "m4a";
     const sound = out(wav ? "sound.wav" : "sound.m4a");
     await cutSound(sound, src, soundArgs(wav));
-    const realProbe = isMacPlaceholderProbe(p) ? await probe(src).catch(() => undefined) : undefined;
+    const realProbe = isOriginal && isMacPlaceholderProbe(p) ? await probe(src).catch(() => undefined) : undefined;
     return { files: {}, transcript: await hear(sound), ...(realProbe ? { probe: realProbe as unknown as Record<string, unknown> } : {}) };
   }
   throw new Error(`No library job ${kind} on this computer`);
@@ -277,6 +277,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       await pipeline(Readable.fromWeb(res.body as never), counter(lib.original.bytes, progress), createWriteStream(src), { signal: ctl.signal });
       if (sizeOf(src) !== lib.original.bytes) throw new Error(`${lib.file.title} came incomplete`);
     }
+    const isOriginal = !!src;
     const light = async (_v: string, init?: RequestInit) => heardFrom(await c.raw(`${base}/light`, init)) ?? new Response(null, { status: 503 });
     src ??= (await resolveFiles({ files: [lib.file] }, { folders: [], get: light, signal: ctl.signal, progress }))[lib.file.id]!;
     if (!(await mayReadHere(src, own))) throw new Error(`${lib.file.title} is not a media file on a share this computer reads`);
@@ -295,7 +296,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       const said = (await res.json().catch(() => ({}))) as LibraryTranscript & { error?: string };
       if (!res.ok) throw new Error(said.error ?? `The server could not hear it (${res.status})`);
       return said;
-    }, ctl.signal);
+    }, ctl.signal, isOriginal);
     ctl.signal.throwIfAborted();
     // Upload off: the proxy stays in this computer's cache (kept.json) and nothing of it is sent
     let keptProxy: boolean | undefined;
