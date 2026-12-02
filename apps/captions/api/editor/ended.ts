@@ -112,6 +112,7 @@ export function runEnded(job: JobRow): void {
     if (waits) emitEvent("waiting", { owner: who, kind: end.status === "failed" ? "failed" : "review", title: edit.name ?? "Edit", headline: waits, path: `/editor/${edit.id}`, ...(edit.projectId ? { workspace: edit.projectId } : {}) });
     // said already for the draft that went to Review: the other cards end without a second line
     workEnded(who, `edit:${edit.id}`, filed ? { status: end.status, detail: end.detail, redone: end.redone } : end);
+    emitEvent("editor.changed", { edit: edit.id });
   } catch (e) {
     console.error("[editor] ending:", e);
   }
@@ -121,6 +122,7 @@ export function runEnded(job: JobRow): void {
 export function editStopped(editId: string): void {
   const edit = readEdit(editId);
   if (edit) workEnded(edit.createdBy, `edit:${editId}`, { status: "stopped", detail: "Stopped" });
+  emitEvent("editor.changed", { edit: editId });
 }
 
 // an edit's cards run while a step of it is queued or running (assistant.ts sweepWork). An edit this store doesn't

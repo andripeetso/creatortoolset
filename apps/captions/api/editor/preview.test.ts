@@ -276,11 +276,15 @@ describe("AI Editor preview", () => {
     expect(readFiled(e.id, filed.assetId, 2)).toEqual({ variant: "v1", timeline: timeline() });
     expect(readFiled(e.id, "../../etc", 2)).toBeNull();
 
-    // timeline edits cut into that timeline render as the next version: the second shot out leaves half a second
+    // timeline edits cut into that timeline render as the next version: the second shot out leaves half a second,
+    // and rejecting v2 before filing v3 resets approval back to needs_review
+    await setApproval(filed.assetId, "rejected", "mem-a");
     const cut = applyEdits(readFiled(e.id, filed.assetId, 2)!.timeline, [{ key: "V1:15", label: "Second shot", remove: true }]);
     await saveDraft(e.id, "v1", { timeline: cut, notes: [] });
     expect((await run("post")).map((j) => j.state)).toEqual(["done", "done", "done"]);
-    const third = (await readMeta(filed.assetId))!.versions[2]!;
+    const thirdMeta = (await readMeta(filed.assetId))!;
+    expect(thirdMeta.approval.status).toBe("needs_review");
+    const third = thirdMeta.versions[2]!;
     expect(third).toMatchObject({ n: 3, status: "ready", timelineFile: "v1-3.view.json" });
     expect(Math.abs(third.duration - 0.5)).toBeLessThanOrEqual(1 / 30 + 0.03);
     expect(readDraft(e.id, "v1")!.timeline.tracks.V1.items).toHaveLength(1);

@@ -44,7 +44,9 @@ import { onChatMoves, resolveProjectId, workspaceScope } from "./lib/workshop/wo
 import { readWorkPrefs, writeWorkPrefs } from "./work-prefs";
 import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
-import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView } from "../contracts/assistant";
+import { onEvent } from "./lib/events";
+import { readMetaSync } from "./review";
+import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView, AssistantWork, CutState } from "../contracts/assistant";
 
 /**
  * The in-app assistant (the dock, src/components/assistant): an account's chats (the dock's open one and the earlier
@@ -87,6 +89,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
 - editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is editor_feedback on that edit, never a new edit: it keeps that edit's footage, notes and Review video. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. The user's notes on a cut go to editor_feedback in their own words, never into the brief: the next version is made from the last one. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
+- When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
 - schedule_task, list_scheduled_tasks, run_scheduled_task_now and delete_scheduled_task: scheduled tasks. A task is a prompt the user's AI runs on its own on a schedule (at a time on chosen weekdays, once at a date and time, or every few minutes or hours), and each run posts the prompt and its answer in an assistant chat: by default this chat. When the user asks for something to happen regularly or later, make one; say the next run, and that they can change it in Settings, Scheduled tasks.
 - navigate opens a page of the app for the user, given as a relative path such as /workshop. It can put these dialogs up for them to fill in: /settings/providers?add=1 (add an AI), /settings/connectors?add=<instagram|facebook|youtube|tiktok|x> (add a social account), /settings/devices?add=1 (add a computer) or ?phone=1 (a phone), /?setup=helper (in the app on the computer that should help: set it up to help with heavy work, its shared drives and a test run), /settings/automations?add=1 (a new scheduled task), /projects?add=1 (a new workspace), /settings/team?add=1 (invite someone, on a team's server).
@@ -1097,6 +1100,105 @@ const providerOf = (route: Route | null): AssistantProvider => (!route ? "none" 
 const TOOL_DRIVERS: string[] = ["claude", "codex", "gemini", "grok", "antigravity"];
 export const hasTools = (route: Route | null) => !!route && TOOL_DRIVERS.includes(route.instance.driver);
 
+type Cut = NonNullable<AssistantMedia["cut"]>;
+
+/** Parse an edit id (and optional variant) from a cut card's `/editor/<id>/<variant>` link. */
+function cutEdit(cut: Cut, meta?: ReturnType<typeof readMetaSync>): { editId: string; variant?: string } | null {
+  const m = cut.editor ? /^\/editor\/([^/?#]+)(?:\/([^/?#]+))?/.exec(cut.editor) : null;
+  if (m) return { editId: decodeURIComponent(m[1]!), ...(m[2] ? { variant: decodeURIComponent(m[2]) } : {}) };
+  const draft = meta?.versions.find((v) => v.n === cut.n)?.draft;
+  return draft ? { editId: draft.edit, variant: draft.name } : null;
+}
+
+/** True while an edit (or this variant of it) has queued or running jobs in SQLite. */
+function editBusy(editId: string, variant?: string): boolean {
+  try {
+    const db = libraryDb();
+    if (variant) {
+      return !!db
+        .prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running') AND (version_id = ? OR version_id = ?) LIMIT 1")
+        .get(editId, `${editId}:`, `${editId}:${variant}`);
+    }
+    return !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running') LIMIT 1").get(editId);
+  } catch {
+    return false;
+  }
+}
+
+/** True when a running work card in a later message belongs to this edit (and not solely to another variant's review card). */
+function workForCut(w: AssistantWork, editId: string, variant?: string): boolean {
+  if (w.status !== "running" || !cardOf(w.id, `edit:${editId}`)) return false;
+  const rev = /^edit:[^:]+:review:(.+)$/.exec(w.id);
+  return !rev || !variant || rev[1] === variant;
+}
+
+/**
+ * Computes live state (`replaced`, `updating`, `rejected`, `changes`, `approved`, `removed`) on every ready cut card
+ * without mutating the stored chat messages. Reads Review metadata and edit_jobs lazily and memoizes per call.
+ */
+export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[] {
+  if (!messages.some((m) => m.media?.some((v) => v.cut))) return messages;
+  const metas = new Map<string, ReturnType<typeof readMetaSync>>();
+  const metaOf = (asset: string) => {
+    if (!metas.has(asset)) metas.set(asset, readMetaSync(asset));
+    return metas.get(asset) ?? null;
+  };
+  const busyMap = new Map<string, boolean>();
+  const busyOf = (editId: string, variant?: string) => {
+    const key = `${editId}:${variant ?? ""}`;
+    if (!busyMap.has(key)) busyMap.set(key, editBusy(editId, variant));
+    return busyMap.get(key)!;
+  };
+  // highest version number seen in this chat per Review asset
+  const chatLatest = new Map<string, number>();
+  for (const m of messages) {
+    for (const v of m.media ?? []) {
+      if (v.cut) chatLatest.set(v.cut.asset, Math.max(chatLatest.get(v.cut.asset) ?? 0, v.cut.n));
+    }
+  }
+  return messages.map((m, i) => {
+    if (!m.media?.some((v) => v.cut)) return m;
+    const after = messages.slice(i + 1);
+    const media = m.media.map((v) => {
+      if (!v.cut) return v;
+      const cut = v.cut;
+      const meta = metaOf(cut.asset);
+      const ed = cutEdit(cut, meta);
+      const metaLatest = meta ? Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n)) : 0;
+      const latest = Math.max(metaLatest, chatLatest.get(cut.asset) ?? 0);
+      const updating = !!ed && (busyOf(ed.editId, ed.variant) || after.some((x) => x.work?.some((w) => workForCut(w, ed.editId, ed.variant))));
+      let patch: Partial<Pick<Cut, "state" | "latest" | "rejected">> | null = null;
+      if (meta?.deletedAt) {
+        patch = { state: "removed" };
+      } else if (latest > cut.n) {
+        patch = { state: "replaced", latest };
+      } else if (updating || meta?.approval?.status === "in_progress") {
+        patch = { state: "updating", ...(meta?.approval?.status === "rejected" ? { rejected: true as const } : {}) };
+      } else if (meta?.approval?.status === "rejected" || meta?.approval?.status === "changes" || meta?.approval?.status === "approved") {
+        patch = { state: meta.approval.status as CutState };
+      }
+      if (!patch) {
+        if (!cut.state && cut.latest === undefined && !cut.rejected) return v;
+        const { state: _s, latest: _l, rejected: _r, ...base } = cut;
+        return { ...v, cut: base };
+      }
+      const { state: _s, latest: _l, rejected: _r, ...base } = cut;
+      return { ...v, cut: { ...base, ...patch } };
+    });
+    return { ...m, media };
+  });
+}
+
+function notifyCutChats(match: (cut: Cut) => boolean): void {
+  for (const [username, conv] of cache) {
+    if (everyChat(conv).some((list) => list.some((m) => m.media?.some((v) => v.cut && match(v.cut))))) tell(username);
+  }
+}
+
+onEvent("review.approval", ({ asset }) => notifyCutChats((c) => c.asset === asset));
+onEvent("review.version.added", ({ asset }) => notifyCutChats((c) => c.asset === asset));
+onEvent("editor.changed", ({ edit }) => notifyCutChats((c) => cutEdit(c, readMetaSync(c.asset))?.editId === edit));
+
 /**
  * The open chat's view (the dock), or with `chat` that chat's (GET /chats/:id): its messages, and the key box only when
  * a reply in it asked (the open view shows the box whoever asked, as before). A chat's view lists no earlier chats: GET /chats does.
@@ -1114,7 +1216,7 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
     provider: providerOf(route),
     aiName: route?.instance.name ?? "",
     tools: hasTools(route),
-    messages: (chat ?? conv).messages.slice(-80),
+    messages: enrichMessages((chat ?? conv).messages.slice(-80)),
     // a chat made by POST /chats shows here once it has a message
     past: chat ? [] : (conv.past ?? []).filter((p) => p.messages.length).map((p) => ({ id: p.id, title: p.title ?? titleOf(p.messages), at: p.messages.at(-1)?.at ?? 0, count: p.messages.length, ...(working(p) ? { working: true as const } : {}), ...(isSettled(conv, p) ? { settled: true as const } : {}) })),
     pending: pending && ask ? { env: pending.env, name: pending.name, why: ask.why } : null,
@@ -1273,6 +1375,23 @@ const asked = (m: AssistantMessage) =>
 /** What a reply started or opened, with its page, so "show me" a few messages later has somewhere to go. */
 const cards = (m: AssistantMessage) => (m.work ?? []).map((w) => `[${w.status === "running" ? "started" : w.status === "failed" ? "failed" : w.status === "stopped" ? "stopped" : "made"}: ${w.title} → ${w.href}]`);
 
+/** A cut's live status in words for the AI prompt, so it sees what the user rejected, what is updating, and what is still active. */
+const cutStatus = (cut: Cut): string => {
+  switch (cut.state) {
+    case "replaced": return `replaced by Draft ${cut.latest}`;
+    case "updating": return `${cut.rejected ? "rejected, " : ""}making Draft ${cut.n + 1}`;
+    case "rejected": return "rejected";
+    case "changes": return "changes requested";
+    case "approved": return "approved";
+    case "removed": return "in trash";
+    default: return "awaiting review";
+  }
+};
+
+/** Ready cuts shown on an earlier message, with their live Review/Editor state. */
+const cuts = (m: AssistantMessage) =>
+  (m.media ?? []).flatMap((v) => (v.cut ? [`[cut: ${v.title} → ${v.href} (${cutStatus(v.cut)})]`] : []));
+
 /** An earlier message's pictures: where the Mac's folder keeps them, or that they are not with this turn (names only). */
 const pictures = (username: string, m: AssistantMessage, folder: boolean): string => {
   const n = m.images?.length ?? 0;
@@ -1283,7 +1402,7 @@ const pictures = (username: string, m: AssistantMessage, folder: boolean): strin
 
 /** An earlier message's attachments: its pictures (where they are, or names only), pastes, videos and folders. */
 const marks = (username: string, m: AssistantMessage, folder: boolean) =>
-  [...cards(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`)].filter(Boolean).join(" ");
+  [...cards(m), ...cuts(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`)].filter(Boolean).join(" ");
 
 /** What came with the newest message, as facts: its files in the folder, the page it was sent from, what was highlighted. */
 function newestFacts(input: TurnInput, msgId: string): string[] {
@@ -1328,12 +1447,11 @@ export const projectLine = (project: { id: string; name: string }) =>
   `The user's current workspace is ${JSON.stringify(project.name.replace(/\s+/g, " ").trim().slice(0, 60))} (id ${project.id}). Work in it unless they name another: give this id to a tool that takes a workspace (the API calls it a project).`;
 
 /** The prompt: the recent messages, what came with the newest one, then the reply it is for. */
-function promptFor(username: string, messages: AssistantMessage[], input?: TurnInput, folder = false): string {
+export function promptFor(username: string, messages: AssistantMessage[], input?: TurnInput, folder = false): string {
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
-  const lines = messages
-    .filter((m) => m.status !== "thinking")
+  const lines = enrichMessages(messages.filter((m) => m.status !== "thinking"))
     .slice(-HISTORY)
-    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m === newest ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
+    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
   const facts = input ? newestFacts(input, newest?.id ?? "") : [];
   return `${lines.join("\n\n")}${facts.length ? `\n\n${facts.join("\n")}` : ""}\n\nAnswer the user's last message.`;
 }

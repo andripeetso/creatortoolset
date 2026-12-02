@@ -109,6 +109,17 @@ export interface AssistantWork {
 }
 
 /**
+ * Live state of a ready cut card in the chat, filled in by GET /api/assistant (never written to disk):
+ * - "replaced": a newer version exists in Review (`latest` is its version number)
+ * - "updating": a newer version is currently being made (`rejected` may also be true when this cut was rejected first)
+ * - "rejected": marked Rejected in Review (by the person or the assistant)
+ * - "changes": Changes requested in Review
+ * - "approved": Approved in Review
+ * - "removed": the Review video is in the trash
+ */
+export type CutState = "replaced" | "updating" | "rejected" | "changes" | "approved" | "removed";
+
+/**
  * A video shown in the chat: src plays it (a same-origin route the signed-in browser can stream, with byte ranges),
  * poster is its still, href the app page that opens it (/review/<id>?v=<n>). duration in seconds.
  */
@@ -122,11 +133,12 @@ export interface AssistantMedia {
   duration?: number;
   /**
    * A cut waiting in Review (an editor's ready line, workEnded `media`): under the player the app's own buttons, never words
-   * sent to the AI: Open in Review (`href`), Open in Editor (`editor`, that version's timeline; no button without it) and,
-   * when `next` is set ("B-roll", "cards"), an "Add <next>" button that POSTs /api/review/assets/<asset>/approval to queue
-   * that pass. Without `next`, final approval stays in Review.
+   * sent to the AI: Open in Review (`href`), Open in Editor (`editor`, that version's timeline; no button without it), Reject
+   * (marks Rejected in Review) and, when `next` is set ("B-roll", "cards"), an "Add <next>" button that POSTs
+   * /api/review/assets/<asset>/approval to queue that pass. Without `next`, final approval stays in Review.
+   * `state`, `latest` and `rejected` are computed live when the chat is read (absent = current version, awaiting review).
    */
-  cut?: { asset: string; n: number; next?: string; editor?: string };
+  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true };
 }
 
 /**

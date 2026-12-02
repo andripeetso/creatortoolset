@@ -1,0 +1,167 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import type { AssistantMessage } from "../contracts/assistant";
+
+const dir = mkdtempSync(path.join(tmpdir(), "assistant-cuts-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "assistant-cuts-test-secret";
+
+const { enrichMessages, promptFor } = await import("./assistant");
+const { readMetaSync, setApproval } = await import("./review");
+const { libraryDb } = await import("./library/db");
+const { enqueueJob } = await import("./library/jobs");
+
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+function seedAsset(opts: {
+  id?: string;
+  name: string;
+  editId: string;
+  variant?: string;
+  versions?: number[];
+  approval?: string;
+}) {
+  const id = opts.id ?? randomUUID();
+  const assetDir = path.join(dir, "review", id);
+  mkdirSync(assetDir, { recursive: true });
+  const meta = {
+    id,
+    name: opts.name,
+    owner: "ana",
+    createdAt: 1000,
+    updatedAt: 1000,
+    approval: { status: opts.approval ?? "needs_review" },
+    versions: (opts.versions ?? [1]).map((n) => ({
+      n,
+      filename: `v${n}.mp4`,
+      size: 100,
+      status: "ready",
+      uploadedAt: 1000 + n,
+      draft: { edit: opts.editId, name: opts.variant ?? "v1" },
+    })),
+    links: [],
+  };
+  writeFileSync(path.join(assetDir, "meta.json"), JSON.stringify(meta));
+  return id;
+}
+
+function moveToTrash(id: string) {
+  const from = path.join(dir, "review", id);
+  const to = path.join(dir, "review", "trash", id);
+  mkdirSync(path.dirname(to), { recursive: true });
+  const meta = readMetaSync(id)!;
+  writeFileSync(path.join(from, "meta.json"), JSON.stringify({ ...meta, deletedAt: Date.now() }));
+  renameSync(from, to);
+}
+
+const cutMsg = (
+  id: string,
+  asset: string,
+  n: number,
+  extra: { editor?: string; title?: string; work?: AssistantMessage["work"] } = {},
+): AssistantMessage => ({
+  id,
+  role: "assistant",
+  text: `Draft ${n} is ready.`,
+  at: 1000,
+  work: extra.work,
+  media: [
+    {
+      id: `review:${asset}:${n}`,
+      kind: "video",
+      title: extra.title ?? `Tiny Acrobatics · Draft ${n}`,
+      src: `/api/review/assets/${asset}/v/${n}/video`,
+      href: `/review/${asset}?v=${n}`,
+      cut: { asset, n, ...(extra.editor ? { editor: extra.editor } : {}) },
+    },
+  ],
+});
+
+describe("enrichMessages and promptFor live cut state", () => {
+  it("marks rejected, changes, approved, updating, replaced, and removed cuts from live Review and Editor state", async () => {
+    const a1 = seedAsset({ name: "Tiny Acrobatics — Video 1", editId: "edit_1" });
+    const a2 = seedAsset({ name: "Tiny Acrobatics — Video 2", editId: "edit_2" });
+    const a3 = seedAsset({ name: "Tiny Acrobatics — Video 3", editId: "edit_3" });
+
+    const base: AssistantMessage[] = [
+      cutMsg("m1", a1, 1, { editor: "/editor/edit_1/v1", title: "Video 1 · Draft 1" }),
+      cutMsg("m2", a2, 1, { editor: "/editor/edit_2/v1", title: "Video 2 · Draft 1" }),
+      cutMsg("m3", a3, 1, { editor: "/editor/edit_3/v1", title: "Video 3 · Draft 1" }),
+    ];
+
+    // Initially all three are active (no state badge/collapse)
+    const initial = enrichMessages(base);
+    expect(initial.map((m) => m.media![0]!.cut!.state)).toEqual([undefined, undefined, undefined]);
+
+    // Reject a1, request changes on a2, approve a3
+    await setApproval(a1, "rejected", "ana");
+    await setApproval(a2, "changes", "ana");
+    await setApproval(a3, "approved", "ana");
+    const afterApproval = enrichMessages(base);
+    expect(afterApproval.map((m) => m.media![0]!.cut!.state)).toEqual(["rejected", "changes", "approved"]);
+    // Stored messages are never mutated
+    expect(base[0]!.media![0]!.cut!.state).toBeUndefined();
+
+    // Enqueueing an edit job for edit_1:v1 marks only a1 as updating (preserving rejected: true),
+    // and does NOT mark edit_1:v2 or edit_2:v1
+    const db = libraryDb();
+    enqueueJob(db, "ana", "edit_1:v1", "draft", "ana", true, "edit_jobs");
+    const afterQueue = enrichMessages(base);
+    expect(afterQueue[0]!.media![0]!.cut).toMatchObject({ state: "updating", rejected: true });
+    expect(afterQueue[1]!.media![0]!.cut!.state).toBe("changes");
+
+    // Per-variant isolation: a card for edit_1:v2 is not marked updating by an edit_1:v1 job
+    const a1v2 = seedAsset({ name: "Tiny Acrobatics — Video 1 alt", editId: "edit_1", variant: "v2" });
+    const altCheck = enrichMessages([cutMsg("m_alt", a1v2, 1, { editor: "/editor/edit_1/v2" })]);
+    expect(altCheck[0]!.media![0]!.cut!.state).toBeUndefined();
+
+    // Once v2 is filed on a1, v1 becomes replaced (latest: 2) even while jobs or old status exist
+    seedAsset({ id: a1, name: "Tiny Acrobatics — Video 1", editId: "edit_1", versions: [1, 2], approval: "needs_review" });
+    const afterV2 = enrichMessages(base);
+    expect(afterV2[0]!.media![0]!.cut).toMatchObject({ state: "replaced", latest: 2 });
+
+    // Trashing a3 marks it removed
+    moveToTrash(a3);
+    const afterTrash = enrichMessages(base);
+    expect(afterTrash[2]!.media![0]!.cut!.state).toBe("removed");
+    expect(readMetaSync(a3)?.deletedAt).toBeTruthy();
+  });
+
+  it("detects replaced and updating from later chat messages even for synthetic assets without disk metadata", () => {
+    const msgs: AssistantMessage[] = [
+      cutMsg("m1", "fake_a1", 1, { editor: "/editor/fake_e1/v1", title: "Clip A · Draft 1" }),
+      cutMsg("m2", "fake_a2", 1, { editor: "/editor/fake_e2/v1", title: "Clip B · Draft 1" }),
+      {
+        id: "m3",
+        role: "assistant",
+        text: "Regenerating Clip B.",
+        at: 2000,
+        work: [{ id: "edit:fake_e2", kind: "edit", title: "Clip B", href: "/editor/fake_e2", status: "running" }],
+      },
+      cutMsg("m4", "fake_a1", 2, { editor: "/editor/fake_e1/v1", title: "Clip A · Draft 2" }),
+    ];
+
+    const out = enrichMessages(msgs);
+    expect(out[0]!.media![0]!.cut).toMatchObject({ state: "replaced", latest: 2 });
+    expect(out[1]!.media![0]!.cut).toMatchObject({ state: "updating" });
+    expect(out[3]!.media![0]!.cut!.state).toBeUndefined();
+  });
+
+  it("includes live cut status marks in promptFor so the assistant sees rejected and active cuts", async () => {
+    const a1 = seedAsset({ name: "Tiny Acrobatics — Hook 1", editId: "edit_p1" });
+    await setApproval(a1, "rejected", "ana");
+    const a2 = seedAsset({ name: "Tiny Acrobatics — Hook 2", editId: "edit_p2" });
+
+    const prompt = promptFor("ana", [
+      cutMsg("m1", a1, 1, { title: "Hook 1 · Draft 1" }),
+      cutMsg("m2", a2, 1, { title: "Hook 2 · Draft 1" }),
+      { id: "u1", role: "user", text: "Let's tighten the intro.", at: 2000 },
+    ]);
+
+    expect(prompt).toContain(`[cut: Hook 1 · Draft 1 → /review/${a1}?v=1 (rejected)]`);
+    expect(prompt).toContain(`[cut: Hook 2 · Draft 1 → /review/${a2}?v=1 (awaiting review)]`);
+  });
+});

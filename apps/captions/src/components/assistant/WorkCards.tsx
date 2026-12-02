@@ -6,41 +6,108 @@ import { cn } from "@/lib/utils";
 import { WORK_ICONS } from "./work-icons";
 
 
+/** Extract an edit id from a running edit card (`edit:<id>` or `edit:<id>:...`). */
+function runningEditId(w: AssistantWork): string | null {
+  if (w.kind !== "edit" || w.status !== "running") return null;
+  const m = /^edit:([^:]+)/.exec(w.id);
+  return m?.[1] ?? null;
+}
+
+function WorkCardRow({ w }: { w: AssistantWork }) {
+  const navigate = useNavigate();
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState("");
+  const Icon = WORK_ICONS[w.kind] ?? Link2;
+  const external = /^https?:\/\//.test(w.href);
+  const editId = runningEditId(w);
+
+  const stop = async () => {
+    if (!editId) return;
+    setStopping(true);
+    setError("");
+    try {
+      const r = await fetch(`/api/editor/${encodeURIComponent(editId)}/stop`, { method: "POST" });
+      if (!r.ok) {
+        const j = (await r.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(j?.error || "Could not stop edit");
+      }
+    } catch (e) {
+      setStopping(false);
+      setError((e as Error).message);
+    }
+  };
+
+  const open = (e: React.MouseEvent) => {
+    // in the app: move there with the dock still open (a modified click still opens a tab)
+    if (external || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(w.href);
+  };
+
+  if (editId) {
+    return (
+      <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
+        <div className="flex items-center gap-2 rounded-xl border border-border bg-background/60 pr-2.5 transition-colors hover:bg-muted">
+          <a
+            href={w.href}
+            onClick={open}
+            className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+            title="Open"
+          >
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+              <Icon className="size-3.5" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
+              {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
+            </span>
+          </a>
+          <button
+            type="button"
+            disabled={stopping}
+            onClick={() => void stop()}
+            className="shrink-0 rounded-full border border-border bg-background px-2.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60"
+            title="Stop edit"
+          >
+            {stopping ? "Stopping" : "Stop"}
+          </button>
+          <Status status={w.status} />
+        </div>
+        {error && <p className="mt-1 px-1 text-xs text-destructive">{error}</p>}
+      </li>
+    );
+  }
+
+  return (
+    <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
+      <a
+        href={w.href}
+        {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
+        onClick={open}
+        className="flex items-center gap-2.5 rounded-xl border border-border bg-background/60 px-3 py-2 text-left transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+        title={external ? "Open in a new tab" : "Open"}
+      >
+        <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          <Icon className="size-3.5" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
+          {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
+        </span>
+        <Status status={w.status} />
+      </a>
+    </li>
+  );
+}
+
 /** What the reply started or opened (a Workshop session, an edit, a link): a card each, the whole card opens it. */
 export function WorkCards({ work, className }: { work?: AssistantWork[]; className?: string }) {
-  const navigate = useNavigate();
   if (!work?.length) return null;
   return (
     <ul className={cn("my-1.5 space-y-1.5", className)}>
-      {work.map((w) => {
-        const Icon = WORK_ICONS[w.kind] ?? Link2;
-        const external = /^https?:\/\//.test(w.href);
-        return (
-          <li key={w.id} className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
-            <a
-              href={w.href}
-              {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
-              onClick={(e) => {
-                // in the app: move there with the dock still open (a modified click still opens a tab)
-                if (external || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-                e.preventDefault();
-                navigate(w.href);
-              }}
-              className="flex items-center gap-2.5 rounded-xl border border-border bg-background/60 px-3 py-2 text-left transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
-              title={external ? "Open in a new tab" : "Open"}
-            >
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                <Icon className="size-3.5" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
-                {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
-              </span>
-              <Status status={w.status} />
-            </a>
-          </li>
-        );
-      })}
+      {work.map((w) => (
+        <WorkCardRow key={w.id} w={w} />
+      ))}
     </ul>
   );
 }

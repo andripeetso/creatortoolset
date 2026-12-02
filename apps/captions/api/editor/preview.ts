@@ -544,8 +544,8 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   if (!added) throw new Error("Could not file the preview in Review");
   // the cut's sound in parts, for Review's voice controls (voice-mix.ts): a nicety, never a reason not to file
   await fileStems(edit, variant, timeline, added.meta.id, added.n).catch((e) => console.warn(`[editor] stems ${edit.id} ${variant}: ${e}`));
-  // a new cut after Approve (its next pass) or Request changes waits for review again, as the new version it is
-  if (added.n > 1 && (added.meta.approval.status === "approved" || added.meta.approval.status === "changes")) await setApproval(added.meta.id, "needs_review", ownerOf(edit));
+  // a new cut after Approve (its next pass), Request changes, Reject, or In progress waits for review again, as the new version it is
+  if (added.n > 1 && ["approved", "changes", "rejected", "in_progress"].includes(added.meta.approval.status)) await setApproval(added.meta.id, "needs_review", ownerOf(edit));
   // the timeline this version shows: kept as it is now (a later cut of the draft doesn't change what this version's keys name)
   await saveFiled(edit.id, added.meta.id, added.n, { variant, timeline });
   const db = libraryDb();

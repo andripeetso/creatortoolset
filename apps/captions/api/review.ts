@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { createWriteStream, existsSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -282,6 +282,19 @@ export async function readMeta(id: string): Promise<Meta | null> {
   } catch {
     return null;
   }
+}
+
+/** Synchronous read of an asset's metadata (checking the trash when moved there), for live chat card states. */
+export function readMetaSync(id: string): Meta | null {
+  if (!UUID.test(id)) return null;
+  for (const file of [metaPath(id), path.join(trashDir(id), "meta.json")]) {
+    try {
+      return JSON.parse(readFileSync(file, "utf-8")) as Meta;
+    } catch {
+      // try next location
+    }
+  }
+  return null;
 }
 
 export async function readComments(id: string): Promise<Comment[]> {
@@ -1711,15 +1724,18 @@ reviewApp.delete("/assets/:id", async (c) => {
 /** Into the trash as it is; its share link stops working until it's restored. */
 async function trashAsset(id: string): Promise<void> {
   for (const [key, child] of children) if (key.startsWith(`${id}/`)) child.kill("SIGKILL");
+  let owner = "";
   await withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return;
+    owner = meta.owner;
     if (meta.share) await rm(linkPath(meta.share.token), { force: true });
     await mkdir(path.join(ROOT, "trash"), { recursive: true });
     await rename(assetDir(id), trashDir(id));
     await writeJson(path.join(trashDir(id), "meta.json"), { ...meta, deletedAt: Date.now() });
   });
   await syncLibrary(id);
+  if (owner) emitEvent("review.approval", { asset: id, owner, status: "removed" });
 }
 
 // ---------- trash ----------
@@ -1772,6 +1788,7 @@ reviewApp.post("/trash/:id/restore", async (c) => {
   });
   if (!restored) return c.json({ error: "Already restored" }, 409);
   await syncLibrary(m.id);
+  emitEvent("review.approval", { asset: m.id, owner: m.owner, status: m.approval.status });
   return c.json(publicAsset(m, true));
 });
 
@@ -2305,12 +2322,16 @@ export async function notifyWorkshopOwner(owner: string, note: { kind: "producin
 }
 
 /** Sets a video's approval. With `only`, the move happens only when the video is in that status now. */
-export function setApproval(id: string, status: Approval, by: string, only?: Approval): Promise<Meta | null> {
-  return updateMeta(id, (m) => {
+export async function setApproval(id: string, status: Approval, by: string, only?: Approval): Promise<Meta | null> {
+  let moved = false;
+  const meta = await updateMeta(id, (m) => {
     if (only && m.approval.status !== only) return;
     if (!canMove(APPROVAL_MOVES, m.approval.status, status)) return;
     m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
+    moved = true;
   });
+  if (moved && meta) emitEvent("review.approval", { asset: meta.id, owner: meta.owner, status });
+  return meta;
 }
 
 /**
@@ -2753,6 +2774,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     });
     if (refused) return c.json({ error: refused[0], code: refused[2] }, refused[1]);
     if (!meta) return c.json({ error: "Not found" }, 404);
+    emitEvent("review.approval", { asset: meta.id, owner: meta.owner, status });
     if (status === "approved") {
       const turn = jobTurn(c.req.header("authorization"));
       const words = typeof body?.words === "string" ? body.words : "";

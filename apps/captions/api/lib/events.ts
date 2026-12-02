@@ -19,6 +19,10 @@ export interface CoreEvents {
   "review.changes": { asset: string; owner: string; by: string };
   /** A Review video's version `n` was approved (its newest when the press named none). `by`: who pressed ("" for a guest on a share link). */
   "review.approved": { asset: string; owner: string; by: string; n: number };
+  /** A Review video's approval status changed, or it moved into or out of the trash: chats showing its cut cards refresh. */
+  "review.approval": { asset: string; owner: string; status: string };
+  /** An Editor edit's jobs started, stopped, or ended: chats showing its cut cards refresh. */
+  "editor.changed": { edit: string };
   "session.published": { id: string; owner: string; from: SessionStatus };
   "session.status": { id: string; owner: string; from: SessionStatus; to: SessionStatus };
   /** Something in a Media Library changed (a piece, an item, a collection, a file): open Finals and Library pages refetch. */

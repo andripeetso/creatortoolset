@@ -1008,8 +1008,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         await json(`/api/editor/${edit}/drafts/${encodeURIComponent(String(a.draft))}/review`, "POST", {});
         return { status: "queued", draft: a.draft };
       }
-      await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.now === true ? { now: true } : {}) });
-      return { status: "queued", from: a.kind, ...(a.now === true ? { now: true } : {}) };
+      const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.now === true ? { now: true } : {}) });
+      return { status: "queued", from: a.kind, ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}) };
     },
     editor_create: async (a) => {
       const gate = await libraryGate(user, jobTurn(auth.get("authorization") ?? undefined));
@@ -1408,7 +1408,7 @@ export function workFor(name: string, a: Args, r: Args): { card: AssistantWork; 
       const toReview = a.kind === "send_to_review";
       return {
         card: {
-          id: `edit:${a.edit}:${toReview ? `review:${a.draft}` : a.kind}`, kind: "edit", title: toReview ? `${a.draft} to Review` : kindTitle(a.kind), href: `/editor/${edit}`,
+          id: `edit:${a.edit}:${toReview ? `review:${a.draft}` : a.kind}`, kind: "edit", title: toReview ? `${a.draft} to Review` : String(r.name || kindTitle(a.kind)), href: `/editor/${edit}`,
           status: "running", detail: toReview ? "Going into Review" : "The Editor is working on it",
         },
       };

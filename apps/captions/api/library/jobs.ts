@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { move, type Moves } from "../../contracts/transition";
 import { BUDGET_STOP } from "../../contracts/service-usage";
+import { emitEvent } from "../lib/events";
 import { mirrorFromOriginal, mirrorTo, ON_ORIGINAL, originalOf } from "./blur-mirror";
 
 /**
@@ -97,6 +98,11 @@ export function enqueueJob(db: DatabaseSync, libraryId: string, versionId: strin
        lease_until = NULL, error = NULL, actor = excluded.actor
      WHERE ${table}.state IN ('failed', 'needs_key'${again ? ", 'done', 'stopped'" : ""})`,
   ).run(libraryId, versionId, kind, actor);
+  if (table === "edit_jobs") {
+    const cut = versionId.indexOf(":");
+    const edit = cut > 0 ? versionId.slice(0, cut) : versionId;
+    if (edit) emitEvent("editor.changed", { edit });
+  }
 }
 
 /**
