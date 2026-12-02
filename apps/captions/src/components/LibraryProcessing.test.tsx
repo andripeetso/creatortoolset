@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LibraryProgress, WatchStatus } from "@contracts/library";
-import { LibraryProgressBar } from "./LibraryProcessing";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ClipStage, LibraryProgressBar } from "./LibraryProcessing";
 
 // The library's processing: one line and a moving bar by default, the steps when the person opens it (remembered), and
 // what waits for them in a few words, said by itself when nothing else runs.
@@ -115,3 +116,14 @@ describe("the library's processing line", () => {
 // replaced (CEO 11-19: no confirm dialog on adding media or a folder; organize offer dropped, Organization is chosen in setup
 // step 4 and Library settings only): "folders dropped together" and "a folder dropped in place" tested useBigFolder's
 // dialog queue, which is gone with it.
+
+describe("ClipStage", () => {
+  it("labels queued and running send jobs cleanly, and leaves pictured clips clean when idle", () => {
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "processing", preparing: { step: "send", running: false } }} />)).toContain("Queued to upload");
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "processing", preparing: { step: "send", running: true } }} />)).toContain("Uploading");
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "processing", preparing: { step: "probe", running: false } }} />)).toContain("Queued");
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "processing" }} />)).toContain("Preparing");
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "processing", thumbUrl: "/t.jpg" }} />)).toBe("");
+    expect(renderToStaticMarkup(<ClipStage card={{ state: "ready", thumbUrl: "/t.jpg", preparing: { step: "transcribe", running: true } }} />)).toContain("Transcribing");
+  });
+});

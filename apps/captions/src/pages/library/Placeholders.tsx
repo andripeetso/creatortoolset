@@ -1,16 +1,20 @@
-import { AlertCircle, Check, MoreHorizontal } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, Clock, Copy, Loader2, MoreHorizontal, Plus, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { aboutTime, aboutUsd } from "@/components/LibraryProcessing";
-import type { AssetCard } from "@contracts/library";
+import { kindOf, type AssetCard } from "@contracts/library";
 import { cn } from "@/lib/utils";
+import { KIND_ICON } from "./ClipCards";
 import { wideShape } from "./Gallery";
 import type { Upload } from "./Uploads";
 
 /**
  * A drop's files as they go in (11-19, the way a photo library fills in): each is a card in the grid at once, a grey
- * frame with its name; waiting, it says Queued; working, a thin bar runs along its foot; added, a green check until the clip's own card takes its place. A
- * failed one has a red mark and Retry; Cancel is in its menu. Above the grid one quiet line counts them, with Cancel
+ * frame with its name and, as soon as it is read, its own picture (12-01; made in the page, lib/onMac.ts thumbOf). Its
+ * state is a frosted chip, edge accent, and picture treatment: waiting, dimmed and desaturated, Queued; working, full
+ * colour with a violet ring, step/percent chip, radial transfer ring when progress is counted, and a bar along its foot;
+ * added, full colour with an emerald ring and check until the clip's own card takes its place; failed, dimmed with a
+ * red wash/ring, "Not added", and Retry. Cancel is in its menu. Above the grid one quiet line counts them, with Cancel
  * all. There is no list of uploads. A card is the size its clip's card will be, so nothing moves when it takes its
  * place (11-19, Andri: "fill the row height"): in the Gallery the file's own shape (tall: a cell, wide: two) once read,
  * the library's usual shape before; in the other views the clip card's frame. It fills its row's height either way.
@@ -34,47 +38,168 @@ const done = (u: Upload) => u.status === "added" || u.status === "duplicate";
 export const placeholderShown = (u: Upload, onPage: (assetId: string) => boolean) =>
   going(u) || u.status === "failed" || (u.status === "added" && !!u.assetId && !onPage(u.assetId));
 
+/** A going card's step, with how far a copy, upload, or local index is (`part`: 0 to 1, null before progress starts). */
+export function stepWords(u: Upload, part: number | null): string {
+  const pct = part === null ? "" : ` ${Math.round(part * 100)}%`;
+  if (u.status === "waiting") return "Queued";
+  if (u.status === "checking") return "Checking";
+  if (u.status === "copying") return `Copying${pct}`;
+  return u.inPlace ? `Adding${pct}` : `Uploading${pct}`;
+}
+
+/** The state chips of a clip's own card (Gallery.tsx): frosted dark pills, white words on the picture in both themes. */
+const CHIP = "absolute left-1.5 top-1.5 flex max-w-[calc(100%-2.25rem)] items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium backdrop-blur-md ring-1";
+const RING_R = 16;
+const RING_C = 2 * Math.PI * RING_R;
+
+/** Translucent circular progress indicator for active copying, uploading, and Mac indexing progress. */
+function TransferRing({ part, copying, inPlace }: { part: number; copying: boolean; inPlace?: boolean }) {
+  const clamped = Math.min(1, Math.max(0, part));
+  const Icon = copying ? Copy : inPlace ? Plus : ArrowUp;
+  return (
+    <div aria-hidden className="pointer-events-none absolute inset-0 flex items-center justify-center">
+      <div className="relative flex h-10 w-10 items-center justify-center rounded-full bg-black/55 backdrop-blur-md ring-1 ring-white/15">
+        <svg className="h-10 w-10 -rotate-90" viewBox="0 0 40 40">
+          <circle cx="20" cy="20" r={RING_R} fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="2.5" />
+          <circle
+            cx="20"
+            cy="20"
+            r={RING_R}
+            fill="none"
+            stroke="rgb(167 139 250)"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeDasharray={RING_C}
+            strokeDashoffset={RING_C * (1 - clamped)}
+            className="transition-[stroke-dashoffset] duration-150"
+          />
+        </svg>
+        <Icon className="absolute h-3.5 w-3.5 text-white" />
+      </div>
+    </div>
+  );
+}
+
 /** `gallery`: the Gallery's cell (its name on the picture, `wide` two cells); else the clip card's frame with the name under it. */
 export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, gallery, wide }: { upload: Upload; onRetry: () => void; onCancel: () => void; onDismiss?: () => void; gallery?: boolean; wide?: boolean }) {
+  const waiting = u.status === "waiting";
+  const active = working(u);
+  const added = done(u);
   const failed = u.status === "failed";
-  // the copy's bytes show how far it is; the other steps run the bar without a length
-  const part = u.status === "copying" || (u.status === "uploading" && !u.inPlace) ? u.sent / Math.max(1, u.file.size) : null;
+  // real progress once the first byte or indexed frame arrives; shimmer while waiting for it or on steps without length
+  const part = (u.status === "copying" || u.status === "uploading") && u.sent > 0 ? Math.min(1, u.sent / Math.max(1, u.file.size)) : null;
+  const pct = part === null ? null : Math.min(100, Math.max(0, Math.round(part * 100)));
+  const Icon = KIND_ICON[kindOf(u.file.name)];
+  const showMenu = going(u) || (failed && (!u.final || !!onDismiss));
   return (
     <div data-placeholder={u.status} className="group relative flex h-full flex-col gap-1.5" title={failed ? u.error : undefined}>
       {/* the clip cards' own frame colour; its height grows to the row's (flex-1), its shape the least */}
       <div
         data-frame
         className={cn(
-          "relative min-h-0 flex-1 overflow-hidden bg-zinc-900 ring-1 ring-zinc-500/20",
+          "relative min-h-0 flex-1 overflow-hidden bg-zinc-900 ring-1 transition-[box-shadow,border-color] duration-300",
           gallery ? (wide ? "aspect-[3/2] rounded-md" : "aspect-[3/4] rounded-md") : "aspect-video rounded-lg",
-          failed && "ring-red-500/60",
+          waiting && "ring-zinc-500/20",
+          active && "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)]",
+          added && "ring-emerald-500/60",
+          failed && "ring-red-500/75",
         )}
       >
-        {gallery && <span className="absolute inset-x-0 bottom-2.5 truncate px-2 text-xs text-zinc-500">{u.file.name}</span>}
-        {working(u) && (
-          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/10" aria-label="Adding">
-            {part === null ? <div className="h-full w-1/3 animate-pulse bg-violet-600" /> : <div className="h-full bg-violet-600 transition-[width]" style={{ width: `${Math.round(part * 100)}%` }} />}
+        {/* out of the frame's flow, so the picture never sizes the card */}
+        {u.thumb ? (
+          <img
+            src={u.thumb}
+            alt=""
+            draggable={false}
+            className={cn(
+              "absolute inset-0 h-full w-full object-cover transition-[opacity,filter] duration-300",
+              waiting && "opacity-45 grayscale brightness-90",
+              active && "opacity-85",
+              failed && "opacity-35 grayscale brightness-75",
+            )}
+          />
+        ) : (
+          <div className={cn("absolute inset-0 flex items-center justify-center text-zinc-500", active && "motion-safe:animate-pulse")}>
+            <Icon className="h-7 w-7" />
           </div>
         )}
-        {/* a card still to start and one already in look alike otherwise, so a drop seemed to run from its middle (11-24) */}
-        {u.status === "waiting" && <span className="absolute left-2 top-2 text-xs text-zinc-500">Queued</span>}
-        {done(u) && <Check aria-label="Added" className="absolute left-2 top-2 h-4 w-4 text-emerald-500" />}
-        {failed && <AlertCircle aria-label="Not added" className="absolute left-2 top-2 h-4 w-4 text-red-500" />}
-        {failed && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-2 text-center">
-            {u.error && <span className="line-clamp-3 text-[11px] font-medium leading-tight text-red-400">{u.error}</span>}
-            {!u.final && (
-              <Button size="sm" variant="secondary" onClick={onRetry}>
-                Retry
-              </Button>
+        {failed && <div aria-hidden className="pointer-events-none absolute inset-0 bg-red-500/15" />}
+        {active && part !== null && <TransferRing part={part} copying={u.status === "copying"} inPlace={u.inPlace} />}
+        {gallery && (
+          <span
+            className={cn(
+              "pointer-events-none absolute inset-x-0 bottom-0 truncate px-2 pt-6 text-xs font-medium",
+              active ? "pb-3" : "pb-2",
+              u.thumb ? "bg-gradient-to-t from-black/85 via-black/40 to-transparent text-white/95" : "text-zinc-500",
+            )}
+          >
+            {u.file.name}
+          </span>
+        )}
+        {active && (
+          <div className="absolute inset-x-0 bottom-0 h-1.5 overflow-hidden bg-black/60" aria-label="Adding">
+            {pct === null ? (
+              <div className="processing-progress-shimmer absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-violet-400 to-transparent" />
+            ) : (
+              <div className="h-full bg-violet-400 transition-[width] duration-150" style={{ width: `${pct}%` }} />
             )}
           </div>
         )}
-        {(going(u) || failed) && (
+        {/* a card still to start and one already in look alike otherwise, so a drop seemed to run from its middle (11-24) */}
+        {waiting && (
+          <span className={cn(CHIP, "bg-black/70 text-white/90 ring-white/15")}>
+            <Clock aria-hidden className="h-3 w-3 shrink-0 text-white/70" />
+            <span className="truncate">Queued</span>
+          </span>
+        )}
+        {active && (
+          <span className={cn(CHIP, "bg-black/75 text-white ring-violet-500/55")}>
+            <Loader2 aria-hidden className="h-3 w-3 shrink-0 motion-safe:animate-spin" style={{ color: "rgb(196 181 253)" }} />
+            <span className="truncate tabular-nums">{stepWords(u, part)}</span>
+          </span>
+        )}
+        {added && (
+          <span className={cn(CHIP, "bg-black/75 text-white ring-emerald-500/50")}>
+            <Check aria-hidden className="h-3 w-3 shrink-0" style={{ color: "rgb(52 211 153)" }} />
+            Added
+          </span>
+        )}
+        {failed && (
+          <span className={cn(CHIP, "bg-black/80 text-white ring-red-500/60")}>
+            <AlertCircle aria-hidden className="h-3 w-3 shrink-0" style={{ color: "rgb(248 113 113)" }} />
+            Not added
+          </span>
+        )}
+        {failed && (!u.final || u.error) && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-2.5 text-center">
+            {!u.final && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={onRetry}
+                className="h-7 gap-1.5 rounded-md bg-black/75 px-2.5 text-xs font-medium text-white backdrop-blur-md ring-1 ring-white/20 hover:bg-black/90"
+              >
+                <RotateCcw aria-hidden className="h-3 w-3" />
+                Retry
+              </Button>
+            )}
+            {u.error && (
+              <span className="line-clamp-3 rounded bg-black/75 px-2 py-1 text-[11px] leading-snug text-white/95 backdrop-blur-md">
+                {u.error}
+              </span>
+            )}
+          </div>
+        )}
+        {showMenu && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="ghost" aria-label={`More for ${u.file.name}`} className="absolute right-1 top-1 h-7 w-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
-                <MoreHorizontal className="h-4 w-4" />
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={`More for ${u.file.name}`}
+                className="absolute right-1.5 top-1.5 h-6 w-6 rounded-md bg-black/65 text-white backdrop-blur-md ring-1 ring-white/15 opacity-0 transition-opacity hover:bg-black/85 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
@@ -85,7 +210,7 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, galle
           </DropdownMenu>
         )}
       </div>
-      {!gallery && <p className="truncate text-xs text-zinc-500">{u.file.name}</p>}
+      {!gallery && <p className="truncate text-xs font-medium text-zinc-600 dark:text-zinc-400">{u.file.name}</p>}
     </div>
   );
 }
@@ -145,3 +270,4 @@ export function ImportOutcome({ line, error, onDismiss }: { line: string; error?
       </button>
     </div>
   );
+}

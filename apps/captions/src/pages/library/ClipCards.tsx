@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { AudioLines, FileText, Image as ImageIcon, Laptop, Video } from "lucide-react";
+import { AudioLines, Clock, FileText, Image as ImageIcon, Laptop, Loader2, Video } from "lucide-react";
 import { SPRITE_FRAMES, type AssetCard, type AssetKind } from "@contracts/library";
 import { ClipStage } from "@/components/LibraryProcessing";
+import { useDropPreview } from "@/lib/drop-thumbs";
 import { libraryBadges } from "@/lib/library-slots";
 import { localThumb } from "@/lib/local-thumbs";
 import { cn } from "@/lib/utils";
@@ -11,6 +12,76 @@ import { Near, ThumbImg } from "./Near";
 /** The Media Library's clips as cards and as list rows (LibraryPage.tsx), and their frames before the list is known. */
 
 export const KIND_ICON: Record<AssetKind, typeof Video> = { video: Video, audio: AudioLines, image: ImageIcon, doc: FileText };
+
+export interface CardTransfer {
+  kind: "queued" | "uploading" | "preparing";
+  label: string;
+}
+
+/**
+ * The upload/processing visual state for a clip's picture frame (GalleryTile, AssetTile, AssetRow).
+ * Matches PlaceholderTile so handing off from a placeholder to a queued/uploading/preparing AssetCard
+ * stays visually continuous, while ready clips and clips that already have their server picture stay clean.
+ */
+export function cardTransferState(a: Pick<AssetCard, "state" | "preparing" | "failed" | "thumbUrl">): CardTransfer | null {
+  if (a.state === "failed" || a.state === "missing" || a.failed?.step === "send") return null;
+  if (a.preparing?.step === "send") {
+    return a.preparing.running ? { kind: "uploading", label: "Uploading" } : { kind: "queued", label: "Queued" };
+  }
+  if (a.state === "processing" && !a.thumbUrl) {
+    if (a.preparing && !a.preparing.running) return { kind: "queued", label: "Queued" };
+    return { kind: "preparing", label: "Preparing" };
+  }
+  return null;
+}
+
+export function transferRingClass(a: Pick<AssetCard, "state" | "failed">, transfer: CardTransfer | null, groupHover = false): string {
+  const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
+  if (active) return groupHover ? "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] group-hover:ring-violet-400" : "ring-violet-500/75 shadow-[0_0_0_1px_rgba(139,92,246,0.22)] hover:ring-violet-400";
+  if (a.state === "failed" || a.failed?.step === "send") return groupHover ? "ring-red-500/70 group-hover:ring-red-400" : "ring-red-500/70 hover:ring-red-400";
+  return groupHover ? "ring-zinc-500/20 group-hover:ring-zinc-400/60" : "ring-zinc-500/20 hover:ring-zinc-400/60";
+}
+
+export function transferImgClass(transfer: CardTransfer | null, forThumbImg: boolean): string {
+  if (!transfer) return "";
+  if (transfer.kind === "queued") return forThumbImg ? "data-[in]:opacity-50 grayscale-[55%] brightness-90" : "opacity-50 grayscale-[55%] brightness-90";
+  return forThumbImg ? "data-[in]:opacity-90" : "opacity-90";
+}
+
+const TRANSFER_CHIP_POS = {
+  "top-left": "left-1.5 top-1.5",
+  "bottom-left": "bottom-1.5 left-1.5",
+  "bottom-right": "bottom-1.5 right-1.5",
+} as const;
+
+/** Frosted state pill + bottom shimmer bar for queued/uploading/preparing clip frames (dark pill, white words in both themes). */
+export function CardStateOverlay({ transfer, position = "top-left" }: { transfer: CardTransfer; position?: keyof typeof TRANSFER_CHIP_POS }) {
+  const active = transfer.kind !== "queued";
+  return (
+    <>
+      {active && (
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-1 overflow-hidden bg-black/50">
+          <div className="processing-progress-shimmer absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-violet-400 to-transparent" />
+        </div>
+      )}
+      <span
+        data-transfer={transfer.kind}
+        className={cn(
+          "pointer-events-none absolute flex max-w-[calc(100%-0.75rem)] items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium backdrop-blur-md ring-1",
+          TRANSFER_CHIP_POS[position],
+          active ? "bg-black/75 text-white ring-violet-500/55" : "bg-black/70 text-white/90 ring-white/15",
+        )}
+      >
+        {active ? (
+          <Loader2 aria-hidden className="h-3 w-3 shrink-0 motion-safe:animate-spin" style={{ color: "rgb(196 181 253)" }} />
+        ) : (
+          <Clock aria-hidden className="h-3 w-3 shrink-0 text-white/70" />
+        )}
+        <span className="truncate">{transfer.label}</span>
+      </span>
+    </>
+  );
+}
 
 /** A photo that is in, with no picture (the computer that has it couldn't make one yet): said on its card, quietly. */
 export const noPictureYet = (a: AssetCard) => a.kind === "image" && !a.thumbUrl && a.state !== "processing" && a.state !== "missing";
@@ -126,7 +197,11 @@ export type Drag = { draggable: boolean; onDragStart: (e: React.DragEvent) => vo
 
 export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset: AssetCard; onOpen: () => void; drag?: Drag; ownShape?: boolean }) {
   const Icon = KIND_ICON[a.kind];
-  const preparing = a.state === "processing" && !a.thumbUrl;
+  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const transfer = cardTransferState(a);
+  const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
+  const notice = fileLine(a);
+  const hasThumb = !!(a.thumbUrl || drop?.thumb);
   // the pointer's place across the picture while a mouse is over it (touch never scrubs)
   const [at, setAt] = useState<number | null>(null);
   const strip = a.kind === "video" ? a.spriteUrl : undefined;
@@ -145,21 +220,27 @@ export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset:
         ref={picture}
         {...scrub}
         // in its own proportions the picture sets the height once it is there (`auto`: the file's own, should it be turned)
-        style={ownShape && !a.thumbUrl ? { aspectRatio: shape } : undefined}
-        className={cn("relative w-full overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-zinc-500/20 transition group-hover:ring-zinc-400/60", !ownShape && "aspect-video")}
+        style={ownShape && !hasThumb ? { aspectRatio: shape } : undefined}
+        className={cn("relative w-full overflow-hidden rounded-lg bg-zinc-900 ring-1 transition", !ownShape && "aspect-video", transferRingClass(a, transfer, true))}
       >
         {a.thumbUrl ? (
           <ThumbImg
             src={a.thumbUrl}
             dim={a.state === "missing"}
             style={ownShape ? { aspectRatio: `auto ${shape}` } : undefined}
-            className={ownShape ? "block h-auto w-full" : "h-full w-full object-cover"}
+            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", "transition-[opacity,filter] duration-300", transferImgClass(transfer, true))}
+          />
+        ) : drop?.thumb ? (
+          <img
+            src={drop.thumb}
+            alt=""
+            draggable={false}
+            style={ownShape ? { aspectRatio: `auto ${shape}` } : undefined}
+            className={cn(ownShape ? "block h-auto w-full" : "h-full w-full object-cover", "transition-[opacity,filter] duration-300", transferImgClass(transfer, false))}
           />
         ) : (
-          <div className={cn("flex h-full w-full flex-col items-center justify-center gap-1.5 text-zinc-600", preparing && "motion-safe:animate-pulse")}>
+          <div className={cn("flex h-full w-full flex-col items-center justify-center gap-1.5 text-zinc-600", active && "motion-safe:animate-pulse")}>
             <Icon className="h-7 w-7" />
-            {/* the clip's own step when the server says it ("Getting its picture"), else the plain word */}
-            {preparing && (a.preparing ? <ClipStage card={a} /> : <span className="text-xs text-zinc-400">Preparing</span>)}
             {noPictureYet(a) && <NoPictureChip />}
           </div>
         )}
@@ -176,18 +257,20 @@ export function AssetTile({ asset: a, onOpen, drag, ownShape = false }: { asset:
             {clock(a.durationS)}
           </span>
         )}
-        {fileLine(a) && (
+        {notice ? (
           // on the picture's own dark label in both themes: white words, the colour in the dot (red failed, amber needs the person)
           <span className="absolute left-1.5 top-1.5 flex max-w-[calc(100%-0.75rem)] items-center gap-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] text-white">
             <span aria-hidden className={cn("h-1.5 w-1.5 shrink-0 rounded-full", a.state === "failed" ? "bg-red-500" : "bg-amber-500")} />
             {/* a failed clip whose step is known says which one under its name (ClipStage) */}
-            <span className="truncate">{fileLine(a)}</span>
+            <span className="truncate">{notice}</span>
           </span>
+        ) : (
+          transfer && <CardStateOverlay transfer={transfer} />
         )}
       </div>
       <span className="truncate text-sm font-medium">{a.title}</span>
-      {/* the step running on this clip now, or what failed; nothing for a clip that is ready or waits its turn */}
-      {(a.thumbUrl || a.state === "failed") && <ClipStage card={a} />}
+      {/* the step running on this clip now, or what failed; skipped when the picture frame already carries the transfer chip */}
+      {(a.state === "failed" || ((!transfer || !!notice) && a.thumbUrl)) && <ClipStage card={a} />}
       {libraryBadges(a).map((b) => (
         <span key={b.label} className="w-fit rounded bg-zinc-500/20 px-1 py-px text-[10px] font-medium text-zinc-400">
           {b.label}
@@ -221,6 +304,9 @@ const sizeWord = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 
 /** One clip in the list view: its picture, name and the step running on it, then the columns (LIST_COLS). */
 export function AssetRow({ asset: a, onOpen, drag }: { asset: AssetCard; onOpen: () => void; drag?: Drag }) {
   const Icon = KIND_ICON[a.kind];
+  const drop = useDropPreview(a.id, !a.thumbUrl);
+  const transfer = cardTransferState(a);
+  const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const cell = "truncate text-xs text-zinc-500";
   return (
     <button
@@ -231,8 +317,19 @@ export function AssetRow({ asset: a, onOpen, drag }: { asset: AssetCard; onOpen:
       className={cn(LIST_COLS, "w-full rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-left transition-colors hover:border-violet-500/50")}
     >
       <span className="flex min-w-0 items-center gap-3">
-        <span className="flex h-10 w-16 shrink-0 items-center justify-center overflow-hidden rounded bg-zinc-950 text-zinc-600">
-          {a.thumbUrl ? <ThumbImg src={a.thumbUrl} dim={a.state === "missing"} className="h-full w-full object-cover" /> : <Icon className="h-4 w-4" />}
+        <span
+          className={cn(
+            "relative flex h-10 w-16 shrink-0 items-center justify-center overflow-hidden rounded bg-zinc-950 text-zinc-600",
+            active && "ring-1 ring-violet-500/70",
+          )}
+        >
+          {a.thumbUrl ? (
+            <ThumbImg src={a.thumbUrl} dim={a.state === "missing"} className={cn("h-full w-full object-cover", transferImgClass(transfer, true))} />
+          ) : drop?.thumb ? (
+            <img src={drop.thumb} alt="" draggable={false} className={cn("h-full w-full object-cover", transferImgClass(transfer, false))} />
+          ) : (
+            <Icon className="h-4 w-4" />
+          )}
         </span>
         <span className="min-w-0 flex-1 truncate text-sm">{a.title}</span>
         {isHere(a) && <HereMark className="shrink-0 text-zinc-500" />}

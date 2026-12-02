@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ImportOutcome, PlaceholderTile, commonAspect, outcomeLine, placeholderShown, placeholderWide, summaryLine } from "./Placeholders";
+import { ImportOutcome, PlaceholderTile, commonAspect, outcomeLine, placeholderShown, placeholderWide, stepWords, summaryLine } from "./Placeholders";
 import type { Upload } from "./Uploads";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -59,19 +59,50 @@ describe("the cards of a drop", () => {
     expect(host!.textContent).toContain("Queued");
     act(() => root!.render(<PlaceholderTile upload={up(1, "added", { assetId: "a_off" })} onRetry={() => {}} onCancel={() => {}} />));
     expect(host!.textContent).not.toContain("Queued");
-    expect(host!.querySelector('[aria-label="Added"]')).not.toBeNull();
+    expect(host!.textContent).toContain("Added");
+  });
+
+  it("says its step, with how far a copy or an upload is, and Adding for a file taken in where it is", () => {
+    expect(stepWords(up(1, "waiting"), null)).toBe("Queued");
+    expect(stepWords(up(1, "checking"), null)).toBe("Checking");
+    expect(stepWords(up(1, "copying"), 0.5)).toBe("Copying 50%");
+    expect(stepWords(up(1, "uploading"), 0.424)).toBe("Uploading 42%");
+    expect(stepWords(up(1, "uploading", { inPlace: true }), null)).toBe("Adding");
+    expect(mount(<PlaceholderTile upload={up(1, "uploading", { sent: 5 })} onRetry={() => {}} onCancel={() => {}} />).textContent).toContain("Uploading 50%");
+  });
+
+  it("draws the file's own picture once read: dim while it waits or failed, full colour while active and once added; its kind's icon before", () => {
+    const img = (u: Upload) => (act(() => root!.render(<PlaceholderTile gallery upload={u} onRetry={() => {}} onCancel={() => {}} />)), host!.querySelector("img"));
+    mount(null);
+    expect(img(up(1, "waiting"))).toBeNull();
+    expect(host!.querySelector("svg")).not.toBeNull();
+    expect(img(up(1, "waiting", { thumb: "data:image/jpeg;base64,AA" }))!.className).toContain("grayscale");
+    expect(img(up(1, "uploading", { thumb: "data:image/jpeg;base64,AA" }))!.className).toContain("opacity-85");
+    expect(img(up(1, "uploading", { thumb: "data:image/jpeg;base64,AA" }))!.className).not.toContain("grayscale");
+    expect(img(up(1, "failed", { thumb: "data:image/jpeg;base64,AA" }))!.className).toContain("grayscale");
+    expect(img(up(1, "added", { thumb: "data:image/jpeg;base64,AA", assetId: "a" }))!.className).not.toMatch(/grayscale|opacity-/);
+    // indeterminate step uses the moving shimmer bar rather than a static pulse
+    act(() => root!.render(<PlaceholderTile upload={up(1, "uploading", { inPlace: true })} onRetry={() => {}} onCancel={() => {}} />));
+    expect(host!.querySelector('[aria-label="Adding"] .processing-progress-shimmer')).not.toBeNull();
+    // copying before the first byte lands also shows the shimmer rather than a stuck 0% bar
+    act(() => root!.render(<PlaceholderTile upload={up(1, "copying", { sent: 0 })} onRetry={() => {}} onCancel={() => {}} />));
+    expect(host!.querySelector('[aria-label="Adding"] .processing-progress-shimmer')).not.toBeNull();
+    // Mac in-place indexing switches to a real determinate bar + percentage as soon as frames report progress
+    act(() => root!.render(<PlaceholderTile upload={up(1, "uploading", { inPlace: true, sent: 4 })} onRetry={() => {}} onCancel={() => {}} />));
+    expect(host!.querySelector<HTMLElement>('[aria-label="Adding"] div')?.style.width).toBe("40%");
+    expect(host!.textContent).toContain("Adding 40%");
   });
 
   it("a failed card shows its error visibly with Retry, except when refused for good (final)", () => {
     const retry = vi.fn();
     const el = mount(<PlaceholderTile upload={up(1, "failed", { error: "The share went away" })} onRetry={retry} onCancel={() => {}} />);
-    expect(el.querySelector('[aria-label="Not added"]')).not.toBeNull();
+    expect(el.textContent).toContain("Not added");
     expect(el.textContent).toContain("The share went away");
-    act(() => [...el.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
+    act(() => [...el.querySelectorAll("button")].find((b) => b.textContent?.includes("Retry"))!.click());
     expect(retry).toHaveBeenCalledTimes(1);
     act(() => root!.render(<PlaceholderTile upload={up(1, "failed", { error: "In the trash", final: true })} onRetry={retry} onCancel={() => {}} />));
     expect(el.textContent).toContain("In the trash");
-    expect([...el.querySelectorAll("button")].find((b) => b.textContent === "Retry")).toBeUndefined();
+    expect([...el.querySelectorAll("button")].find((b) => b.textContent?.includes("Retry"))).toBeUndefined();
   });
 });
 

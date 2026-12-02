@@ -513,6 +513,57 @@ export const importMake = (folder: string, names: string[]) =>
   }));
 /** Stops a copy; the file it was writing is removed. */
 export const importCancel = (id: string) => importAsk<unknown>(`import:cancel:${id}`);
+
+/**
+ * Polls an active Mac copy job every 120 ms without overlapping or rewinding when the Mac clears the finished job.
+ * Stops immediately on `signal` abort so a cancelled copy can never overwrite a retried copy's progress.
+ * Returns a stop function; pass `finishedBytes` when the copy succeeded to advance progress to 100%.
+ */
+export function trackImportCopy(
+  id: string,
+  totalBytes: number,
+  signal: AbortSignal,
+  onBytes: (bytes: number) => void,
+  progress = importProgress,
+  cancel = importCancel,
+): (finishedBytes?: number) => void {
+  let done = false;
+  let polling = false;
+  let maxSent = 0;
+  const poll = () => {
+    if (done || polling || signal.aborted) return;
+    polling = true;
+    void progress(id)
+      .then(
+        (p) => {
+          // Import.swift clears finished jobs and answers { bytes: 0, of: 0 }: never rewind or overwrite after completion/cancel
+          if (done || signal.aborted || !p || p.of <= 0) return;
+          const bytes = Math.min(totalBytes, Math.max(0, p.bytes));
+          if (bytes > maxSent) {
+            maxSent = bytes;
+            onBytes(bytes);
+          }
+        },
+        () => {},
+      )
+      .finally(() => {
+        polling = false;
+      });
+  };
+  const tick = setInterval(poll, 120);
+  const onAbort = () => {
+    done = true;
+    clearInterval(tick);
+    void cancel(id).catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return (finishedBytes?: number) => {
+    done = true;
+    clearInterval(tick);
+    signal.removeEventListener("abort", onAbort);
+    if (finishedBytes !== undefined && !signal.aborted) onBytes(finishedBytes);
+  };
+}
 /** The media files under a place on this Mac (one the person dropped or picked before). */
 export const importScan = (path: string) =>
   importAsk<{ files?: { path: string; size: number; mtime: number }[] }>(`import:scan:${JSON.stringify({ path })}`).then((r) => r.files ?? []);

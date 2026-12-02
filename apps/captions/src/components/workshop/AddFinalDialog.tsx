@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { uploadFinal } from "@/lib/library";
 import { addFromMac, deviceHere } from "@/lib/onMac";
-import { importCancel, FILE_REFUSED, importCopy, importPrint, importProgress, importScan, macImports, macMediaUrl, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { importCancel, FILE_REFUSED, importCopy, importPrint, importProgress, importScan, macImports, macMediaUrl, pathOnMac, thisMacBridge, trackImportCopy } from "@/lib/thisMac";
 import { getSessionFinals, putFinal, type SessionFinals, type SessionStatus } from "@/lib/workshop";
 import { cn } from "@/lib/utils";
 import { sourceRowsHere } from "@/pages/library/Import";
@@ -101,23 +101,22 @@ export function AddFinalButton({ id, title, status }: { id: string; title: strin
 export async function copyIn(file: File, folder: string, signal: AbortSignal, onBytes: (n: number) => void): Promise<string | null> {
   const from = await pathOnMac(file);
   if (!from || (await sourceRowsHere()).some((r) => underFolder(from, r))) return null;
+  signal.throwIfAborted(); // a Cancel during the awaits above never reaches the listener
   const id = `final-${Date.now()}`;
-  const tick = setInterval(() => void importProgress(id).then((p) => onBytes(p.bytes), () => {}), 500);
-  const cancel = () => void importCancel(id).catch(() => {});
-  signal.addEventListener("abort", cancel, { once: true });
+  const stop = trackImportCopy(id, file.size, signal, onBytes, importProgress, importCancel);
   try {
-    signal.throwIfAborted(); // a Cancel during the awaits above never reaches the listener
     const r = await importCopy(id, [{ from, to: `${folder}/${file.name}` }]);
     signal.throwIfAborted();
     const refused = r.failed[0]?.error;
     if (refused && FILE_REFUSED.test(refused)) throw new Error(refused);
-    return r.copied[0]?.to ?? null;
+    const to = r.copied[0]?.to ?? null;
+    if (to) stop(file.size);
+    return to;
   } catch (e) {
     if (signal.aborted || (e instanceof Error && FILE_REFUSED.test(e.message))) throw e;
     return null;
   } finally {
-    clearInterval(tick);
-    signal.removeEventListener("abort", cancel);
+    stop();
   }
 }
 

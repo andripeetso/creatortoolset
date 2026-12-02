@@ -1,9 +1,10 @@
 import { useRef, useState, type ReactNode } from "react";
 import { failedWords, LIBRARY_WORDS, type AssetCard } from "@contracts/library";
+import { useDropPreview } from "@/lib/drop-thumbs";
 import { cn } from "@/lib/utils";
 import { Near, ThumbImg } from "./Near";
 import { cardColumns } from "./views";
-import { across, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, useStrip, type Drag } from "./ClipCards";
+import { across, CardStateOverlay, cardTransferState, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPictureYet, PhotoMasonry, transferImgClass, transferRingClass, useStrip, type Drag } from "./ClipCards";
 
 /**
  * The Gallery view (LibraryPage.tsx): only clips, big and edge to edge across the open tab. Tall clips stand in one
@@ -13,7 +14,19 @@ import { across, clock, frameAt, frameStyle, KIND_ICON, NoPictureChip, noPicture
 
 /** Wider than tall (a little square-ish stays tall): two columns at the same height. */
 export const wideShape = (aspect: number) => aspect > 1.1;
-const wide = (a: AssetCard) => !!a.width && !!a.height && wideShape(a.width / a.height);
+const wide = (a: AssetCard, aspect?: number) =>
+  a.width && a.height ? wideShape(a.width / a.height) : aspect !== undefined ? wideShape(aspect) : false;
+
+function GalleryCell({ asset: a, tile }: { asset: AssetCard; tile: (a: AssetCard, ownShape: boolean) => ReactNode }) {
+  const drop = useDropPreview(a.id, !(a.width && a.height));
+  const isWide = wide(a, drop?.aspect);
+  return (
+    // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
+    <Near className={cn("min-w-0", isWide && "col-span-2")} size={{ aspectRatio: isWide ? "3 / 2" : "3 / 4" }}>
+      {() => tile(a, false)}
+    </Near>
+  );
+}
 
 /** `size`: the folders view's card size (views.tsx); a tall clip here is about half a card. */
 /** `lead`: cards before the clips (a drop's files going in, ./Placeholders.tsx), one cell, two when `wide` like a clip's. */
@@ -30,10 +43,7 @@ export function GalleryGrid({ assets, size, tile, lead = [] }: { assets: readonl
         </div>
       ))}
       {assets.map((a) => (
-        // the tile's own shape (GalleryTile): a place not drawn yet is exactly as big as the tile it stands for
-        <Near key={a.id} className={cn("min-w-0", wide(a) && "col-span-2")} size={{ aspectRatio: wide(a) ? "3 / 2" : "3 / 4" }}>
-          {() => tile(a, false)}
-        </Near>
+        <GalleryCell key={a.id} asset={a} tile={tile} />
       ))}
     </div>
   );
@@ -41,6 +51,10 @@ export function GalleryGrid({ assets, size, tile, lead = [] }: { assets: readonl
 
 export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: AssetCard; onOpen: () => void; drag?: Drag; ownShape: boolean }) {
   const Icon = KIND_ICON[a.kind];
+  const drop = useDropPreview(a.id, !a.thumbUrl || !(a.width && a.height));
+  const isWide = wide(a, drop?.aspect);
+  const transfer = cardTransferState(a);
+  const active = transfer?.kind === "uploading" || transfer?.kind === "preparing";
   const [at, setAt] = useState<number | null>(null);
   const strip = a.kind === "video" ? a.spriteUrl : undefined;
   const self = useRef<HTMLButtonElement>(null);
@@ -52,6 +66,7 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
       }
     : {};
   const tags = [...a.tags].slice(0, 3);
+  const chipPos = tags.length === 0 ? "top-left" : a.notBlurred ? "bottom-right" : "bottom-left";
   return (
     <button
       type="button"
@@ -62,23 +77,34 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
       {...scrub}
       style={ownShape ? { aspectRatio: `${a.width || 4} / ${a.height || 3}` } : undefined}
       className={cn(
-        "gallery-tile group relative block w-full overflow-hidden rounded-md bg-zinc-900 text-left ring-1 ring-zinc-500/20 transition hover:ring-zinc-400/60",
-        !ownShape && (wide(a) ? "aspect-[3/2]" : "aspect-[3/4]"),
+        "gallery-tile group relative block w-full overflow-hidden rounded-md bg-zinc-900 text-left ring-1 transition",
+        !ownShape && (isWide ? "aspect-[3/2]" : "aspect-[3/4]"),
+        transferRingClass(a, transfer),
       )}
     >
       {a.thumbUrl ? (
-        <ThumbImg src={a.thumbUrl} dim={a.state === "missing"} className="h-full w-full object-cover" />
+        <ThumbImg
+          src={a.thumbUrl}
+          dim={a.state === "missing"}
+          className={cn("h-full w-full object-cover transition-[opacity,filter] duration-300", transferImgClass(transfer, true))}
+        />
+      ) : drop?.thumb ? (
+        <img
+          src={drop.thumb}
+          alt=""
+          draggable={false}
+          className={cn("h-full w-full object-cover transition-[opacity,filter] duration-300", transferImgClass(transfer, false))}
+        />
       ) : (
-        <div className={cn("flex h-full w-full flex-col items-center justify-center gap-1.5 text-zinc-600", a.state === "processing" && "motion-safe:animate-pulse")}>
+        <div className={cn("flex h-full w-full flex-col items-center justify-center gap-1.5 text-zinc-600", active && "motion-safe:animate-pulse")}>
           <Icon className="h-7 w-7" />
-          {a.state === "processing" && <span className="text-xs text-zinc-400">Preparing</span>}
           {noPictureYet(a) && <NoPictureChip />}
         </div>
       )}
       {/* the picture stays until the strip is here */}
       {strip && cell && at !== null && (
         <>
-          <div aria-hidden data-scrub className="absolute inset-0 bg-zinc-950" style={frameStyle(strip, frameAt(at), cell, ownShape ? (a.width || 4) / (a.height || 3) : wide(a) ? 3 / 2 : 3 / 4)} />
+          <div aria-hidden data-scrub className="absolute inset-0 bg-zinc-950" style={frameStyle(strip, frameAt(at), cell, ownShape ? (a.width || 4) / (a.height || 3) : isWide ? 3 / 2 : 3 / 4)} />
           <div aria-hidden className="absolute bottom-0 left-0 h-0.5 bg-white/90" style={{ width: `${at * 100}%` }} />
         </>
       )}
@@ -95,6 +121,7 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
       {a.durationS !== undefined && (
         <span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[11px] text-white">{clock(a.durationS)}</span>
       )}
+      {transfer && <CardStateOverlay transfer={transfer} position={chipPos} />}
       {a.notBlurred && a.state !== "missing" && a.state !== "failed" && (
         <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] text-white">
           <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -111,7 +138,12 @@ export function GalleryTile({ asset: a, onOpen, drag, ownShape }: { asset: Asset
             : "File not found"}
         </span>
       )}
-      <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-5 text-xs font-medium text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+      <span
+        className={cn(
+          "pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pt-5 text-xs font-medium text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+          active ? "pb-2.5" : "pb-1.5",
+        )}
+      >
         {a.title}
       </span>
     </button>

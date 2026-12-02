@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
-import { importHash, importThumb, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
+import { importHash, importThumb, macMediaUrl, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 
 /**
  * A file indexed where it is on this Mac, for a server that is not on it (api/library/on-mac.ts). The Mac app's window
@@ -53,12 +53,41 @@ function draw(src: CanvasImageSource & { videoWidth?: number; naturalWidth?: num
 
 const once = (el: HTMLElement, ok: string, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
-    const done = () => (el.removeEventListener(ok, done), el.removeEventListener("error", fail), resolve());
-    const fail = () => (el.removeEventListener(ok, done), reject(new Error("Could not read the file")));
+    const off = () => {
+      el.removeEventListener(ok, done);
+      el.removeEventListener("error", fail);
+      signal?.removeEventListener("abort", aborted);
+    };
+    const done = () => (off(), resolve());
+    const fail = () => (off(), reject(new Error("Could not read the file")));
+    const aborted = () => (off(), reject(signal!.reason));
     el.addEventListener(ok, done);
     el.addEventListener("error", fail);
-    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    signal?.addEventListener("abort", aborted, { once: true });
   });
+
+/** Seeks `el` to `t` (kept inside its `duration`) and waits until that frame is the one drawn. */
+async function seek(el: HTMLVideoElement, t: number, duration: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const target = Math.min(Math.max(0, t), Math.max(0, duration - 0.05));
+  if (Math.abs(el.currentTime - target) > 0.001) {
+    el.currentTime = target;
+    await once(el, "seeked", signal);
+  }
+  await new Promise<void>((done) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done();
+    };
+    const timer = setTimeout(finish, 400); // a frame that never shows (an odd file) still moves on
+    const v = el as HTMLVideoElement & { requestVideoFrameCallback?: (f: () => void) => number };
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(finish);
+    else finish();
+  });
+}
 
 /**
  * A file's shape (width / height) from its metadata only, fast and before anything is sent: a picture as decoded, a video
@@ -86,6 +115,77 @@ export async function shapeOf(file: File, ms = 5000): Promise<number | null> {
     el.removeAttribute("src");
     el.load();
     return shape;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** A drop's card picture is this wide: a Gallery cell on a 2x screen. */
+const CARD_PICTURE = 320;
+
+/**
+ * A small picture of a file (a data: URL) for its card while it goes in, made in the page and never sent: a picture as
+ * decoded (or via macOS for HEIC/RAW when `path` is known), a video's frame a tenth in (readIndex's own card picture).
+ * null for sound/docs, or when it can't be read in `ms`.
+ */
+export async function thumbOf(file: File, path?: string, ms = 8000): Promise<string | null> {
+  const kind = kindOf(file.name);
+  const isImage = file.type.startsWith("image/") || kind === "image";
+  const isVideo = file.type.startsWith("video/") || kind === "video";
+  if (!isImage && !isVideo) return null;
+  const url = URL.createObjectURL(file);
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(new Error("timed out")), ms);
+  const jpeg = async (src: CanvasImageSource, w: number, h: number) =>
+    w && h ? `data:image/jpeg;base64,${await toB64(draw(src, w, h, CARD_PICTURE), 0.72)}` : null;
+  const raceAbort = <T,>(p: Promise<T>) =>
+    Promise.race([p, new Promise<never>((_, no) => stop.signal.addEventListener("abort", () => no(stop.signal.reason), { once: true }))]);
+  try {
+    if (isImage) {
+      try {
+        const img = new Image();
+        img.src = url;
+        await raceAbort(img.decode());
+        return await jpeg(img, img.naturalWidth, img.naturalHeight);
+      } catch {
+        if (stop.signal.aborted) return null;
+      }
+      if (typeof createImageBitmap === "function") {
+        try {
+          const bmp = await raceAbort(createImageBitmap(file));
+          try {
+            return await jpeg(bmp, bmp.width, bmp.height);
+          } finally {
+            bmp.close();
+          }
+        } catch {
+          if (stop.signal.aborted) return null;
+        }
+      }
+      const here = path ?? (await raceAbort(pathOnMac(file)));
+      const made = here ? await raceAbort(importThumb(here, CARD_PICTURE)) : null;
+      return made?.thumb ? `data:image/jpeg;base64,${made.thumb}` : null;
+    }
+    const el = document.createElement("video");
+    el.muted = true;
+    el.playsInline = true;
+    el.preload = "auto";
+    el.src = url;
+    try {
+      await once(el, "loadedmetadata", stop.signal);
+      if (!el.videoWidth || !el.videoHeight) return null;
+      // a frame decoded before the first seek, as readIndex waits (WebKit's black first picture)
+      if (el.readyState < 2) await Promise.race([once(el, "loadeddata", stop.signal), pause(3000)]);
+      const duration = Number.isFinite(el.duration) ? el.duration : 0;
+      await seek(el, duration * 0.1, duration, stop.signal);
+      return await jpeg(el, el.videoWidth, el.videoHeight);
+    } finally {
+      el.removeAttribute("src");
+      el.load();
+    }
   } catch {
     return null;
   } finally {
@@ -142,14 +242,24 @@ async function pictureIndex(file: File | MacFile, url: string, path?: string): P
 /**
  * What the server lists `file` by, read here. A file the app can't decode is indexed by its name and size only (a
  * picture with no thumbnail gets one later: repairPictures). `path`: where it is on this Mac, for the Mac's own decode.
+ * `onProgress`: real step progress in (0, 1) as frames are extracted, plus the card thumbnail data URL once ready.
  */
-export async function readIndex(file: File | MacFile, signal?: AbortSignal, path?: string): Promise<MacIndex> {
+export async function readIndex(
+  file: File | MacFile,
+  signal?: AbortSignal,
+  path?: string,
+  onProgress?: (fraction: number, thumbDataUrl?: string) => void,
+): Promise<MacIndex> {
   const url = file instanceof File ? URL.createObjectURL(file) : file.url;
   const type = file instanceof File ? file.type : "";
   try {
     const kind = kindOf(file.name);
     // a picture: the window's own decode, else the Mac's (HEIC, RAW); none from either is listed with no picture, and its card says so
-    if (type.startsWith("image/") || kind === "image") return (await pictureIndex(file, url, path)) ?? { frames: [] };
+    if (type.startsWith("image/") || kind === "image") {
+      const pic = (await pictureIndex(file, url, path)) ?? { frames: [] };
+      onProgress?.(0.7, pic.thumb ? `data:image/jpeg;base64,${pic.thumb}` : undefined);
+      return pic;
+    }
     const audio = type.startsWith("audio/") || kind === "audio";
     const el = document.createElement(audio ? "audio" : "video") as HTMLVideoElement;
     el.muted = true;
@@ -158,25 +268,19 @@ export async function readIndex(file: File | MacFile, signal?: AbortSignal, path
     try {
       await once(el, "loadedmetadata", signal);
       const duration = Number.isFinite(el.duration) ? el.duration : 0;
-      if (audio || !el.videoWidth) return { ...(duration ? { duration } : {}), frames: [] };
+      if (audio || !el.videoWidth) {
+        onProgress?.(0.7);
+        return { ...(duration ? { duration } : {}), frames: [] };
+      }
       // a frame decoded before the first seek, else WebKit hands over a black first picture (seen in the Mac's WebKit)
       if (el.readyState < 2) await Promise.race([once(el, "loadeddata", signal), pause(3000)]);
-      const shown = () =>
-        new Promise<void>((done) => {
-          const v = el as HTMLVideoElement & { requestVideoFrameCallback?: (f: () => void) => number };
-          if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => done());
-          setTimeout(done, 400); // a frame that never shows (an odd file) still moves on
-        });
-      const at = async (t: number) => {
-        signal?.throwIfAborted();
-        el.currentTime = Math.min(Math.max(0, t), Math.max(0, duration - 0.05));
-        await once(el, "seeked", signal);
-        await shown();
-      };
+      const at = (t: number) => seek(el, t, duration, signal);
       const sw = el.videoWidth;
       const sh = el.videoHeight;
+      const total = 1 + SPRITE_FRAMES + STILLS + 1;
       await at(duration * 0.1);
       const thumb = await toB64(draw(el, sw, sh, 480));
+      onProgress?.(1 / total, `data:image/jpeg;base64,${thumb}`);
       // each frame in the clip's own shape, as the server makes them (api/library/media/sprite.ts)
       const k = SPRITE_SIDE / Math.max(sw, sh, 1);
       const [cw, ch] = [sw, sh].map((n) => Math.max(2, Math.round((n * k) / 2) * 2));
@@ -186,11 +290,13 @@ export async function readIndex(file: File | MacFile, signal?: AbortSignal, path
       for (let i = 0; i < SPRITE_FRAMES; i++) {
         await at(frameAt(i, SPRITE_FRAMES, duration));
         strip.getContext("2d")!.drawImage(draw(el, sw, sh, cw, ch), i * cw, 0);
+        onProgress?.((2 + i) / total);
       }
       const frames: string[] = [];
       for (let i = 0; i < STILLS; i++) {
         await at(frameAt(i, STILLS, duration));
         frames.push(await toB64(draw(el, sw, sh, 512), 0.7));
+        onProgress?.((2 + SPRITE_FRAMES + i) / total);
       }
       return { duration, width: sw, height: sh, thumb, sprite: await toB64(strip, 0.7), frames };
     } catch (e) {
@@ -218,11 +324,24 @@ export const deviceHere = async () => ((await thisMacBridge()?.postMessage("stat
  * the file's blur answer is no (contracts Blur). `askBlur`: Blur faces ticked for this import where the library doesn't blur:
  * its answer is yes.
  */
-export async function indexOnMac(libraryId: string, file: File | MacFile, path: string, collectionId?: string, signal?: AbortSignal, blur = false, asFilmed = false, askBlur = false, proxy?: "yes" | "no", workspace?: string, upload?: "no"): Promise<{ assetId?: string; duplicateOf?: string; filed?: true; duplicate?: true }> {
+export async function indexOnMac(
+  libraryId: string,
+  file: File | MacFile,
+  path: string,
+  collectionId?: string,
+  signal?: AbortSignal,
+  blur = false,
+  asFilmed = false,
+  askBlur = false,
+  proxy?: "yes" | "no",
+  workspace?: string,
+  upload?: "no",
+  onProgress?: (fraction: number, thumbDataUrl?: string) => void,
+): Promise<{ assetId?: string; duplicateOf?: string; filed?: true; duplicate?: true }> {
   const needsBlur = blur && kindOf(file.name) !== "audio";
   const [quick, read, device, sha256] = await Promise.all([
     file instanceof File ? quickPrint(file) : file.quick,
-    readIndex(file, signal, path),
+    readIndex(file, signal, path, onProgress),
     deviceHere(),
     needsBlur ? importHash([path]).then((h) => h[path]) : undefined,
   ]);

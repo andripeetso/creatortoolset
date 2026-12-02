@@ -297,6 +297,89 @@ describe("uploadFile from the Mac app on its own server", () => {
     await expect(uploadFile("lib_1", clip(), () => {})).rejects.toMatchObject({ message: expect.stringContaining("12 GB"), code: "too_large" });
   });
 
+  it("streams intra-chunk byte progress via XMLHttpRequest during PATCH uploads in browsers", async () => {
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("/uploads")) return new Response(JSON.stringify({ id: "u_xhr", offset: 0, chunkSize: 32 << 20 }), { status: 201 });
+      if (url.endsWith("/finish")) return new Response(JSON.stringify({ assetId: "a_xhr" }));
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    class FakeXHR {
+      status = 204;
+      responseText = "";
+      upload: { onprogress: ((e: { loaded: number }) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      headers: Record<string, string> = {};
+      open() {}
+      setRequestHeader(k: string, v: string) {
+        this.headers[k.toLowerCase()] = v;
+      }
+      getResponseHeader(k: string) {
+        return k.toLowerCase() === "upload-offset" ? "5000" : null;
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        queueMicrotask(() => {
+          this.upload.onprogress?.({ loaded: 1200 });
+          this.upload.onprogress?.({ loaded: 3500 });
+          this.onload?.();
+        });
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    const seen: number[] = [];
+    expect(await uploadFile("lib_1", clip(), (sent) => seen.push(sent))).toEqual({ assetId: "a_xhr" });
+    expect(seen).toEqual([1200, 3500, 5000]);
+  });
+
+  it("rejects PATCH chunk uploads when the server omits or fails to advance upload-offset instead of looping forever", async () => {
+    vi.useFakeTimers();
+    try {
+      let patches = 0;
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/uploads")) return new Response(JSON.stringify({ id: "u_bad", offset: 0, chunkSize: 1 << 20 }), { status: 201 });
+        if (init?.method === "HEAD") return new Response(null, { status: 200, headers: { "upload-offset": "0" } });
+        patches += 1;
+        return new Response(null, { status: 204 }); // missing upload-offset header
+      });
+      const pending = uploadFile("lib_1", clip(), () => {});
+      // Prevent unhandled rejection warning while timers advance retries
+      const caught = pending.catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+      expect(await caught).toBeInstanceOf(Error);
+      expect(patches).toBe(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards real indexing byte progress and local thumbnail from indexOnMac to onProgress", async () => {
+    const raw = new File([new Uint8Array(1000)], "shot.CR3", { lastModified: 1_700_000_000_000 });
+    vi.stubGlobal("document", { documentElement: { dataset: { macImport: "1" } } });
+    vi.stubGlobal("window", {
+      webkit: {
+        messageHandlers: {
+          thisMac: {
+            postMessage: async (ask: string) =>
+              ask.startsWith("import:thumb:") ? { thumb: "RAWB64", width: 1920, height: 1080 } : { device: "dev_1" },
+          },
+        },
+      },
+    });
+    vi.stubGlobal("fetch", async () => Response.json({ assetId: "raw_prog" }));
+    const updates: [number, boolean | undefined, string | undefined][] = [];
+    expect(
+      await uploadFile("lib_1", raw, (sent, inPlace, thumb) => updates.push([sent, inPlace, thumb]), undefined, "/Volumes/Card/shot.CR3"),
+    ).toEqual({ assetId: "raw_prog" });
+    expect(updates).toEqual([
+      [0, true, undefined],
+      [700, true, "data:image/jpeg;base64,RAWB64"],
+    ]);
+  });
+
   it("counts every supported audio extension (.aif, .aiff, .caf, .wav) in audioOf", () => {
     const files = ["a.wav", "b.aif", "c.AIFF", "d.caf", "e.mp4", "f.jpg"].map((n) => new File(["xxxx"], n));
     expect(audioOf(files)).toEqual({ audio: 4, audioBytes: 16 });

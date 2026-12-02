@@ -247,7 +247,7 @@ final class Imports: @unchecked Sendable {
         return url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).copying").path
     }
 
-    /// One file, 8 MB at a time, into a hidden part file (partPath), renamed to `to` once whole; neither may exist yet
+    /// One file, 1 MB at a time, into a hidden part file (partPath), renamed to `to` once whole; neither may exist yet
     /// (O_EXCL, RENAME_EXCL: nothing is overwritten, a link there is refused). Cancelled or failed: the part file is
     /// removed. The copy keeps the original's modification date.
     static func copyOne(from: String, to: String, cancelled: () -> Bool = { false }, onBytes: (Int64) -> Void = { _ in }) throws {
@@ -261,7 +261,7 @@ final class Imports: @unchecked Sendable {
         do {
             while true {
                 if cancelled() { throw CancellationError() }
-                guard let chunk = try input.read(upToCount: 8 << 20), !chunk.isEmpty else { break }
+                guard let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
                 try output.write(contentsOf: chunk)
                 onBytes(Int64(chunk.count))
             }

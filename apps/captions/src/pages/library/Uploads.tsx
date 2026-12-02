@@ -16,6 +16,7 @@ export interface Upload {
   final?: boolean; // refused for good (too large for this server): no Retry
   assetId?: string; // the clip it became: its card takes the placeholder's place once it is on the page
   aspect?: number; // its width / height once read (lib/onMac.ts shapeOf): its card's shape
+  thumb?: string; // a small picture of it once read (lib/onMac.ts thumbOf, a data: URL): on its card, never sent
 }
 
 /** A file's SHA-256 off the page's thread (hash.worker.ts), one worker per file: at most the server-call gate's few at once (./import-pool.ts). */

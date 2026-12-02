@@ -255,6 +255,7 @@ export const hiddenLine = (x: { computer: string; clips: number }) =>
 
 const PICTURE_STEPS = new Set(["probe", "thumb", "wave"]);
 const STEP_WORDS: Record<NonNullable<AssetCard["preparing"]>["step"], string> = {
+  send: "Uploading",
   blur: "Blurring faces",
   probe: "Getting its picture",
   thumb: "Getting its picture",
@@ -270,9 +271,9 @@ const STEP_WORDS: Record<NonNullable<AssetCard["preparing"]>["step"], string> = 
 };
 
 /**
- * A clip card's line while it is prepared: the step running on it now (a soft pulse), or, before it has a picture,
- * that the picture comes. A failed clip says what failed, the tool's own words on hover. Nothing for a clip that is
- * ready or waits its turn with its picture shown. For the grid's tiles (src/pages/LibraryPage.tsx).
+ * A clip card's line while it is prepared: the step running on it now (a soft pulse), or a queued upload / picture wait.
+ * A failed clip says what failed, the tool's own words on hover. Nothing for a clip that is ready or waits its turn with
+ * its picture shown. For the grid's tiles (src/pages/LibraryPage.tsx).
  */
 export function ClipStage({ card, className }: { card: Pick<AssetCard, "preparing" | "failed" | "thumbUrl" | "state">; className?: string }) {
   if (card.state === "failed" && card.failed) {
@@ -284,11 +285,30 @@ export function ClipStage({ card, className }: { card: Pick<AssetCard, "preparin
     );
   }
   const p = card.preparing;
-  if (!p || !(p.running || (!card.thumbUrl && PICTURE_STEPS.has(p.step)))) return null;
+  if (!p) {
+    if (card.state === "processing" && !card.thumbUrl) {
+      return (
+        <span className={cn("flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400", className)}>
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500 motion-safe:animate-pulse" />
+          Preparing
+        </span>
+      );
+    }
+    return null;
+  }
+  if (p.step === "send") {
+    return (
+      <span className={cn("flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400", className)}>
+        <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", p.running ? "bg-violet-500 motion-safe:animate-pulse" : "bg-zinc-400")} />
+        {p.running ? "Uploading" : "Queued to upload"}
+      </span>
+    );
+  }
+  if (!(p.running || (!card.thumbUrl && PICTURE_STEPS.has(p.step)))) return null;
   return (
     <span className={cn("flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400", className)}>
       <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400", p.running && "motion-safe:animate-pulse")} />
-      {STEP_WORDS[p.step]}
+      {!p.running && PICTURE_STEPS.has(p.step) ? "Queued" : STEP_WORDS[p.step]}
     </span>
   );
 }

@@ -9,7 +9,7 @@ vi.mock("@/lib/thisMac", async (orig) => ({
   importThumb: h.thumb,
   thisMacBridge: () => ({ postMessage: async () => ({ device: "dev_tiny" }) }),
 }));
-const { readIndex, repairPictures } = await import("./onMac");
+const { readIndex, repairPictures, thumbOf } = await import("./onMac");
 
 class FakeImage {
   src = "";
@@ -66,5 +66,85 @@ describe("repairPictures", () => {
     h.thumb.mockImplementation(async (p: string) => (p.endsWith("a.HEIC") ? { thumb: "/9j/4A==", width: 1, height: 1 } : null));
     expect(await repairPictures("lib_tiny")).toBe(1);
     expect(puts).toEqual(["/api/library/lib_tiny/versions/v1/thumb"]);
+  });
+});
+
+describe("thumbOf", () => {
+  it("returns a data URL for decodable images, falls back to macOS importThumb for HEIC/RAW, and returns null for audio/docs", async () => {
+    const jpg = await thumbOf(new File(["x"], "photo.jpg", { type: "image/jpeg" }), "/Volumes/Tiny/photo.jpg");
+    expect(jpg).toMatch(/^data:image\/jpeg;base64,/);
+    expect(h.thumb).not.toHaveBeenCalled();
+
+    h.decodes = false;
+    h.thumb.mockResolvedValue({ thumb: "/9j/HEIC==", width: 3024, height: 4032 });
+    const heic = await thumbOf(new File(["x"], "IMG_0001.HEIC", { type: "image/heic" }), "/Volumes/Tiny/IMG_0001.HEIC");
+    expect(heic).toBe("data:image/jpeg;base64,/9j/HEIC==");
+    expect(h.thumb).toHaveBeenCalledWith("/Volumes/Tiny/IMG_0001.HEIC", 320);
+
+    expect(await thumbOf(new File(["x"], "voice.wav", { type: "audio/wav" }))).toBeNull();
+    expect(await thumbOf(new File(["x"], "notes.srt", { type: "text/plain" }))).toBeNull();
+  });
+});
+
+describe("readIndex progress", () => {
+  it("reports real monotonic progress and thumb data URL for photos and videos", async () => {
+    const imgSteps: Array<[number, string | undefined]> = [];
+    await readIndex(new File(["x"], "photo.jpg", { type: "image/jpeg" }), undefined, undefined, (f, t) => imgSteps.push([f, t]));
+    expect(imgSteps).toHaveLength(1);
+    expect(imgSteps[0]![0]).toBeGreaterThan(0);
+    expect(imgSteps[0]![1]).toMatch(/^data:image\/jpeg;base64,/);
+
+    // Mock video element events so readIndex steps through thumb + 20 sprite frames + 4 AI stills
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag !== "video") return origCreate(tag);
+      const listeners = new Map<string, Set<EventListener>>();
+      let time = 0;
+      const v = {
+        muted: false,
+        preload: "",
+        readyState: 4,
+        duration: 10,
+        videoWidth: 1920,
+        videoHeight: 1080,
+        addEventListener(type: string, fn: EventListener) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        },
+        removeEventListener(type: string, fn: EventListener) {
+          listeners.get(type)?.delete(fn);
+        },
+        set src(_val: string) {
+          queueMicrotask(() => {
+            for (const fn of [...(listeners.get("loadedmetadata") ?? [])]) fn(new Event("loadedmetadata"));
+          });
+        },
+        get currentTime() {
+          return time;
+        },
+        set currentTime(val: number) {
+          time = val;
+          queueMicrotask(() => {
+            for (const fn of [...(listeners.get("seeked") ?? [])]) fn(new Event("seeked"));
+          });
+        },
+        removeAttribute() {},
+        load() {},
+      };
+      return v as unknown as HTMLElement;
+    }) as typeof document.createElement);
+
+    const videoSteps: Array<[number, string | undefined]> = [];
+    const res = await readIndex(new File(["x"], "clip.mp4", { type: "video/mp4" }), undefined, undefined, (f, t) => videoSteps.push([f, t]));
+    vi.restoreAllMocks();
+    expect(res.thumb).toBeTruthy();
+    expect(res.frames).toHaveLength(4);
+    expect(videoSteps).toHaveLength(25);
+    expect(videoSteps[0]![1]).toMatch(/^data:image\/jpeg;base64,/);
+    for (let i = 1; i < videoSteps.length; i++) {
+      expect(videoSteps[i]![0]).toBeGreaterThan(videoSteps[i - 1]![0]);
+    }
+    expect(videoSteps[0]![0]).toBeCloseTo(1 / 26, 3);
+    expect(videoSteps.at(-1)![0]).toBeCloseTo(25 / 26, 3);
   });
 });

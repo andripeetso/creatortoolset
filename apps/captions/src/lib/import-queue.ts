@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { kindOf } from "@contracts/library";
+import { setDropPreview } from "@/lib/drop-thumbs";
 import { audioOf, changeFolderItems, checkUpload, getEstimate, uploadFile } from "@/lib/library";
-import { quickPrint, shapeOf } from "@/lib/onMac";
-import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, pathOnMac } from "@/lib/thisMac";
+import { quickPrint, shapeOf, thumbOf } from "@/lib/onMac";
+import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, pathOnMac, trackImportCopy } from "@/lib/thisMac";
 import { going } from "@/pages/library/Placeholders";
 import { alreadyThere, type Upload } from "@/pages/library/Uploads";
 import { importGates, volumeOf } from "@/pages/library/import-pool";
@@ -46,6 +47,7 @@ const gates = importGates();
 const controllers = new Map<number, AbortController>();
 const cancelled = new Set<number>();
 let lastKey = 0;
+let lastCopy = 0;
 const landed = new Set<(libraryId: string, folderId?: string) => void>();
 
 /** A file went in: the page showing that library reads its clips (and the folder's count) again. */
@@ -54,8 +56,28 @@ export function onImported(fn: (libraryId: string, folderId?: string) => void): 
   return () => void landed.delete(fn);
 }
 
-const patch = (key: number, change: Partial<QueueItem>) =>
-  useImportQueue.setState((s) => ({ items: s.items.map((u) => (u.key === key ? { ...u, ...change } : u)) }));
+const patch = (key: number, change: Partial<QueueItem>) => {
+  let assetId: string | undefined;
+  let thumb: string | undefined;
+  let aspect: number | undefined;
+  useImportQueue.setState((s) => ({
+    items: s.items.map((u) => {
+      if (u.key !== key) return u;
+      const next = { ...u, ...change };
+      if (
+        next.assetId &&
+        (change.assetId !== undefined || change.thumb !== undefined || change.aspect !== undefined) &&
+        (next.thumb || next.aspect !== undefined)
+      ) {
+        assetId = next.assetId;
+        thumb = next.thumb;
+        aspect = next.aspect;
+      }
+      return next;
+    }),
+  }));
+  if (assetId) setDropPreview(assetId, { thumb, aspect });
+};
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface AddOptions {
@@ -115,6 +137,7 @@ export function addImports(files: File[], o: AddOptions): void {
     );
   for (const u of added) void send(u);
   void shapes(added);
+  void pictures(added);
 }
 
 /** Each file's shape, one after another (metadata only), so its card takes it as soon as it is known. */
@@ -123,6 +146,23 @@ async function shapes(items: readonly QueueItem[]): Promise<void> {
     const aspect = await shapeOf(u.file);
     if (aspect) patch(u.key, { aspect });
   }
+}
+
+const THUMB_CONCURRENCY = 3;
+
+/** Each file's card picture, bounded beside the shapes (a frame takes longer than metadata); cancelled and duplicate files are skipped. */
+async function pictures(items: readonly QueueItem[]): Promise<void> {
+  let i = 0;
+  const worker = async () => {
+    while (i < items.length) {
+      const u = items[i++]!;
+      const now = useImportQueue.getState().items.find((x) => x.key === u.key);
+      if (!now || now.status === "cancelled" || now.status === "duplicate" || now.thumb || (now.status === "uploading" && now.inPlace)) continue;
+      const thumb = await thumbOf(u.file, now.path ?? u.path);
+      if (thumb) patch(u.key, { thumb });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(THUMB_CONCURRENCY, items.length) }, worker));
 }
 
 /** Retry: sends a failed or cancelled file again. */
@@ -190,15 +230,38 @@ async function send(u: QueueItem, retry = false): Promise<void> {
     // copied into the library's folder on this Mac first (the Mac app does it), then taken in from there
     if (u.copyTo && here) {
       const from = here;
-      here = await gates.copy(volumeOf(u.copyTo), () => (ctl.signal.throwIfAborted(), copyFirst(u, from, ctl.signal)));
+      here = await gates.copy(volumeOf(u.copyTo), () => (ctl.signal.throwIfAborted(), copyFirst(u, from, ctl.signal, mine)));
       patch(u.key, { path: here, copyTo: undefined });
     }
     const at = here;
     const r = await gates.index(() => {
       ctl.signal.throwIfAborted();
       patch(u.key, { status: "uploading", sent: 0, error: undefined });
-      return uploadFile(lib, u.file, (sent, inPlace) => patch(u.key, { sent, inPlace }), u.folderId, at, { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload });
+      return uploadFile(
+        lib,
+        u.file,
+        (sent, inPlace, thumb) => {
+          if (ctl.signal.aborted || !mine()) return;
+          let assetId: string | undefined;
+          let aspect: number | undefined;
+          useImportQueue.setState((s) => ({
+            items: s.items.map((x) => {
+              if (x.key !== u.key) return x;
+              if (x.assetId && thumb && !x.thumb) {
+                assetId = x.assetId;
+                aspect = x.aspect;
+              }
+              return { ...x, sent, inPlace, ...(thumb && !x.thumb ? { thumb } : {}) };
+            }),
+          }));
+          if (assetId && thumb) setDropPreview(assetId, { thumb, aspect });
+        },
+        u.folderId,
+        at,
+        { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload },
+      );
     });
+    ctl.signal.throwIfAborted();
     patch(
       u.key,
       r.filed && r.duplicateOf
@@ -211,29 +274,38 @@ async function send(u: QueueItem, retry = false): Promise<void> {
   } catch (e) {
     if (ctl.signal.aborted) {
       if (mine()) patch(u.key, { status: "cancelled", error: undefined });
-    } else patch(u.key, { status: "failed", error: message(e), final: ["too_large", "not_uploaded", "in_trash"].includes((e as { code?: string }).code ?? "") });
+    } else if (mine()) {
+      patch(u.key, { status: "failed", error: message(e), final: ["too_large", "not_uploaded", "in_trash"].includes((e as { code?: string }).code ?? "") });
+    }
   } finally {
     if (mine()) controllers.delete(u.key);
   }
 }
 
 /** One file's copy, its bytes counted on its card; Cancel stops it and the Mac removes the part written. */
-async function copyFirst(u: QueueItem, from: string, signal: AbortSignal): Promise<string> {
-  const id = `copy-${u.key}-${Date.now()}`;
+async function copyFirst(u: QueueItem, from: string, signal: AbortSignal, mine: () => boolean): Promise<string> {
+  const id = `copy-${u.key}-${Date.now()}-${++lastCopy}`;
   patch(u.key, { status: "copying", sent: 0, error: undefined });
-  const tick = setInterval(() => void importProgress(id).then((p) => patch(u.key, { sent: p.bytes }), () => {}), 500);
-  const stop = () => void importCancel(id).catch(() => {});
-  signal.addEventListener("abort", stop, { once: true });
+  const stop = trackImportCopy(
+    id,
+    u.file.size,
+    signal,
+    (sent) => {
+      if (mine()) patch(u.key, { sent });
+    },
+    importProgress,
+    importCancel,
+  );
   try {
     const r = await importCopy(id, [{ from, to: u.copyTo! }]);
     signal.throwIfAborted();
     // shortcut: a Mac app that doesn't copy into Imports/ yet: indexed where it is, as an older app; gone once every Mac has the release
     if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) return from;
     if (!r.copied[0]) throw new Error(r.failed[0]?.error ?? "Could not copy the file");
+    stop(u.file.size);
     return r.copied[0].to;
   } finally {
-    clearInterval(tick);
-    signal.removeEventListener("abort", stop);
+    stop();
   }
 }
 

@@ -453,10 +453,86 @@ export async function uploadFinal(
  * offset to resume from; a dropped request asks HEAD where the server stopped. Five failures in a row give up.
  * With `collectionId` (a manual folder) the server puts the new asset in that folder when it finishes.
  */
+/**
+ * Sends one upload chunk via PATCH, streaming real-time byte progress via XHR in browsers
+ * (32 MB chunks would otherwise sit at 0% until finished with fetch). Falls back to fetch in Node tests.
+ */
+async function patchChunk(
+  url: string,
+  offset: number,
+  chunk: Blob,
+  onChunkBytes: (loaded: number) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const parseNext = (raw: string | null): number => {
+    const next = raw !== null && raw.trim() !== "" ? Number(raw) : NaN;
+    if (Number.isFinite(next) && next > offset) return next;
+    throw new Error("Could not upload the file");
+  };
+  if (typeof XMLHttpRequest !== "function") {
+    const r = await fetch(url, {
+      method: "PATCH",
+      headers: { "upload-offset": String(offset) },
+      body: chunk,
+      signal,
+    });
+    if (r.status === 409) return ((await r.json()) as { offset: number }).offset;
+    if (r.ok) return parseNext(r.headers.get("upload-offset"));
+    throw new Error("Could not upload the file");
+  }
+  return new Promise<number>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const xhr = new XMLHttpRequest();
+    const STALL_MS = 45_000;
+    let stallTimer = setTimeout(() => xhr.abort(), STALL_MS);
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(stallTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    xhr.open("PATCH", url);
+    xhr.setRequestHeader("upload-offset", String(offset));
+    xhr.upload.onprogress = (e) => {
+      if (e.loaded <= 0) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => xhr.abort(), STALL_MS);
+      onChunkBytes(Math.min(chunk.size, e.loaded));
+    };
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status === 409) {
+        try {
+          resolve((JSON.parse(xhr.responseText) as { offset: number }).offset);
+        } catch {
+          reject(new Error("Could not upload the file"));
+        }
+      } else if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(parseNext(xhr.getResponseHeader("upload-offset")));
+        } catch (e) {
+          reject(e);
+        }
+      } else {
+        reject(new Error("Could not upload the file"));
+      }
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("Could not upload the file"));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(signal?.aborted ? signal.reason : new Error("Could not upload the file"));
+    };
+    xhr.send(chunk);
+  });
+}
+
 export async function uploadFile(
   libraryId: string,
   file: File,
-  onProgress: (sent: number, inPlace?: boolean) => void,
+  onProgress: (sent: number, inPlace?: boolean, thumb?: string) => void,
   collectionId?: string,
   /** where the file is on this Mac, when the page knows it already (a Finder drop) */
   knownPath?: string,
@@ -472,11 +548,16 @@ export async function uploadFile(
   const where = knownPath ?? (await pathOnMac(file));
   if (where) {
     onProgress(0, true);
+    const onIndexProgress = (fraction: number, thumb?: string) => {
+      const total = Math.max(1, file.size);
+      const sent = Math.min(total > 1 ? total - 1 : 1, Math.max(1, Math.round(fraction * total)));
+      onProgress(sent, true, thumb);
+    };
     // camera RAW is always indexed on the Mac (server's /in-place and /uploads refuse it with RAW_FROM_COMPUTER)
-    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload);
+    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
     const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy);
     if (kept) return kept;
-    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload);
+    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
     onProgress(0, false);
   }
   if (onMac) throw new NotUploaded("Not added: where it is on this Mac is unknown. Drop it from Finder");
@@ -527,16 +608,10 @@ export async function uploadFile(
     let offset = init.offset;
     let failures = 0;
     while (offset < file.size) {
+      const baseOffset = offset;
+      const chunk = file.slice(baseOffset, Math.min(file.size, baseOffset + init.chunkSize));
       try {
-        const r = await fetch(url, {
-          method: "PATCH",
-          headers: { "upload-offset": String(offset) },
-          body: file.slice(offset, Math.min(file.size, offset + init.chunkSize)),
-          signal,
-        });
-        if (r.status === 409) offset = ((await r.json()) as { offset: number }).offset;
-        else if (r.ok) offset = Number(r.headers.get("upload-offset"));
-        else throw new Error("Could not upload the file");
+        offset = await patchChunk(url, baseOffset, chunk, (loaded) => onProgress(Math.min(file.size, baseOffset + loaded)), signal);
         failures = 0;
       } catch (e) {
         if (signal?.aborted || ++failures > 5) throw e;

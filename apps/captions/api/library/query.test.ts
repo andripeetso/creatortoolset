@@ -113,6 +113,18 @@ describe("library asset query", () => {
     indexAsset(db, "a1");
     expect(ids(page(db, "lib_a", { q: "walk" }))).toEqual(["a1"]);
   });
+
+  it("reports queued and running send jobs in card.preparing before later steps", () => {
+    const db = seed();
+    const job = (v: string, kind: string, state: string) =>
+      db.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_a', ?, ?, ?)").run(v, kind, state);
+    job("v_a1", "probe", "queued");
+    job("v_a1", "send", "queued");
+    job("v_a2", "send", "running");
+    const byId = Object.fromEntries(page(db, "lib_a").items.map((c) => [c.id, c]));
+    expect(byId.a1?.preparing).toEqual({ step: "send", running: false });
+    expect(byId.a2?.preparing).toEqual({ step: "send", running: true });
+  });
 });
 
 describe("library asset query, sorted by the server", () => {

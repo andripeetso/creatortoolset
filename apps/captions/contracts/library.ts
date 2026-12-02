@@ -71,7 +71,7 @@ export interface AssetCard {
   /** a Review video (same id): Review owns its versions and its trash, so the library opens it there */
   review?: true;
   /** while the clip is being prepared: the step it is on (running) or waits for next (LibraryProcessing.tsx ClipStage draws it) */
-  preparing?: { step: LibraryStage["kind"] | "probe" | "wave" | "sprite"; running: boolean };
+  preparing?: { step: LibraryStage["kind"] | "probe" | "wave" | "sprite" | "send"; running: boolean };
   /** a `failed` clip: the step that failed and the tool's own error (ClipStage says it in words) */
   failed?: { step: "probe" | "thumb" | "wave" | "proxy" | "send"; error: string };
   /** A-roll (someone talks to the camera) or B-roll (the rest), as the library sorted it (api/library/roll.ts); videos only, once sorted */

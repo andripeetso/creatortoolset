@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SPRITE_FRAMES, type AssetCard } from "@contracts/library";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AssetRow, AssetTile, fileLine, frameAt, frameStyle, intoColumns, masonryColumns } from "./ClipCards";
+import { clearDropPreviews, setDropPreview } from "@/lib/drop-thumbs";
+import { AssetRow, AssetTile, cardTransferState, fileLine, frameAt, frameStyle, intoColumns, masonryColumns } from "./ClipCards";
 import { GalleryTile } from "./Gallery";
 
 // A mouse across a video card's picture shows the clip there from its strip of frames; leaving shows the picture again.
@@ -161,5 +162,77 @@ describe("masonryColumns", () => {
     expect(masonryColumns(1200, 100)).toBe(10);
     expect(masonryColumns(1200, 400)).toBe(2);
     expect(masonryColumns(300, 400)).toBe(2);
+  });
+});
+
+describe("drop thumbnail handoff and queued/uploading visual states", () => {
+  afterEach(() => {
+    act(() => clearDropPreviews());
+  });
+
+  const dropped: AssetCard = {
+    ...card,
+    id: "drop_1",
+    thumbUrl: undefined,
+    spriteUrl: undefined,
+    width: undefined,
+    height: undefined,
+    durationS: undefined,
+    state: "processing",
+  };
+
+  it("carries the local thumbnail and landscape shape onto GalleryTile, AssetTile, and AssetRow until thumbUrl arrives", () => {
+    act(() => root.render(<GalleryTile asset={{ ...dropped, preparing: { step: "send", running: false } }} onOpen={() => {}} ownShape={false} />));
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.querySelector('[data-transfer="queued"]')?.textContent).toBe("Queued");
+    // thumbnail and aspect arrive via drop-thumbs AFTER assetId was handed off (e.g. fast sendLater)
+    act(() => {
+      setDropPreview("drop_1", { thumb: "data:image/jpeg;base64,LOCAL", aspect: 16 / 9 });
+    });
+    const img = host.querySelector("img");
+    expect(img?.getAttribute("src")).toBe("data:image/jpeg;base64,LOCAL");
+    expect(img?.className).toContain("grayscale");
+    expect(host.querySelector("button")?.className).toContain("aspect-[3/2]");
+
+    // once the server's real thumbUrl arrives, it replaces the local preview
+    act(() => root.render(<GalleryTile asset={{ ...dropped, thumbUrl: "/api/library/media/v1/thumb", state: "ready" }} onOpen={() => {}} ownShape={false} />));
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("/api/library/media/v1/thumb");
+    expect(host.querySelector("[data-transfer]")).toBeNull();
+
+    // AssetTile and AssetRow pick up the same cached drop thumbnail even after a new batch clears the queue
+    setDropPreview("drop_2", { thumb: "data:image/jpeg;base64,CACHED" });
+    const uploading: AssetCard = { ...dropped, id: "drop_2", preparing: { step: "send", running: true } };
+    act(() => root.render(<AssetTile asset={uploading} onOpen={() => {}} />));
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("data:image/jpeg;base64,CACHED");
+    expect(host.querySelector('[data-transfer="uploading"]')?.textContent).toBe("Uploading");
+    expect(host.innerHTML).toContain("processing-progress-shimmer");
+    expect(host.innerHTML).toContain("ring-violet-500");
+
+    const rowHtml = renderToStaticMarkup(<AssetRow asset={uploading} onOpen={() => {}} />);
+    expect(rowHtml).toContain("data:image/jpeg;base64,CACHED");
+    expect(rowHtml).toContain("Uploading");
+  });
+
+  it("keeps the footer upload stage visible on AssetTile when a file notice hides the corner overlay", () => {
+    const noticeAndUpload: AssetCard = {
+      ...dropped,
+      id: "drop_notice",
+      thumbUrl: "/api/library/media/v1/thumb",
+      placeWord: { word: "disk_away", disk: "SDCard" },
+      preparing: { step: "send", running: true },
+    };
+    act(() => root.render(<AssetTile asset={noticeAndUpload} onOpen={() => {}} />));
+    expect(host.querySelector("[data-transfer]")).toBeNull();
+    expect(host.textContent).toContain("Uploading");
+  });
+
+  it("classifies queued, uploading, preparing, and clean ready states distinctly", () => {
+    expect(cardTransferState({ state: "processing", preparing: { step: "send", running: false } })).toEqual({ kind: "queued", label: "Queued" });
+    expect(cardTransferState({ state: "processing", preparing: { step: "send", running: true } })).toEqual({ kind: "uploading", label: "Uploading" });
+    expect(cardTransferState({ state: "processing", preparing: { step: "probe", running: false } })).toEqual({ kind: "queued", label: "Queued" });
+    expect(cardTransferState({ state: "processing" })).toEqual({ kind: "preparing", label: "Preparing" });
+    expect(cardTransferState({ state: "processing", thumbUrl: "/t.jpg" })).toBeNull();
+    expect(cardTransferState({ state: "ready", thumbUrl: "/t.jpg" })).toBeNull();
+    expect(cardTransferState({ state: "failed", preparing: { step: "send", running: true } })).toBeNull();
   });
 });

@@ -365,4 +365,15 @@ final class ImportTests: XCTestCase {
         FileManager.default.createFile(atPath: at("lib/not-a-picture.heic"), contents: Data("x".utf8))
         XCTAssertNotNil(Imports.thumb(at("lib/not-a-picture.heic"), max: 480, allowed: [at("lib")])["error"])
     }
+
+    func testCopyOneReportsIncrementalOneMegabyteChunks() throws {
+        let size = (2 << 20) + (512 << 10)
+        let src = try write("Drop/clip.mp4", Data(repeating: 7, count: size))
+        let dst = at("Lib/clip.mp4")
+        try FileManager.default.createDirectory(atPath: at("Lib"), withIntermediateDirectories: true)
+        var chunks: [Int64] = []
+        try Imports.copyOne(from: src, to: dst, onBytes: { chunks.append($0) })
+        XCTAssertEqual(chunks, [1 << 20, 1 << 20, 512 << 10])
+        XCTAssertEqual(chunks.reduce(0, +), Int64(size))
+    }
 }
