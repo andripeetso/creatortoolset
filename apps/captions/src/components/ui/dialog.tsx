@@ -52,6 +52,11 @@ export const onWindowBar = (e: PointerEvent) => {
   return e.clientY < (parseFloat(getComputedStyle(html).getPropertyValue("--ct-titlebar")) || 56)
 }
 
+let focusedAt = 0
+if (typeof window !== "undefined") window.addEventListener("focus", () => { focusedAt = performance.now() })
+/** The click that brings the window to the front (from another app or window) only focuses it: it closes no dialog. */
+export const wakesWindow = () => !document.hasFocus() || performance.now() - focusedAt < 500
+
 function DialogContent({
   className,
   children,
@@ -74,7 +79,7 @@ function DialogContent({
         {...props}
         onPointerDownOutside={(e) => {
           // the Mac app drags the window from a press on its top bar's strip (TitleBar.swift onBar): moving it is no close
-          if (onWindowBar(e.detail.originalEvent)) e.preventDefault()
+          if (onWindowBar(e.detail.originalEvent) || wakesWindow()) e.preventDefault()
           props.onPointerDownOutside?.(e)
         }}
       >

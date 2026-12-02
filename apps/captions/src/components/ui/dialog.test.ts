@@ -25,3 +25,9 @@ it("the strip's height comes from the Mac app, and a full-screen window has none
   html.classList.remove("mac-full")
   html.style.removeProperty("--ct-titlebar")
 })
+
+it("the click that brings the window to the front closes no dialog", async () => {
+  const { wakesWindow } = await import("./dialog")
+  window.dispatchEvent(new Event("focus"))
+  expect(wakesWindow()).toBe(true)
+})

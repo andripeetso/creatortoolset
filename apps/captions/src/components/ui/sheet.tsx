@@ -3,7 +3,7 @@ import * as SheetPrimitive from "@radix-ui/react-dialog"
 import { XIcon } from "lucide-react"
 
 import { cn } from "@/lib/utils"
-import { onWindowBar } from "./dialog"
+import { onWindowBar, wakesWindow } from "./dialog"
 
 function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
   return <SheetPrimitive.Root data-slot="sheet" {...props} />
@@ -70,7 +70,7 @@ function SheetContent({
         )}
         {...props}
         onPointerDownOutside={(e) => {
-          if (onWindowBar(e.detail.originalEvent)) e.preventDefault()
+          if (onWindowBar(e.detail.originalEvent) || wakesWindow()) e.preventDefault()
           props.onPointerDownOutside?.(e)
         }}
       >
