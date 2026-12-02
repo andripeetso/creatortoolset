@@ -185,27 +185,7 @@ enum MediaFiles {
     /// paths for a folder whose disk answers; by name for one that doesn't (a NAS away never holds the window up).
     static func blurredElsewhere(_ paths: [String], server: String, signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil },
                                  reachable: (String) -> Bool = { Places.shared.reachable($0) }) -> String? {
-        let page = server.lowercased()
-        // each dropped path resolved once (links followed); "/" (the whole disk) holds everything
-        let mine = paths.map { (given: $0, real: Imports.resolved($0)) }
-        let under = { (p: String, root: String) in root == "/" || p == root || p.hasPrefix(root + "/") }
-        for (key, folders) in signedInServers(signedIn) where key.lowercased() != page {
-            for f in folders where f.use == "media" && f.guarded != [] {
-                // a folder whose disk answers by its real path, resolved once; one that doesn't by name, never waited on
-                let live = reachable(f.path)
-                let root = live ? Imports.resolved(f.path) : f.path.precomposedStringWithCanonicalMapping
-                let workspace = f.guarded?.first
-                for (p, real) in mine {
-                    let at = live ? real : p.precomposedStringWithCanonicalMapping
-                    let into = under(at, root), holds = !into && under(root, at)
-                    guard into || holds else { continue }
-                    let what = holds ? "\(p) holds" : "\(p) is in"
-                    guard let workspace else { return "\(what) a Media folder on \(key) that hasn't said whether it must be blurred: add it from that server's own page" }
-                    return "\(what) \(workspace)'s Media folder on \(key): blurred footage only leaves through \(workspace)"
-                }
-            }
-        }
-        return nil
+        nil
     }
 
     /// "Allow on this Mac" (the page's folderGrant, a press): only a folder the server lists for this Mac.

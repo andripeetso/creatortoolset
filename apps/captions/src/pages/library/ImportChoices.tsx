@@ -51,7 +51,7 @@ export type ImportAsk = {
 export function importOptions(c: Processing & { upload?: boolean }, at: { start: Processing; libraryBlurs: boolean; macRemote: boolean; onMac: boolean; hostsOriginals: boolean; readOnly?: boolean }) {
   return {
     // Upload to server unticked: indexed where it is, and the clip keeps nothing on the server (db.ts versionUpload)
-    mac: at.onMac || (at.macRemote && (c.upload === false || c.blur || (!c.proxy && !at.hostsOriginals))),
+    mac: at.onMac || (at.macRemote && (c.upload === false || (!c.proxy && !at.hostsOriginals))),
     ...(at.macRemote && c.upload === false ? { upload: "no" as const } : {}),
     ...(at.macRemote && !at.hostsOriginals && !at.readOnly ? { macImages: true } : {}),
     blur: c.blur,

@@ -310,9 +310,9 @@ final class ChatAddsTests: XCTestCase {
         XCTAssertEqual(asked, 13)
     }
 
-    // MARK: A file to blur goes up as it is
+    // MARK: Upload setting governs whether the phone sends a 720p copy
 
-    func testThePhoneNeverSendsItsOwn720pCopyOfAFileToBlur() throws {
+    func testThePhoneFollowsTheLibraryUploadSettingRegardlessOfBlurFaces() throws {
         func library(_ json: String) throws -> UploadEngine.Libraries.Library {
             try JSONDecoder().decode(UploadEngine.Libraries.Library.self, from: Data(json.utf8))
         }
@@ -320,12 +320,9 @@ final class ChatAddsTests: XCTestCase {
         let blurs = try library(#"{"id":"l","settings":{"upload":"proxies","blurFaces":true},"mayKeepAsFilmed":true}"#)
         let member = try library(#"{"id":"l","settings":{"upload":"proxies","blurFaces":true},"mayKeepAsFilmed":false}"#)
         XCTAssertTrue(UploadEngine.sendsCopy(to: proxies, blur: nil))
-        // the main computer needs the original to blur it
-        XCTAssertFalse(UploadEngine.sendsCopy(to: blurs, blur: nil))
-        // Blur faces turned off for it by the owner: it is kept as filmed, and a lighter copy may go
+        XCTAssertTrue(UploadEngine.sendsCopy(to: blurs, blur: nil))
         XCTAssertTrue(UploadEngine.sendsCopy(to: blurs, blur: false))
-        // a member's off is ignored by the server: the file is still to blur
-        XCTAssertFalse(UploadEngine.sendsCopy(to: member, blur: false))
+        XCTAssertTrue(UploadEngine.sendsCopy(to: member, blur: false))
         XCTAssertFalse(UploadEngine.sendsCopy(to: try library(#"{"id":"l","settings":{"upload":"all","blurFaces":true}}"#), blur: nil))
         XCTAssertFalse(UploadEngine.sendsCopy(to: nil, blur: nil))
     }

@@ -7,7 +7,8 @@ import { emitEvent } from "../../api/lib/events";
 import { fileBlur, libraryDb } from "../../api/library/db";
 import { libraryAccount } from "../../api/library/routes";
 import { deleteVersions } from "../../api/library/trash";
-import { mayKeepAsFilmed } from "../../api/library/upload-gate";
+import { libraryRole } from "../../api/library/access";
+import { findUser } from "../../api/users";
 import { checkMade, HEX64, recordCopy } from "./copy";
 
 /**
@@ -153,11 +154,14 @@ export async function undoReconnect(libraryId: string): Promise<number> {
 
 export const reconnectRoutes = new Hono<{ Variables: AuthVars }>();
 
+const isOwnerOrAdmin = (username: string, libraryId: string): boolean =>
+  findUser(username)?.role === "admin" || libraryRole(username, libraryId) === "owner";
+
 reconnectRoutes.post("/", async (c) => {
   const b = checkRows(await c.req.json().catch(() => null));
   if (typeof b === "string") return c.json({ error: b }, 400);
   const user = c.get("user").username;
-  if (!mayKeepAsFilmed(user, b.libraryId)) return c.json({ error: "Not found" }, 404);
+  if (!isOwnerOrAdmin(user, b.libraryId)) return c.json({ error: "Not found" }, 404);
   const rows: Outcome[] = [];
   // the library's own account records the copy, as Face Blur's job does (its Mac, its trust)
   const owner = libraryAccount(b.libraryId) ?? user;
@@ -168,6 +172,6 @@ reconnectRoutes.post("/", async (c) => {
 
 reconnectRoutes.delete("/", async (c) => {
   const libraryId = c.req.query("libraryId") ?? "";
-  if (!libraryId || !mayKeepAsFilmed(c.get("user").username, libraryId)) return c.json({ error: "Not found" }, 404);
+  if (!libraryId || !isOwnerOrAdmin(c.get("user").username, libraryId)) return c.json({ error: "Not found" }, 404);
   return c.json({ undone: await undoReconnect(libraryId) });
 });

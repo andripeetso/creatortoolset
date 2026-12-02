@@ -154,7 +154,7 @@ const onDisk = (name: string) => JSON.parse(readFileSync(path.join(DATA, "assist
 const waits = (m: Message) => ({ status: m.status, wait: m.wait?.text });
 
 describe("a message sent from the phone with files that are not ready", () => {
-  it("is kept, says what it waits for, goes on over a restart and runs once every file is ready: once", async () => {
+  it("is kept while uploading, survives a restart, and runs once every upload finishes without blocking on Blur faces", async () => {
     const me = tiny(first);
     const [a, b] = [await me.start("a.mov", "the first clip"), await me.start("b.mov", "the second clip, longer")];
     expect((await me.send("Edit a short video of these", [a, b])).status).toBe(202);
@@ -162,29 +162,20 @@ describe("a message sent from the phone with files that are not ready", () => {
     expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Uploading 1 of 2" });
 
     const one = await me.finish(a, "the first clip");
-    expect(one.held).toBe(true);
+    expect(one.held).toBeUndefined();
     await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Uploading 2 of 2" }));
-    // the message knows the clip its upload became: the phone reads how far it is from the library's intake
+    // the message knows the clip its upload became
     expect((await me.messages()).at(-2)!.adds![0]).toMatchObject({ id: a, assetId: one.assetId });
-    const two = await me.finish(b, "the second clip, longer");
-    await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Waiting for the main computer" }));
 
-    // the server restarts while the ask waits: it is still there, and still waiting
+    // the server restarts while upload 2 is still in flight: it is still there, and still waiting
     const second = await boot();
     const now = tiny(second);
-    await vi.waitFor(async () => expect(waits(await now.reply())).toEqual({ status: "thinking", wait: "Waiting for the main computer" }));
-    await landed(second, one.versionId!);
-    await landed(second, two.versionId!);
-    blur.jobs = [{ versionId: one.versionId!, running: true }, { versionId: two.versionId! }]; // the second waits its turn in Face Blur's queue
-    await vi.waitFor(async () => expect(waits(await now.reply())).toEqual({ status: "thinking", wait: "Blurring 1 of 2" }));
-    await now.keepAsFilmed(one.assetId!);
-    await vi.waitFor(async () => expect(waits(await now.reply())).toEqual({ status: "thinking", wait: "Blurring 2 of 2" }));
-    blur.jobs = [];
-    await now.keepAsFilmed(two.assetId!);
+    await vi.waitFor(async () => expect(waits(await now.reply())).toEqual({ status: "thinking", wait: "Uploading 2 of 2" }));
+    const two = await now.finish(b, "the second clip, longer");
+    expect(two.held).toBeUndefined();
 
-    // every file is ready: the reply starts by itself, on the asker's own Mac, with the clips as the library has them
+    // every file is uploaded: the reply starts by itself right away without waiting for Blur faces
     const job = (await now.claim())!;
-    // told as clips the library has, by the version the tools take
     expect(job.user).toContain("Edit a short video of these");
     for (const clip of (await now.messages()).at(-2)!.clips!) expect(job.user).toContain(`version_id ${clip.versionId}`);
     expect((await now.messages()).at(-2)!.clips).toMatchObject([{ id: one.assetId }, { id: two.assetId }]);
@@ -192,10 +183,8 @@ describe("a message sent from the phone with files that are not ready", () => {
     expect((await now.done(job.id, "Here is the edit.")).status).toBe(200);
     await vi.waitFor(async () => expect(await now.reply()).toMatchObject({ status: "done", text: "Here is the edit." }));
 
-    // a late answer (the main computer's again, the library's own settle, the next look) and one more restart: it does not start again
-    await second.held.settleHeld(one.versionId!);
-    await second.held.resumeHeld();
-    await tick(1100); // the last save of the chat, and many looks
+    // a restart after completion does not start it again
+    await tick(1100);
     const third = await boot();
     await tick();
     const end = await tiny(third).messages();
@@ -218,48 +207,39 @@ describe("a message sent from the phone with files that are not ready", () => {
     expect((s.db.prepare("SELECT COUNT(*) AS n FROM assets WHERE library_id = ? AND trashed_at IS NULL").get(LIB) as { n: number }).n).toBe(2);
   });
 
-  it("a file that failed stops the wait and says which and why; after its retry the ask goes on", async () => {
+  it("does not block the chat when Face Blur reports a failure on an uploaded clip", async () => {
     const s = await boot();
     const me = tiny(s);
     const up = await me.start("party.mov", "a party");
     await me.send("Cut the best moment", [up]);
     const clip = await me.finish(up, "a party");
-    await landed(s, clip.versionId!);
     blur.jobs = [{ versionId: clip.versionId!, failed: true, error: "The video could not be read" }];
-    await vi.waitFor(async () =>
-      expect((await me.reply()).wait).toEqual({ for: "files", text: 'Could not blur "party.mov": The video could not be read', failed: { part: "blur", libraryId: LIB, assetId: clip.assetId, versionId: clip.versionId } }),
-    );
-    expect((await me.reply()).status).toBe("thinking"); // kept, not run and not ended
-    // its retry (Face Blur's own) takes it up again, and it ends blurred or decided: the ask runs
-    blur.jobs = [{ versionId: clip.versionId!, running: true }];
-    await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Blurring" }));
-    blur.jobs = [];
-    await me.keepAsFilmed(clip.assetId!);
-    const job = (await me.claim())!;
-    await me.done(job.id, "Cut.");
-    await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Cut." }));
+    try {
+      const job = (await me.claim())!;
+      await me.done(job.id, "Cut.");
+      await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Cut." }));
+    } finally {
+      blur.jobs = [];
+    }
   });
 
   it("is dropped, not run, when its chat was deleted or one of its files was removed", async () => {
     const s = await boot();
     const me = tiny(s);
-    // the chat deleted while it waits
+    // the chat deleted while it waits for upload
     const gone = await me.start("gone.mov", "a clip of a chat that goes");
     await me.send("Edit this", [gone]);
-    const clip = await me.finish(gone, "a clip of a chat that goes");
     await me.newChat();
     const past = (await me.past())[0]!;
     expect((await me.deleteChat(past.id)).status).toBe(200);
-    await landed(s, clip.versionId!);
-    await me.keepAsFilmed(clip.assetId!);
+    await me.finish(gone, "a clip of a chat that goes");
     await tick();
     expect(await me.messages()).toEqual([]);
     expect(onDisk("tinyacrobatics").held ?? {}).toEqual({});
 
-    // a file of the ask removed while it waits: its clip goes to the trash
+    // a file of the ask removed while another upload is still in flight: its clip goes to the trash
     const [kept, removed] = [await me.start("kept.mov", "a clip that stays"), await me.start("removed.mov", "a clip that is removed")];
     await me.send("Edit these two", [kept, removed]);
-    await me.finish(kept, "a clip that stays");
     const out = await me.finish(removed, "a clip that is removed");
     s.db.prepare("UPDATE assets SET trashed_at = ? WHERE id = ?").run(Date.now(), out.assetId!);
     await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "error", text: '"removed.mov" is not in the Media Library, so this message got no reply: add it again and send the message again.' }));
@@ -277,12 +257,10 @@ describe("a message sent from the phone with files that are not ready", () => {
     const [member, owner] = [sam(s), tiny(s)];
     const up = await member.start("team.mov", "a clip from the member");
     await member.send("Make a reel of this", [up]);
-    const clip = await member.finish(up, "a clip from the member");
-    expect(clip.held).toBe(true);
-    // while it waits the member's provider is removed; the owner's Mac, which blurs the file, has a provider of its own
+    // while the upload is in flight the member's provider is removed; the owner's Mac has a provider of its own
     await member.provider(false);
-    await landed(s, clip.versionId!);
-    await owner.keepAsFilmed(clip.assetId!);
+    const clip = await member.finish(up, "a clip from the member");
+    expect(clip.held).toBeUndefined();
     await vi.waitFor(async () => expect(await member.reply()).toMatchObject({ status: "error", text: "Needs an AI provider" }));
     expect(await owner.messages()).toEqual([]);
 
@@ -290,9 +268,7 @@ describe("a message sent from the phone with files that are not ready", () => {
     await member.provider(true);
     const next = await member.start("team 2.mov", "a second clip from the member");
     await member.send("And of this", [next]);
-    const second = await member.finish(next, "a second clip from the member");
-    await landed(s, second.versionId!);
-    await owner.keepAsFilmed(second.assetId!);
+    await member.finish(next, "a second clip from the member");
     const job = (await member.claim())!;
     expect(job.user).toContain("And of this"); // the member's own Mac has it
     await member.done(job.id, "Made.");
@@ -304,14 +280,10 @@ describe("a message sent from the phone with files that are not ready", () => {
     const me = tiny(s);
     const up = await me.start("swap.mov", "a clip sent during a deploy");
     await me.send("Edit this", [up]);
-    const clip = await me.finish(up, "a clip sent during a deploy");
-    await landed(s, clip.versionId!);
-    // on the main computer with no blur running or able to start: it says it waits for that computer, not that it is blurring
-    await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Waiting for the main computer" }));
-    // the other process took it: its claim is in the database both read
+    // the other process took it before the upload finished: its claim is in the database both read
     s.db.prepare("INSERT INTO chat_starts (reply, at) VALUES (?, ?)").run((await me.reply()).id, Date.now());
     const claim = me.claim();
-    await me.keepAsFilmed(clip.assetId!);
+    await me.finish(up, "a clip sent during a deploy");
     await tick(300); // many looks with the file ready
     expect((await me.messages()).at(-2)!.clips).toBeUndefined();
     // the process that took it stopped before it saved: once its claim is old and the reply still waits here, the reply
@@ -324,27 +296,16 @@ describe("a message sent from the phone with files that are not ready", () => {
     await me.newChat();
   });
 
-  it("nothing goes for its age: the ask and its held file wait for the main computer, forty days", async () => {
+  it("an in-flight upload and its waiting ask stay alive across sweeps and run once finished", async () => {
     const s = await boot();
     const me = tiny(s);
     const up = await me.start("patient.mov", "a clip that waits");
     await me.send("Edit this when it is ready", [up]);
-    const clip = await me.finish(up, "a clip that waits");
-    await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Waiting for the main computer" }));
-    const real = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + 40 * 86_400_000);
-    try {
-      await s.sweepAll();
-      await tick(); // many looks, forty days on
-      expect(existsSync(s.held.heldFile(clip.versionId!))).toBe(true);
-      expect(s.db.prepare("SELECT state, version_id FROM uploads WHERE id = ?").get(up)).toEqual({ state: "done", version_id: clip.versionId });
-    } finally {
-      clock.mockRestore();
-    }
-    expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Waiting for the main computer" });
-    // and then it is there: the ask runs
-    await landed(s, clip.versionId!);
-    await me.keepAsFilmed(clip.assetId!);
+    await vi.waitFor(async () => expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Uploading" }));
+    await s.sweepAll();
+    await tick();
+    expect(waits(await me.reply())).toEqual({ status: "thinking", wait: "Uploading" });
+    await me.finish(up, "a clip that waits");
     const job = (await me.claim())!;
     await me.done(job.id, "Edited.");
     await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Edited." }));

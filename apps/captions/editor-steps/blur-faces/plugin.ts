@@ -316,10 +316,9 @@ export async function queueVersion(ev: { libraryId: string; versionId: string; o
   if (!(await pluginOnIn(faceBlur, e.owner, workspace))) return false;
   const db = libraryDb();
   const a = db
-    .prepare("SELECT a.kind, a.title, v.mac_path, v.mac_device FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL")
+    .prepare("SELECT a.kind, a.title, COALESCE(v.mac_path, v.from_path) AS mac_path, COALESCE(v.mac_device, v.from_device) AS mac_device FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL")
     .get(e.versionId) as { kind: string; title: string; mac_path: string | null; mac_device: string | null } | undefined;
   if (!a || (a.kind !== "video" && a.kind !== "image")) return false;
-  // shortcut: only the computer that indexed the file (mac_device) covers it; read version_places when one file lives on several Macs
   if (!a.mac_path || !a.mac_device) return false;
   if (db.prepare("SELECT 1 FROM derived_from WHERE version_id = ?").get(e.versionId)) return false;
   const out = (await importsOn(e.owner, e.libraryId, a.mac_device)) ?? path.join(path.dirname(a.mac_path), "Blurred");
@@ -451,7 +450,7 @@ export const autoJobs = {
       }
       const s = settingsOf(j.owner, j.workspace);
       if (!s.who.trim()) continue; // Which faces not said for its workspace: it waits (Settings says so)
-      const v = libraryDb().prepare("SELECT mac_path FROM asset_versions WHERE id = ?").get(j.versionId) as { mac_path: string | null } | undefined;
+      const v = libraryDb().prepare("SELECT COALESCE(mac_path, from_path) AS mac_path FROM asset_versions WHERE id = ?").get(j.versionId) as { mac_path: string | null } | undefined;
       if (!v?.mac_path) continue;
       Object.assign(j, { state: "running", device: device.id, since: now });
       delete j.awayUntil;
@@ -533,7 +532,7 @@ export async function sweep(): Promise<number> {
   const rows = libraryDb()
     .prepare(
       `SELECT v.id, a.library_id, a.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-        WHERE a.trashed_at IS NULL AND a.kind IN ('video', 'image') AND v.blurred_of IS NULL AND v.mac_device IS NOT NULL AND ${BLUR_SQL} = 'yes'`,
+        WHERE a.trashed_at IS NULL AND a.kind IN ('video', 'image') AND v.blurred_of IS NULL AND COALESCE(v.mac_device, v.from_device) IS NOT NULL AND ${BLUR_SQL} = 'yes'`,
     )
     .all() as { id: string; library_id: string; created_by: string }[];
   let queued = 0;

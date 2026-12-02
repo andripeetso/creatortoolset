@@ -440,12 +440,9 @@ final class UploadEngine: ObservableObject {
         }
     }
 
-    /// Whether the phone may send its own 720p copy in place of a video: to a library that keeps only proxies, and never
-    /// of a file to blur, whose original the main computer needs (the server refuses the copy). A file is to blur where
-    /// the library blurs faces, unless Blur faces was turned off for it by an account the server lets (`blur` false).
-    static func sendsCopy(to library: Libraries.Library?, blur: Bool?) -> Bool {
-        let toBlur = library?.settings?.blurFaces == true && !(blur == false && library?.mayKeepAsFilmed != false)
-        return library?.settings?.upload == "proxies" && !toBlur
+    /// Whether the phone may send its own 720p copy in place of a video: to a library that keeps only proxies.
+    static func sendsCopy(to library: Libraries.Library?, blur _: Bool?) -> Bool {
+        library?.settings?.upload == "proxies"
     }
 
     /// The upload start's body: the name and size over what the phone made, and `blur: false` only when Blur faces was

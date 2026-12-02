@@ -137,7 +137,7 @@ describe("a file marked Blur faces, indexed on its Mac", () => {
     const yes = await indexOnMac("lib_blur", "owner-a", { ...at(1), blur: "yes" });
     if (!("versionId" in yes)) throw new Error("not indexed");
     expect(heard).toEqual([yes.versionId]);
-    expect(proxyOf(yes.versionId)).toBeUndefined();
+    expect(proxyOf(yes.versionId)).toBeTruthy();
     // kept as filmed: as any file, its proxy made on that Mac
     const no = await indexOnMac("lib_blur", "owner-a", { ...at(2), blur: "no" });
     if (!("versionId" in no)) throw new Error("not indexed");

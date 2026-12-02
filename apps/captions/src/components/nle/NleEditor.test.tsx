@@ -940,14 +940,13 @@ describe("text clips and Design on This Frame", () => {
     vi.restoreAllMocks();
   });
 
-  it("is greyed on a catalog original; on a blurred or own file it opens Design over the editor, whose keys are its own", async () => {
-    // the page marks only what may be drawn into a design: a file it doesn't mark (a catalog original) is never grabbed
-    const p = await mount(tl, { urlOf: () => ({ url: "/m/a.mp4" }) });
+  it("is greyed when unplayable; on any playable file it opens Design over the editor, whose keys are its own", async () => {
+    const p = await mount(tl, { urlOf: () => ({ url: "" }) });
     await rightClick(p.host.querySelector("[data-frame]")!);
     expect(off(menuItem("Design on This Frame"))).toBe(true);
     p.done();
     designs.grabbed = 0;
-    const q = await mount(tl, { urlOf: () => ({ url: "/m/a.mp4", grab: true }) });
+    const q = await mount(tl, { urlOf: () => ({ url: "/m/a.mp4" }) });
     await rightClick(q.host.querySelector("[data-frame]")!);
     expect(off(menuItem("Design on This Frame"))).toBe(false);
     await act(() => menuItem("Design on This Frame").click());

@@ -4,7 +4,7 @@ import path from "node:path";
 import { env, serverKind } from "../lib/env";
 import { libraryChanged } from "./access";
 import { emitEvent } from "../lib/events";
-import { blobs, fileBlur, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, makesProxyOf, proxiesInCloud, versionUpload } from "./db";
+import { blobs, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, makesProxyOf, proxiesInCloud, versionUpload } from "./db";
 import { describeFromLines, describeSlot, describeVersion, workspaceIdOf } from "./describe";
 import { canEmbed, embedRoute, embedVersion, startEmbedCatchUp } from "./embed";
 import { fingerprint } from "./fingerprint";
@@ -30,7 +30,6 @@ import { askedWatch, storeTimeline, sweepWatch, wantsWatch, watchAfter } from ".
 import { picturesHere, sheetPictures, startPictureCatchUp, wakePictures } from "./pictures";
 import { organizeOnProbe, refileAllShoots, rereadUploadedDates } from "./organize";
 import { dropHeldCopy, dropMacFrames, macFrames } from "./on-mac";
-import { mayLeave } from "./upload-gate";
 import { FINISHED } from "./query";
 import { backfillQuick, fillQuick } from "./locate";
 import { draining } from "../server-update";
@@ -649,7 +648,7 @@ export async function afterProbe(
   // the add's own answer (the add sheet): Skip processing makes none, Generate proxies one whatever the switch says
   const asked = fileProxy(v.id);
   const macUnplayable = serverKind() === "mac" && isUnplayable(p);
-  if (!skipProxy && v.kind !== "image" && !isBlurred(v.id) && fileBlur(v.id)?.blur !== "yes" && asked !== "no" && (macUnplayable || wantsProxy(p, { cloud: (!originalsOnly && proxiesInCloud(v.library_id)) || onlyProxy, on: !originalsOnly && (asked === "yes" || makesProxyOf(v.library_id, v.id)) }))) want("proxy");
+  if (!skipProxy && v.kind !== "image" && !isBlurred(v.id) && asked !== "no" && (macUnplayable || wantsProxy(p, { cloud: (!originalsOnly && proxiesInCloud(v.library_id)) || onlyProxy, on: !originalsOnly && (asked === "yes" || makesProxyOf(v.library_id, v.id)) }))) want("proxy");
   // Analysis effort (UNIFIED-PRD §4.4): Off makes no transcript on import, so no AI call
   if (p.acodec && !music && librarySetting(v.library_id, "transcribe")) enqueueJob(db, v.library_id, v.id, "transcribe", actor);
   // the duplicate check compares videos only (similar.ts): a photo's fingerprint would never be read
@@ -730,8 +729,6 @@ async function run(job: JobRow): Promise<void> {
   await mkdir(dir, { recursive: true });
   const out = (ext: string) => path.join(dir, `${job.kind}-${randomUUID()}.${ext}`);
   const keep = async (kind: "thumb" | "wave" | "proxy" | "sprite", file: string, key: string) => {
-    // Blur faces: no picture or copy of a clip not blurred is kept (a held original from before it was on); its waveform is
-    if (kind !== "wave" && !mayLeave(v.library_id, { versionId: v.id }).ok) return void (await rm(file, { force: true })); // made, never kept
     const strip = kind === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
     const { bytes } = await blobs.put(key, file);
     db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, kind, key, bytes);

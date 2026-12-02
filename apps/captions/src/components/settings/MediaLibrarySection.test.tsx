@@ -265,9 +265,9 @@ describe("Settings → Media Library, the owner's page", () => {
     for (const words of ["Generate proxies", LIBRARY_WORDS.proxiesFromBlurred, "Proxy quality"]) expect(bodyText()).toContain(words);
     const row = (label: string) => host!.querySelector(`button[role="switch"][aria-label="${label}"]`);
     expect([!!row("Blurred"), !!row("Proxies"), !!row("Originals")]).toEqual([true, true, false]);
-    // off: Blurred (the Originals part) does not become Originals, and Generate proxies is left as it is
+    // off: toggling Blur faces saves only blurFaces without resetting Upload or Generate proxies
     await act(async () => (sw[0] as HTMLButtonElement).click());
-    expect(patches.at(-1)).toEqual({ settings: { blurFaces: false, upload: "proxies", finalsUpload: expect.any(String) } });
+    expect(patches.at(-1)).toEqual({ settings: { blurFaces: false } });
   });
 
   it("under Blur faces with Generate proxies off, Upload offers no Proxies row", async () => {

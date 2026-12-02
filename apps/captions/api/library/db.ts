@@ -221,24 +221,17 @@ export const newLibrarySettings = (extra: Record<string, unknown> = {}): string 
 
 /** What a file added from a computer the server is not on sends here (contracts LibrarySettings.upload); old true/false read as all/none. */
 export const uploadOf = (v: unknown): LibraryUpload => (v === true || v === 1 ? "all" : LIBRARY_UPLOADS.includes(v as LibraryUpload) ? (v as LibraryUpload) : "none");
-export const libraryUpload = (libraryId: string): LibraryUpload => (blursFaces(libraryId) ? "none" : libraryUploadStored(libraryId));
-/**
- * The Upload the owner chose, Blur faces or not. Under Blur faces (Original → Blurred copy → Proxy) it is what a file that
- * may leave follows: its Originals part is the Blurred row, a clip's blurred copy as it is, or the original of a clip with
- * no blurred copy (no face found, kept as filmed: owner, 2026-11-25, "they should go up"); its Proxies part the proxies,
- * made from that same file. An original waiting for its blur follows neither (libraryUpload reads none).
- */
 export const libraryUploadStored = (libraryId: string): LibraryUpload =>
   uploadOf((libraryDb().prepare("SELECT json_extract(settings, '$.upload') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v);
-/** What a final sends from a computer (contracts LibrarySettings.finalsUpload): "all" when it was never set; under Blur faces none. */
-export const finalsUpload = (libraryId: string): LibraryUpload => (blursFaces(libraryId) ? "none" : finalsUploadStored(libraryId));
+export const libraryUpload = (libraryId: string): LibraryUpload => libraryUploadStored(libraryId);
+/** What a final sends from a computer (contracts LibrarySettings.finalsUpload): "all" when it was never set. */
 export const finalsUploadStored = (libraryId: string): LibraryUpload => {
   const v = (libraryDb().prepare("SELECT json_extract(settings, '$.finalsUpload') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v;
   return v === null || v === undefined ? "all" : uploadOf(v);
 };
+export const finalsUpload = (libraryId: string): LibraryUpload => finalsUploadStored(libraryId);
 /**
- * Blur faces (contracts LibrarySettings.blurFaces): only a blurred render leaves the owner's computers. Every other clip
- * of the library reads Upload as none (libraryUpload, versionUpload), whatever was chosen; upload-gate.ts mayLeave is the rule.
+ * Blur faces (contracts LibrarySettings.blurFaces): whether Face Blur automatically covers new clips on the Mac.
  */
 export const blursFaces = (libraryId: string): boolean =>
   (libraryDb().prepare("SELECT json_extract(settings, '$.blurFaces') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v === 1;
@@ -255,7 +248,6 @@ export const SOUND_ONLY_SQL = `(a.kind = 'audio' AND NOT EXISTS (SELECT 1 FROM a
 // the file's own answer, else a folder it is in kept as filmed, else its library's Blur faces
 // shortcut: only the folder a clip is directly in, not the folders above it; follow parent_id if a nested folder needs it
 export const BLUR_SQL = `CASE WHEN ${SOUND_ONLY_SQL} THEN 'no' ELSE COALESCE(a.blur, (SELECT 'no' FROM collection_items fi JOIN collections fc ON fc.id = fi.collection_id WHERE fi.asset_id = a.id AND fc.blur = 'no' LIMIT 1), CASE WHEN (SELECT json_extract(settings, '$.blurFaces') FROM libraries WHERE id = a.library_id) IS 1 THEN 'yes' ELSE 'no' END) END`;
-/** mayLeave in SQL (upload-gate.ts): version `v` of asset `a` may have pictures cut of it, kept or handed out. */
 /** A file's proxy answer from its add (assets.proxy): yes or no where the person chose; null follows the library's Generate proxies. */
 export type ProxyAnswer = "yes" | "no";
 export const proxyAsked = (v: unknown): ProxyAnswer | null => (v === "yes" || v === "no" ? v : null);
@@ -264,7 +256,7 @@ export const fileProxy = (versionId: string): ProxyAnswer | null =>
 export const LEAVES_SQL = `(v.blurred_of IS NOT NULL OR ${BLUR_SQL} = 'no')`;
 /**
  * One version's blur answer and the blurred render that plays in its place (itself when it is one; else the newest made of
- * its bytes; null: none yet). Undefined: not a Library version. The AI Editor reads it per source (the SPEC's editor rule).
+ * its bytes; null: none yet). Undefined: not a Library version. The AI Editor reads it per source.
  */
 export function fileBlur(versionId: string): { blur: Blur; blurredVersionId: string | null } | undefined {
   return libraryDb()
@@ -275,7 +267,7 @@ export function fileBlur(versionId: string): { blur: Blur; blurredVersionId: str
     )
     .get(versionId) as { blur: Blur; blurredVersionId: string | null } | undefined;
 }
-/** The version the AI Editor reads for `versionId` (the editor source rule): a file marked yes plays as its blurred render, any other as filmed. */
+/** The version the AI Editor reads for `versionId`: a file marked yes plays as its blurred render when one exists, else as filmed. */
 export function playOf(versionId: string): string {
   const f = fileBlur(versionId);
   return f?.blur === "yes" && f.blurredVersionId ? f.blurredVersionId : versionId;
@@ -295,18 +287,14 @@ export function versionUpload(versionId: string): LibraryUpload {
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
     .get(versionId) as { lib: string; upload: string | null; fin: number } | undefined;
-  // kept on its computer at its add: nothing of it goes to the server, blurred copy and proxy included
+  // kept on its computer at its add: nothing of it goes to the server
   if (r?.upload === "no") return "none";
-  // a blurred render, or a file kept as filmed, follows what the owner chose; under Blur faces any other clip reads none
-  if (r && blursFaces(r.lib) && (isBlurred(versionId) || fileBlur(versionId)?.blur === "no")) return r.fin ? finalsUploadStored(r.lib) : libraryUploadStored(r.lib);
   return !r ? "none" : r.fin ? finalsUpload(r.lib) : libraryUpload(r.lib);
 }
 
-/** The Proxy quality a library's proxies are made at (UNIFIED-PRD §4.1); absent reads as standard. */
 /** Originals only: the server keeps no proxy of a library's clips (UNIFIED-PRD §4.2); a computer's proxy is refused there. */
 export const keepsOnlyOriginals = (libraryId: string): boolean => {
-  // under Blur faces: Blurred without Proxies, the same rule (the server keeps the blurred copies and no proxy)
-  const u = blursFaces(libraryId) ? libraryUploadStored(libraryId) : libraryUpload(libraryId);
+  const u = libraryUpload(libraryId);
   return hostsOriginals(u) && !hostsProxies(u);
 };
 

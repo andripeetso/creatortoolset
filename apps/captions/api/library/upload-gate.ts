@@ -9,13 +9,13 @@
  * A file to blur (Blur faces) from a phone or a browser is taken under every setting and held for the main computer, which
  * blurs it (holdsOriginal, held.ts).
  */
-import { blursFaces, fileBlur, finalsUpload, finalsUploadStored, isBlurred, isFinalsCollection, libraryDb, libraryUpload, libraryUploadStored, versionUpload } from "./db";
-import { hostsNone, hostsOriginals, hostsProxies, type LibraryUpload } from "../../contracts/library";
+import { blursFaces, finalsUpload, isFinalsCollection, libraryDb, libraryUpload, versionUpload } from "./db";
+import { hostsOriginals, hostsProxies, type LibraryUpload } from "../../contracts/library";
 import type { Device } from "../../contracts/providers";
-import { accountOf, librariesHere, libraryRole } from "./access";
+import { accountOf, librariesHere } from "./access";
 import { workspaceOf } from "../lib/workspaces";
 import { projectOf } from "../lib/project-of";
-import { findUser, type SessionUser } from "../users";
+import type { SessionUser } from "../users";
 import type { Blur } from "../../contracts/library";
 import { serverKind } from "../lib/env";
 
@@ -83,8 +83,6 @@ export function uploadFor(library: ReceiveInto): LibraryUpload {
     if (row?.upload === "no") return "none";
   }
   const final = !!library.collectionId && isFinalsCollection(library.collectionId);
-  // under Blur faces a blurred render and a file kept as filmed follow the stored setting, a final the Finals one (db.ts versionUpload)
-  if ((library.blurredOf || library.blur === "no") && blursFaces(library.id)) return final ? finalsUploadStored(library.id) : libraryUploadStored(library.id);
   return final ? finalsUpload(library.id) : libraryUpload(library.id);
 }
 
@@ -109,74 +107,45 @@ const HEX = /^[0-9a-f]{64}$/;
 export const proxyTooBig = (bytes: number, original: number | undefined): boolean => original !== undefined && bytes >= original;
 
 /**
- * Blur faces, the one rule (contracts Blur): whether a file of `libraryId` may be stored on or served by this server. A
- * file marked no (kept as filmed) always; a file marked yes only as a blurred render and what is cut from it, by its
- * version (asset_versions.blurred_of), or a new file declared one (`blurredOf`, a computer's; `blurred`, an editor that
- * blurred its own render). A new file with no answer (`blur`) gets its library's Blur faces. A yes-file's original, its
- * proxy and the stills cut from it never leave the owner's computers; its card picture and strip do (owner, 2026-11-24). Asked by every route that takes
- * or hands out a clip's bytes or pictures, the plug-ins' too (upload-gate.test.ts).
+ * Blur faces never blocks uploads, serving, sharing, or edits: kept as an always-ok helper for callers and plug-ins.
  */
 export function mayLeave(
-  libraryId: string | null | undefined,
-  /** asFilmed: a new file with nothing left to blur and some of it as filmed (an AI Editor cut of blurred renders and files
-   *  kept as filmed, editor/preview.ts editLeaves), computed on the server, never a client's word; blurred stays "every
-   *  picture is a blurred render" (SPEC "Honest marks") */
-  file: { versionId?: string; blurredOf?: string | null; blurred?: boolean; blur?: Blur; asFilmed?: boolean },
+  _libraryId: string | null | undefined,
+  _file: { versionId?: string; blurredOf?: string | null; blurred?: boolean; blur?: Blur; asFilmed?: boolean } = {},
 ): Received {
-  if (!libraryId) return { ok: true };
-  if (file.versionId) {
-    const f = fileBlur(file.versionId);
-    if (!f) return blursFaces(libraryId) ? refuse(REFUSED_BLUR) : { ok: true };
-    return f.blur === "no" || f.blurredVersionId === file.versionId ? { ok: true } : refuse(REFUSED_BLUR);
-  }
-  if (file.asFilmed || (file.blur ?? (blursFaces(libraryId) ? "yes" : "no")) === "no") return { ok: true };
-  return file.blurred || (!!file.blurredOf && HEX.test(file.blurredOf)) ? { ok: true } : refuse(REFUSED_BLUR);
+  return { ok: true };
 }
 
-/**
- * A public path (a library share link, an AI card's bearer link): under Blur faces only a blurred render goes, never a
- * file kept as filmed (ruling 5: faces may show to the team, never in public; SPEC "Honest marks"). Elsewhere mayLeave.
- */
-export function mayGoPublic(versionId: string): Received {
-  const lib = (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as { library_id: string } | undefined)?.library_id;
-  if (lib && blursFaces(lib) && !isBlurred(versionId)) return refuse(REFUSED_BLUR);
-  return mayLeave(lib, { versionId });
+/** Public links and cards are never blocked by Blur faces. */
+export function mayGoPublic(_versionId: string): Received {
+  return { ok: true };
 }
 
-/** Whether `username` may mark a file of `libraryId` no (kept as filmed): the library's owner or an admin, nobody else. */
-export const mayKeepAsFilmed = (username: string, libraryId: string): boolean => findUser(username)?.role === "admin" || libraryRole(username, libraryId) === "owner";
+/** Anyone with write access to a library may choose whether a file or folder is kept as filmed. */
+export const mayKeepAsFilmed = (_username: string, _libraryId: string): boolean => true;
 
 /**
- * The blur answer a new file of `libraryId` is stored with (contracts Blur): `asked` false (kept as filmed) only where
- * mayKeepAsFilmed, ignored from anyone else; true is yes. Null when nobody chose: it reads the library's Blur faces
- * (db.ts BLUR_SQL), so that switch still decides for files nobody answered for. `collectionId`: the folder it goes into.
+ * The blur answer a new file of `libraryId` is stored with (contracts Blur): `asked` false (or a final nobody answered
+ * for) is kept as filmed ("no"); true is "yes"; null follows the library's Blur faces switch.
  */
-export function blurAtIntake(username: string, libraryId: string, asked: unknown, collectionId?: string | null): Blur | null {
-  // a final nobody answered for is finished work, kept as filmed as an export is (Face Blur never takes one): marked to
-  // blur, it waited for Face Blur, was copied to the main computer's footage and had no description until it was checked
+export function blurAtIntake(_username: string, _libraryId: string, asked: unknown, collectionId?: string | null): Blur | null {
   const no = asked === false || (asked == null && !!collectionId && isFinalsCollection(collectionId));
-  if (no && mayKeepAsFilmed(username, libraryId)) return "no";
+  if (no) return "no";
   return asked === true ? "yes" : null;
 }
 
 /**
- * The library of `owner`'s workspace `workspace` (none made) that mayLeave asks for a file filed by workspace (Review, a
- * plug-in's): one with Blur faces on when the workspace has any, so a second library never lets its files past the rule.
+ * The library of `owner`'s workspace `workspace` (none made): prefers one with Blur faces on when the workspace has any.
  */
 export async function workspaceLibrary(owner: string, workspace?: string): Promise<string | null> {
   const libs = await librariesHere(owner, workspace).catch(() => []);
   return (libs.find((l) => blursFaces(l.id)) ?? libs[0])?.id ?? null;
 }
 
-/**
- * A file to blur sent from a phone or a browser (docs/media-library-proxies-prd.md R13): taken under every Upload and held
- * (held.ts). No one plays, shares or downloads it, and it goes only to the main computer, which keeps the master and blurs
- * it. Never a computer's own file (that is blurred where it is), and not on This Mac (the server is the computer).
- */
-export const holdsOriginal = (library: ReceiveInto, origin: ReceiveOrigin): boolean =>
-  serverKind() !== "mac" && origin !== "computer" && !library.versionId && (library.blur ?? (blursFaces(library.id) ? "yes" : "no")) === "yes";
+/** Uploads are never held back by Blur faces: they follow the library's chosen Upload setting directly. */
+export const holdsOriginal = (_library: ReceiveInto, _origin: ReceiveOrigin): boolean => false;
 
-/** The one way a held original leaves the server: to the main computer that pulls it, and only until its master is there. */
+/** Any previously held original may still be pulled by the main computer until its master is there. */
 export const mayPull = (versionId: string): Received =>
   libraryDb().prepare("SELECT 1 FROM asset_versions WHERE id = ? AND held = 1 AND mac_path IS NULL").get(versionId) ? { ok: true } : refuse(REFUSED_BLUR);
 
@@ -188,17 +157,8 @@ export function mayReceive(
 ): Received {
   // This Mac: the server is the owner's computer, so nothing leaves it
   if (kind === "data" || kind === "held" || serverKind() === "mac") return { ok: true };
-  if (kind === "original" && holdsOriginal(library, origin)) return { ok: true };
-  // a blurred render is a computer's own (the job that blurred it), never a person's or a phone's declaration
-  const left = mayLeave(library.id, { ...(library.versionId ? { versionId: library.versionId } : {}), blurredOf: origin === "computer" ? library.blurredOf : null, ...(library.blur ? { blur: library.blur } : {}) });
-  // a phone's 720p copy of a file to blur is no master: the original is what the main computer needs
-  if (!left.ok) return kind === "proxy" && origin !== "computer" ? refuse(REFUSED_COPY) : left;
   if (kind === "derivative" || kind === "serving") return { ok: true };
   const upload = uploadFor(library);
-  // under Blur faces what passed is a blurred render: the copy itself under Blurred, its proxy under Proxies (db.ts
-  // libraryUploadStored). A file kept as filmed follows the stored Upload as any file does (uploadFor)
-  if (blursFaces(library.id) && library.blur !== "no" && !(library.versionId && fileBlur(library.versionId)?.blur === "no")) return hostsNone(upload) ? refuse(origin === "computer" ? REFUSED_COMPUTER_OFF : REFUSED_NONE) : { ok: true };
-  // a person's own file is refused under proxies too (UNIFIED-PRD §4.2): nothing drops it yet, so the server would keep it
   if (kind === "original") {
     // a person's own file (browser or phone) is theirs to send under proxies too: the server keeps its proxy (UNIFIED-PRD §4.2)
     if (hostsOriginals(upload) || origin === "phone" || (origin === "person" && upload === "proxies")) return { ok: true };
@@ -227,12 +187,8 @@ export async function mayServe(
   /** the owner's computer asks (its edit's media, the worker's files): an original no computer holds yet is its to take */
   opts: { toComputer?: boolean } = {},
 ): Promise<Received> {
-  // under Blur faces only a blurred render is handed out, on This Mac too (its owner sees the blurred one in the app)
-  const left = mayLeave(version.id, { versionId: version.versionId });
-  if (!left.ok) return left;
   if (serverKind() === "mac") return { ok: true };
   const upload = uploadFor(version);
-  if (blursFaces(version.id) && fileBlur(version.versionId)?.blur !== "no") return hostsNone(upload) ? refuse(REFUSED_NONE) : { ok: true };
   if (what === "original" ? hostsOriginals(upload) : hostsProxies(upload)) return { ok: true };
   // held until a computer has it (PLAN-final decision 1): the server hands it to a computer of the owner, and only until then
   // only the iPhone app's own file (asset_versions.origin): any other original under none is refused, held or not

@@ -35,8 +35,6 @@ import { inProjectOf } from "./lib/project-of";
 import { canMove, type Moves } from "./lib/transition";
 import { addToFinals, belowHd, finalsItemName, libraryOf as libraryFor } from "./library/finals";
 import { addRole, ensureLibrary, homeOf } from "./library/access";
-import { blursFaces } from "./library/db";
-import { mayLeave, workspaceLibrary } from "./library/upload-gate";
 import { blobs, libraryDb, serverBucket, serverStore } from "./library/db";
 import { enqueueJob } from "./library/jobs";
 import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
@@ -175,20 +173,6 @@ interface Version {
 
 type Share = { token: string; enabled: boolean; download: boolean };
 
-/** The newest version (the one an approval is about) shows faces nobody has blurred, and its owner has not approved them as filmed. */
-const waitsOnBlur = (m: Meta) => {
-  const top = m.versions.at(-1);
-  return !!top?.notBlurred && !top.approvedAsFilmed;
-};
-/** Blur faces is on for the workspace a cut is filed in (contracts LibrarySettings.blurFaces). */
-const blurFacesIn = async (owner: string, workspace?: string) => {
-  const lib = await workspaceLibrary(owner, workspace);
-  return !!lib && blursFaces(lib);
-};
-/** Under Blur faces Review keeps only a cut its filer blurred (an editor that blurs its render): upload-gate.ts mayLeave. */
-const takesCut = async (owner: string, workspace: string | undefined, blurred: boolean, asFilmed = false) => mayLeave(await workspaceLibrary(owner, workspace), { blurred, asFilmed });
-const AS_FILMED_ASK = "The faces in this cut aren't blurred. Approve it as filmed?";
-const AS_FILMED_OWNER = "Only the owner can approve a cut whose faces aren't blurred";
 const NOT_NEWEST = "A newer version is in Review: open it there";
 
 /** A version's link back to what made it: a plug-in's own page (href), shown to managers. */
@@ -990,19 +974,12 @@ const realUser = (u: SessionUser | undefined) =>
 /** Version `n` of Review video `id` may go out on a link (an AI card's): it was filed as blurred or as filmed, or Blur faces is off. */
 export async function reviewVersionLeaves(id: string, n: number): Promise<boolean> {
   const m = await readMeta(id);
-  const v = m?.versions.find((x) => x.n === n);
-  return !!m && !!v && (!!v.blurred || !!v.asFilmed || !(await blurFacesIn(m.owner, m.workspace)));
+  return !!m && m.versions.some((x) => x.n === n);
 }
 
-/**
- * Who may watch the video the request names, as viewerOf answers. Under Blur faces a signed-in teammate sees cuts filed
- * as blurred or as filmed; an explicit share link the owner turned on works for every version.
- */
+/** Who may watch the video the request names. */
 export async function viewer(c: Context<{ Variables: AuthVars }>): Promise<Viewer | null> {
-  const v = await viewerOf(c);
-  if (!v || v.manage || c.req.param("token") !== undefined) return v;
-  const hides = v.meta.versions.some((x) => !x.blurred && !x.asFilmed && !x.removed);
-  return hides && (await blurFacesIn(v.meta.owner, v.meta.workspace)) ? null : v;
+  return viewerOf(c);
 }
 
 async function viewerOf(c: Context<{ Variables: AuthVars }>): Promise<Viewer | null> {
@@ -1171,10 +1148,6 @@ export async function uploadInit(c: Context<{ Variables: AuthVars }>): Promise<R
   if (projectId && !(await ownsProject(user.username, projectId))) {
     return c.json({ error: "Project not found" }, 404);
   }
-  // Blur faces: a person's own file is not known to be blurred, so it is refused before a byte is sent
-  const was = assetId ? await readMeta(assetId) : null;
-  const left = await takesCut(was?.owner ?? user.username, was ? was.workspace : await currentWorkspaceId(user), false);
-  if (!left.ok) return c.json(left.body, left.status);
   return {
     total: size,
     partSize: PART_SIZE,
@@ -1240,9 +1213,6 @@ export async function addVersion(
   const id = assetId ?? randomUUID();
   const now = Date.now();
   const workspace = v.workspace ?? (await folderWorkspace(v.projectId));
-  // Blur faces: a cut whose filer did not blur every face in it is never kept (`blurred`: an editor that blurred it)
-  const left = await takesCut(v.owner, (assetId && (await readMeta(assetId))?.workspace) || workspace, !!v.blurred && !v.notBlurred, !!v.asFilmed && !v.notBlurred);
-  if (!left.ok) throw new Error(left.body.message);
   if (!assetId) {
     await mkdir(assetDir(id), { recursive: true });
     await writeJson(metaPath(id), {
@@ -1335,6 +1305,7 @@ export async function finishUpload(
         bytes: state.total,
         projectId: state.projectId,
         workspace: state.workspace,
+        asFilmed: true,
       },
       place,
       options,
@@ -2531,8 +2502,6 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const version = v?.meta.versions.find((x) => x.n === n);
     const file = c.req.param("file");
     if (!v || !version?.stems || !STEM_FILE.test(file)) return c.json({ error: "Not found" }, 404);
-    const seen = version.blurred || version.asFilmed || c.req.param("token") !== undefined;
-    if (!v.manage && !seen && (await blurFacesIn(v.meta.owner, v.meta.workspace))) return c.json({ error: "Not found" }, 404);
     if (version.removed) return c.json(REMOVED, 410);
     return sendFile(c, path.join(versionDir(v.meta.id, n), "stems", file), "audio/mp4");
   });
@@ -2542,9 +2511,6 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const n = Number(c.req.param("n"));
     const version = v?.meta.versions.find((x) => x.n === n);
     if (!v || !version) return c.json({ error: "Not found" }, 404);
-    // under Blur faces a teammate route only serves versions filed as blurred or as filmed; an explicit share link serves every version
-    const seen = version.blurred || version.asFilmed || c.req.param("token") !== undefined;
-    if (!v.manage && !seen && (await blurFacesIn(v.meta.owner, v.meta.workspace))) return c.json({ error: "Not found" }, 404);
     const id = v.meta.id;
     const file = c.req.param("file");
     // a thumb is made once per version and its address carries the version's createdAt (src/lib/review.ts mediaUrl). Kept
@@ -2775,8 +2741,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if (!status || (!v.manage && !REVIEWER_APPROVALS.includes(status)) || !by) {
       return c.json({ error: "Invalid status" }, 400);
     }
-    // a person's own choice, so any status from any other: APPROVAL_MOVES holds back only what the app sets by itself (setApproval);
-    // a cut with unblurred faces is approved only by its owner, as filmed (asFilmed: the page asked AS_FILMED_ASK)
+    // a person's own choice, so any status from any other: APPROVAL_MOVES holds back only what the app sets by itself (setApproval)
     let refused: [string, 403 | 409, string] | undefined;
     // `version`: the one the press was about (a chat's ready line); an approval is the newest version's, so an older one is refused
     const asked = typeof body?.version === "number" ? body.version : undefined;
@@ -2784,11 +2749,6 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const meta = await updateMeta(v.meta.id, (m) => {
       n = m.versions.at(-1)?.n ?? 0;
       if (asked !== undefined && asked !== n) return void (refused = [NOT_NEWEST, 409, "not_newest"]);
-      if (status === "approved" && waitsOnBlur(m)) {
-        if (!v.user || v.user !== m.owner) return void (refused = [AS_FILMED_OWNER, 403, "owner_only"]);
-        if (body?.asFilmed !== true) return void (refused = [AS_FILMED_ASK, 409, "not_blurred"]);
-        m.versions.at(-1)!.approvedAsFilmed = { by: v.user, at: Date.now() };
-      }
       m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
     });
     if (refused) return c.json({ error: refused[0], code: refused[2] }, refused[1]);

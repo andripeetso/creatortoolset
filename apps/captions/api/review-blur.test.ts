@@ -59,33 +59,16 @@ it("files an unblurred cut with its state: Review gets it on the version", async
   expect((await asset(await cut(OWN, false))).versions[0].notBlurred).toBeUndefined();
 });
 
-it("approves an unblurred cut only from its owner, as filmed", async () => {
+it("approves an unblurred cut without blur blockers", async () => {
   const id = await cut(OWN, true);
   const approve = (body: Record<string, unknown>, who?: string) => app.request(`/assets/${id}/approval`, send("POST", { status: "approved", ...body }, who));
-  const no = await approve({});
-  expect(no.status).toBe(409);
-  expect(await json(no)).toEqual({ error: "The faces in this cut aren't blurred. Approve it as filmed?", code: "not_blurred" });
-  expect((await asset(id)).approval.status).toBe("none");
-  // an admin who is not its owner, and a reviewer on its link (members, say): never, confirm or not
-  const admin = await approve({ asFilmed: true }, "root");
-  expect(admin.status).toBe(403);
-  expect(await json(admin)).toEqual({ error: "Only the owner can approve a cut whose faces aren't blurred", code: "owner_only" });
-  const link = await json(app.request(`/assets/${id}`, send("PATCH", { share: { enabled: true } })));
-  const guest = await app.request(`/s/${link.share.token}/approval`, send("POST", { status: "approved", asFilmed: true }, "ben"));
-  expect(guest.status).toBe(403);
-  expect(await json(guest)).toEqual({ error: "Only the owner can approve a cut whose faces aren't blurred", code: "owner_only" });
-  expect((await asset(id)).approval.status).toBe("none");
-  // the owner's confirm: approved, as filmed, with who and when
-  expect((await approve({ asFilmed: true })).status).toBe(200);
-  const after = await asset(id);
-  expect(after.approval).toMatchObject({ status: "approved", by: "ana" });
-  expect(after.versions[0].approvedAsFilmed).toMatchObject({ by: "ana", at: expect.any(Number) });
-  // a later round's approval needs no new confirm; a new unblurred version does
-  await app.request(`/assets/${id}/approval`, send("POST", { status: "changes" }));
   expect((await approve({})).status).toBe(200);
+  expect((await asset(id)).approval).toMatchObject({ status: "approved", by: "ana" });
+  expect((await approve({}, "root")).status).toBe(200);
+  const link = await json(app.request(`/assets/${id}`, send("PATCH", { share: { enabled: true } })));
+  expect((await app.request(`/s/${link.share.token}/approval`, send("POST", { status: "approved" }, "ben"))).status).toBe(200);
   await cut(OWN, true, id);
-  expect((await approve({})).status).toBe(409);
-  // a blurred re-cut is approved as any version is
+  expect((await approve({})).status).toBe(200);
   await cut(OWN, false, id);
   expect((await approve({})).status).toBe(200);
 });
@@ -129,7 +112,7 @@ it("allows share links and downloads where a plug-in serves the workspace", asyn
   expect((await app.request(`/projects/${project.id}`, send("PATCH", { share: { enabled: true } }))).status).toBe(200);
 });
 
-it("an AI card's signed link shows a version under Blur faces when filed as blurred or as filmed", async () => {
+it("an AI card's signed link shows any existing version even when Blur faces is on", async () => {
   const { reviewVersionLeaves } = await import("./review");
   const old = await cut(STORE, false, undefined, false);
   const fine = await cut(STORE, false);
@@ -138,7 +121,7 @@ it("an AI card's signed link shows a version under Blur faces when filed as blur
   expect(await reviewVersionLeaves(old, 1)).toBe(true);
   blurFaces(true);
   try {
-    expect(await reviewVersionLeaves(old, 1)).toBe(false);
+    expect(await reviewVersionLeaves(old, 1)).toBe(true);
     expect(await reviewVersionLeaves(fine, 1)).toBe(true);
     expect(await reviewVersionLeaves(filmed, 1)).toBe(true);
     expect(await reviewVersionLeaves(fine, 2)).toBe(false); // no such version
@@ -147,19 +130,25 @@ it("an AI card's signed link shows a version under Blur faces when filed as blur
   }
 });
 
-it("keeps only a cut its filer blurred under Blur faces: an unblurred one, one that says nothing and a browser's upload are refused", async () => {
+it("allows direct browser uploads and automated cuts under Blur faces", async () => {
   blurFaces(true);
   try {
-    await expect(cut(STORE, true)).rejects.toThrow(REFUSED_BLUR);
-    await expect(cut(STORE, false, undefined, false)).rejects.toThrow(REFUSED_BLUR);
+    expect(await cut(STORE, true)).toBeTruthy();
+    expect(await cut(STORE, false, undefined, false)).toBeTruthy();
     const kept = await cut(STORE, false);
     expect((await asset(kept)).versions).toHaveLength(1);
-    // a next version of a kept cut follows its workspace too
-    await expect(cut(OWN, true, kept)).rejects.toThrow(REFUSED_BLUR);
+    expect(await cut(OWN, true, kept)).toBe(kept);
+    // a person's own upload to Review succeeds and is marked asFilmed (never falsely blurred)
     const up = await app.request("/uploads", { ...send("POST", { size: 4, name: "Cut.mp4" }), headers: { "content-type": "application/json", "x-ct-workspace": STORE } });
-    expect(up.status).toBe(409);
-    expect((await json(up)).message).toBe(REFUSED_BLUR);
-    // another workspace of the same owner keeps its own rules
+    expect(up.status).toBe(200);
+    const { id: uid, partSize } = (await json(up)) as { id: string; partSize: number };
+    expect((await app.request(`/uploads/${uid}/parts/1`, { method: "POST", headers: { "content-length": "4", "upload-length": "4", "upload-part-size": String(partSize) }, body: "wxyz" })).status).toBe(200);
+    const done = await app.request(`/uploads/${uid}/complete`, { method: "POST" });
+    expect(done.status).toBe(200);
+    const uploaded = await json(done);
+    await reviewJobsDone();
+    expect(uploaded.versions[0]).toMatchObject({ asFilmed: true });
+    expect(uploaded.versions[0].blurred).toBeUndefined();
     expect(await cut(OWN, true)).toBeTruthy();
   } finally {
     blurFaces(false);
@@ -243,7 +232,7 @@ it("a shared project link (GET /p/:token) shows all videos in the project even w
   }
 });
 
-it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed so mayLeave passes, while pre-blur cuts stay NULL", async () => {
+it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed, while pre-blur cuts stay NULL and mayLeave passes for both", async () => {
   const { mayLeave } = await import("./library/upload-gate");
   const preBlur = await cut(STORE, false, undefined, false);
   const blurred = await cut(STORE, false);
@@ -252,7 +241,7 @@ it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed so mayL
   expect(rowOf(blurred).blur).toBe("no");
   blurFaces(true);
   try {
-    expect(mayLeave("lib_store", { versionId: rowOf(preBlur).current_version_id }).ok).toBe(false);
+    expect(mayLeave("lib_store", { versionId: rowOf(preBlur).current_version_id }).ok).toBe(true);
     expect(mayLeave("lib_store", { versionId: rowOf(blurred).current_version_id }).ok).toBe(true);
   } finally {
     blurFaces(false);

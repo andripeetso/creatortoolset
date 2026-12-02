@@ -342,7 +342,7 @@ export default function ReviewPage() {
               setUploads((u) => u.filter((x) => x.key !== key));
               void load();
             })
-            .catch((e: Error) => set({ error: `${e.message}. Upload the same file again to continue where it stopped.` })),
+            .catch((e: Error) => set({ error: `${e.message.replace(/\.$/, "")}. Upload the same file again to continue where it stopped.` })),
         );
       }
     },

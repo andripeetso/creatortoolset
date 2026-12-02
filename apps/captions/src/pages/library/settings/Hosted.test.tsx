@@ -56,7 +56,7 @@ describe("HostedSwitches and Blur faces", () => {
     expect(seen.at(-1)).toEqual({ finals: true, proxies: false, originals: true });
   });
 
-  it("the master on again never brings back Originals over a Blur faces switch: the part means another thing then", () => {
+  it("the master on again brings back the previous mix across a Blur faces toggle", () => {
     const seen: HostedMix[] = [];
     function Held({ blurFaces }: { blurFaces: boolean }) {
       const [m, setM] = useState(ALL);
@@ -66,17 +66,17 @@ describe("HostedSwitches and Blur faces", () => {
     document.body.append(el);
     const root = createRoot(el);
     const master = () => act(() => el.querySelector<HTMLElement>('[aria-label="Upload to server"]')!.click());
-    act(() => root.render(<Held blurFaces />)); // Blurred on (the Originals part)
+    act(() => root.render(<Held blurFaces />));
     master(); // off
     act(() => root.render(<Held blurFaces={false} />)); // Blur faces off meanwhile
     master(); // on again
-    expect(seen.at(-1)).toEqual({ finals: true, proxies: true, originals: false });
+    expect(seen.at(-1)).toEqual({ finals: true, proxies: true, originals: true });
   });
 
-  it("turning it on turns Originals off with it", () => {
+  it("turning it on keeps the current Upload mix untouched", () => {
     const flip = vi.fn();
     const el = draw(false, flip);
     act(() => el.querySelector<HTMLElement>(`[aria-label="${LIBRARY_WORDS.blurFaces.label}"]`)!.click());
-    expect(flip).toHaveBeenCalledWith(true, { finals: true, proxies: true, originals: false });
+    expect(flip).toHaveBeenCalledWith(true, { finals: true, proxies: true, originals: true });
   });
 });

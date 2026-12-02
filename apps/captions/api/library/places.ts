@@ -12,7 +12,7 @@ import { libraryChanged } from "./access";
 import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { keyGap, needsProxy, SPARSE_S, type Keyed } from "./media/proxy";
-import { mayLeave, mayServe, uploadFor } from "./upload-gate";
+import { mayServe, uploadFor } from "./upload-gate";
 import type { ProbeSummary } from "./media/probe";
 import { mergeSamePath } from "./place-rows";
 import { readerOf } from "./reader";
@@ -506,11 +506,6 @@ export async function ensureLibraryProxies(
       if (isFailed) failed.push(v.id);
     };
     if (!r || !p) {
-      stillFailed();
-      continue;
-    }
-    // never of an original waiting for its blur: its proxy is made from its blurred copy (docs/media-library-proxies-prd.md §1)
-    if (!mayLeave(libraryId, { versionId: v.id }).ok) {
       stillFailed();
       continue;
     }

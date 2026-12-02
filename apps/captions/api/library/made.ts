@@ -20,7 +20,6 @@ import { wakePictures } from "./pictures";
 import { FIRST_LOOK, hasLines, LOOK_LABEL, LOOK_MIN_S, MAC_WAITS, queueLook, RELOOK_WAITS } from "./shots";
 import { libraryWatchModel, ON_GEMINI, REFUSED } from "./timeline";
 import { transcribeRoute } from "./transcribe";
-import { mayLeave } from "./upload-gate";
 import { leaveToComputers } from "./worker";
 
 /**
@@ -143,10 +142,8 @@ function missingOf(libraryId: string, kind: MadeKind, username: string): Missing
     .all(libraryId) as { id: string; probe: string; source_key: string; seconds: number }[];
   if (kind !== "proxy") return rows;
   if (keepsOnlyOriginals(libraryId)) return [];
-  // where Upload sends proxies every video wants one (the team's copy); else only what plays badly as it is. Never of an
-  // original waiting for its blur: its proxy is made from its blurred copy (mayLeave)
   const hosted = hostsProxies(libraryUploadStored(libraryId));
-  return rows.filter((r) => wantsProxy(JSON.parse(r.probe) as ProbeSummary, { cloud: hosted, on: true }) && mayLeave(libraryId, { versionId: r.id }).ok);
+  return rows.filter((r) => wantsProxy(JSON.parse(r.probe) as ProbeSummary, { cloud: hosted, on: true }));
 }
 
 /** Every kind's counts in `libraryId`, with its cost for `username`: one query per kind (two for proxies). */

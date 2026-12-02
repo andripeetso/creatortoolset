@@ -9,7 +9,6 @@ import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
 import { fileProxy, libraryDb, makesProxyOf, playOf, versionUpload } from "../library/db";
-import { mayLeave } from "../library/upload-gate";
 import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
 import type { ProbeSummary } from "../library/media/probe";
@@ -51,8 +50,6 @@ export interface FileRow {
  * no proxy job on its way).
  */
 export function lightKey(r: FileRow): string | null {
-  // Blur faces: a held copy of a clip not blurred (from before it was on) goes to no computer
-  if (r.library_id && !mayLeave(r.library_id, { versionId: r.play ?? r.id }).ok) return null;
   if (r.proxy) return r.proxy;
   if (r.source_key.startsWith("mac:")) return null;
   if (r.probe) {
@@ -185,7 +182,7 @@ export function heldCopy(device: string, jobId: number, versionId: string, origi
   const job = heldBy(libraryDb(), jobId, device);
   const r = job && jobFiles(job).find((f) => f.id === versionId);
   if (!r) return null;
-  if (original && !r.source_key.startsWith("mac:") && r.source_key !== r.proxy && r.library_id && hostsOriginals(versionUpload(r.play ?? versionId)) && mayLeave(r.library_id, { versionId: r.play ?? versionId }).ok) return r.source_key;
+  if (original && !r.source_key.startsWith("mac:") && r.source_key !== r.proxy && r.library_id && hostsOriginals(versionUpload(r.play ?? versionId))) return r.source_key;
   return lightKey(r);
 }
 

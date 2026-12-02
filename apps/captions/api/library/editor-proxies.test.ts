@@ -96,14 +96,14 @@ describe("proxies for the editor", () => {
 });
 
 describe("an opened edit's proxies under Blur faces", () => {
-  it("never asks for a proxy of an original waiting for its blur (it is made from the blurred copy); a clip kept as filmed gets one as any clip", async () => {
+  it("queues proxies for both to-blur and as-filmed clips without blocking on Blur faces", async () => {
     add("toblur", HEVC_4K);
     add("asfilmed", HEVC_4K);
     d.prepare("UPDATE assets SET blur = 'yes' WHERE id = 'a_toblur'").run();
     d.prepare("UPDATE assets SET blur = 'no' WHERE id = 'a_asfilmed'").run();
     d.prepare("UPDATE libraries SET settings = json_set(settings, '$.blurFaces', json('true')) WHERE id = 'lib'").run();
     try {
-      expect((await ask("ana", ["toblur", "asfilmed"])).json.queued).toEqual(["asfilmed"]);
+      expect((await ask("ana", ["toblur", "asfilmed"])).json.queued).toEqual(["toblur", "asfilmed"]);
     } finally {
       d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.blurFaces') WHERE id = 'lib'").run();
     }
@@ -197,11 +197,10 @@ describe("an opened edit's clips that play as they are", () => {
     d.prepare("UPDATE assets SET blur = 'yes' WHERE id IN ('a_blurred1080', 'a_blurred4k')").run();
     d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'originals', '$.blurFaces', json('true')) WHERE id = 'lib'").run();
     try {
-      // filmed4k: server refuses its leftover proxy under upload=originals + blur=no, so it must NOT report proxied and MUST queue a local proxy job
-      // blurred1080: servable server proxy exists, but original on Mac disk is already playable 1080p h264 yuv420p -> NOT forced into proxied
-      // blurred4k: servable server proxy exists AND original is heavy 4K -> reported in proxied
+      // under upload=originals, server refuses proxies for both filmed4k and blurred4k, so both queue local keepProxy jobs;
+      // blurred1080 is already playable 1080p h264 yuv420p on Mac disk -> plays from disk without proxying
       const res = await ensureLibraryProxies("ana", "lib", ["filmed4k", "blurred1080", "blurred4k"]);
-      expect(res).toEqual({ queued: ["filmed4k"], pending: ["filmed4k"], light: [], failed: [], proxied: ["blurred4k"] });
+      expect(res).toEqual({ queued: ["filmed4k", "blurred4k"], pending: ["filmed4k", "blurred4k"], light: [], failed: [], proxied: [] });
 
       // Once the Mac caches the proxy locally (version_places kind='proxy'), filmed4k is no longer pending or re-queued
       d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'filmed4k' AND kind = 'proxy'").run();

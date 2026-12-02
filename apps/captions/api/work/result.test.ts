@@ -151,7 +151,7 @@ describe("applyResult", () => {
 });
 
 describe("a source marked Blur faces with no blurred render yet", () => {
-  it("is not packaged for a computer, and no media of its step is taken, read by the job's version (a sheet too)", async () => {
+  it("is still packaged for a computer and its step media is accepted without blur blockers", async () => {
     const j = held("v2", "preview");
     await buildPackage(j, me);
     const body = (s: string) => Readable.from([Buffer.from(s)]);
@@ -161,9 +161,9 @@ describe("a source marked Blur faces with no blurred render yet", () => {
     const mark = (blur: string | null) => libraryDb().prepare("UPDATE assets SET blur = ? WHERE id = 'ast_a1'").run(blur);
     mark("yes");
     try {
-      expect(await acceptUpload(j.id, me.id, sheet, body("jpg"))).toEqual({ ok: false, status: 409, error: "Waiting for blur on Take 1" });
-      expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.mp4`, body("video"))).toEqual({ ok: false, status: 409, error: "Waiting for blur on Take 1" });
-      await expect(buildPackage(j, me)).rejects.toThrow("Waiting for blur on Take 1");
+      expect(await acceptUpload(j.id, me.id, sheet, body("jpg"))).toEqual({ ok: true });
+      expect(await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.mp4`, body("video"))).toEqual({ ok: true });
+      expect(await buildPackage(j, me)).toBeTruthy();
     } finally {
       mark(null);
     }
@@ -209,14 +209,14 @@ describe("a preview reported done", () => {
     }
   });
 
-  it("reports the pending blur reason when face blur blocked the preview upload", async () => {
+  it("reports missing preview upload normally even when a source is marked blur = 'yes'", async () => {
     const j = held("v2", "preview");
     await buildPackage(j, me);
     libraryDb().prepare("UPDATE assets SET blur = 'yes' WHERE id = 'ast_a1'").run();
     try {
       await applyResult(j.id, me.id, result({ effects: { queue: [{ version: `${EDIT}:v2`, kind: "critique" }] } }));
       expect(row(j.id).state).not.toBe("done");
-      expect(row(j.id).error).toBe("Waiting for blur on Take 1");
+      expect(row(j.id).error).toBe("The preview did not reach the server");
       expect(libraryDb().prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'critique' AND state = 'queued'").get(`${EDIT}:v2`)).toBeUndefined();
     } finally {
       libraryDb().prepare("UPDATE assets SET blur = NULL WHERE id = 'ast_a1'").run();

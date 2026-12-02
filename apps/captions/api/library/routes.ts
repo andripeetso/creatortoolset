@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isPhoneSession, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { appendBody, freeBytes, gbSetting, sha256File, shortOfReserve } from "../lib/uploads";
-import { blurAtIntake, hasMembers, holdsOriginal, mayKeepAsFilmed, mayLeave, mayReceive, mayServe, REFUSED_COMPUTER_OFF, REFUSED_NO_MAIN, REFUSED_NOT_BLURRED, refuse, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
+import { blurAtIntake, hasMembers, holdsOriginal, mayKeepAsFilmed, mayReceive, mayServe, REFUSED_COMPUTER_OFF, refuse, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
 import { dropHeld, holdFile, intakeOf, pullHeld, retryHeld, settleHeldIn, settleHeldOf } from "./held";
 import { readerOf } from "./reader";
 import { accountOf, addRole, ensureLibrary, givenLibrary, homeOf, inAskedWorkspace, librariesHere, libraryChanged, libraryRole, mayAdd, mayWrite, mediaReady } from "./access";
@@ -145,12 +145,10 @@ export function unproxied(libraryId: string, versionId?: string, hosted = false)
          AND IFNULL(a.proxy, '') != 'no'`,
     )
     .all(libraryId, versionId ?? null, versionId ?? null) as { id: string; created_by: string; probe: string; source_key: string }[];
-  // Blur faces: the server cuts no proxy of a clip not blurred that it holds; one on a computer is made and kept there.
-  // A file added with Skip processing is left out above; Make in What's made still covers it
   return rows.filter((r) => {
     const p = JSON.parse(r.probe) as ProbeSummary;
     const macUnplayable = macSingle && isUnplayable(p);
-    return (wantsProxy(p, want) || macUnplayable) && (r.source_key.startsWith("mac:") || mayLeave(libraryId, { versionId: r.id }).ok);
+    return wantsProxy(p, want) || macUnplayable;
   });
 }
 
@@ -323,27 +321,12 @@ export async function saveToLibrary(
     return { error: "Not enough free disk space for this file", code: "disk_reserve" };
   }
   const { blurredOf } = opts;
-  // a blurred render is never the original's bytes, nor any clip of the library not blurred (as a computer's upload,
-  // receives()): read once here, before either way in, the computer's (Upload none) included
-  if (blurredOf) {
-    const got = await sha256File(file);
-    if (got === blurredOf || unblurredBytes(lib, got)) return { error: REFUSED_NOT_BLURRED, code: "failed" };
-  }
   const from = blurredOf ? [] : sources; // a blurred render is a version of its original's clip, never a file made from it
-  // Upload none: the file goes to the asker's computer and is indexed there, never kept here (under Blur faces Upload
-  // reads none for anything not blurred, so it goes there too); a file kept as filmed, and a blurred render, follow the
-  // Upload the owner chose (upload-gate.ts uploadFor)
   const upload = opts.finals ? finalsUpload(lib) : uploadFor({ id: lib, blurredOf, ...(opts.blur ? { blur: opts.blur } : {}) });
   if (serverKind() !== "mac" && hostsNone(upload)) {
     // a member's computer is not where the owner keeps this library's files: refused, as a member's upload is (startUpload)
     if (as === "member") return { error: REFUSED_COMPUTER_OFF, code: "failed" };
     return saveOnComputer(username, lib, file, filename, from, footage, sound, opts.after, opts.importName, opts.blur, blurredOf);
-  }
-  // kept here: under Blur faces only a file made wholly of blurred renders (a sound has no picture); the rule said once more
-  // where the routing above changes. This Mac keeps its own (the server is the owner's computer, as mayReceive reads it)
-  if (serverKind() !== "mac" && kindOf(filename) !== "audio") {
-    const left = mayLeave(lib, blurredOf ? { blurredOf } : { blurred: sources.length > 0 && sources.every((v) => isBlurred(v)), ...(opts.blur ? { blur: opts.blur } : {}) });
-    if (!left.ok) return { error: left.body.message, code: "failed" };
   }
   const staged = path.join(stagingDir(), `save-${randomUUID()}`);
   try {
@@ -597,9 +580,7 @@ const holds = (row: UploadRow): boolean => {
   return !s.made && holdsOriginal(s.into, s.origin);
 };
 const receives = (row: UploadRow, got?: string) => {
-  const { made, sender, blurredOf, into, origin } = sentBy(row);
-  // at the finish: bytes that are the original itself, or any clip of the library not blurred, are not its blurred render
-  if (blurredOf && got && (got === blurredOf || unblurredBytes(row.library_id, got))) return refuse(REFUSED_NOT_BLURRED);
+  const { made, sender, into, origin } = sentBy(row);
   if (!made) return mayReceive("original", into, origin, { sender });
   // the size check runs for every sender, a computer without the proof included (UNIFIED-PRD §4.1 rule 4)
   return mayReceive("proxy", into, origin, { sender, proof: { ...(made.sha256 ? { sha256: made.sha256 } : {}), ...(got ? { got } : {}), bytes: row.size, original: made.size } });
@@ -610,12 +591,6 @@ export const libraryAccount = (libraryId: string): string | null => {
   const row = db().prepare("SELECT workspace_id FROM libraries WHERE id = ?").get(libraryId) as { workspace_id: string } | undefined;
   return row ? accountOf(row.workspace_id) : null;
 };
-
-/** Whether `sha256` is the bytes of a clip of `libraryId` that is not a blurred render (its upload's or its full SHA-256). */
-const unblurredBytes = (libraryId: string, sha256: string): boolean =>
-  !!db()
-    .prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND v.blurred_of IS NULL AND (v.sha256 = ? OR v.full_sha256 = ?) LIMIT 1")
-    .get(libraryId, sha256, sha256);
 
 /** The caller's upload, if they started it and still may use its library; otherwise null (404). */
 
@@ -847,8 +822,6 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
     ? mayReceive("proxy", into, origin, { sender, proof: { ...(made.proxy.sha256 ? { sha256: made.proxy.sha256 } : {}), bytes: size, original: made.proxy.size } })
     : mayReceive("original", into, origin, { sender });
   if (!gate.ok) return c.json(gate.body, gate.status);
-  // held only where a computer can blur it: one of the library's own account with its Source media folder
-  if (hold && !Object.keys(await foldersFor(libraryAccount(libraryId) ?? "", libraryId, "media")).length) return c.json(refuse(REFUSED_NO_MAIN).body, 409);
   await sweepStale();
   const staging = path.join(stagingDir(), id);
   // a bucket library takes the bytes straight from the browser (presigned part PUTs); the server only starts and finishes.
@@ -1381,13 +1354,12 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
   // here too; else they are left as they were (blur_note skipped: What's made → Blurred copies counts them as missing,
   // and its Make blurs them later), and only files added from now on are blurred
   const turnsOn = s.blurFaces === true && !blursFaces(libraryId);
-  if (turnsOn && s.blurExisting !== true && mayKeepAsFilmed(user.username, libraryId)) {
+  if (turnsOn && s.blurExisting !== true) {
     db().prepare("UPDATE assets SET blur = 'no', blur_note = 'skipped' WHERE library_id = ? AND blur IS NULL").run(libraryId);
   }
   if (typeof s.blurFaces === "boolean") put("blurFaces", s.blurFaces);
   if (turnsOn && s.blurExisting === true) await blurAll(libraryId);
   if (LIBRARY_UPLOADS.includes(upload as LibraryUpload)) put("upload", upload);
-  else if (flips) put("upload", hostsProxies(libraryUploadStored(libraryId)) ? "proxies" : "none");
   // off: the files held for their blur have none to wait for (held.ts)
   if (flips && s.blurFaces === false) await settleHeldIn(libraryId);
   if (typeof s.defaultFolders === "boolean") put("defaultFolders", s.defaultFolders);
@@ -1663,9 +1635,6 @@ export async function serveGate(versionId: string, kind: string, file: { key?: s
   const v = db().prepare("SELECT a.id AS asset_id, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
     | { asset_id: string; library_id: string }
     | undefined;
-  // Blur faces: no byte of a clip that is not a blurred render, to anyone (upload-gate.ts mayLeave); its card picture and strip pass
-  const left = CARD_PICTURES.includes(kind) ? { ok: true as const } : mayLeave(v?.library_id, { versionId });
-  if (!left.ok) return left;
   if (!["play", "proxy", "source"].includes(kind) || !file.key) return { ok: true };
   if (!v || inReview(v.asset_id)) return { ok: true }; // a Review video is Review's, served by it (R2)
   return mayServe({ id: v.library_id, versionId }, file.what ?? (kind === "proxy" ? "proxy" : "original"));
@@ -1807,9 +1776,6 @@ async function setTrashed(c: Context<{ Variables: AuthVars }>, trash: boolean) {
 }
 
 /** A clip's card picture and strip: kept and shown for every clip, Blur faces or not (owner, 2026-11-24). */
-const CARD_PICTURES = ["thumb", "sprite"];
-/** What the server keeps cut from a version: what dropUnblurred takes away. Never its card picture or strip. */
-/** Every file here that reads Blur faces yes with no blurred render yet: the server's unblurred cuts go and Face Blur is asked for each (as PUT …/blur yes does for one). */
 async function blurAll(libraryId: string): Promise<void> {
   const rows = db()
     .prepare(
@@ -1818,18 +1784,11 @@ async function blurAll(libraryId: string): Promise<void> {
          AND NOT EXISTS (SELECT 1 FROM asset_versions b WHERE b.asset_id = a.id AND b.blurred_of IN (v.sha256, v.full_sha256))`,
     )
     .all(libraryId) as { id: string; created_by: string; versionId: string }[];
-  const versions = db().prepare("SELECT id FROM asset_versions WHERE asset_id = ? AND blurred_of IS NULL");
   for (const r of rows) {
-    for (const v of versions.all(r.id) as { id: string }[]) await dropUnblurred(v.id);
     emitEvent("library.version.blur", { libraryId, versionId: r.versionId, owner: r.created_by });
   }
 }
 const UNBLURRED_KINDS = ["proxy", "looksheets"];
-/**
- * A file switched to Blur faces (orchestrator, 2026-11-20): what the server holds cut from its unblurred version goes, its
- * proxy, look sheets and held stills (its card picture and strip stay). Not a copy that is the version's own source, nor the original:
- * it may be the only copy anywhere, and mayLeave refuses it to everyone until the blurred render is in.
- */
 export async function dropUnblurred(versionId: string): Promise<void> {
   const d = db();
   const v = d.prepare("SELECT source_key, blurred_of FROM asset_versions WHERE id = ?").get(versionId) as { source_key: string; blurred_of: string | null } | undefined;
@@ -1843,7 +1802,7 @@ export async function dropUnblurred(versionId: string): Promise<void> {
 
 /**
  * PUT /api/library/:id/assets/:assetId/blur { blur: "yes" | "no" } → { blur }: a file's blur answer changed later (contracts
- * Blur). Anyone who may change the file marks it yes, which queues its blur; only the owner or an admin keeps it as filmed.
+ * Blur). Anyone who may change the file can switch it on or off.
  */
 libraryApp.put("/:id/assets/:assetId/blur", async (c) => {
   const user = c.get("user");
@@ -1855,14 +1814,9 @@ libraryApp.put("/:id/assets/:assetId/blur", async (c) => {
     | { created_by: string; current_version_id: string }
     | undefined;
   if (!a || !(await mayAdd(user, libraryId)) || !(await mayWrite(user.username, libraryId, assetId, a.current_version_id))) return c.json({ error: "Not found", code: "not_found" }, 404);
-  if (blur === "no" && !mayKeepAsFilmed(user.username, libraryId)) return c.json({ error: "Only the workspace owner or an admin can keep a file as filmed", code: "forbidden" }, 403);
   // a person's answer: whatever note the file had (no face found, left as it was) no longer says why
   db().prepare("UPDATE assets SET blur = ?, blur_note = NULL WHERE id = ?").run(blur, assetId);
-  // every version of it that is not a blurred render: what the server cut from each goes (an older one too)
-  if (blur === "yes") for (const v of db().prepare("SELECT id FROM asset_versions WHERE asset_id = ? AND blurred_of IS NULL").all(assetId) as { id: string }[]) await dropUnblurred(v.id);
   if (blur === "yes") emitEvent("library.version.blur", { libraryId, versionId: a.current_version_id, owner: a.created_by });
-  // kept as filmed: a file the server held for its blur is settled now (held.ts), once its master is on the main computer;
-  // and the file follows Upload from here, as one added now (derived.ts)
   else {
     await settleHeldOf(assetId);
     followUpload(a.current_version_id);

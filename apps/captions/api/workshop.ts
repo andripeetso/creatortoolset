@@ -40,7 +40,6 @@ import { partialTurn } from "./lib/workshop/stream-json";
 import { bumpUsage, canSee, findUser } from "./users";
 import { scriptsOwnerFor, sharedWith } from "./lib/workspaces";
 import { currentWorkspaceId, inCurrentWorkspace, listWorkspaceId } from "./lib/workspace-scope";
-import { mayKeepAsFilmed, mayLeave, workspaceLibrary } from "./library/upload-gate";
 import { deleteWorkspaceContents, WorkspaceBusy, workspaceContents } from "./lib/workspace-delete";
 import type { ClaudeSession, ClipRef, FileRef, GenerateInput, ImageRef, PastedRef, TurnStep } from "./lib/workshop/types";
 import { ATTACH_EXT, attachedFile, messageAttachments } from "./lib/workshop/attached";
@@ -98,7 +97,7 @@ import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
 import { addToFinals, finalsCollectionId, finalsLinkedTo, linkFinalsPiece } from "./library/finals";
-import { finalsUpload, finalsUploadStored, libraryDb } from "./library/db";
+import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
 import { resolveCarouselType, visualizeCarousel } from "../src/lib/carousel-visualize";
 import {
@@ -3534,7 +3533,7 @@ export interface SessionFinals {
  * what the library took from it is linked here (a file it had already, or one read before a restart).
  * `device`: the computer asking, for the folder's place there.
  */
-export async function sessionFinals(meta: SessionMeta, device?: string, actor = meta.owner): Promise<SessionFinals> {
+export async function sessionFinals(meta: SessionMeta, device?: string, _actor = meta.owner): Promise<SessionFinals> {
   const main = await mainPiece(meta.id);
   const mainId = main?.id;
   const carousel = main?.kind === "carousel";
@@ -3549,8 +3548,7 @@ export async function sessionFinals(meta: SessionMeta, device?: string, actor = 
   const libraryId = as === "owner" || as === "member" ? lib : null;
   // the upload goes straight into Finals, so the Media Library never lists it as footage
   const finalsId = libraryId ? finalsCollectionId(libraryId) : null;
-  // under Blur faces, an owner or admin's final is kept as filmed and follows the stored Finals hosting setting (blurAtIntake, uploadFor)
-  const upload = libraryId ? (mayKeepAsFilmed(actor, libraryId) ? finalsUploadStored(libraryId) : finalsUpload(libraryId)) : "all";
+  const upload = libraryId ? finalsUpload(libraryId) : "all";
   const out: SessionFinals = { linked, libraryId, finalsId, upload, carousel };
   const place = libraryId && finalsId ? await finalsPlace(meta) : null;
   if (!place) return out;
@@ -3956,10 +3954,6 @@ workshopApp.post("/sessions/:id/chat", async (c) => {
     await writeFile(pastedPath(meta.id, id), p.text);
     pasted.push({ id, name: p.name, chars: p.text.length });
   }
-  if (input.images?.length) {
-    const left = await picturesLeave(meta);
-    if (!left.ok) return c.json(left.body, left.status);
-  }
   const images: ImageRef[] = [];
   for (const r of input.imageRefs ?? []) {
     if (await stat(imagePath(meta.id, r)).then(() => true, () => false)) images.push(r);
@@ -4080,18 +4074,10 @@ workshopApp.get("/sessions/:id/images/:iid", async (c) => {
   return sendFile(c, imagePath(meta.id, im), im.type);
 });
 
-/**
- * Blur faces in the session's workspace (upload-gate.ts mayLeave): a picture sent here is not known to be blurred, so it
- * is not kept (a piece's picture, one sent with a message). The refusal, else ok.
- */
-const picturesLeave = async (meta: { owner: string; projectId?: string }) => mayLeave(await workspaceLibrary(meta.owner, meta.projectId), {});
-
 /** A picture for a piece: the editor's Add picture, a paste or a drop. Stored with the session's pictures; the piece's text holds its URL. */
 workshopApp.post("/sessions/:id/media", async (c) => {
   const meta = await ownedSession(c.req.param("id"), c.get("user"));
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const left = await picturesLeave(meta);
-  if (!left.ok) return c.json(left.body, left.status);
   let up: ReturnType<typeof parsePictureUpload>;
   try {
     up = parsePictureUpload(await c.req.json().catch(() => null));

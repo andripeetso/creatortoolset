@@ -558,7 +558,7 @@ describe("a folder brought in for the AI (POST /api/library/import-folder)", () 
         job = await claim();
         if (!job) await new Promise((r) => setTimeout(r, 20));
       }
-      expect(job).toMatchObject({ kind: "folder-import", options: { path: "/Volumes/SDCARD", blur: "1", send: "", disk: "1" } });
+      expect(job).toMatchObject({ kind: "folder-import", options: { path: "/Volumes/SDCARD", blur: "1", send: "proxies", disk: "1" } });
       expect(job!.options.copyTo).toMatch(/^\/Volumes\/Work\/Media\/Imports\//);
       expect(JSON.parse(job!.options.keepOut)).toContain("/Volumes/Work/Media/Private");
 

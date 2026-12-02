@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { link, mkdir, rename, symlink } from "node:fs/promises";
 import path from "node:path";
 import type { TimelineSource } from "../../contracts/editor";
-import { blobs, fileBlur, libraryDb, playOf } from "../library/db";
-import { mayServe, refuse, type Received } from "../library/upload-gate";
+import { blobs, libraryDb, playOf } from "../library/db";
+import { mayServe, type Received } from "../library/upload-gate";
 import { OWN } from "../library/places";
 import { onComputer, pathOf } from "../work/on-computer";
 import { editDir, type EditMeta } from "./store";
@@ -166,15 +166,6 @@ export async function mediaPaths(edit: EditMeta, keys: string[], sources?: Recor
   );
   const out: MediaPaths = { files: {}, downloads: [], own: [] };
   const ids = [...new Set([...edit.sources, ...keys])];
-  // a file marked Blur faces with no blurred render yet: no path to it is named, nothing of it goes (the editor source rule)
-  const waiting = ids.find((id) => {
-    const f = fileBlur(id);
-    return f?.blur === "yes" && !f.blurredVersionId;
-  });
-  if (waiting) {
-    out.refused = refuse(`Waiting for blur on ${(q.get(waiting) as Row | undefined)?.title ?? "a clip"}`);
-    return out;
-  }
   // the edit's footage first, in the order picked, so its names never change; then the clips only the cut names. A file
   // marked Blur faces is named by its blurred render, under its own id
   const rows = ids.flatMap((id) => {

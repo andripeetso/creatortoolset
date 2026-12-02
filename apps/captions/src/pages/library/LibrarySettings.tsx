@@ -95,14 +95,13 @@ export function LibrarySettingsBody({ library, onChange, onError, workspace }: B
       undoable(LIBRARY_WORDS.proxiesOff, () => save({ proxy: true, proxyBack: true, ...hostedSettings({ ...hostedOf(latest.current), proxies: true }, latest.current.finalsUpload) }));
   };
   // Blur faces, the one switch (Proxy workflow). Turning it on asks once whether
-  // the files already here are blurred too (blurExisting) or left as they are; either way the Blurred part of Upload
-  // (the mix's originals) starts off, and no other setting changes.
+  // the files already here are blurred too (blurExisting) or left as they are; no other setting changes.
   const setBlur = async (v: boolean) => {
     // nothing to ask where every file here has its answer (blurred, kept as filmed, no face found); a failed count asks anyway
     const missing = v ? (await getMade(library.id).catch(() => null))?.find((m) => m.kind === "blur")?.missing : 0;
     const existing = missing === 0 ? "other" : await chooseDialog({ title: LIBRARY_WORDS.blurExisting.title, ok: LIBRARY_WORDS.blurExisting.yes, other: LIBRARY_WORDS.blurExisting.no });
     if (!existing) return;
-    await save({ blurFaces: v, ...(v ? { blurExisting: existing === "ok" } : {}), ...hostedSettings({ ...hostedOf(s), originals: false }, s.finalsUpload) });
+    await save({ blurFaces: v, ...(v ? { blurExisting: existing === "ok" } : {}) });
   };
   return (
     <>

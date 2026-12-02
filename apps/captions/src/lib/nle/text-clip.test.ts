@@ -60,31 +60,30 @@ describe("what a text clip plays", () => {
   });
 });
 
-describe("Design on This Frame: only blurred copies, own files and designs", () => {
+describe("Design on This Frame: any playable frame or design", () => {
   const over = tl({ V2: { items: [{ src: "b", rec: 0, len: 50, in: 0 }] } });
-  const files = (marked: Record<string, boolean>) => (src: string) => ({ url: `/m/${src}.mp4`, ...(marked[src] ? { grab: true as const } : {}) });
+  const files = (urls: Record<string, string>) => (src: string) => (urls[src] !== undefined ? { url: urls[src]! } : null);
 
-  it("greys a frame where any picture is a file the page didn't mark (a catalog original), or nothing shows", () => {
+  it("greys a frame where nothing shows or any visible clip has no playable URL", () => {
     expect(canGrab(tl(), 10, files({}))).toBe(false);
-    expect(canGrab(over, 10, files({ a: true }))).toBe(false);
-    expect(canGrab(tl(), 400, files({ a: true }))).toBe(false);
-    // marked, but it doesn't play here
+    expect(canGrab(over, 10, files({ a: "/m/a.mp4" }))).toBe(false);
+    expect(canGrab(tl(), 400, files({ a: "/m/a.mp4" }))).toBe(false);
     expect(canGrab(tl(), 10, () => ({ url: "", grab: true }))).toBe(false);
   });
 
-  it("takes a frame of blurred or own files, with text clips over them", () => {
-    expect(canGrab(tl(), 10, files({ a: true }))).toBe(true);
-    expect(canGrab(over, 10, files({ a: true, b: true }))).toBe(true);
+  it("takes a frame of any playable files (blurred or original), with text clips over them", () => {
+    expect(canGrab(tl(), 10, files({ a: "/m/a.mp4" }))).toBe(true);
+    expect(canGrab(over, 10, files({ a: "/m/a.mp4", b: "/m/b.mp4" }))).toBe(true);
     // past V2's clip only V1 shows
-    expect(canGrab(over, 60, files({ a: true }))).toBe(true);
+    expect(canGrab(over, 60, files({ a: "/m/a.mp4" }))).toBe(true);
     const text = placeText(tl(), made, 0).tl;
-    expect(canGrab(text, 10, files({ a: true }))).toBe(true);
+    expect(canGrab(text, 10, files({ a: "/m/a.mp4" }))).toBe(true);
   });
 
-  it("a shot's other pictures count too: an inset's shot under it is checked", () => {
+  it("a shot's other pictures count too: an inset's shot under it must also be playable", () => {
     const shot = tl();
     shot.tracks.V1!.items[0]!.under = { src: "b", in: 0 };
-    expect(canGrab(shot, 10, files({ a: true }))).toBe(false);
-    expect(canGrab(shot, 10, files({ a: true, b: true }))).toBe(true);
+    expect(canGrab(shot, 10, files({ a: "/m/a.mp4" }))).toBe(false);
+    expect(canGrab(shot, 10, files({ a: "/m/a.mp4", b: "/m/b.mp4" }))).toBe(true);
   });
 });

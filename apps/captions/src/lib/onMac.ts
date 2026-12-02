@@ -346,11 +346,10 @@ export async function indexOnMac(
     needsBlur ? importHash([path]).then((h) => h[path]) : undefined,
   ]);
   signal?.throwIfAborted();
-  const index = needsBlur ? { ...read, thumb: undefined, sprite: undefined } : read;
   const r = await fetch(`/api/library/${libraryId}/on-mac`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
-    body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...index, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}), ...(upload ? { upload } : {}) }),
+    body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...read, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}), ...(upload ? { upload } : {}) }),
     signal,
   });
   const body = (await r.json().catch(() => ({}))) as { assetId?: string; duplicateOf?: string; filed?: true; duplicate?: true; error?: string; code?: string };
@@ -363,7 +362,7 @@ export async function indexOnMac(
  * this Mac sends its proxy, and the file too for "all" (the server's send job). { assetId } or { duplicateOf }.
  */
 export async function addFromMac(libraryId: string, file: File | MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload, blur = false, asFilmed = false, workspace?: string): Promise<{ assetId?: string; duplicateOf?: string }> {
-  const skipSend = (blur && !asFilmed) || (!hostsOriginals(upload) && kindOf(file.name) === "image") || RAW_FILE.test(file.name);
+  const skipSend = (!hostsOriginals(upload) && kindOf(file.name) === "image") || RAW_FILE.test(file.name);
   const fromDevice = !skipSend && (hostsOriginals(upload) || hostsProxies(upload)) ? await deviceHere() : undefined;
   if (fromDevice) {
     const r = await fetch(`/api/library/${libraryId}/uploads`, {

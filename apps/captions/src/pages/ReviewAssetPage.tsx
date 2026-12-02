@@ -679,12 +679,8 @@ function Review({
     if (needName()) return;
     if (guest) setReviewerName(name.trim());
     const was = asset.approval.status;
-    // a cut with unblurred faces: its owner says so first (the server refuses anyone else)
-    const top = asset.versions.at(-1);
-    const asFilmed = status === "approved" && !!top?.notBlurred && !top.approvedAsFilmed && view.user === asset.owner;
-    if (asFilmed && !(await confirmDialog({ title: "The faces in this cut aren't blurred. Approve it as filmed?", ok: "Approve as filmed" }))) return;
     const put = async (to: Approval) => {
-      const a = await api.approve(to, guest ? name.trim() : undefined, asFilmed && to === "approved");
+      const a = await api.approve(to, guest ? name.trim() : undefined);
       setView((v) => (v ? { ...v, asset: { ...v.asset, approval: a.approval, versions: a.versions } } : v));
       return a.finals;
     };
@@ -1354,7 +1350,7 @@ function Header({
       await reload();
       pickVersion(a.versions.at(-1)!.n);
     } catch (e) {
-      setError(`${(e as Error).message}. Upload the same file again to continue where it stopped.`);
+      setError(`${(e as Error).message.replace(/\.$/, "")}. Upload the same file again to continue where it stopped.`);
     } finally {
       setUploadPct(null);
     }

@@ -485,6 +485,7 @@ watchApp.post("/import-folder", async (c) => {
             fromPath: f.path,
             device: res.device,
             quick: f.quick,
+            sha256: f.sha256,
             collectionId,
             blur,
           });

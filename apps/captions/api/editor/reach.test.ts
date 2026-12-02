@@ -205,9 +205,9 @@ describe.skipIf(rootReplaced)("a heavy step goes to a computer that can read its
         ('ver_ap_skip', 'ast_ap_skip', 1, 'k_ap_skip', 500, 's3', 'ready', 'maker', 0, '${heavy}'),
         ('ver_ap_on', 'ast_ap_on', 1, 'k_ap_on', 500, 's4', 'ready', 'maker', 0, '${heavy}');
     `);
-    // Originals-only + Blur faces on: clip kept as filmed (blur = 'no') uses server original; unblurred clip waiting for blur stays blocked
+    // Originals-only + Blur faces on: both blur = 'no' and unblurred clips use server original (Blur faces never blocks lightKey)
     expect(lightKey(row({ id: "ver_ob_no", source_key: "k_ob_no", library_id: "lib_orig_blur", probe: heavy }))).toBe("k_ob_no");
-    expect(lightKey(row({ id: "ver_ob_wait", source_key: "k_ob_wait", library_id: "lib_orig_blur", probe: heavy }))).toBeNull();
+    expect(lightKey(row({ id: "ver_ob_wait", source_key: "k_ob_wait", library_id: "lib_orig_blur", probe: heavy }))).toBe("k_ob_wait");
     // Upload "all" + proxy skipped (assets.proxy = 'no'): uses server original unless a proxy job is queued
     expect(lightKey(row({ id: "ver_ap_skip", source_key: "k_ap_skip", library_id: "lib_all_proxy", probe: heavy }))).toBe("k_ap_skip");
     enqueueJob(libraryDb(), "lib_all_proxy", "ver_ap_skip", "proxy", "maker");

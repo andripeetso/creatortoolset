@@ -107,12 +107,12 @@ final class MediaFilesGateTests: XCTestCase {
         XCTAssertNil(MediaFiles.readFolder(for: NSHomeDirectory() + "/c.mov", server: "s"))
     }
 
-    func testUseWhereTheyAreKeepsTheBlurredElsewhereGuard() {
+    func testUseWhereTheyAreIsNotBlockedByGuardedFolders() {
         let card = root.appendingPathComponent("Card").path
         MediaFiles.setServerFolders([.init(id: "f1", path: card + "/Media", workspaces: ["*"], use: "media", guarded: ["Tiny"])], server: "other.test")
         MediaFiles.grantDropped([["path": card, "folder": true]], server: "s")
-        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/a.mov"], server: "s", signedIn: { $0 == "other.test" }, reachable: { _ in false }), [])
-        XCTAssertEqual(MediaFiles.reads("s"), [])
+        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/a.mov"], server: "s", signedIn: { $0 == "other.test" }, reachable: { _ in false }), [card])
+        XCTAssertEqual(MediaFiles.reads("s"), [card])
     }
 
     /// A pick made on server A is never read by server B's page: at the gate, the list it sees, or Import's scan.

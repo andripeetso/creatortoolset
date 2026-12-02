@@ -22,7 +22,6 @@ import { noteStrip, strayStrip, watchedAspect, OLD_CELL } from "./media/sprite";
 import { readerOf } from "./reader";
 import { assetRef, canSee } from "./sources";
 import { hostsProxies, type Blur } from "../../contracts/library";
-import { mayLeave } from "./upload-gate";
 import { showHidden, UNUSABLE_TRASH_SQL } from "./trash";
 
 /**
@@ -275,8 +274,6 @@ export async function indexOnMac(
   const base = `libraries/${libraryId}/v/${versionId}`;
   const scratch = path.join(env.dataDir, "library", "staging");
   await mkdir(scratch, { recursive: true });
-  // Blur faces: a clip not blurred keeps its card picture and strip (owner, 2026-11-24); its proxy and stills wait for the blur
-  const pictures = mayLeave(libraryId, { versionId }).ok;
   for (const [k, b64] of [["thumb", x.thumb], ["sprite", x.sprite]] as const) {
     if (!b64) continue;
     const file = path.join(scratch, `${versionId}-${k}.jpg`);
@@ -294,23 +291,17 @@ export async function indexOnMac(
   if (!x.capturedAt && x.camera === undefined && kind !== "audio") await readHere(d, versionId, x.path, kind);
   organizeOnProbe(d, versionId, sound);
   // marked Blur faces with no blurred render yet: Face Blur covers it on this Mac (editor-steps/blur-faces queueVersion)
-  if (!pictures && !x.blurredOf && fileBlur(versionId)?.blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: by });
+  if (!x.blurredOf && fileBlur(versionId)?.blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: by });
   // its transcript is made on that Mac from the file where it is (worker.ts): never uploaded for it
   // shortcut: videos only (the Mac sends no sound codec, so songs and sound effects can't be told apart); hear audio once it does
   // Analysis effort: Off makes no transcript on import (UNIFIED-PRD §4.4)
   if (kind === "video" && librarySetting(libraryId, "transcribe")) enqueueJob(d, libraryId, versionId, "transcribe", by);
-  // Generate proxies on and the server keeping no proxy of this file (Upload off, Originals alone, Blurred alone): the
+  // Generate proxies on and the server keeping no proxy of this file (Upload off, Originals alone): the
   // computer holding the file makes its proxy and keeps it (library-package keepProxy). Where Upload sends proxies its
-  // send makes it. Never of a file waiting for its blur (`pictures`); a blurred copy gets its own, as any file: the
-  // proxy is made from it (docs/media-library-proxies-prd.md §1)
-  if (kind === "video" && mine && pictures && !hostsProxies(versionUpload(versionId)) && fileProxy(versionId) !== "no" && wantsProxy(probe as ProbeSummary, { cloud: false, on: fileProxy(versionId) === "yes" || makesProxyOf(libraryId, versionId) }))
+  // send makes it.
+  if (kind === "video" && mine && !hostsProxies(versionUpload(versionId)) && fileProxy(versionId) !== "no" && wantsProxy(probe as ProbeSummary, { cloud: false, on: fileProxy(versionId) === "yes" || makesProxyOf(libraryId, versionId) }))
     enqueueJob(d, libraryId, versionId, "proxy", by);
   if (kind === "video" && x.frames.length && librarySetting(libraryId, "describe")) {
-    if (!pictures) {
-      holdStills(versionId, x.frames.map((f) => Buffer.from(f, "base64")));
-      enqueueJob(d, libraryId, versionId, "describe", by);
-      return { assetId, versionId };
-    }
     const dir = framesDir(versionId);
     await mkdir(dir, { recursive: true });
     await Promise.all(x.frames.map((f, i) => writeFile(path.join(dir, `${i}.jpg`), Buffer.from(f, "base64"))));

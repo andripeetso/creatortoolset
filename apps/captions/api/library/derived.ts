@@ -6,6 +6,7 @@ import { hostsNone, hostsOriginals, hostsProxies, type Blur } from "../../contra
 import { wantsProxy } from "./media/proxy";
 import { uploadFor } from "./upload-gate";
 import { enqueueJob } from "./jobs";
+import { emitEvent } from "../lib/events";
 import { countryOf, type ProbeSummary } from "./media/probe";
 import { noteStrip } from "./media/sprite";
 import { kindOf, recordVersion } from "./routes";
@@ -130,7 +131,7 @@ export function followUpload(versionId: string): void {
 export function sendLater(
   libraryId: string,
   by: string,
-  x: { filename: string; size: number; fromPath: string; device: string; quick: string; collectionId?: string | null; blur?: Blur | null; proxy?: ProxyAnswer | null },
+  x: { filename: string; size: number; fromPath: string; device: string; quick: string; sha256?: string; collectionId?: string | null; blur?: Blur | null; proxy?: ProxyAnswer | null },
 ): { assetId: string; versionId: string } | { duplicateOf: string } {
   const d = libraryDb();
   const dup = d
@@ -161,7 +162,7 @@ export function sendLater(
     });
     // the computer probes it: nothing here reads a file this server does not have yet
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(versionId);
-    d.prepare("UPDATE asset_versions SET mac_path = ?, mac_device = ?, quick = ? WHERE id = ?").run(x.fromPath, x.device, x.quick, versionId);
+    d.prepare("UPDATE asset_versions SET mac_path = ?, mac_device = ?, quick = ?, full_sha256 = COALESCE(?, full_sha256) WHERE id = ?").run(x.fromPath, x.device, x.quick, x.sha256 ?? null, versionId);
     // the Mac read this very file for its quick fingerprint: verified there (same as on-mac.ts)
     const now = Date.now();
     d.prepare(
@@ -174,6 +175,7 @@ export function sendLater(
     d.exec("ROLLBACK");
     throw e;
   }
+  if (fileBlur(versionId)?.blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: by });
   libraryChanged(libraryId);
   return { assetId, versionId };
 }

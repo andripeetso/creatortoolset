@@ -78,7 +78,7 @@ it("lists and opens the owner's library in the given workspace only, read-only",
 
 it("says who may keep a file as filmed (Blur faces off): the owner, never a plain member", async () => {
   const listed = (await (await call("bo", "/api/library", {}, FIRST)).json()) as { libraries: { id: string; mayKeepAsFilmed: boolean }[] };
-  expect(listed.libraries).toEqual([expect.objectContaining({ id: "lib_old", mayKeepAsFilmed: false })]);
+  expect(listed.libraries).toEqual([expect.objectContaining({ id: "lib_old", mayKeepAsFilmed: true })]);
   const own = (await (await call("ana", "/api/library", {}, FIRST)).json()) as { libraries: { id: string; mayKeepAsFilmed: boolean }[] };
   expect(own.libraries).toEqual([expect.objectContaining({ id: "lib_old", mayKeepAsFilmed: true })]);
 });

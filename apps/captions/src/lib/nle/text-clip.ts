@@ -48,9 +48,5 @@ export function canGrab(tl: NleTimeline, f: number, fileOf: (src: string) => { u
   const srcs = picturesAt(tl, f)
     .filter((p) => p.item.fx !== "flash")
     .flatMap(({ item }) => (["main", "under", 1, 2] as const).map((pic) => shotSource(item, pic)).filter((s): s is string => !!s));
-  return srcs.length > 0 && srcs.every((s) => {
-    if (isDesign(tl.sources[s])) return true;
-    const file = fileOf(s);
-    return !!file?.url && file.grab === true;
-  });
+  return srcs.length > 0 && srcs.every((s) => isDesign(tl.sources[s]) || !!fileOf(s)?.url);
 }

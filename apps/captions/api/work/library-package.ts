@@ -32,7 +32,7 @@ import { deviceForToken, deviceOf, isOnline, isThisMachine, listDevices, setDevi
 import { env } from "../lib/env";
 import { libraryChanged } from "../library/access";
 import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, versionUpload } from "../library/db";
-import { mayLeave, mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
+import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
 import { recordDerived, type DerivedFile } from "../library/derived";
 import { canEmbed } from "../library/embed";
 import { FRAMES } from "../library/describe";
@@ -206,8 +206,6 @@ const noteMissedLocal = (jobId: number, deviceId: string, now = Date.now()): voi
 const isMissingLocalError = (err: string): boolean =>
   err.includes("is not on this computer") || err.includes("is not a media file on a share this computer reads");
 
-const leavesOf = (r: LibRow): boolean => (r.leaves ??= mayLeave(r.library_id, { versionId: r.id }).ok);
-
 function isVerifiedLocal(versionId: string, originDevice: string | null | undefined, deviceId: string): boolean {
   const row = libraryDb()
     .prepare(
@@ -242,8 +240,6 @@ export function libraryRank(d: Device, job: Pick<JobRow, "kind" | "actor"> & { i
   // computer is that computer's own to make and keep, from the file it has (on-mac.ts queues it). Never another one's,
   // which would download the whole original and keep a proxy the first never sees
   if (job.kind === "proxy" && (r.mac_device || r.from_device) && keptBeside(versionUpload(r.id))) return 0;
-  // Blur faces: an unblurred file's bytes never leave the server (GET /light and /original return 404)
-  if (!leavesOf(r)) return 0;
   // a probe reads the original's own header, never its proxy's
   if (job.kind !== "proxy" && job.kind !== "probe" && r.proxy) return 2;
   // the original only for the proxy, or a kind with no proxy to read (and none on its way)
@@ -260,7 +256,7 @@ export function needsDisk(d: Device, job: Pick<JobRow, "kind"> & { id?: number }
   if (!d.work?.cache?.away || !LIBRARY_ON_COMPUTER.includes(job.kind)) return false;
   if (job.kind === "proxy") return keepsProxy(versionUpload(r.id));
   const at = fileFor(where(r), d.id, folders, isThisMachine);
-  return job.kind !== "probe" && !!r.proxy && !(at && "path" in at && !missedOn(job.id, d.id)) && leavesOf(r);
+  return job.kind !== "probe" && !!r.proxy && !(at && "path" in at && !missedOn(job.id, d.id));
 }
 
 /** The computers of `owner` that may take a library job now: `me`, and the others online, free, holding none, asking for work lately and not Off. */
@@ -466,7 +462,6 @@ const keptBeside = (upload: LibraryUpload | null | undefined): boolean => hostsO
 
 function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof foldersOf>, balance: Balance): LibraryPackage {
   const at = fileFor(where(r), d.id, folders, isThisMachine);
-  const leaves = leavesOf(r);
   const localPath = at && "path" in at && !missedOn(job.id, d.id) ? at.path : undefined;
   const file: WorkFile = {
     id: r.id,
@@ -474,7 +469,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
     bytes: r.bytes,
     ...(r.quick ? { quick: r.quick } : r.sha256.startsWith("mac:") ? { quick: r.sha256.slice(4) } : {}),
     ...(localPath ? { path: localPath } : {}),
-    ...(leaves && r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
+    ...(r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
   };
   const upload = versionUpload(r.id);
   const send = job.kind === "send" && (hostsOriginals(upload) || hostsProxies(upload));
@@ -498,7 +493,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
       const p = f.reach[d.id]?.path ?? (f.origin.host === d.id ? f.origin.path : undefined);
       return p ? [p] : [];
     }),
-    ...(leaves && takesOriginals(balance, d) && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
+    ...(takesOriginals(balance, d) && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
     ...(job.kind !== "send" ? (parsedProbe ? { probe: parsedProbe } : {}) : realProbe ? { probe: realProbe } : {}),
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
@@ -903,8 +898,7 @@ libWorkApp.get("/:id/light", async (c) => {
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const job = await heldSeen(idOf(c), d.id, claimOf(c));
   if (!job) return GONE(c);
-  // Blur faces: a held copy of a clip not blurred (from before it was on) goes to no computer
-  const key = !["proxy", "probe", "send"].includes(job.kind) && mayLeave(job.library_id, { versionId: job.version_id! }).ok ? rowOf(job.version_id)?.proxy : null;
+  const key = !["proxy", "probe", "send"].includes(job.kind) ? rowOf(job.version_id)?.proxy : null;
   return key ? serveBlob(c, key, "application/octet-stream") : c.json({ error: "Not found" }, 404);
 });
 
@@ -915,7 +909,7 @@ libWorkApp.get("/:id/original", async (c) => {
   const job = await heldSeen(idOf(c), d.id, claimOf(c));
   if (!job) return GONE(c);
   if (!takesOriginals(readBalanceSync(d.owner), d)) return c.json({ error: "Not found" }, 404);
-  const r = READS_ORIGINAL.includes(job.kind) && mayLeave(job.library_id, { versionId: job.version_id! }).ok ? rowOf(job.version_id) : undefined;
+  const r = READS_ORIGINAL.includes(job.kind) ? rowOf(job.version_id) : undefined;
   return r && !r.source_key.startsWith("mac:") ? serveBlob(c, r.source_key, "application/octet-stream") : c.json({ error: "Not found" }, 404);
 });
 

@@ -29,7 +29,7 @@ import { renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
-import { refuse, type Received } from "../library/upload-gate";
+import type { Received } from "../library/upload-gate";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
 import { emitEvent } from "../lib/events";
@@ -381,13 +381,11 @@ export function editLeaves(editId: string, variant: string): { ok: true; mark: C
     return f?.blur === "yes" && !f.blurredVersionId;
   });
   if (waiting.length) {
-    const of = db.prepare("SELECT a.title, a.library_id, a.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
-    const titles = waiting.map((r) => {
-      const a = of.get(r.id) as { title: string; library_id: string; created_by: string } | undefined;
+    const of = db.prepare("SELECT a.library_id, a.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
+    for (const r of waiting) {
+      const a = of.get(r.id) as { library_id: string; created_by: string } | undefined;
       if (a) emitEvent("library.version.blur", { libraryId: a.library_id, versionId: r.id, owner: a.created_by });
-      return a?.title;
-    });
-    return refuse(`Waiting for blur on ${titles[0] ?? "a clip"}`);
+    }
   }
   const tl = readDraft(editId, variant)?.timeline.sources;
   const e = readEdit(editId);

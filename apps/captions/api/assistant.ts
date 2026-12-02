@@ -42,7 +42,7 @@ import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { exportsOf, FOLDER_LABELS, folderIn, sourcesOf, THIS_COMPUTER, type StorageFolder } from "../contracts/storage";
 import { onChatMoves, resolveProjectId, workspaceScope } from "./lib/workshop/workspace";
 import { readWorkPrefs, writeWorkPrefs } from "./work-prefs";
-import { LIBRARY_WORDS, RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
+import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView } from "../contracts/assistant";
 
@@ -1698,24 +1698,13 @@ async function addsNow(adds: AssistantAdd[]): Promise<Map<string, AddNow>> {
   return out;
 }
 
-/** What a turn waiting on its adds says (the first that holds: a failed file, then the uploads, the main computer, the blur); undefined: every one is ready. */
+/** What a turn waiting on its adds says (waits only while uploads are in flight); undefined: every one is ready. */
 function addsWait(adds: AssistantAdd[], now: Map<string, AddNow>): AssistantMessage["wait"] {
   const steps = adds.map((a) => now.get(a.id) ?? "uploading");
   const of = (n: number) => (adds.length > 1 ? ` ${n} of ${adds.length}` : "");
-  const failed = steps.findIndex((x) => typeof x === "object" && x.step === "failed");
-  if (failed >= 0) {
-    const i = steps[failed] as Intake;
-    const part = i.failed === "copy" ? "copy" : "blur";
-    return { for: "files", text: `Could not ${part} "${adds[failed]!.name}"${part === "copy" ? " to the main computer" : ""}${i.error ? `: ${i.error}` : ""}`, failed: { part, libraryId: adds[failed]!.libraryId, assetId: i.assetId, versionId: i.versionId } };
-  }
   const up = steps.filter((x) => x !== "uploading").length;
   if (up < adds.length) return { for: "files", text: `Uploading${of(up + 1)}` };
-  const held = (steps as Intake[]).filter((x) => x.step === "held");
-  if (held.length) return { for: "files", text: held.some((x) => x.waiting) ? LIBRARY_WORDS.held : "Copying to the main computer" };
-  const done = (steps as Intake[]).filter((x) => x.step === "done").length;
-  // on the main computer with no blur running and one that can't start now: it waits for that computer, it is not blurring
-  if (done < adds.length && !(steps as Intake[]).some((x) => x.step === "blurring") && (steps as Intake[]).some((x) => x.step === "computer" && x.waiting)) return { for: "files", text: LIBRARY_WORDS.held };
-  return done < adds.length ? { for: "files", text: `Blurring${of(done + 1)}` } : undefined;
+  return undefined;
 }
 
 // a Media Library upload is in: an ask of its sender's that waits on it looks again (pump reads the upload itself)

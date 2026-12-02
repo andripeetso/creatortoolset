@@ -388,7 +388,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
     await revokeDevice(mac.device.id);
   });
 
-  it("under Blur faces an unblurred server-held file ranks 0 on a remote computer (never claimed to 404 on /original or /light)", async () => {
+  it("under Blur faces an unblurred server-held file is still rankable on a remote computer", async () => {
     libraryDb()
       .prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_blur_rank', 'tiny', 'BlurRank', 'local', ?, 0)")
       .run(JSON.stringify({ upload: "originals", blurFaces: true }));
@@ -399,8 +399,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
     const anyone = { off: [], originals: {}, libraries: {} } as never;
     const unblurred = addVersion({ lib: "lib_blur_rank", proxy: true });
     const job = enqueue("lib_blur_rank", unblurred, "fingerprint");
-    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(0);
-    // once kept as filmed (blur = 'no'), mayLeave is true and the remote computer can read its proxy
+    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(2);
     libraryDb().prepare("UPDATE assets SET blur = 'no' WHERE current_version_id = ?").run(unblurred);
     expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(2);
     libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(unblurred);

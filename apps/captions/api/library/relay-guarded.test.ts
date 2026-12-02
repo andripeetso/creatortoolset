@@ -49,23 +49,23 @@ lib("lib_plain", { upload: "none", projectId: "ws_plain" });
 const row = (id: string, p: string, workspace: string, role: StorageFolder["role"] = "footage"): StorageFolder =>
   ({ id, role, name: path.basename(p), origin: { host: "mac_1", path: p }, make: false, createdAt: 1, reach: {}, workspace }) as StorageFolder;
 
-describe("the computer's folder list names the Blur faces workspaces of each Media folder", () => {
-  it("a Blur faces workspace's folder by its name, a normal one none, one for every workspace the Blur faces ones, never for Exports", async () => {
+describe("the computer's folder list never marks Media folders as guarded by Blur faces", () => {
+  it("returns guarded: [] for every Media folder and undefined for Exports", async () => {
     await changeStorage(OWNER, (st) => {
       st.folders.push(row("m_blur", "/Volumes/Tiny/FOOTAGE", "ws_blur"), row("m_plain", "/Volumes/Tiny/Vlogs", "ws_plain"), row("m_all", "/Volumes/Tiny/Shared", "*"),
         row("x_blur", "/Volumes/Tiny/EXPORTS", "ws_blur", "library"), row("m_catalog", "/Volumes/Tiny/Catalog", "ws_catalog"), row("m_broken", "/Volumes/Tiny/Broken", "ws_broken"));
     });
     const got = Object.fromEntries((await relayFolders({ id: "mac_1", owner: OWNER } as never)).map((f) => [f.id, f.guarded && [...f.guarded].sort()]));
-    expect(got).toEqual({ m_blur: ["Tiny Classes"], m_plain: [], m_all: ["Tiny Broken", "Tiny Catalog", "Tiny Classes"], x_blur: undefined, m_catalog: ["Tiny Catalog"], m_broken: ["Tiny Broken"] });
+    expect(got).toEqual({ m_blur: [], m_plain: [], m_all: [], x_blur: undefined, m_catalog: [], m_broken: [] });
   });
 
-  it("a member's folder in the owner's Blur faces workspace is judged by the owner's library", async () => {
+  it("a member's folder in the owner's Blur faces workspace is also unguarded", async () => {
     await changeStorage("tinymember", (st) => void st.folders.push({ ...row("mm", "/Volumes/Member/FOOTAGE", "ws_blur"), origin: { host: "mac_m", path: "/Volumes/Member/FOOTAGE" } }));
-    expect((await relayFolders({ id: "mac_m", owner: "tinymember" } as never)).map((f) => f.guarded)).toEqual([["Tiny Classes"]]);
+    expect((await relayFolders({ id: "mac_m", owner: "tinymember" } as never)).map((f) => f.guarded)).toEqual([[]]);
   });
 
-  it("an account with no workspace has its one asked about too", async () => {
+  it("an account with no workspace is also unguarded", async () => {
     await changeStorage("tinysolo", (st) => void st.folders.push({ ...row("ms", "/Volumes/Solo/FOOTAGE", "*"), origin: { host: "mac_s", path: "/Volumes/Solo/FOOTAGE" } }));
-    expect((await relayFolders({ id: "mac_s", owner: "tinysolo" } as never)).map((f) => f.guarded)).toEqual([["tinysolo"]]);
+    expect((await relayFolders({ id: "mac_s", owner: "tinysolo" } as never)).map((f) => f.guarded)).toEqual([[]]);
   });
 });

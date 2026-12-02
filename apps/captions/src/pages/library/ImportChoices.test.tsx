@@ -223,8 +223,8 @@ describe("the answer as an add's options", () => {
     // Blur faces ticked changes nothing about the proxy answer
     expect(importOptions({ blur: true, proxy: true }, fromProxies)).not.toHaveProperty("proxy");
   });
-  it("both ticked where the library does neither: indexed here, blur asked for and a proxy too", () => {
-    expect(importOptions({ blur: true, proxy: true }, remote)).toEqual({ mac: true, macImages: true, blur: true, asFilmed: false, askBlur: true, proxy: "yes" });
+  it("both ticked where the library does neither: blur asked for and a proxy too without forcing Mac-only indexing", () => {
+    expect(importOptions({ blur: true, proxy: true }, remote)).toEqual({ mac: false, macImages: true, blur: true, asFilmed: false, askBlur: true, proxy: "yes" });
   });
   it("Blur faces unticked where the library blurs: kept as filmed", () => {
     expect(importOptions({ blur: false, proxy: true }, { ...fromProxies, libraryBlurs: true, onMac: true })).toMatchObject({ mac: true, asFilmed: true });
