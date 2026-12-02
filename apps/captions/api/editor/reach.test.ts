@@ -188,4 +188,31 @@ describe.skipIf(rootReplaced)("a heavy step goes to a computer that can read its
     expect((await put("needed")).status).toBe(200);
     expect(downloadsAsk(job)).toBeUndefined();   // Turn on: nothing more to ask, the step fetches the copy
   });
+  it("lightKey returns the server original when no server proxy will exist (Originals-only or proxy skipped), respecting Blur faces and pending proxy jobs", () => {
+    const heavy = JSON.stringify({ duration: 9, width: 1728, height: 3072, fps: 30, rotation: 0, format: "mov,mp4", vcodec: "hevc", pixFmt: "yuv420p10le", acodec: "aac" });
+    libraryDb().exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES
+        ('lib_orig_blur', 'maker', 'OrigBlur', 'local', '{"upload":"originals","proxy":true,"blurFaces":true}', 0),
+        ('lib_all_proxy', 'maker', 'AllProxy', 'local', '{"upload":"all","proxy":true}', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at, blur, proxy, trashed_at) VALUES
+        ('ast_ob_no', 'lib_orig_blur', 'video', 'NoBlur', 'maker', 0, 'no', 'no', NULL),
+        ('ast_ob_wait', 'lib_orig_blur', 'video', 'WaitBlur', 'maker', 0, NULL, 'no', NULL),
+        ('ast_ap_skip', 'lib_all_proxy', 'video', 'SkipProxy', 'maker', 0, NULL, 'no', NULL),
+        ('ast_ap_on', 'lib_all_proxy', 'video', 'HasProxyOn', 'maker', 0, NULL, NULL, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_ob_no', 'ast_ob_no', 1, 'k_ob_no', 500, 's1', 'ready', 'maker', 0, '${heavy}'),
+        ('ver_ob_wait', 'ast_ob_wait', 1, 'k_ob_wait', 500, 's2', 'ready', 'maker', 0, '${heavy}'),
+        ('ver_ap_skip', 'ast_ap_skip', 1, 'k_ap_skip', 500, 's3', 'ready', 'maker', 0, '${heavy}'),
+        ('ver_ap_on', 'ast_ap_on', 1, 'k_ap_on', 500, 's4', 'ready', 'maker', 0, '${heavy}');
+    `);
+    // Originals-only + Blur faces on: clip kept as filmed (blur = 'no') uses server original; unblurred clip waiting for blur stays blocked
+    expect(lightKey(row({ id: "ver_ob_no", source_key: "k_ob_no", library_id: "lib_orig_blur", probe: heavy }))).toBe("k_ob_no");
+    expect(lightKey(row({ id: "ver_ob_wait", source_key: "k_ob_wait", library_id: "lib_orig_blur", probe: heavy }))).toBeNull();
+    // Upload "all" + proxy skipped (assets.proxy = 'no'): uses server original unless a proxy job is queued
+    expect(lightKey(row({ id: "ver_ap_skip", source_key: "k_ap_skip", library_id: "lib_all_proxy", probe: heavy }))).toBe("k_ap_skip");
+    enqueueJob(libraryDb(), "lib_all_proxy", "ver_ap_skip", "proxy", "maker");
+    expect(lightKey(row({ id: "ver_ap_skip", source_key: "k_ap_skip", library_id: "lib_all_proxy", probe: heavy }))).toBeNull();
+    // Upload "all" + proxy enabled: heavy clip without proxy is still not returned as lightKey
+    expect(lightKey(row({ id: "ver_ap_on", source_key: "k_ap_on", library_id: "lib_all_proxy", probe: heavy }))).toBeNull();
+  });
 });

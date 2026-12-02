@@ -8,7 +8,7 @@ import { mayClaim, readBalance, type WorkerSeen } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
-import { libraryDb, libraryUpload, playOf } from "../library/db";
+import { fileProxy, keepsOnlyOriginals, libraryDb, librarySetting, playOf, versionUpload } from "../library/db";
 import { mayLeave } from "../library/upload-gate";
 import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
@@ -46,18 +46,32 @@ export interface FileRow {
 
 /**
  * The server copy a computer may download to analyse or cut: the proxy, or the original itself when the original needs
- * no proxy (a 1080p H.264 phone clip, a song: library/media/proxy.ts needsProxy), as it is then no heavier than one.
+ * no proxy (a 1080p H.264 phone clip, a song: library/media/proxy.ts needsProxy), as it is then no heavier than one,
+ * or when the server holds the original and keeps no proxy for it (Originals-only upload, or proxies off/skipped with
+ * no proxy job on its way).
  */
 export function lightKey(r: FileRow): string | null {
   // Blur faces: a held copy of a clip not blurred (from before it was on) goes to no computer
   if (r.library_id && !mayLeave(r.library_id, { versionId: r.play ?? r.id }).ok) return null;
   if (r.proxy) return r.proxy;
-  if (r.source_key.startsWith("mac:") || !r.probe) return null;
-  try {
-    return needsProxy(JSON.parse(r.probe) as ProbeSummary) ? null : r.source_key;
-  } catch {
-    return null;
+  if (r.source_key.startsWith("mac:")) return null;
+  if (r.probe) {
+    try {
+      if (!needsProxy(JSON.parse(r.probe) as ProbeSummary)) return r.source_key;
+    } catch {
+      // fall through to no-server-proxy check
+    }
   }
+  if (!r.library_id) return null;
+  if (keepsOnlyOriginals(r.library_id)) return r.source_key;
+  const playId = r.play ?? r.id;
+  const asked = fileProxy(playId);
+  const proxyOff = asked === "no" || (asked !== "yes" && !librarySetting(r.library_id, "proxy"));
+  if (proxyOff) {
+    const coming = !!libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'proxy' AND state IN ('queued', 'running')").get(playId);
+    if (!coming) return r.source_key;
+  }
+  return null;
 }
 
 /** How a computer gets at one file: its own path, or the server's proxy (never the original: PRD 4.2). */
@@ -170,7 +184,7 @@ export function heldCopy(device: string, jobId: number, versionId: string, origi
   const job = heldBy(libraryDb(), jobId, device);
   const r = job && jobFiles(job).find((f) => f.id === versionId);
   if (!r) return null;
-  if (original && !r.source_key.startsWith("mac:") && r.source_key !== r.proxy && r.library_id && hostsOriginals(libraryUpload(r.library_id)) && mayLeave(r.library_id, { versionId: r.play ?? versionId }).ok) return r.source_key;
+  if (original && !r.source_key.startsWith("mac:") && r.source_key !== r.proxy && r.library_id && hostsOriginals(versionUpload(r.play ?? versionId)) && mayLeave(r.library_id, { versionId: r.play ?? versionId }).ok) return r.source_key;
   return lightKey(r);
 }
 

@@ -8,16 +8,18 @@
  * only where its video work is on for the edit's workspace: after the asker's computers (none online can take it), or
  * first where the person set it to Prefer; set to Off, or switched off, never, and the step waits with its line.
  */
+import path from "node:path";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { WORK_MIN, type WorkBeat } from "../../contracts/work";
 import { coreKinds, placeOf, type StepContext } from "../editor/engine";
-import { atFor, computers, editOf, either, foldersOf, jobFiles, ONLINE_MS, rankOf, type FileRow } from "../editor/reach";
+import { atFor, computers, editOf, either, foldersOf, jobFiles, lightKey, ONLINE_MS, rankOf, type FileRow } from "../editor/reach";
 import { downloadsAllowFor } from "./offline";
 import { readEdit, readStep } from "../editor/store";
 import { claimsFresh, mayClaim, offOf, readBalance, type WorkerSeen } from "../lib/balance";
 import { isOnline, listDevices } from "../lib/devices";
 import { pluginEditorSteps } from "../lib/plugin";
+import { folderFor } from "../lib/storage";
 import { libraryDb } from "../library/db";
 import type { JobRow } from "../library/jobs";
 import { libraryWaits } from "./library-package";
@@ -154,15 +156,31 @@ export function workWaitLine(owner: string, job: Pick<JobRow, "kind" | "version_
   const can = online.filter((c) => rankFor(c.x, { ...job, actor: owner }, rows, folders) > 0);
   if (can.some((c) => c.free)) return undefined;
   if (can.length) return `Waits for ${either(can.map((c) => c.x.name))}`;
-  const old = online.filter((c) => c.x.work && !works(c.x));
-  if (old.length) return `Update Creator Toolset on ${either(old.map((c) => c.x.name))}`;
+  const ready = online.filter((c) => works(c.x));
+  if (!ready.length) {
+    const old = online.filter((c) => c.x.work && !c.x.work.libraryOnly && !works(c.x));
+    if (old.length) return `Update Creator Toolset on ${either(old.map((c) => c.x.name))}`;
+  }
   if (job.kind === "post") {
     const need = readEdit(editOf(job))?.steps ?? [];
-    for (const c of online.filter((x) => works(x.x))) {
+    for (const c of ready) {
       const lacks = need.find((s) => !c.x.work!.steps.includes(s.id));
       if (lacks) return `${pluginEditorSteps().find((s) => s.id === lacks.id)?.title ?? lacks.id} isn't on ${c.x.name}`;
     }
     return "Needs the original files: open Creator Toolset on the Mac that has them";
+  }
+  if (ready.length && rows.length) {
+    const serverRuns = serverOpen({ ...job, actor: owner });
+    const allows = downloadsAllowFor(owner);
+    const missing = rows.find((r) => ready.every((c) => !atFor(r, c.x.id, folders, allows, serverRuns)));
+    if (missing && !serverRuns) {
+      const at = missing.mac_path ?? missing.source_path;
+      const what = (at && ((folderFor(at, folders, missing.mac_device ?? undefined) ?? folderFor(at, folders))?.folder.name ?? path.basename(at))) || "this footage";
+      if (lightKey(missing) && !allows(missing.library_id)) {
+        return `Turn on Automatic downloads, or open Creator Toolset on the computer with ${what}`;
+      }
+      return `No online computer can read ${what}: connect its folder or make a proxy for it`;
+    }
   }
   return "Waits for one of your computers. Open Creator Toolset on your Mac";
 }

@@ -232,6 +232,26 @@ describe.skipIf(rootReplaced)("a step that reads video goes to one of the asker'
     settle();
   });
 
+  it("an online libraryOnly helper is never blamed as out-of-date, and unreachable footage says so when a ready computer is online", async () => {
+    await login("stuck");
+    writeFileSync(path.join(dir, "balance", "stuck.json"), JSON.stringify({ on: true, weights: { server: 0 } }));
+    const mac = pairDevice("stuck", "Stuck Mac");
+    const box = pairDevice("stuck", "Linux Box");
+    await report(mac.token, BIG);
+    await report(box.token, BIG);
+    setDeviceWork(mac.device.id, { v: WORK_V, steps: [] });
+    setDeviceWork(box.device.id, { v: WORK_V, steps: [], library: true, libraryOnly: true });
+    // file indexed on a gone device with no server copy
+    file("stuck", "ver_gone", { on: "dev_gone" });
+    const e = await newEdit("stuck", ["ver_gone"]);
+    queue("stuck", e, "v1");
+    const line = waitLine("stuck", row(e, "v1"));
+    expect(line).not.toContain("Update Creator Toolset");
+    expect(line).not.toContain("Open Creator Toolset on your Mac");
+    expect(line).toMatch(/^No online computer can read /);
+    settle();
+  });
+
   it("a gate that waits puts its step back with its line, and the next step is claimed", async () => {
     const e = await newEdit("maker", ["ver_up"]);
     queue("maker", e, "v1");

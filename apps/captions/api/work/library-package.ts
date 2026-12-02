@@ -74,12 +74,12 @@ const SENDS: Record<string, string[]> = {
 const REQUIRED: Record<string, string> = { thumb: "thumb", wave: "wave", sprite: "sprite", describe: "still0" };
 /**
  * The kinds that may download the original of a file only the server has: the proxy, and the probe, card picture,
- * waveform, strip, fingerprint and description's stills it has no lighter copy for (an upload in a library that makes no
- * proxy, a Finals file).
+ * waveform, strip, fingerprint, transcript and description's stills it has no lighter copy for (an upload in a library
+ * that makes no proxy, a Finals file).
  */
-export const READS_ORIGINAL = ["proxy", "probe", "thumb", "wave", "sprite", "fingerprint", "describe"];
+export const READS_ORIGINAL = ["proxy", "probe", "thumb", "wave", "sprite", "fingerprint", "transcribe", "describe"];
 /** Of those, the ones that wait for a proxy on its way (the lighter read) rather than download the original too. */
-const PROXY_FIRST = ["wave", "sprite", "fingerprint", "describe"];
+const PROXY_FIRST = ["wave", "sprite", "fingerprint", "transcribe", "describe"];
 const proxyComing = (versionId: string): boolean =>
   !!libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'proxy' AND state IN ('queued', 'running')").get(versionId);
 /** The most a small file (picture, waveform, strip) may weigh; a proxy is capped as a result file is. */

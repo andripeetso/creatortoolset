@@ -423,8 +423,10 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
         name: "Shoots",
         role: "footage" as const,
         origin: { host: mac.device.id, path: "/Volumes/Shoots" },
-        mount: { share: "nas/shoots", sub: "" },
-        reach: { [linux.device.id]: { path: "/mnt/shoots", freeGb: 2000, totalGb: 4000 } },
+        make: false,
+        createdAt: 0,
+        mount: { fs: "smb" as const, server: "nas", share: "shoots", sub: "" },
+        reach: { [linux.device.id]: { path: "/mnt/shoots", at: now } },
       },
     ];
     writeFolders("tiny", folders);
@@ -443,7 +445,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
       libraryDb()
         .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_miss', lease_until = ?, attempts = 1 WHERE id = ?")
         .run(linux.device.id, now + 60_000, job.id);
-      const res = await applyLibraryResult(job.id, linux.device.id, { v: WORK_V, job: job.id, files: [], outcome: { error: "clip.mov is not on this computer" } }, "cl_miss");
+      const res = await applyLibraryResult(job.id, linux.device.id, { v: WORK_V, files: [], outcome: { error: "clip.mov is not on this computer" } }, "cl_miss");
       expect(res).toBe("failed");
       expect(libraryDb().prepare("SELECT state, held_by, run_after, error, attempts FROM jobs WHERE id = ?").get(job.id)).toEqual({
         state: "queued",
@@ -456,7 +458,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
       expect(libraryRank(linuxDev, job, r, folders, anyone)).toBe(0);
       expect(libraryRank(macDev, job, r, folders, anyone)).toBe(4);
       const withProxy = { ...r, proxy: "k/proxy.mp4", leaves: true };
-      const awayLinux = { ...linuxDev, work: { ...linuxDev.work!, cache: { dir: "/mnt/cache", away: true } } };
+      const awayLinux = { ...linuxDev, work: { ...linuxDev.work!, cache: { bytes: 0, dir: "/mnt/cache", away: true as const } } };
       expect(needsDisk(awayLinux, job, withProxy, folders)).toBe(true);
 
       // Even if the origin Mac is offline (asleep), an unverified peer releases cleanly without burning attempts
@@ -470,7 +472,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
       libraryDb()
         .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_asleep', lease_until = ?, attempts = 1 WHERE id = ?")
         .run(linux.device.id, now2 + 60_000, job2.id);
-      await applyLibraryResult(job2.id, linux.device.id, { v: WORK_V, job: job2.id, files: [], outcome: { error: "asleep.mov is not on this computer" } }, "cl_asleep");
+      await applyLibraryResult(job2.id, linux.device.id, { v: WORK_V, files: [], outcome: { error: "asleep.mov is not on this computer" } }, "cl_asleep");
       expect(libraryDb().prepare("SELECT state, held_by, run_after, error, attempts FROM jobs WHERE id = ?").get(job2.id)).toEqual({
         state: "queued",
         held_by: null,
@@ -485,7 +487,7 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
       libraryDb()
         .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_only', lease_until = ?, attempts = 1 WHERE id = ?")
         .run(mac.device.id, now2 + 60_000, job3.id);
-      await applyLibraryResult(job3.id, mac.device.id, { v: WORK_V, job: job3.id, files: [], outcome: { error: "only.mov is not on this computer" } }, "cl_only");
+      await applyLibraryResult(job3.id, mac.device.id, { v: WORK_V, files: [], outcome: { error: "only.mov is not on this computer" } }, "cl_only");
       const afterOnly = libraryDb().prepare("SELECT state, run_after, error FROM jobs WHERE id = ?").get(job3.id) as { state: string; run_after: number; error: string | null };
       expect(afterOnly.state).toBe("queued");
       expect(afterOnly.run_after).toBeGreaterThan(now2);

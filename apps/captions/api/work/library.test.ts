@@ -814,3 +814,40 @@ describe("keepProxy completion immediately records version_places before library
     expect(d.prepare("SELECT 1 FROM version_places WHERE version_id = 'v_kept_no' AND device = ? AND kind = 'proxy'").get(mac.device.id)).toBeUndefined();
   });
 });
+
+describe("transcribe reads the server original when no local copy or proxy exists", () => {
+  it("waits for a queued proxy job, then claims with original and serves /original", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    const { writeVoicePrefs } = await import("../lib/speech");
+    const { blobs } = await import("../library/db");
+    saveMyKey("tiny", "DEEPGRAM_API_KEY", "dg-test-key");
+    writeVoicePrefs("tiny", { stt: { default: { engine: "deepgram" } } });
+    d.exec("UPDATE jobs SET state = 'done' WHERE state IN ('queued', 'running')");
+    const v = "ver_tx_orig";
+    const key = `libraries/lib_all/v/${v}/source`;
+    const srcFile = path.join(dir, "tx-orig.mp4");
+    writeFileSync(srcFile, "fake-video-bytes-for-transcribe");
+    const size = statSync(srcFile).size;
+    await blobs.put(key, srcFile);
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_all', 'video', 'DJI_0236', ?, 'tiny', 0)").run(`ast_${v}`, v);
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, ?, ?, 'sha_tx', 'ready', 'tiny', 0)").run(v, `ast_${v}`, key, size);
+
+    // while a proxy job is queued for the same version, transcribe waits (PROXY_FIRST)
+    enqueueJob(d, "lib_all", v, "proxy", "tiny");
+    enqueueJob(d, "lib_all", v, "transcribe", "tiny");
+    const first = await claimAs(mac.token, { machine: MAC });
+    expect(first.lib?.job.kind).toBe("proxy");
+    d.prepare("UPDATE jobs SET state = 'done', held_by = NULL WHERE id = ?").run(first.lib!.job.id);
+
+    // with no proxy and no pending proxy job, transcribe is claimed with original and /original serves the bytes
+    const second = await claimAs(mac.token, { machine: MAC });
+    expect(second.lib?.job).toMatchObject({ kind: "transcribe", versionId: v });
+    expect(second.lib?.original).toEqual({ bytes: size });
+    const res = await app.request(`/api/devices/relay/work/lib/${second.lib!.job.id}/original`, {
+      headers: { authorization: `Bearer ${mac.token}`, "x-ct-claim": second.lib!.job.claim ?? "" },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("fake-video-bytes-for-transcribe");
+    d.prepare("UPDATE jobs SET state = 'done', held_by = NULL WHERE version_id = ?").run(v);
+  });
+});
