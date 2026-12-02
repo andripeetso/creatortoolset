@@ -17,31 +17,8 @@ function editorRef(href?: string): { editId: string; variant?: string } | null {
   return m ? { editId: m[1]!, variant: m[2] } : null;
 }
 
-/** Move a cut's Review video and its Editor edit (or variant, if the edit has siblings) to trash. */
-async function trashCut(cut: Pick<Cut, "asset" | "editor">): Promise<DiscardCutResult | null> {
-  const r = await fetch(`/api/review/assets/${encodeURIComponent(cut.asset)}`, { method: "DELETE" });
-  if (!r.ok && r.status !== 404) {
-    const j = (await r.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(j?.error || "Could not move draft to trash");
-  }
-  const ed = editorRef(cut.editor);
-  if (!ed) return null;
-  const er = await fetch(`/api/editor/${encodeURIComponent(ed.editId)}/discard`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(ed.variant ? { variant: ed.variant } : {}),
-  });
-  return er.ok ? ((await er.json().catch(() => null)) as DiscardCutResult | null) : null;
-}
-
-/** Undo of trashCut: restore the Review video and its Editor edit/variant. */
-async function untrashCut(cut: Pick<Cut, "asset">, discarded: DiscardCutResult | null): Promise<void> {
-  const r = await fetch(`/api/review/trash/${encodeURIComponent(cut.asset)}/restore`, { method: "POST" });
-  if (!r.ok && r.status !== 404) {
-    const j = (await r.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(j?.error || "Could not restore draft");
-  }
-  if (!discarded) return;
+/** Restore just the Editor side of a discarded cut. */
+async function restoreDiscardedEdit(discarded: DiscardCutResult): Promise<void> {
   if (discarded.mode === "edit") {
     await fetch(`/api/editor/${encodeURIComponent(discarded.editId)}/restore`, { method: "POST" });
   } else if (discarded.variant) {
@@ -51,6 +28,41 @@ async function untrashCut(cut: Pick<Cut, "asset">, discarded: DiscardCutResult |
       body: JSON.stringify({ trashed: false }),
     });
   }
+}
+
+/** Move a cut's Editor edit/variant and Review video to trash; checks Editor first so a 403 never leaves a half-delete. */
+async function trashCut(cut: Pick<Cut, "asset" | "editor">): Promise<DiscardCutResult | null> {
+  const ed = editorRef(cut.editor);
+  let discarded: DiscardCutResult | null = null;
+  if (ed) {
+    const er = await fetch(`/api/editor/${encodeURIComponent(ed.editId)}/discard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ed.variant ? { variant: ed.variant } : {}),
+    });
+    if (!er.ok && er.status !== 404) {
+      const j = (await er.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(j?.error || "Could not move edit to trash");
+    }
+    if (er.ok) discarded = (await er.json().catch(() => null)) as DiscardCutResult | null;
+  }
+  const r = await fetch(`/api/review/assets/${encodeURIComponent(cut.asset)}`, { method: "DELETE" });
+  if (!r.ok && r.status !== 404) {
+    if (discarded) await restoreDiscardedEdit(discarded).catch(() => {});
+    const j = (await r.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(j?.error || "Could not move draft to trash");
+  }
+  return discarded;
+}
+
+/** Undo of trashCut: restore the Review video and its Editor edit/variant. */
+async function untrashCut(cut: Pick<Cut, "asset">, discarded: DiscardCutResult | null): Promise<void> {
+  const r = await fetch(`/api/review/trash/${encodeURIComponent(cut.asset)}/restore`, { method: "POST" });
+  if (!r.ok && r.status !== 404) {
+    const j = (await r.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(j?.error || "Could not restore draft");
+  }
+  if (discarded) await restoreDiscardedEdit(discarded);
 }
 
 /** Set approval status on that Review video and version. Returns Finals error if any on approve. */

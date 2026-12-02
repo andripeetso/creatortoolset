@@ -82,6 +82,7 @@ const DECODE = /spawn\(|spawnSync|spawnKillable|execFile\(|execFileSync|execSync
 
 /** T8: every remaining deletion by age under api/, with why it stays. Library and export files have none (decision 8). */
 const AGE_DELETES: Record<string, string> = {
+  "api/editor/cleanup.ts": "shows AI Editor's trash days",
   "api/editor/worker.ts": "AI Editor edits in the trash (LIBRARY_TRASH_DAYS); not library files",
   "api/enhance.ts": "ENHANCE_KEEP_DAYS, off unless set",
   "api/instagram.ts": "INSTAGRAM_KEEP_DAYS, off unless set",

@@ -1,30 +1,34 @@
 import { Hono, type Context } from "hono";
 import path from "node:path";
-import type { CleanupEdit, CleanupReason, CleanupView, DiscardCutResult, TrashedEdit, VersionMark } from "../../contracts/editor";
+import type { CleanupEdit, CleanupReason, CleanupView, DiscardCutResult, EditorTrashList, TrashedEdit, VersionMark } from "../../contracts/editor";
 import type { AuthVars } from "../auth";
 import { dirBytes } from "../kept";
 import { env } from "../lib/env";
 import { emitEvent } from "../lib/events";
 import { inProjectOf, projectOf } from "../lib/project-of";
-import { listWorkspaceId } from "../lib/workspace-scope";
+import { announce } from "../lib/sync";
+import { currentWorkspaceId } from "../lib/workspace-scope";
 import { purgeReviewAsset, readMetaSync, trashAsset } from "../review";
 import type { SessionUser } from "../users";
 import { allEdits, draftNames, editDir, editRole, jobsOf, mayRename, ownerOf, purgeEdit, readEdit, readStep, saveEdit, type EditMeta } from "./store";
-import { stopEdit } from "./worker";
+import { stopEdit, trashDays } from "./worker";
 
 /**
  * Editor cleanup & trash routes, mounted at /api/editor before /:id:
  *   GET    /cleanup       → workspace edits categorized for cleanup (abandoned first) with disk sizes, plus trash totals
- *   POST   /cleanup       → trash or permanently delete chosen edits (and optionally their filed Review drafts)
- *   GET    /trash         → trashed edits in the current workspace, newest first
+ *   POST   /cleanup       → trash or permanently delete chosen edits (and optionally their live Review drafts)
+ *   GET    /trash         → trashed edits in the current workspace, newest first, plus keepDays
  *   DELETE /trash         → empty the current workspace's Editor trash permanently
  *   DELETE /trash/:id     → permanently delete one trashed edit
- *   POST   /:id/discard   → discard one cut from chat (trashes whole edit if single-version, else only that variant)
+ *   POST   /:id/discard   → discard one cut from chat (trashes whole edit if single-version and no sibling is running, else only that variant)
  */
 
 export const editorCleanupApp = new Hono<{ Variables: AuthVars }>();
 
 type C = Context<{ Variables: AuthVars }>;
+type ReviewMeta = NonNullable<ReturnType<typeof readMetaSync>>;
+type WorkspaceScope = { kind: "all" } | { kind: "none" } | { kind: "one"; id: string };
+
 const notFound = (c: C) => c.json({ error: "Not found", code: "not_found" }, 404);
 const NOT_YOURS = { error: "Only the edit's maker or the workspace's owner renames it or moves it to the trash", code: "forbidden" } as const;
 const MAX_BATCH = 500;
@@ -34,8 +38,9 @@ const REASON_ORDER: Record<CleanupReason, number> = {
   failed: 1,
   stopped: 2,
   no_draft: 3,
-  review: 4,
-  approved: 5,
+  draft: 4,
+  review: 5,
+  approved: 6,
 };
 
 async function body(c: C): Promise<Record<string, unknown>> {
@@ -43,10 +48,19 @@ async function body(c: C): Promise<Record<string, unknown>> {
   return b && typeof b === "object" && !Array.isArray(b) ? (b as Record<string, unknown>) : {};
 }
 
-async function workspaceFilter(c: C): Promise<string | undefined> {
+/**
+ * Workspace scope for cleanup and trash operations.
+ * An explicit unknown/stale `projectId` resolves to `none` (matches zero edits) instead of falling back to all workspaces;
+ * an omitted `projectId` scopes to the user's current workspace when they have one.
+ */
+async function resolveWorkspaceScope(c: C): Promise<WorkspaceScope> {
   const user = c.get("user");
-  const want = await listWorkspaceId(user, c.req.query("projectId"));
-  return want && (await inProjectOf(user, want)) ? want : undefined;
+  const asked = c.req.query("projectId");
+  if (asked !== undefined && asked !== "") {
+    return (await inProjectOf(user, asked)) ? { kind: "one", id: asked } : { kind: "none" };
+  }
+  const cur = await currentWorkspaceId(user);
+  return cur && (await inProjectOf(user, cur)) ? { kind: "one", id: cur } : { kind: "all" };
 }
 
 async function projectMapper(): Promise<(e: EditMeta) => Promise<string | undefined>> {
@@ -64,10 +78,9 @@ function filedAssetsOf(editId: string): string[] {
   return [...new Set(Object.values(filed).map((p) => p.assetId))];
 }
 
-function classifyEdit(editId: string, reviewAssetIds: string[]): { reason: CleanupReason; running: boolean } {
-  const jobs = jobsOf(editId);
+function classifyEdit(edit: EditMeta, metas: ReviewMeta[]): { reason: CleanupReason; running: boolean } {
+  const jobs = jobsOf(edit.id);
   const running = jobs.some((j) => j.state === "queued" || j.state === "running");
-  const metas = reviewAssetIds.map((id) => readMetaSync(id)).filter((m): m is NonNullable<typeof m> => !!m);
   const live = metas.filter((m) => !m.deletedAt);
 
   if (!running && metas.length > 0 && (live.length === 0 || live.every((m) => m.approval?.status === "rejected"))) {
@@ -78,38 +91,60 @@ function classifyEdit(editId: string, reviewAssetIds: string[]): { reason: Clean
 
   const last = jobs.at(-1);
   if (last?.state === "failed") return { reason: last.error === "Stopped" ? "stopped" : "failed", running };
-  return { reason: "no_draft", running };
+  const hasDraft = draftNames(edit.id).some((n) => !edit.marks?.[n]?.trashedAt);
+  return { reason: hasDraft ? "draft" : "no_draft", running };
+}
+
+/** Trashed edits the caller may delete in the requested workspace scope. */
+async function trashedEditsFor(c: C): Promise<EditMeta[]> {
+  const scope = await resolveWorkspaceScope(c);
+  if (scope.kind === "none") return [];
+  const user = c.get("user");
+  const mapProject = scope.kind === "one" ? await projectMapper() : null;
+  const out: EditMeta[] = [];
+
+  for (const e of allEdits()) {
+    if (!e.trashedAt) continue;
+    const role = await editRole(user.username, { ...e, trashedAt: undefined });
+    if (!role || !mayRename(user.username, e, role)) continue;
+    if (scope.kind === "one" && (await mapProject!(e)) !== scope.id) continue;
+    out.push(e);
+  }
+  return out;
 }
 
 editorCleanupApp.get("/cleanup", async (c) => {
+  const scope = await resolveWorkspaceScope(c);
+  if (scope.kind === "none") {
+    const empty: CleanupView = { items: [], trash: { count: 0, bytes: 0 } };
+    return c.json(empty);
+  }
+
   const user = c.get("user");
-  const only = await workspaceFilter(c);
-  const mapProject = await projectMapper();
+  const mapProject = scope.kind === "one" ? await projectMapper() : null;
   const items: CleanupEdit[] = [];
   let trashCount = 0;
   let trashBytes = 0;
 
   for (const e of allEdits()) {
-    const projectId = await mapProject(e);
-    if (only && projectId !== only) continue;
+    // Check access before reading workspace configs for other accounts.
+    const role = await editRole(user.username, e.trashedAt ? { ...e, trashedAt: undefined } : e);
+    if (!role || !mayRename(user.username, e, role)) continue;
+    if (scope.kind === "one" && (await mapProject!(e)) !== scope.id) continue;
 
     if (e.trashedAt) {
-      const role = await editRole(user.username, { ...e, trashedAt: undefined });
-      if (!role || !mayRename(user.username, e, role)) continue;
       trashCount++;
       trashBytes += await dirBytes(editDir(e.id));
       continue;
     }
 
-    const role = await editRole(user.username, e);
-    if (!role || !mayRename(user.username, e, role)) continue;
-
-    const allReviews = filedAssetsOf(e.id);
-    const { reason, running } = classifyEdit(e.id, allReviews);
-    const reviewIds = allReviews.filter((aid) => {
-      const m = readMetaSync(aid);
-      return !!m && !m.deletedAt && (m.owner === user.username || user.role === "admin");
-    });
+    const metas = filedAssetsOf(e.id)
+      .map((id) => readMetaSync(id))
+      .filter((m): m is ReviewMeta => !!m);
+    const { reason, running } = classifyEdit(e, metas);
+    const reviewIds = metas
+      .filter((m) => !m.deletedAt && (m.owner === user.username || user.role === "admin"))
+      .map((m) => m.id);
     const bytes = await dirBytes(editDir(e.id));
     let reviewBytes = 0;
     for (const aid of reviewIds) {
@@ -151,6 +186,7 @@ editorCleanupApp.post("/cleanup", async (c) => {
   let reviewRemoved = 0;
   const trashedEditIds: string[] = [];
   const trashedReviewIds: string[] = [];
+  const reviewOwners = new Set<string>();
 
   for (const id of ids) {
     const e = readEdit(id);
@@ -171,65 +207,53 @@ editorCleanupApp.post("/cleanup", async (c) => {
 
     for (const aid of reviewIds) {
       const m = readMetaSync(aid);
-      if (!m || (m.owner !== user.username && user.role !== "admin")) continue;
+      // Match GET /cleanup: only touch live Review drafts that were shown and counted in the dialog.
+      if (!m || m.deletedAt || (m.owner !== user.username && user.role !== "admin")) continue;
       if (permanent) {
-        if (await purgeReviewAsset(aid)) reviewRemoved++;
-      } else if (!m.deletedAt) {
-        if (await trashAsset(aid)) {
+        if (await purgeReviewAsset(aid)) {
           reviewRemoved++;
-          trashedReviewIds.push(aid);
+          reviewOwners.add(m.owner);
         }
+      } else if (await trashAsset(aid)) {
+        reviewRemoved++;
+        trashedReviewIds.push(aid);
+        reviewOwners.add(m.owner);
       }
     }
   }
+
+  for (const owner of reviewOwners) announce(owner, "review");
 
   return c.json({ ok: true, removed, reviewRemoved, permanent, trashedEditIds, trashedReviewIds });
 });
 
 editorCleanupApp.get("/trash", async (c) => {
-  const user = c.get("user");
-  const only = await workspaceFilter(c);
-  const mapProject = await projectMapper();
-  const out: TrashedEdit[] = [];
+  const trashed = await trashedEditsFor(c);
+  const items: TrashedEdit[] = [];
 
-  for (const e of allEdits()) {
-    if (!e.trashedAt) continue;
-    const role = await editRole(user.username, { ...e, trashedAt: undefined });
-    if (!role || !mayRename(user.username, e, role)) continue;
-    const projectId = await mapProject(e);
-    if (only && projectId !== only) continue;
+  for (const e of trashed) {
     const names = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
-    out.push({
+    items.push({
       id: e.id,
       name: e.name,
-      trashedAt: e.trashedAt,
+      trashedAt: e.trashedAt!,
       bytes: await dirBytes(editDir(e.id)),
       versionCount: names.length,
     });
   }
 
-  out.sort((a, b) => b.trashedAt - a.trashedAt);
-  return c.json(out);
+  items.sort((a, b) => b.trashedAt - a.trashedAt);
+  const res: EditorTrashList = { items, keepDays: trashDays() };
+  return c.json(res);
 });
 
 editorCleanupApp.delete("/trash", async (c) => {
-  const user = c.get("user");
-  const only = await workspaceFilter(c);
-  const mapProject = await projectMapper();
-  let purged = 0;
-
-  for (const e of allEdits()) {
-    if (!e.trashedAt) continue;
-    const role = await editRole(user.username, { ...e, trashedAt: undefined });
-    if (!role || !mayRename(user.username, e, role)) continue;
-    const projectId = await mapProject(e);
-    if (only && projectId !== only) continue;
+  const trashed = await trashedEditsFor(c);
+  for (const e of trashed) {
     stopEdit(e.id);
     await purgeEdit(e.id);
-    purged++;
   }
-
-  return c.json({ ok: true, purged });
+  return c.json({ ok: true, purged: trashed.length });
 });
 
 editorCleanupApp.delete("/trash/:id", async (c) => {
@@ -243,7 +267,7 @@ editorCleanupApp.delete("/trash/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Discard a cut from chat: trashes the edit if it has no other active versions, else hides only that variant. */
+/** Discard a cut from chat: trashes the edit if it has no other active or running versions, else hides only that variant. */
 editorCleanupApp.post("/:id/discard", async (c) => {
   const user = c.get("user").username;
   const e = readEdit(c.req.param("id"));
@@ -253,8 +277,11 @@ editorCleanupApp.post("/:id/discard", async (c) => {
   const b = await body(c);
   const variant = typeof b.variant === "string" ? b.variant.trim() : "";
   const active = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
+  const siblingRunning = variant
+    ? jobsOf(e.id).some((j) => (j.state === "queued" || j.state === "running") && j.variant && j.variant !== variant)
+    : false;
 
-  if (variant && active.includes(variant) && active.length > 1) {
+  if (variant && ((active.includes(variant) && active.length > 1) || siblingRunning)) {
     const m: VersionMark = { ...e.marks?.[variant], trashedAt: Date.now() };
     await saveEdit({ ...e, marks: { ...e.marks, [variant]: m } });
     emitEvent("editor.changed", { edit: e.id });

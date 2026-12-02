@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Trash2, Undo2 } from "lucide-react";
 import { toast } from "sonner";
-import type { CleanupEdit, CleanupReason, CleanupView, TrashedEdit } from "@contracts/editor";
+import type { CleanupEdit, CleanupReason, CleanupView, EditorTrashList } from "@contracts/editor";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { bytesLabel } from "@/components/settings/KeptRows";
@@ -20,6 +20,7 @@ const REASON_LABEL: Record<CleanupReason, string> = {
   failed: "Failed",
   stopped: "Stopped",
   no_draft: "No draft",
+  draft: "Draft",
   review: "In review",
   approved: "Approved",
 };
@@ -29,6 +30,7 @@ const REASON_TONE: Record<CleanupReason, string> = {
   failed: "bg-red-500/10 text-red-600 dark:text-red-400",
   stopped: "bg-zinc-500/15 text-zinc-500",
   no_draft: "bg-zinc-500/15 text-zinc-500",
+  draft: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
   review: "bg-sky-500/10 text-sky-600 dark:text-sky-400",
   approved: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
 };
@@ -59,23 +61,30 @@ export function CleanupDialog({
   const [withReview, setWithReview] = useState(true);
   const [permanent, setPermanent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError("");
     try {
       const view = await getEditorCleanup(projectId);
+      if (reqId !== reqIdRef.current) return;
       setData(view);
       setPicked(new Set(view.items.filter((i) => ABANDONED.has(i.reason) && !i.running).map((i) => i.id)));
     } catch (e) {
+      if (reqId !== reqIdRef.current) return;
       setError(errText(e));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, [projectId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqIdRef.current++;
+      return;
+    }
     setPermanent(false);
     void load();
   }, [open, load]);
@@ -328,11 +337,12 @@ export function EditorTrashView({
   editable: boolean;
   onChanged: () => void;
 }) {
-  const trash = useCachedLoad<TrashedEdit[]>(
+  const trash = useCachedLoad<EditorTrashList>(
     `/api/editor/trash${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
     () => listEditorTrash(projectId),
   );
-  const items = trash.data;
+  const items = trash.data ? (Array.isArray(trash.data) ? trash.data : trash.data.items) : null;
+  const keepDays = trash.data && !Array.isArray(trash.data) ? trash.data.keepDays : undefined;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -362,13 +372,18 @@ export function EditorTrashView({
     );
   }
 
+  const retentionText =
+    keepDays !== undefined
+      ? `Edits in the trash are deleted after ${keepDays} ${keepDays === 1 ? "day" : "days"}.`
+      : "Edits in the trash are deleted automatically.";
+
   return (
     <div className="space-y-4">
       {error && <p className="text-sm text-destructive">{error}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
           {items.length
-            ? `Edits in the trash are deleted after 14 days. ${items.length} ${items.length === 1 ? "edit" : "edits"} (${bytesLabel(totalBytes)}).`
+            ? `${retentionText} ${items.length} ${items.length === 1 ? "edit" : "edits"} (${bytesLabel(totalBytes)}).`
             : "No deleted edits"}
         </p>
         {editable && items.length > 0 && (

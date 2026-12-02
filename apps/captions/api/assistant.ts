@@ -1168,7 +1168,7 @@ export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[]
       const latest = Math.max(metaLatest, chatLatest.get(cut.asset) ?? 0);
       const updating = !!ed && (busyOf(ed.editId, ed.variant) || after.some((x) => x.work?.some((w) => workForCut(w, ed.editId, ed.variant))));
       let patch: Partial<Pick<Cut, "state" | "latest" | "rejected">> | null = null;
-      if (meta?.deletedAt) {
+      if (meta?.deletedAt || (!meta && UUID.test(cut.asset))) {
         patch = { state: "removed" };
       } else if (latest > cut.n) {
         patch = { state: "replaced", latest };

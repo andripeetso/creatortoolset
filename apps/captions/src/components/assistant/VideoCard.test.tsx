@@ -75,7 +75,7 @@ describe("a ready cut in the chat", () => {
     expect(buttons()).toEqual(["Reject", "Move to trash"]);
   });
 
-  it("Delete moves both the Review draft and its Editor edit to trash and collapses to In trash", async () => {
+  it("Delete moves the Editor edit and Review draft to trash and collapses to In trash", async () => {
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
@@ -85,12 +85,25 @@ describe("a ready cut in the chat", () => {
     expect(buttons()).toEqual(["Restore", "Delete", "Show"]);
     await press(1); // Delete
     expect(calls).toEqual([
-      { url: "/api/review/assets/a1", method: "DELETE", body: undefined },
       { url: "/api/editor/e1/discard", method: "POST", body: { variant: "v1" } },
+      { url: "/api/review/assets/a1", method: "DELETE", body: undefined },
     ]);
     expect(el.textContent).toContain("In trash");
     expect(el.querySelector("video")).toBeNull();
     expect(buttons()).toEqual([]);
+  });
+
+  it("Delete surfaces an Editor discard error and does not half-delete Review", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(url);
+      return new Response(JSON.stringify({ error: "Not yours" }), { status: 403 });
+    }));
+    const el = show([{ ...cut, cut: { asset: "a1", n: 1, editor: "/editor/e1/v1", state: "rejected" } }]);
+    await press(1); // Delete
+    expect(calls).toEqual(["/api/editor/e1/discard"]);
+    expect(el.textContent).toContain("Not yours");
+    expect(el.textContent).toContain("Rejected");
   });
 
   it("collapses a replaced cut with a link to the newer draft and expands on Show", async () => {

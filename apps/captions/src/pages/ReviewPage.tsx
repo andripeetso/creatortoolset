@@ -1233,18 +1233,23 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
   const trash = useCachedLoad("/api/review/trash", listReviewTrash);
   const items = trash.data;
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const load = useCallback(
     () => trash.refresh().catch((e: Error) => setError(e.message)),
     [trash.refresh],
   );
   // the hook fetches on mount; `load` is for the actions below
-  const run = (change: Promise<unknown>) =>
-    change
+  const run = (change: Promise<unknown>) => {
+    setBusy(true);
+    setError("");
+    return change
       .then(() => {
         void load();
         onRestored();
       })
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
 
   if (!items)
     return (
@@ -1268,6 +1273,7 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
           <Button
             size="sm"
             variant="outline"
+            disabled={busy}
             onClick={() => {
               void confirmDialog({
                 title: "Empty the trash?",
@@ -1301,6 +1307,7 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
               <Button
                 size="sm"
                 variant="outline"
+                disabled={busy}
                 className="h-7 border-zinc-800 bg-transparent text-xs"
                 onClick={() => void run(restoreReviewAsset(a.id))}
               >
@@ -1309,6 +1316,7 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
               )}
               {editable && (
               <button
+                disabled={busy}
                 title="Delete forever"
                 aria-label="Delete forever"
                 onClick={() => {
@@ -1317,7 +1325,7 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
                       if (yes) void run(deleteForever(a.id));
                     });
                 }}
-                className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
+                className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-red-400 disabled:opacity-50"
               >
                 <Trash2 className="h-4 w-4" />
               </button>

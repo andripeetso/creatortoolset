@@ -1760,25 +1760,23 @@ async function trashedFor(c: Context<{ Variables: AuthVars }>): Promise<Meta | n
   return m && (m.owner === user.username || user.role === "admin") ? m : null;
 }
 
-reviewApp.get("/trash", async (c) => {
-  const user = c.get("user");
+async function trashedInWorkspace(username: string): Promise<Meta[]> {
   const ids = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
-  const here = await inWorkspace(user.username);
-  const metas = (await Promise.all(ids.map(readTrashed))).filter(
-    (m): m is Meta => !!m && m.owner === user.username && here.video(m),
+  const here = await inWorkspace(username);
+  return (await Promise.all(ids.map(readTrashed))).filter(
+    (m): m is Meta => !!m && m.owner === username && here.video(m),
   );
+}
+
+reviewApp.get("/trash", async (c) => {
+  const metas = await trashedInWorkspace(c.get("user").username);
   metas.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
   return c.json(metas.map((m) => ({ ...publicAsset(m, true), deletedAt: m.deletedAt })));
 });
 
 /** Empty the current workspace's Review trash in one call. */
 reviewApp.delete("/trash", async (c) => {
-  const user = c.get("user");
-  const ids = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
-  const here = await inWorkspace(user.username);
-  const metas = (await Promise.all(ids.map(readTrashed))).filter(
-    (m): m is Meta => !!m && m.owner === user.username && here.video(m),
-  );
+  const metas = await trashedInWorkspace(c.get("user").username);
   await emptyReviewTrash(metas.map((m) => m.id));
   return c.json({ ok: true, purged: metas.length });
 });
@@ -1814,6 +1812,7 @@ reviewApp.delete("/trash/:id", async (c) => {
   if (!m) return c.json({ error: "Not found" }, 404);
   await withLock(m.id, () => rm(trashDir(m.id), { recursive: true, force: true }));
   await syncLibrary(m.id);
+  emitEvent("review.approval", { asset: m.id, owner: m.owner, status: "removed" });
   return c.json({ ok: true });
 });
 
@@ -1822,9 +1821,11 @@ export const REVIEW_TRASH_DAYS = TRASH_DAYS;
 /** Empty on Settings → Storage: the deleted videos in `ids` go for good now, the way the trash's own delete does it. */
 export async function emptyReviewTrash(ids: string[]): Promise<void> {
   for (const id of ids) {
-    if (!(await readTrashed(id))) continue;
+    const m = await readTrashed(id);
+    if (!m) continue;
     await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
     await syncLibrary(id);
+    emitEvent("review.approval", { asset: id, owner: m.owner, status: "removed" });
   }
 }
 

@@ -4,7 +4,7 @@ import type { AnimationStyle, AnimationStylesView, EditingStyle, EditingStyleInp
 import type { ItemEdit } from "@contracts/edit-timeline";
 import type { NleRun } from "./nle/commands";
 import type { NleTimeline } from "./nle/model";
-import type { CleanupView, DiscardCutResult, Draft, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Sentence, Take, TrashedEdit, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
+import type { CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Sentence, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
 import { bodyOf } from "@/lib/body";
 
 /** The Editor's calls to api/editor/routes.ts. */
@@ -193,7 +193,7 @@ export const getEditorCleanup = (projectId?: string | null) =>
 export const runEditorCleanup = (body: { ids: string[]; withReview?: boolean; permanent?: boolean }) =>
   send<{ ok: true; removed: number; reviewRemoved: number; permanent: boolean; trashedEditIds: string[]; trashedReviewIds: string[] }>("/api/editor/cleanup", "POST", body);
 export const listEditorTrash = (projectId?: string | null) =>
-  send<TrashedEdit[]>(`/api/editor/trash${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`);
+  send<EditorTrashList>(`/api/editor/trash${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`);
 export const deleteEditForever = (id: string) => send<{ ok: true }>(`/api/editor/trash/${encodeURIComponent(id)}`, "DELETE");
 export const emptyEditorTrash = (projectId?: string | null) =>
   send<{ ok: true; purged: number }>(`/api/editor/trash${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`, "DELETE");

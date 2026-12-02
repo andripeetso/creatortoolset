@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { afterAll, describe, expect, it } from "vitest";
-import { BUILT_IN_BUNDLE, type CleanupView, type DiscardCutResult, type TrashedEdit } from "../../contracts/editor";
+import { BUILT_IN_BUNDLE, type CleanupView, type DiscardCutResult, type EditorTrashList } from "../../contracts/editor";
 import type { AuthVars } from "../auth";
 
 const dir = mkdtempSync(path.join(tmpdir(), "editor-cleanup-"));
@@ -35,9 +35,9 @@ const req = (url: string, method = "GET", body?: unknown, who = "maker") =>
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
 
-function seedReviewAsset(opts: { owner?: string; name: string; approval: string; editId: string; bytes?: number }) {
+function seedReviewAsset(opts: { owner?: string; name: string; approval: string; editId: string; bytes?: number; trashed?: boolean }) {
   const id = randomUUID();
-  const root = path.join(dir, "review", id);
+  const root = opts.trashed ? path.join(dir, "review", "trash", id) : path.join(dir, "review", id);
   mkdirSync(path.join(root, "v1"), { recursive: true });
   writeFileSync(path.join(root, "v1", "source"), Buffer.alloc(opts.bytes ?? 1500, 1));
   writeFileSync(
@@ -48,6 +48,7 @@ function seedReviewAsset(opts: { owner?: string; name: string; approval: string;
       owner: opts.owner ?? "maker",
       createdAt: 1000,
       updatedAt: 1000,
+      ...(opts.trashed ? { deletedAt: 1500 } : {}),
       approval: { status: opts.approval },
       versions: [{ n: 1, filename: "v1.mp4", size: opts.bytes ?? 1500, status: "ready", uploadedAt: 1000, draft: { edit: opts.editId, name: "v1" } }],
       links: [],
@@ -60,11 +61,12 @@ async function seedEdit(opts: {
   id?: string;
   name: string;
   owner?: string;
+  projectId?: string;
   trashedAt?: number;
   drafts?: string[];
   bytes?: number;
-  jobState?: "failed" | "stopped" | "running" | "done";
-  review?: { approval: string; bytes?: number };
+  job?: { variant?: string; state: "failed" | "stopped" | "running" | "done" };
+  review?: { approval: string; bytes?: number; trashed?: boolean };
 }) {
   const id = opts.id ?? randomUUID();
   const owner = opts.owner ?? "maker";
@@ -72,6 +74,7 @@ async function seedEdit(opts: {
     id,
     name: opts.name,
     workspaceId: owner,
+    ...(opts.projectId ? { projectId: opts.projectId } : {}),
     createdBy: owner,
     sources: [],
     brief: "",
@@ -93,55 +96,70 @@ async function seedEdit(opts: {
       notes: [],
     });
   }
-  if (opts.jobState) {
-    const state = opts.jobState === "stopped" ? "failed" : opts.jobState;
-    const err = opts.jobState === "stopped" ? "Stopped" : opts.jobState === "failed" ? "Boom" : null;
+  if (opts.job) {
+    const state = opts.job.state === "stopped" ? "failed" : opts.job.state;
+    const err = opts.job.state === "stopped" ? "Stopped" : opts.job.state === "failed" ? "Boom" : null;
     libraryDb()
       .prepare("INSERT INTO edit_jobs (library_id, version_id, kind, state, error, actor) VALUES (?, ?, 'draft', ?, ?, ?)")
-      .run(owner, `${id}:v1`, state, err, owner);
+      .run(owner, `${id}:${opts.job.variant ?? "v1"}`, state, err, owner);
   }
   let reviewId: string | undefined;
   if (opts.review) {
-    reviewId = seedReviewAsset({ owner, name: opts.name, approval: opts.review.approval, editId: id, bytes: opts.review.bytes });
+    reviewId = seedReviewAsset({ owner, name: opts.name, approval: opts.review.approval, editId: id, bytes: opts.review.bytes, trashed: opts.review.trashed });
     await saveStep(id, "review", { v1: { assetId: reviewId, n: 1, by: owner } });
   }
   return { id, reviewId };
 }
 
 describe("Editor cleanup, trash, and chat cut discard", () => {
-  it("classifies edits, reports sizes and trash totals, cleans up edits + Review drafts, and empties trash", async () => {
+  it("classifies abandoned vs hand-cut drafts, leaves already-trashed Review drafts untouched, cleans up, and empties trash", async () => {
     const rej = await seedEdit({ name: "Tiny Acrobatics — Rejected", bytes: 4000, review: { approval: "rejected", bytes: 2000 } });
-    const fail = await seedEdit({ name: "Tiny Acrobatics — Failed", bytes: 3000, jobState: "failed" });
-    const stop = await seedEdit({ name: "Tiny Acrobatics — Stopped", bytes: 1000, jobState: "stopped" });
-    const empty = await seedEdit({ name: "Tiny Acrobatics — No Draft", bytes: 500 });
+    const rejTrashedReview = await seedEdit({ name: "Tiny Acrobatics — Review Already Trashed", bytes: 1200, review: { approval: "rejected", bytes: 1800, trashed: true } });
+    const fail = await seedEdit({ name: "Tiny Acrobatics — Failed", bytes: 3000, job: { state: "failed" } });
+    const stop = await seedEdit({ name: "Tiny Acrobatics — Stopped", bytes: 1000, job: { state: "stopped" } });
+    const empty = await seedEdit({ name: "Tiny Acrobatics — No Draft", drafts: [], bytes: 500 });
+    const handCut = await seedEdit({ name: "Tiny Acrobatics — Hand Cut", drafts: ["v1"], bytes: 900 });
     const ok = await seedEdit({ name: "Tiny Acrobatics — Approved", bytes: 2500, review: { approval: "approved", bytes: 1800 } });
     const bin = await seedEdit({ name: "Tiny Acrobatics — Already Binned", bytes: 5000, trashedAt: 1500 });
 
-    // GET /cleanup categorizes abandoned first and includes disk + Review bytes and trash summary
+    // GET /cleanup categorizes abandoned first, keeps local hand-cut drafts as 'draft' (not 'no_draft'), and reports trash summary
     const res = await req("/api/editor/cleanup");
     expect(res.status).toBe(200);
     const view = (await res.json()) as CleanupView;
     expect(view.items.map((i) => [i.id, i.reason])).toEqual([
       [rej.id, "rejected"],
+      [rejTrashedReview.id, "rejected"],
       [fail.id, "failed"],
       [stop.id, "stopped"],
       [empty.id, "no_draft"],
+      [handCut.id, "draft"],
       [ok.id, "approved"],
     ]);
     expect(view.items[0]!.bytes).toBeGreaterThanOrEqual(4000);
     expect(view.items[0]!.reviewBytes).toBeGreaterThanOrEqual(2000);
     expect(view.items[0]!.reviewIds).toEqual([rej.reviewId]);
+    // Already-trashed Review draft is not counted in GET /cleanup
+    expect(view.items[1]!.reviewIds).toEqual([]);
+    expect(view.items[1]!.reviewBytes).toBe(0);
     expect(view.trash.count).toBe(1);
     expect(view.trash.bytes).toBeGreaterThanOrEqual(5000);
 
-    // Soft cleanup moves chosen edits + their Review drafts to trash
+    // Permanent cleanup on rejTrashedReview deletes the edit, but does NOT touch the already-trashed Review draft it hid in GET /cleanup
+    const hardWithBinned = await req("/api/editor/cleanup", "POST", { ids: [rejTrashedReview.id], withReview: true, permanent: true });
+    expect(hardWithBinned.status).toBe(200);
+    expect(await hardWithBinned.json()).toMatchObject({ ok: true, removed: 1, reviewRemoved: 0, permanent: true });
+    expect(existsSync(editDir(rejTrashedReview.id))).toBe(false);
+    expect(readMetaSync(rejTrashedReview.reviewId!)?.deletedAt).toBeTruthy();
+
+    // Soft cleanup moves chosen edits + their live Review drafts to trash
     const soft = await req("/api/editor/cleanup", "POST", { ids: [rej.id, stop.id], withReview: true, permanent: false });
     expect(soft.status).toBe(200);
     expect(await soft.json()).toMatchObject({ ok: true, removed: 2, reviewRemoved: 1, permanent: false });
     expect(readEdit(rej.id)?.trashedAt).toBeTruthy();
     expect(readEdit(stop.id)?.trashedAt).toBeTruthy();
     expect(readMetaSync(rej.reviewId!)?.deletedAt).toBeTruthy();
-    // Approved edit and Review video untouched
+    // Approved & hand-cut edits untouched
+    expect(readEdit(handCut.id)?.trashedAt).toBeUndefined();
     expect(readEdit(ok.id)?.trashedAt).toBeUndefined();
     expect(readMetaSync(ok.reviewId!)?.deletedAt).toBeUndefined();
 
@@ -151,11 +169,12 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
     expect(existsSync(editDir(fail.id))).toBe(false);
     expect(libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ?").get(fail.id)).toBeUndefined();
 
-    // GET /trash lists trashed edits, DELETE /trash/:id purges one, DELETE /trash empties the rest
+    // GET /trash lists trashed edits with server keepDays; DELETE /trash/:id purges one; DELETE /trash empties the rest
     const trashRes = await req("/api/editor/trash");
     expect(trashRes.status).toBe(200);
-    const trashed = (await trashRes.json()) as TrashedEdit[];
-    expect(trashed.map((t) => t.id).sort()).toEqual([bin.id, rej.id, stop.id].sort());
+    const trashed = (await trashRes.json()) as EditorTrashList;
+    expect(trashed.keepDays).toBe(14);
+    expect(trashed.items.map((t) => t.id).sort()).toEqual([bin.id, rej.id, stop.id].sort());
 
     expect((await req(`/api/editor/trash/${bin.id}`, "DELETE")).status).toBe(200);
     expect(existsSync(editDir(bin.id))).toBe(false);
@@ -166,16 +185,18 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
     expect(existsSync(editDir(rej.id))).toBe(false);
     expect(existsSync(editDir(stop.id))).toBe(false);
 
-    // Review DELETE /trash empties Review trash in one call
+    // Review DELETE /trash empties Review trash in one call (both rej and rejTrashedReview)
     const reviewEmptied = await req("/api/review/trash", "DELETE");
     expect(reviewEmptied.status).toBe(200);
-    expect(await reviewEmptied.json()).toEqual({ ok: true, purged: 1 });
+    expect(await reviewEmptied.json()).toEqual({ ok: true, purged: 2 });
     expect(readMetaSync(rej.reviewId!)).toBeNull();
+    expect(readMetaSync(rejTrashedReview.reviewId!)).toBeNull();
   });
 
-  it("POST /:id/discard trashes the whole edit for a single-version edit, or only the variant when siblings exist", async () => {
+  it("POST /:id/discard keeps the edit alive when siblings exist on disk or are still running", async () => {
     const one = await seedEdit({ name: "Tiny Acrobatics — Single", drafts: ["v1"] });
     const two = await seedEdit({ name: "Tiny Acrobatics — Pair", drafts: ["v1", "v2"] });
+    const runningSibling = await seedEdit({ name: "Tiny Acrobatics — Sibling Running", drafts: ["v1"], job: { variant: "v2", state: "running" } });
 
     // Multi-version edit: discards only v1, keeping edit alive for v2
     const rMulti = await req(`/api/editor/${two.id}/discard`, "POST", { variant: "v1" });
@@ -184,7 +205,14 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
     expect(readEdit(two.id)?.trashedAt).toBeUndefined();
     expect(readEdit(two.id)?.marks?.v1?.trashedAt).toBeTruthy();
 
-    // Single-version edit: trashes the entire edit
+    // Sibling still generating (not drafted yet): discards only v1 and does not stop or trash v2's edit
+    const rSibling = await req(`/api/editor/${runningSibling.id}/discard`, "POST", { variant: "v1" });
+    expect(rSibling.status).toBe(200);
+    expect((await rSibling.json()) as DiscardCutResult).toEqual({ mode: "variant", editId: runningSibling.id, variant: "v1" });
+    expect(readEdit(runningSibling.id)?.trashedAt).toBeUndefined();
+    expect(readEdit(runningSibling.id)?.marks?.v1?.trashedAt).toBeTruthy();
+
+    // Single-version edit with no sibling running: trashes the entire edit
     const rOne = await req(`/api/editor/${one.id}/discard`, "POST", { variant: "v1" });
     expect(rOne.status).toBe(200);
     expect((await rOne.json()) as DiscardCutResult).toEqual({ mode: "edit", editId: one.id });
@@ -192,5 +220,36 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
 
     // Another user cannot discard someone else's edit
     expect((await req(`/api/editor/${two.id}/discard`, "POST", { variant: "v2" }, "stranger")).status).toBe(404);
+  });
+
+  it("scopes DELETE /api/editor/trash strictly to the requested workspace and ignores unknown projectId", async () => {
+    const owner = "multiws";
+    const projectsDir = path.join(dir, "workshop", "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    const seedWorkspace = (name: string) => {
+      const id = randomUUID();
+      const now = Date.now();
+      writeFileSync(path.join(projectsDir, `${id}.json`), JSON.stringify({ id, owner, name, createdAt: now, updatedAt: now }));
+      return id;
+    };
+    const wsA = seedWorkspace("Tiny Acrobatics A");
+    const wsB = seedWorkspace("Tiny Acrobatics B");
+
+    const binA = await seedEdit({ owner, projectId: wsA, name: "Trashed A", trashedAt: 1000 });
+    const binB = await seedEdit({ owner, projectId: wsB, name: "Trashed B", trashedAt: 2000 });
+
+    // Unknown/stale projectId must purge 0 (never fall back to wiping all workspaces)
+    const stale = await req("/api/editor/trash?projectId=does-not-exist", "DELETE", undefined, owner);
+    expect(stale.status).toBe(200);
+    expect(await stale.json()).toEqual({ ok: true, purged: 0 });
+    expect(existsSync(editDir(binA.id))).toBe(true);
+    expect(existsSync(editDir(binB.id))).toBe(true);
+
+    // Valid projectId purges only that workspace's trash, leaving the other workspace intact
+    const onlyA = await req(`/api/editor/trash?projectId=${wsA}`, "DELETE", undefined, owner);
+    expect(onlyA.status).toBe(200);
+    expect(await onlyA.json()).toEqual({ ok: true, purged: 1 });
+    expect(existsSync(editDir(binA.id))).toBe(false);
+    expect(existsSync(editDir(binB.id))).toBe(true);
   });
 });

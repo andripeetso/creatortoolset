@@ -128,6 +128,12 @@ describe("enrichMessages and promptFor live cut state", () => {
     const afterTrash = enrichMessages(base);
     expect(afterTrash[2]!.media![0]!.cut!.state).toBe("removed");
     expect(readMetaSync(a3)?.deletedAt).toBeTruthy();
+
+    // Permanently purging a3 from trash still keeps it removed (never resurrects as active)
+    rmSync(path.join(dir, "review", "trash", a3), { recursive: true, force: true });
+    expect(readMetaSync(a3)).toBeNull();
+    const afterPurge = enrichMessages(base);
+    expect(afterPurge[2]!.media![0]!.cut!.state).toBe("removed");
   });
 
   it("detects replaced and updating from later chat messages even for synthetic assets without disk metadata", () => {

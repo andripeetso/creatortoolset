@@ -685,7 +685,7 @@ export const EDIT_FEEDBACK_MAX = 60;
 export const EDIT_FEEDBACK_TEXT_MAX = 4000;
 
 /** Why an edit stands out in Editor's cleanup view (abandoned categories sort first). */
-export type CleanupReason = "rejected" | "failed" | "stopped" | "no_draft" | "review" | "approved";
+export type CleanupReason = "rejected" | "failed" | "stopped" | "no_draft" | "draft" | "review" | "approved";
 
 export interface CleanupEdit {
   id: string;
@@ -711,6 +711,11 @@ export interface TrashedEdit {
   trashedAt: number;
   bytes: number;
   versionCount: number;
+}
+
+export interface EditorTrashList {
+  items: TrashedEdit[];
+  keepDays: number;
 }
 
 export interface DiscardCutResult {
