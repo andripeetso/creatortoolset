@@ -356,6 +356,14 @@ describe("the import rule, with no question", () => {
     expect((await answerWith(nasMac, [nas, file])).result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
   });
 
+  it("a camera card on the reading list from an earlier add is still copied", async () => {
+    storage([{ path: "/Volumes/Tiny/Footage" }]);
+    const clip = new File(["x"], "DJI_0237_D.MP4");
+    const card = { from: "mac" as const, paths: new Map([[clip, "/Volumes/SD_Card/DCIM/DJI_001/DJI_0237_D.MP4"]]) };
+    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Volumes/SD_Card/DCIM/DJI_001"], reads: ["/Volumes/SD_Card/DCIM/DJI_001"] });
+    expect((await answerWith(card, [clip])).result).toEqual(new Map([[clip, `/Volumes/Tiny/Footage/Imports/${day}/DJI_0237_D.MP4`]]));
+  });
+
   it("the sheet's Location: Use where they are reads their folder in place, Copy copies", async () => {
     storage([{ path: "/Volumes/Tiny/Footage" }]);
     const read = { folders: ["/Users/tiny/Downloads"], reads: [], readGiven: true };

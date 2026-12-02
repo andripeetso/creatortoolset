@@ -465,7 +465,9 @@ export function useImportQuestion({ serverHere, onError }: { serverHere: boolean
     const { rows, inPlace, readGiven } = await readFoldersHere();
     const outside = files.filter((f) => {
       const at = look.paths!.get(f);
-      return at && !inPlace.some((r) => underFolder(at, r));
+      // a camera card is asked every time, on the reading list or not: it is ejected and wiped, so an earlier
+      // Use where they are must never index the next card's clips there unasked
+      return at && (isCameraCardPath(at) || !inPlace.some((r) => underFolder(at, r)));
     });
     // shortcut: an older Mac app can't copy, so a file from outside is indexed where it is, as before; gone once every Mac has 0.19
     return { files: copyAvailable(look.from) ? outside : [], rows, readGiven };
