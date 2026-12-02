@@ -502,7 +502,8 @@ final class NativeEditorBridgeTests: XCTestCase {
                   "editName": "Demo Edit",
                   "draftName": "v1",
                   "title": "Draft 1",
-                  "workspaceId": "ws_1",
+                  "workspaceId": "tenant_home_1",
+                  "projectId": "ws_1",
                   "readOnly": false,
                   "draft": {
                     "timeline": {
@@ -937,5 +938,351 @@ final class NativeEditorBridgeTests: XCTestCase {
         let appendErr = try XCTUnwrap(control.calls.last { $0.method == "ct.library.set" })
         XCTAssertEqual(appendErr.params["append"] as? Bool, true)
         XCTAssertEqual(appendErr.params["error"] as? String, "page failed")
+    }
+
+    @MainActor
+    func testLocalOriginalsResolveViaPlacesAcrossLibrariesWithoutServerProxy() async throws {
+        let dir = testFolder("native-editor-places-local")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "native-editor-places-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let footageDir = dir.appendingPathComponent("Footage", isDirectory: true)
+        try FileManager.default.createDirectory(at: footageDir, withIntermediateDirectories: true)
+
+        func makeLocalClip(_ name: String, bytes: Int) throws -> URL {
+            let url = footageDir.appendingPathComponent(name)
+            try Data(repeating: 0x11, count: bytes).write(to: url)
+            return url
+        }
+
+        let clipLib1 = try makeLocalClip("broll_lib1.mp4", bytes: 320)
+        let clipLib2 = try makeLocalClip("broll_lib2.mp4", bytes: 440)
+        let takeLocal = try makeLocalClip("take_local.mp4", bytes: 280)
+        let dropLocal = try makeLocalClip("drop_local.mp4", bytes: 360)
+        let relinkLocal = try makeLocalClip("relink_local.mp4", bytes: 400)
+
+        let fake = FakeSite()
+        let serverKey = MediaFiles.serverKey(fake.url)
+        // Folder grant is scoped to `proj_1` (NOT tenant `tenant_1`), matching real serverFolders.
+        MediaFiles.setServerFolders(
+            [.init(id: "f_footage", path: footageDir.path, workspaces: ["proj_1"], use: "media")],
+            server: serverKey
+        )
+        MediaFiles.allow(footageDir.path, server: serverKey)
+
+        func jsonString(_ obj: Any) -> String {
+            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/media/"), req.path.hasSuffix("/play") {
+                return (409, #"{"error":"Not ready"}"#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_local/drafts/v1/native-bundle" {
+                return (200, #"""
+                {
+                  "editId": "ed_local",
+                  "editName": "Local First Edit",
+                  "draftName": "v1",
+                  "title": "Draft 1",
+                  "workspaceId": "tenant_1",
+                  "projectId": "proj_1",
+                  "readOnly": false,
+                  "draft": {
+                    "timeline": {
+                      "version": 1,
+                      "sources": {
+                        "ver_lib1": { "versionId": "ver_lib1", "mediaKind": "video", "name": "broll_lib1.mp4" },
+                        "ver_lib2": { "versionId": "ver_lib2", "mediaKind": "video", "name": "broll_lib2.mp4" }
+                      },
+                      "tracks": []
+                    }
+                  },
+                  "versions": [{ "name": "v1", "title": "Draft 1", "active": true }],
+                  "takesIndex": [],
+                  "chatId": null,
+                  "libraries": [
+                    { "id": "lib_1", "name": "Primary Library" },
+                    { "id": "lib_2", "name": "Secondary Library" }
+                  ]
+                }
+                """#)
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/places?") {
+                let all: [String: [String: Any]] = [
+                    "ver_lib1": ["tries": [clipLib1.path], "bytes": 320],
+                    "ver_take": ["tries": [takeLocal.path], "bytes": 280],
+                    "ver_drop": ["tries": [dropLocal.path], "bytes": 360],
+                    "ver_relink": ["tries": [relinkLocal.path], "bytes": 400],
+                ]
+                return (200, jsonString(["versions": all]))
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_2/places?") {
+                let all: [String: [String: Any]] = [
+                    "ver_lib2": ["tries": [clipLib2.path], "bytes": 440],
+                ]
+                return (200, jsonString(["versions": all]))
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_local/takes/line_1" {
+                return (200, #"""
+                {
+                  "line": "line_1",
+                  "text": "Local take",
+                  "takes": [{ "versionId": "ver_take", "in": 0, "out": 2.0 }],
+                  "sources": {
+                    "ver_take": { "versionId": "ver_take", "mediaKind": "video", "name": "take_local.mp4" }
+                  }
+                }
+                """#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_local/clips/ver_drop" {
+                return (200, #"""
+                {
+                  "source": {
+                    "versionId": "ver_drop",
+                    "mediaKind": "video",
+                    "name": "drop_local.mp4"
+                  },
+                  "sound": true
+                }
+                """#)
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        var queuedEvents: [[String: Any]] = []
+        let eventLock = NSLock()
+        let control = MockControlServer(token: token) { call in
+            switch call.method {
+            case "ct.events.poll":
+                let batch = eventLock.withLock {
+                    let out = queuedEvents
+                    queuedEvents = []
+                    return out
+                }
+                return ["ok": true, "result": ["events": batch]]
+            default:
+                return ["ok": true, "result": [:]]
+            }
+        }
+
+        let parts = dir.path.split(separator: "/")
+        let drive = parts.first == "Volumes" && parts.count > 1
+            ? [PlaceDisk(path: "/Volumes/\(parts[1])", key: "drive", name: String(parts[1]))]
+            : []
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] + drive }, lookup: { _ in true })
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        bridge.places = places
+        bridge.deviceIdForServer = { _ in "dev_test_mac" }
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.getBaseURL = { fake.url }
+        bridge.attachForTesting(port: control.port, token: token)
+
+        // 1. Open session: resolves clips across lib_1 and lib_2 directly to local originals using projectId grants
+        let openReply = await bridge.handleAsk(
+            #"native-editor:open:{"editId":"ed_local","draftName":"v1","rect":{"visible":true,"x":0,"y":96,"width":1200,"height":700,"interactive":true,"holes":[]}}"#
+        )
+        XCTAssertEqual(openReply["ok"] as? Bool, true)
+        bridge.stopPolling()
+
+        let openCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+        let mediaMap = try XCTUnwrap(openCall.params["mediaMap"] as? [String: [String: Any]])
+        XCTAssertEqual(mediaMap["ver_lib1"]?["file_path"] as? String, clipLib1.resolvingSymlinksInPath().path)
+        XCTAssertEqual(mediaMap["ver_lib2"]?["file_path"] as? String, clipLib2.resolvingSymlinksInPath().path)
+        XCTAssertEqual(bridge.activeLibraryIds, ["lib_1", "lib_2"])
+
+        let placesReqs = fake.requests.filter { $0.method == "GET" && $0.path.contains("/places?") }
+        XCTAssertFalse(placesReqs.isEmpty)
+        for req in placesReqs {
+            XCTAssertEqual(req.headers["x-ct-workspace"], "proj_1", "projectId must take precedence over tenant workspaceId")
+        }
+
+        // 2. fetch_takes and library_drop also resolve directly to local originals via Places
+        eventLock.withLock {
+            queuedEvents = [
+                ["type": "fetch_takes", "line": "line_1"],
+                ["type": "library_drop", "versionId": "ver_drop"],
+            ]
+        }
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+
+        let takesCall = try XCTUnwrap(control.calls.first { $0.method == "ct.takes.set" })
+        let takesMediaMap = try XCTUnwrap(takesCall.params["mediaMap"] as? [String: [String: Any]])
+        XCTAssertEqual(takesMediaMap["ver_take"]?["file_path"] as? String, takeLocal.resolvingSymlinksInPath().path)
+
+        let insertCall = try XCTUnwrap(control.calls.first { $0.method == "ct.library.insert" })
+        XCTAssertEqual(insertCall.params["file_path"] as? String, dropLocal.resolvingSymlinksInPath().path)
+
+        // 3. relink resolves directly to local original via Places
+        let relinkReply = await bridge.handleAsk(
+            #"native-editor:relink:{"localKey":"loc_1","versionId":"ver_relink","source":{"mediaKind":"video"}}"#
+        )
+        XCTAssertEqual(relinkReply["ok"] as? Bool, true)
+        let relinkCall = try XCTUnwrap(control.calls.first { $0.method == "ct.relink" })
+        XCTAssertEqual(relinkCall.params["file_path"] as? String, relinkLocal.resolvingSymlinksInPath().path)
+
+        // 4. Local originals on this Mac must NEVER require server-hosted /play proxies
+        let playReqs = fake.requests.filter { $0.path.hasPrefix("/api/library/media/") && $0.path.hasSuffix("/play") }
+        XCTAssertTrue(playReqs.isEmpty, "Expected zero /play requests for local originals, got \(playReqs.map(\.path))")
+
+        bridge.terminateSynchronously()
+    }
+
+    @MainActor
+    func testMissingProjectIdLibraryDiscoveryAndAnsweredPlacesShortCircuit() async throws {
+        let dir = testFolder("native-editor-places-fallbacks")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "native-editor-fallbacks-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let footageDir = dir.appendingPathComponent("Footage", isDirectory: true)
+        try FileManager.default.createDirectory(at: footageDir, withIntermediateDirectories: true)
+        let localClip = footageDir.appendingPathComponent("clip_local.mp4")
+        let dropClip = footageDir.appendingPathComponent("clip_drop.mp4")
+        try Data(repeating: 0x22, count: 200).write(to: localClip)
+        try Data(repeating: 0x33, count: 240).write(to: dropClip)
+
+        let fake = FakeSite()
+        let serverKey = MediaFiles.serverKey(fake.url)
+        // Folder is scoped to a brand projectId (`proj_1`), NOT the tenant account id (`tenant_home_1`).
+        MediaFiles.setServerFolders(
+            [.init(id: "f_proj", path: footageDir.path, workspaces: ["proj_1"], use: "media")],
+            server: serverKey
+        )
+        MediaFiles.allow(footageDir.path, server: serverKey)
+
+        func jsonString(_ obj: Any) -> String {
+            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/media/"), req.path.hasSuffix("/play") {
+                return (409, #"{"error":"Not ready"}"#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_legacy/drafts/v1/native-bundle" {
+                // Legacy edit: has tenant workspaceId, NO projectId, and NO inline libraries.
+                return (200, #"""
+                {
+                  "editId": "ed_legacy",
+                  "editName": "Legacy Edit",
+                  "draftName": "v1",
+                  "title": "Draft 1",
+                  "workspaceId": "tenant_home_1",
+                  "readOnly": false,
+                  "draft": {
+                    "timeline": {
+                      "version": 1,
+                      "sources": {
+                        "ver_here": { "versionId": "ver_here", "mediaKind": "video", "name": "clip_local.mp4" },
+                        "ver_away": { "versionId": "ver_away", "mediaKind": "video", "name": "unplugged.mp4" }
+                      },
+                      "tracks": []
+                    }
+                  },
+                  "versions": [{ "name": "v1", "title": "Draft 1", "active": true }],
+                  "takesIndex": [],
+                  "chatId": null,
+                  "libraries": []
+                }
+                """#)
+            }
+            if req.method == "GET", req.path == "/api/library" {
+                return (200, #"{"libraries":[{"id":"lib_1","name":"Main"},{"id":"lib_2","name":"Archive"}]}"#)
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/places?") {
+                return (200, jsonString([
+                    "versions": [
+                        "ver_here": ["tries": [localClip.path], "bytes": 200],
+                        "ver_away": ["tries": ["/Volumes/UnpluggedDrive/unplugged.mp4"], "bytes": 500],
+                        "ver_drop": ["tries": [dropClip.path], "bytes": 240],
+                    ],
+                ]))
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_legacy/clips/ver_drop" {
+                return (200, #"{"source":{"versionId":"ver_drop","mediaKind":"video","name":"clip_drop.mp4"},"sound":true}"#)
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        var queuedEvents: [[String: Any]] = []
+        let eventLock = NSLock()
+        let control = MockControlServer(token: token) { call in
+            if call.method == "ct.events.poll" {
+                let batch = eventLock.withLock {
+                    let out = queuedEvents
+                    queuedEvents = []
+                    return out
+                }
+                return ["ok": true, "result": ["events": batch]]
+            }
+            return ["ok": true, "result": [:]]
+        }
+
+        let parts = dir.path.split(separator: "/")
+        let drive = parts.first == "Volumes" && parts.count > 1
+            ? [PlaceDisk(path: "/Volumes/\(parts[1])", key: "drive", name: String(parts[1]))]
+            : []
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] + drive }, lookup: { _ in true })
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        bridge.places = places
+        bridge.deviceIdForServer = { _ in "dev_test_mac" }
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.getBaseURL = { fake.url }
+        bridge.attachForTesting(port: control.port, token: token)
+
+        // 1. Open without projectId: must NOT fall back to tenant `workspaceId`, so project-scoped local folder still resolves.
+        let openReply = await bridge.handleAsk(
+            #"native-editor:open:{"editId":"ed_legacy","draftName":"v1","rect":{"visible":true,"x":0,"y":96,"width":1200,"height":700,"interactive":true,"holes":[]}}"#
+        )
+        XCTAssertEqual(openReply["ok"] as? Bool, true)
+        bridge.stopPolling()
+
+        XCTAssertNil(bridge.activeWorkspaceId, "tenant workspaceId must never become activeWorkspaceId")
+        XCTAssertEqual(bridge.activeLibraryIds, ["lib_1", "lib_2"])
+        let openCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+        let mediaMap = try XCTUnwrap(openCall.params["mediaMap"] as? [String: [String: Any]])
+        XCTAssertEqual(mediaMap["ver_here"]?["file_path"] as? String, localClip.resolvingSymlinksInPath().path)
+
+        // 2. lib_1 already answered `ver_away` (as away), so lib_2 must NOT be queried for it.
+        let lib2PlacesReqs = fake.requests.filter { $0.method == "GET" && $0.path.hasPrefix("/api/library/lib_2/places?") }
+        XCTAssertTrue(lib2PlacesReqs.isEmpty, "Already-answered versions must not re-query secondary libraries")
+
+        // 3. Subsequent library_drop reuses cached activeLibraryIds without calling GET /api/library again.
+        eventLock.withLock {
+            queuedEvents = [["type": "library_drop", "versionId": "ver_drop"]]
+        }
+        await bridge.pollOnce()
+        await bridge.waitForEventTasks()
+
+        let insertCall = try XCTUnwrap(control.calls.first { $0.method == "ct.library.insert" })
+        XCTAssertEqual(insertCall.params["file_path"] as? String, dropClip.resolvingSymlinksInPath().path)
+        let libraryListReqs = fake.requests.filter { $0.method == "GET" && $0.path == "/api/library" }
+        XCTAssertEqual(libraryListReqs.count, 1, "Discovered libraries should be cached once on session open")
+
+        bridge.terminateSynchronously()
     }
 }

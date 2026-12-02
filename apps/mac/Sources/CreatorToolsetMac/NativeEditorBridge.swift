@@ -358,6 +358,10 @@ final class NativeEditorBridge {
     weak var webView: AppWebView?
     /// Overrideable cache root for tests.
     var mediaCacheRoot: URL? = nil
+    /// Local-first file resolution (Places.shared in production, isolated instance in tests).
+    var places: Places = .shared
+    /// Overrideable paired device ID lookup for tests.
+    var deviceIdForServer: ((URL) -> String?)? = nil
 
     // MARK: Live editor state
     /// The editor, made at the first open and kept until the app quits.
@@ -372,7 +376,8 @@ final class NativeEditorBridge {
 
     private(set) var activeEditId: String?
     private(set) var activeDraftName: String?
-    private(set) var activeLibraryId: String?
+    var activeLibraryId: String? { activeLibraryIds.first }
+    private(set) var activeLibraryIds: [String] = []
     private(set) var activeWorkspaceId: String?
     private(set) var sessionServerBase: URL?
     private(set) var isDirty: Bool = false
@@ -396,7 +401,7 @@ final class NativeEditorBridge {
         self.controlToken = token
         self.activeEditId = editId
         self.activeDraftName = draftName
-        self.activeLibraryId = libraryId
+        self.activeLibraryIds = libraryId.map { [$0] } ?? []
         self.sessionServerBase = serverBase
     }
 
@@ -563,28 +568,53 @@ final class NativeEditorBridge {
             }
         }
 
-        let libraryId = (bundle["libraryId"] as? String)
-            ?? ((bundle["edit"] as? [String: Any])?["libraryId"] as? String)
-            ?? ((bundle["libraries"] as? [[String: Any]])?.first?["id"] as? String)
-        let workspaceId = (bundle["workspaceId"] as? String)
-            ?? ((bundle["edit"] as? [String: Any])?["workspaceId"] as? String)
-            ?? workspace
+        func nonEmpty(_ value: Any?) -> String? {
+            guard let s = value as? String, !s.isEmpty else { return nil }
+            return s
+        }
+        let workspaceId = nonEmpty(bundle["projectId"])
+            ?? nonEmpty((bundle["edit"] as? [String: Any])?["projectId"])
+            ?? nonEmpty(workspace)
         site.workspace = workspaceId
-        let hintedPaths = (bundle["places"] as? [String: String]) ?? [:]
-        let extraPaths = extraAllowedPaths?() ?? []
 
-        // 2. Resolve all timeline media sources via NativeEditorMedia (passing paths ONLY in top-level mediaMap)
-        bundle = await enrichBundleWithMediaPaths(
-            bundle,
-            editId: editId,
-            site: site,
-            workspace: workspaceId,
-            libraryId: libraryId,
-            hintedPaths: hintedPaths,
-            extraGranted: extraPaths
-        )
-        guard sessionGeneration == gen else {
-            return ["ok": false, "error": "Editor session was superseded."]
+        var libraryIds: [String] = []
+        func appendLibrary(_ id: String?) {
+            guard let id, !id.isEmpty, isValidNativeEditorID(id), !libraryIds.contains(id) else { return }
+            libraryIds.append(id)
+        }
+        appendLibrary(bundle["libraryId"] as? String)
+        appendLibrary((bundle["edit"] as? [String: Any])?["libraryId"] as? String)
+        if let libs = bundle["libraries"] as? [[String: Any]] {
+            for lib in libs {
+                appendLibrary(lib["id"] as? String)
+            }
+        }
+        if libraryIds.isEmpty {
+            libraryIds = await discoverLibraryIds(site: site)
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session was superseded."]
+            }
+        }
+        let hintedPaths = (bundle["places"] as? [String: String]) ?? [:]
+
+        // 2. Resolve all timeline media sources via Places (local originals first) + NativeEditorMedia
+        if let sources = (((bundle["draft"] as? [String: Any])?["timeline"] as? [String: Any])?["sources"] as? [String: [String: Any]]),
+           !sources.isEmpty {
+            let resolvedMedia = await resolveMediaSources(
+                sources,
+                existingHints: hintedPaths,
+                site: site,
+                workspace: workspaceId,
+                libraryIds: libraryIds,
+                editId: editId,
+                generation: gen
+            )
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session was superseded."]
+            }
+            if !resolvedMedia.isEmpty {
+                bundle["mediaMap"] = resolvedMedia.mapValues(\.mediaBinding)
+            }
         }
 
         // 3. The editor, made at the first open; shown from here on, so the draft's first frame is in its place
@@ -626,7 +656,7 @@ final class NativeEditorBridge {
 
         activeEditId = editId
         activeDraftName = draftName
-        activeLibraryId = libraryId
+        activeLibraryIds = libraryIds
         activeWorkspaceId = workspaceId
         sessionServerBase = site.base
         isDirty = false
@@ -740,16 +770,14 @@ final class NativeEditorBridge {
         cleanSource["versionId"] = versionId
         cleanSource["local"] = false
 
-        let resolved = await NativeEditorMedia.resolveSourceMedia(
-            key: versionId,
-            source: cleanSource,
+        let resolved = await resolveMediaSources(
+            [versionId: cleanSource],
             site: site,
             workspace: activeWorkspaceId,
-            libraryId: activeLibraryId,
+            libraryIds: activeLibraryIds,
             editId: activeEditId,
-            extraGranted: extraAllowedPaths?() ?? [],
-            cacheRoot: mediaCacheRoot
-        )
+            generation: gen
+        )[versionId]
         guard sessionGeneration == gen else {
             return ["ok": false, "error": "Editor session changed."]
         }
@@ -944,7 +972,7 @@ final class NativeEditorBridge {
     private func clearSessionState() {
         activeEditId = nil
         activeDraftName = nil
-        activeLibraryId = nil
+        activeLibraryIds = []
         activeWorkspaceId = nil
         sessionServerBase = nil
         isDirty = false
@@ -1100,14 +1128,13 @@ final class NativeEditorBridge {
                 return
             }
             if let sources = payload["sources"] as? [String: [String: Any]] {
-                let resolvedMedia = await NativeEditorMedia.resolveSourcesMedia(
+                let resolvedMedia = await resolveMediaSources(
                     sources,
                     site: site,
                     workspace: activeWorkspaceId,
-                    libraryId: activeLibraryId,
+                    libraryIds: activeLibraryIds,
                     editId: editId,
-                    extraGranted: extraAllowedPaths?() ?? [],
-                    cacheRoot: mediaCacheRoot
+                    generation: generation
                 )
                 guard sessionGeneration == generation else { return }
                 if !resolvedMedia.isEmpty {
@@ -1152,9 +1179,12 @@ final class NativeEditorBridge {
 
         var libId = (event["libraryId"] as? String) ?? activeLibraryId
         if libId == nil {
-            libId = await discoverLibraryId(site: site, workspaceId: activeWorkspaceId)
+            let discovered = await discoverLibraryIds(site: site)
             guard sessionGeneration == generation, librarySearchGeneration == searchGen else { return }
-            activeLibraryId = libId
+            if !discovered.isEmpty {
+                activeLibraryIds = discovered
+            }
+            libId = discovered.first
         }
         guard let libId, isValidNativeEditorID(libId) else {
             await sendError("No library available.")
@@ -1221,16 +1251,14 @@ final class NativeEditorBridge {
                 return
             }
             let cleanSource = Self.stripLocalMediaKeys(from: rawSource)
-            let resolved = await NativeEditorMedia.resolveSourceMedia(
-                key: versionId,
-                source: cleanSource,
+            let resolved = await resolveMediaSources(
+                [versionId: cleanSource],
                 site: site,
                 workspace: activeWorkspaceId,
-                libraryId: activeLibraryId,
+                libraryIds: activeLibraryIds,
                 editId: editId,
-                extraGranted: extraAllowedPaths?() ?? [],
-                cacheRoot: mediaCacheRoot
-            )
+                generation: generation
+            )[versionId]
             guard sessionGeneration == generation else { return }
 
             var params: [String: Any] = [
@@ -1250,54 +1278,121 @@ final class NativeEditorBridge {
         }
     }
 
-    private func discoverLibraryId(site: Site, workspaceId: String?) async -> String? {
+    private func discoverLibraryIds(site: Site) async -> [String] {
         guard let data = try? await site.getData("/api/library"),
-              let raw = try? JSONSerialization.jsonObject(with: data) else { return nil }
+              let raw = try? JSONSerialization.jsonObject(with: data) else { return [] }
         let list: [[String: Any]]
         if let arr = raw as? [[String: Any]] {
             list = arr
         } else if let dict = raw as? [String: Any], let arr = dict["libraries"] as? [[String: Any]] {
             list = arr
         } else {
-            return nil
+            return []
         }
-        if let workspaceId,
-           let match = list.first(where: { ($0["workspaceId"] as? String) == workspaceId || ($0["workspace_id"] as? String) == workspaceId }),
-           let id = match["id"] as? String {
-            return id
+        var ids: [String] = []
+        for entry in list {
+            if let id = entry["id"] as? String, isValidNativeEditorID(id), !ids.contains(id) {
+                ids.append(id)
+            }
         }
-        return list.first?["id"] as? String
+        return ids
     }
 
     // MARK: - Media Enrichment Helpers
 
-    private func enrichBundleWithMediaPaths(
-        _ bundle: [String: Any],
-        editId: String,
+    /// Queries `/api/library/<lib>/places` via `Places` for non-local sources so local originals on this Mac
+    /// resolve directly before any fallback to ProxyCache or team-hosted server media.
+    private func resolvePlacesHints(
+        for sources: [String: [String: Any]],
+        existingHints: [String: String] = [:],
         site: Site,
         workspace: String?,
-        libraryId: String?,
-        hintedPaths: [String: String],
+        libraryIds: [String],
         extraGranted: [String]
-    ) async -> [String: Any] {
-        var result = bundle
-        let sources = (((result["draft"] as? [String: Any])?["timeline"] as? [String: Any])?["sources"] as? [String: [String: Any]]) ?? [:]
-        guard !sources.isEmpty else { return result }
+    ) async -> [String: String] {
+        var hints = existingHints
+        var remaining: [String] = []
+        var seen = Set<String>()
+        for (key, source) in sources {
+            if source["local"] as? Bool == true { continue }
+            let explicitVersionId = (source["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if explicitVersionId == nil, let file = source["file"] as? String, !file.isEmpty { continue }
+            let ver = explicitVersionId ?? key
+            guard NativeEditorMedia.isValidVersionID(ver),
+                  hints[ver] == nil, hints[key] == nil,
+                  seen.insert(ver).inserted else { continue }
+            remaining.append(ver)
+        }
+        guard !remaining.isEmpty else { return hints }
 
-        let resolvedMedia = await NativeEditorMedia.resolveSourcesMedia(
+        let device = deviceIdForServer?(site.base) ?? DeviceVault.deviceID(for: site.base.host ?? "")
+        guard let device, !device.isEmpty else { return hints }
+
+        let libs = libraryIds.isEmpty ? await discoverLibraryIds(site: site) : libraryIds
+        guard !libs.isEmpty else { return hints }
+
+        let granted = MediaFiles.granted(server: MediaFiles.serverKey(site.base), workspace: workspace) + extraGranted
+        var answered = Set<String>()
+        for libId in libs where isValidNativeEditorID(libId) {
+            guard !remaining.isEmpty else { break }
+            for start in stride(from: 0, to: remaining.count, by: 200) {
+                let batch = Array(remaining[start..<min(start + 200, remaining.count)])
+                let reply = await places.answerCheck(
+                    library: libId,
+                    versions: batch,
+                    site: site,
+                    device: device,
+                    cache: false,
+                    granted: granted
+                )
+                guard let versions = reply["versions"] as? [String: [String: Any]] else { continue }
+                for (ver, entry) in versions {
+                    answered.insert(ver)
+                    if (entry["state"] as? String) == "here",
+                       entry["needs"] == nil,
+                       let path = entry["path"] as? String,
+                       !path.isEmpty {
+                        hints[ver] = path
+                    }
+                }
+            }
+            remaining.removeAll { answered.contains($0) }
+        }
+        return hints
+    }
+
+    /// Resolves timeline/take/drop/relink sources via local-first `Places` hints then `NativeEditorMedia`.
+    private func resolveMediaSources(
+        _ sources: [String: [String: Any]],
+        existingHints: [String: String] = [:],
+        site: Site,
+        workspace: String?,
+        libraryIds: [String],
+        editId: String?,
+        generation: UInt64
+    ) async -> [String: NativeEditorMedia.ResolvedMedia] {
+        guard !sources.isEmpty else { return [:] }
+        let extraGranted = extraAllowedPaths?() ?? []
+        let mergedHints = await resolvePlacesHints(
+            for: sources,
+            existingHints: existingHints,
+            site: site,
+            workspace: workspace,
+            libraryIds: libraryIds,
+            extraGranted: extraGranted
+        )
+        guard sessionGeneration == generation else { return [:] }
+        return await NativeEditorMedia.resolveSourcesMedia(
             sources,
             site: site,
             workspace: workspace,
-            libraryId: libraryId,
+            libraryId: libraryIds.first,
             editId: editId,
-            hintedPaths: hintedPaths,
+            hintedPaths: mergedHints,
             extraGranted: extraGranted,
-            cacheRoot: mediaCacheRoot
+            cacheRoot: mediaCacheRoot,
+            places: places
         )
-        if !resolvedMedia.isEmpty {
-            result["mediaMap"] = resolvedMedia.mapValues(\.mediaBinding)
-        }
-        return result
     }
 
     private func countLocalSources(in bundle: [String: Any]) -> Int {
