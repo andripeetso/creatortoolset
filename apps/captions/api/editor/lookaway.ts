@@ -32,6 +32,10 @@ export interface Gaze {
 export const YAW = 12;
 export const PITCH = 8;
 export const IRIS = 0.15;
+/** Absolute head-pose bounds for trusting a take's own median as straight-ahead (Vision 0° = camera axis, 0.5 = centered iris). */
+const STRAIGHT: [number, number, number] = [0, 0, 0.5];
+const ABS_YAW = 15;
+const ABS_PITCH = 12;
 export const MIN_SAMPLES = 4;
 /** The most samples one take may send (four a second for three hours). */
 export const MAX_SAMPLES = 4 * 3 * 3600;
@@ -48,6 +52,9 @@ export function baseline(samples: GazeSample[]): [number, number, number] | null
   return rows.length ? [median(rows.map((r) => r[0])), median(rows.map((r) => r[1])), median(rows.map((r) => r[2]))] : null;
 }
 
+const isStraight = (b: [number, number, number]): boolean =>
+  Math.abs(b[0]) < ABS_YAW && Math.abs(b[1]) < ABS_PITCH && Math.abs(b[2] - STRAIGHT[2]) < IRIS;
+
 /**
  * Whether a sample looks away from the pose. Tilt counts either way: which way a face finder signs it varies.
  * shortcut: the retired engine counted only a head going down (reading); count one direction once the Mac's sign is checked on a real shoot.
@@ -55,10 +62,16 @@ export function baseline(samples: GazeSample[]): [number, number, number] | null
 export const away = (s: GazeSample, base: [number, number, number]): boolean =>
   !s || Math.abs(s[0] - base[0]) >= YAW || Math.abs(s[1] - base[1]) >= PITCH || Math.abs(s[2] - base[2]) >= IRIS;
 
-/** The take's look-aways, [a, b) in its own frames: runs of MIN_SAMPLES away samples or more, each ending just past its last. */
-export function stretches(g: Gaze): [number, number][] {
-  const base = baseline(g.samples);
-  if (!base) return [];
+/**
+ * The take's look-aways, [a, b) in its own frames: runs of MIN_SAMPLES away samples or more, each ending just past its last.
+ * When a take's own median is already turned or pitched away from the lens (e.g. reading off a phone for most or all of
+ * the take), compare against `ref` (or Vision's straight-ahead [0, 0, 0.5]) so the look-away is covered rather than
+ * treated as straight ahead.
+ */
+export function stretches(g: Gaze, ref?: [number, number, number] | null): [number, number][] {
+  const own = baseline(g.samples);
+  if (!own) return [];
+  const base = isStraight(own) ? own : (ref ?? STRAIGHT);
   const out: [number, number][] = [];
   let run = -1;
   const close = (k: number) => {

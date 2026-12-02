@@ -35,7 +35,7 @@ import { findUser, pictureOf, shownName, type SessionUser } from "../users";
 import { tallyInto, type Tally } from "../lib/mac-claude";
 import type { Selection } from "../../contracts/providers";
 import { aiScope } from "../ai-complete";
-import type { PairMatch, Roll } from "./sync";
+import { PAIRS_VERSION, type PairMatch, type Roll } from "./sync";
 
 /**
  * The AI Editor's edits: $DATA_DIR/editor/<id>/edit.json (what the user asked for), and its steps in the library
@@ -123,11 +123,24 @@ export async function addFeedback(id: string, notes: EditFeedback[]): Promise<nu
 }
 
 /**
- * Queues the edit's next version from its notes: the script again (the footage is analyzed first when it never was).
+ * Whether an edit's cached analysis.json is stale and must re-run analyze: missing, left a source out as unreadable or
+ * silent (which may since have been fixed or transcribed), holds audio-sync pairs from an older sync schema, or was
+ * built for a different source list.
+ */
+export function analysisStale(e: Pick<EditMeta, "sources">, a: StepFiles["analysis"] | null): boolean {
+  if (!a) return true;
+  if (a.notes.some((n) => n.includes("has no sound: left out") || n.includes("could not be read"))) return true;
+  if (a.pairs && Object.keys(a.pairs).length > 0 && a.pairsV !== PAIRS_VERSION) return true;
+  if (a.sources && (a.sources.length !== e.sources.length || e.sources.some((s, i) => a.sources![i] !== s))) return true;
+  return false;
+}
+
+/**
+ * Queues the edit's next version from its notes: the script again, or analyze first when no fresh analysis exists.
  * It runs as `actor`: whoever asked for it (in a shared workspace, the teammate whose note it is).
  */
 export const queueVersion = (e: EditMeta, actor: string | null = e.createdBy) =>
-  enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, readStep(e.id, "analysis") ? "script" : "analyze", actor, true, "edit_jobs");
+  enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, analysisStale(e, readStep(e.id, "analysis")) ? "analyze" : "script", actor, true, "edit_jobs");
 
 /**
  * Whose note from chat no script or plan step was given: the author of the newest one sent while the edit was being
@@ -159,8 +172,8 @@ export function newestDraft(id: string, names = draftNames(id).filter((n) => n.s
 export interface StepFiles {
   /** `eyeline`: per source version, the eye line found on this computer (eyeline.ts) */
   /** `rolls`: per camera take, its separate mic and second cameras, found by their sound (sync.ts rollsOf) */
-  /** `pairs`: each pair compared by sound, "a~b" → where a's 0 s is in b, or null for no match */
-  analysis: { sentences: Sentence[]; notes: string[]; eyeline?: Record<string, number>; rolls?: Record<string, Roll>; pairs?: Record<string, PairMatch | null> };
+  /** `pairs`: each pair compared by sound, "a~b" → where a's 0 s is in b, or null for no match; `pairsV`: sync schema version; `sources`: source ids analyzed */
+  analysis: { sentences: Sentence[]; notes: string[]; eyeline?: Record<string, number>; rolls?: Record<string, Roll>; pairs?: Record<string, PairMatch | null>; pairsV?: number; sources?: string[] };
   /** `at`: when it was made; `coverage`: what footage a planned edit's cut was made from (plan.ts) */
   plan: { lines: Line[]; plans: VersionPlan[]; notes: string[]; at?: number; coverage?: Coverage };
   /** each version's preview in Review (preview.ts) */

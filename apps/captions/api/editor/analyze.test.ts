@@ -338,4 +338,20 @@ describe("AI Editor analyze", () => {
       d.prepare("DELETE FROM edit_jobs").run();
     }
   });
+
+  it("keeps a take that already has transcribed words even if its probe lacks acodec, and accepts audio-only Mac placeholders", async () => {
+    const d = libraryDb();
+    await seed("ver_badprobe", "Read off phone", { duration: 3, width: 1080, height: 1920, fps: 25, rotation: 0, format: "mov", vcodec: "h264", pixFmt: "yuv420p", acodec: "" });
+    await seed("ver_macaudio", "Mac mic", { duration: 3, width: 0, height: 0, fps: 0, rotation: 0, format: "", vcodec: "", pixFmt: "", acodec: "" });
+    saveTranscript(d, "ver_badprobe", "deepgram", "en", [], [word("passenger", 0, 0.5), word("line.", 0.6, 0.9)]);
+    saveTranscript(d, "ver_macaudio", "deepgram", "en", [], [word("extra", 0, 0.4), word("mic.", 0.5, 0.8)]);
+    const { id, job } = await analyze(["ver_badprobe", "ver_macaudio"], Date.now());
+    expect(job()).toMatchObject({ state: "done" });
+    const a = readStep(id, "analysis")!;
+    expect(a.notes.filter((n) => n.includes("has no sound"))).toEqual([]);
+    expect(a.sentences.map((s) => s.text)).toEqual(expect.arrayContaining(["passenger line.", "extra mic."]));
+    expect(a.sources).toEqual(["ver_badprobe", "ver_macaudio"]);
+    expect(a.pairsV).toBe(2);
+    d.prepare("DELETE FROM edit_jobs").run();
+  });
 });

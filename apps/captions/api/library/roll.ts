@@ -49,11 +49,10 @@ export function rollFromSpeech(duration: number, hasSound: boolean, segments: Se
   return null;
 }
 
-/** The free call with the AI's answer: the AI may turn an A into a B and settle an unclear clip, never make a clear B an A. */
+/** The free call with the AI's answer: clear continuous speech or clear silence wins; the AI settles an unclear clip. */
 export function decideRoll(free: Roll | null, ai: Roll | null | undefined): Roll {
-  if (ai === "b") return "b";
-  if (free === "a") return "a";
-  return free === null && ai === "a" ? "a" : "b";
+  if (free) return free;
+  return ai === "a" ? "a" : "b";
 }
 
 interface SortRow {

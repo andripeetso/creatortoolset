@@ -102,6 +102,8 @@ describe("AI Editor script: the prompt", () => {
     expect(user).toContain(brief);
     expect(user).toContain(script);
     expect(user).toContain("4 S2 4.0-4.5 sentence 4");
+    expect(system).toContain("cover every line of it that has a take in the footage");
+    expect(system).toContain("phone or notes");
     expect(system).not.toMatch(/hook|punch|tone|style|energy|viral|engag|retention|call to action|\bcta\b|emotion|story|pacing/i);
   });
 

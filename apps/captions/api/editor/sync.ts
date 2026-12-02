@@ -12,6 +12,8 @@ import { ffmpegSlot } from "../library/media/run";
 
 /** The rate matchPair works at: 8 kHz is enough for speech and keeps a long track small. */
 export const SYNC_RATE = 8000;
+/** Schema version for cached audio-sync pairs in analysis.json: bump when matchPair/pairsToTry changes so stale pairs recompute. */
+export const PAIRS_VERSION = 2;
 const WINDOWS = 5; // windows of the shorter file, spread evenly across it
 const WIN_S = 20; // seconds per window (less when the shorter file is short)
 const AGREE_S = 0.05; // windows within 50 ms of each other count as one offset

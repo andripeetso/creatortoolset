@@ -17,7 +17,7 @@ import { measurable } from "./media";
 import { allBroll, isMusic } from "./plan";
 import { ownerOf, readStep, saveStep, type EditMeta } from "./store";
 import { videoLanguages } from "../lib/video-languages";
-import { matchPair, pairsToTry, rollsOf, voiceChannel, type PairMatch, type PairSource } from "./sync";
+import { matchPair, PAIRS_VERSION, pairsToTry, rollsOf, voiceChannel, type PairMatch, type PairSource } from "./sync";
 import type { StepContext } from "./worker";
 import { gateOf, onComputer } from "../work/on-computer";
 
@@ -283,18 +283,18 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     }
     // a song is what the edit is cut to, not words (plan.ts)
     if (row.id === edit.song || isMusic(row.id)) continue;
-    if (!mayHaveAudio(probe)) {
+    const words = wordsOf(db, row.id);
+    // never drop a take that already has transcribed words even if its probe lacks acodec
+    if (!mayHaveAudio(probe) && !words?.length) {
       notes.push(`“${row.title}” has no sound: left out`);
       continue;
     }
     if (planned) {
-      const words = wordsOf(db, row.id);
       if (words?.length) ready.push({ row, probe, words });
       continue;
     }
     const languages = spoken;
     askVersionIn.set(row.id, { by: asker, ...(languages ? { languages } : {}) });
-    const words = wordsOf(db, row.id);
     const storedLang = words
       ? languageCode((db.prepare("SELECT language FROM transcripts WHERE version_id = ?").get(row.id) as { language: string | null } | undefined)?.language)
       : null;
@@ -341,7 +341,9 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
 async function analyzeWork({ edit, signal }: StepContext, { planned, notes, ready }: AnalyzeGate): Promise<void> {
   ready.sort((a, b) => (a.probe.capturedAt ?? Infinity) - (b.probe.capturedAt ?? Infinity) || a.row.title.localeCompare(b.row.title));
   // a separate mic and a second camera of one take: found by their sound (sync.ts), their own words no takes of their own
-  const pairs = planned ? {} : await pairUp(ready, readStep(edit.id, "analysis")?.pairs ?? {}, signal);
+  const prev = readStep(edit.id, "analysis");
+  const keptPairs = prev?.pairsV === PAIRS_VERSION ? (prev.pairs ?? {}) : {};
+  const pairs = planned ? {} : await pairUp(ready, keptPairs, signal);
   const { rolls, under } = rollsOf(ready.map((r) => pairSource(r.row.id, r.probe)), pairs);
   if (signal.aborted) return;
   const title = (id: string) => ready.find((r) => r.row.id === id)?.row.title ?? id;
@@ -363,7 +365,15 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
   }
   if (!sentences.length && !planned)
     notes.push(edit.languages?.length ? NO_SPEECH : `${NO_SPEECH}. If someone does speak in it, pick the language on the edit and run it again`);
-  await saveStep(edit.id, "analysis", { sentences, notes, ...(Object.keys(eyeline).length ? { eyeline } : {}), ...(Object.keys(rolls).length ? { rolls } : {}), ...(Object.keys(pairs).length ? { pairs } : {}) });
+  await saveStep(edit.id, "analysis", {
+    sentences,
+    notes,
+    sources: [...edit.sources],
+    pairsV: PAIRS_VERSION,
+    ...(Object.keys(eyeline).length ? { eyeline } : {}),
+    ...(Object.keys(rolls).length ? { rolls } : {}),
+    ...(Object.keys(pairs).length ? { pairs } : {}),
+  });
 }
 
 /** A source as pairing reads it (sync.ts PairSource). */
@@ -389,11 +399,13 @@ async function pairUp(ready: AnalyzeGate["ready"], kept: Record<string, PairMatc
 
 /** The pairs of an edit's sources still to compare by sound (none in its analysis yet): engine.ts places analyze on a computer for them. */
 export function pairsLeft(edit: Pick<EditMeta, "id" | "sources" | "song">): [string, string][] {
-  const done = readStep(edit.id, "analysis")?.pairs ?? {};
-  const read = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
+  const prev = readStep(edit.id, "analysis");
+  const done = prev?.pairsV === PAIRS_VERSION ? (prev.pairs ?? {}) : {};
+  const db = libraryDb();
+  const read = db.prepare("SELECT probe FROM asset_versions WHERE id = ?");
   const srcs = edit.sources.filter((id) => id !== edit.song && !isMusic(id)).flatMap((id) => {
     const p = JSON.parse((read.get(id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null;
-    return mayHaveAudio(p) ? [pairSource(id, p!)] : [];
+    return p && (mayHaveAudio(p) || !!wordsOf(db, id)?.length) ? [pairSource(id, p)] : [];
   });
   return pairsToTry(srcs).filter(([a, b]) => !(`${a}~${b}` in done));
 }

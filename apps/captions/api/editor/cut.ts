@@ -184,6 +184,9 @@ const WORD_MARGIN_S = 0.04;
 export function speechPieces(e: Float32Array, a: number, b: number, fps: number, c: CutSettings = CUT, words?: TimedWord[]): [number, number][] {
   const fr = (s: number) => Math.max(1, Math.round(s * fps));
   const loud = (f: number) => (e[f] ?? 0) >= c.threshold;
+  const inRange = words?.filter((w) => ((w.s + w.e) / 2) * fps >= a && ((w.s + w.e) / 2) * fps < b) ?? [];
+  const inWord = (f: number) => inRange.some((w) => f >= Math.floor(w.s * fps) && f < Math.max(Math.floor(w.s * fps) + 1, Math.ceil(w.e * fps)));
+  const voiced = (f: number) => loud(f) || inWord(f);
   const wordAt = (frame: number) => {
     if (!words?.length) return undefined;
     const t = frame / fps;
@@ -191,7 +194,7 @@ export function speechPieces(e: Float32Array, a: number, b: number, fps: number,
   };
   let first = -1;
   let last = -1;
-  for (let f = a; f < b; f++) if (loud(f)) (first < 0 && (first = f), (last = f));
+  for (let f = a; f < b; f++) if (voiced(f)) (first < 0 && (first = f), (last = f));
   if (first < 0) return [];
   let start = Math.max(first - fr(c.lineHeadS), a);
   const ws = wordAt(start);
@@ -200,7 +203,7 @@ export function speechPieces(e: Float32Array, a: number, b: number, fps: number,
   const minGap = Math.max(1, fr(c.minSilenceS) - fr(c.keepTailS) - fr(c.keepHeadS));
   let quiet = 0;
   for (let f = first; f <= last; f++) {
-    if (!loud(f)) {
+    if (!voiced(f)) {
       quiet++;
       continue;
     }
@@ -280,7 +283,7 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
   const pad = Math.round(fps / 3);
   // the cut between two words, in the pause next to the words that stay (the first one after them, the last one before
   // them), so speech between two takes that nobody wrote down stays out; with no pause there, the quietest frame
-  // between the two words (±2 frames, word timings are loose)
+  // between the two words (2-frame leeway only toward the dropped side, never into the kept word)
   const between = (i: number, stay: "before" | "after"): number => {
     const prev = words[i - 1];
     const next = words[i];
@@ -288,7 +291,9 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
     if (!next) return f(prev.e) + pad;
     const [lo, hi] = [f(prev.e), f(next.s)].sort((x, y) => x - y);
     if (!e.length) return Math.round((lo! + hi!) / 2);
-    return pause(e, lo! - 2, hi! + 2, stay === "before" ? 1 : -1, Math.max(1, Math.round(c.minSilenceS * fps)), c.threshold) ?? quietest(e, lo! - 2, hi! + 2);
+    const a = stay === "before" ? lo! : lo! - 2;
+    const b = stay === "after" ? hi! : hi! + 2;
+    return pause(e, a, b, stay === "before" ? 1 : -1, Math.max(1, Math.round(c.minSilenceS * fps)), c.threshold) ?? quietest(e, a, b);
   };
   const head = between(i0, "after");
   const tail = between(i1, "before");

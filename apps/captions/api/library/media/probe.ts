@@ -88,10 +88,10 @@ export const looksLikeSong = (title: string, p: ProbeSummary) => !!p.song || SON
 
 /**
  * Placeholder probe written when a file stays on a Mac without ffprobe metadata yet (library/on-mac.ts, library/held.ts):
- * `vcodec: "mac"`, empty `format`, empty `acodec`. Not a real probe, so empty `acodec` does NOT mean silent.
+ * `vcodec: "mac"` (video) or `""` (audio), empty `format`, empty `acodec`. Not a real probe, so empty `acodec` does NOT mean silent.
  */
 export const isMacPlaceholderProbe = (p: Pick<ProbeSummary, "vcodec" | "acodec" | "format"> | null | undefined): boolean =>
-  !!p && p.vcodec === "mac" && !p.format && !p.acodec;
+  !!p && !p.format && !p.acodec && (p.vcodec === "mac" || !p.vcodec);
 
 /** Whether a probed clip may carry audio: true when `acodec` is known or the probe is a Mac placeholder not yet ffprobed. */
 export const mayHaveAudio = (p: Pick<ProbeSummary, "vcodec" | "acodec" | "format"> | null | undefined): boolean =>

@@ -52,10 +52,11 @@ describe("the free signals", () => {
 });
 
 describe("the AI's answer from the same call", () => {
-  it("may turn an A into a B and settles an unclear clip, but never makes a clear B an A", () => {
+  it("settles an unclear clip, while clear continuous speech or silence wins", () => {
     expect(decideRoll("a", undefined)).toBe("a");
-    expect(decideRoll("a", "b")).toBe("b");
+    expect(decideRoll("a", "b")).toBe("a");
     expect(decideRoll(null, "a")).toBe("a");
+    expect(decideRoll(null, "b")).toBe("b");
     expect(decideRoll(null, undefined)).toBe("b"); // nobody can tell: B-roll
     expect(decideRoll("b", "a")).toBe("b");
   });
@@ -81,7 +82,7 @@ describe("sorting the clips in a library", () => {
     d().prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_r', 'ana', 'R', 'local', '{"upload":"all"}', 0)`).run();
   });
 
-  it("waits for the transcript, then sorts by it; the description's answer is read when it comes", () => {
+  it("waits for the transcript, then sorts by it; clear speech stays A-roll even if AI says B, while unclear clips follow AI", () => {
     const v = clip();
     d().prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_r', ?, 'transcribe', 'queued', 'ana')").run(v);
     expect(sortRoll(d(), v)).toBe(null);
@@ -93,9 +94,16 @@ describe("sorting the clips in a library", () => {
     d().prepare("UPDATE jobs SET state = 'done' WHERE version_id = ?").run(v);
     sortAfter({ kind: "transcribe", version_id: v });
     expect(rollOf(v)).toBe("a");
-    saveDescribed(d(), v, { description: "Waves crash on rocks.", tags: [], roll: "b" }, "test");
+    // e.g. speaker reading off a phone: continuous speech keeps it A-roll even when vision calls it B
+    saveDescribed(d(), v, { description: "Person looks down at phone.", tags: [], roll: "b" }, "test");
     sortAfter({ kind: "describe", version_id: v });
-    expect(rollOf(v)).toBe("b"); // a song's lyrics over the sea: the AI saw no one talking
+    expect(rollOf(v)).toBe("a");
+    // sung lyrics over the sea (below A_RATE, so free is null): AI settles it as B-roll
+    const song = clip("video", probe(20));
+    saveTranscript(d(), song, "device", "en", [seg(3, 9, 11), seg(9.2, 15, 10)]);
+    saveDescribed(d(), song, { description: "Waves crash on rocks.", tags: [], roll: "b" }, "test");
+    sortAfter({ kind: "describe", version_id: song });
+    expect(rollOf(song)).toBe("b");
   });
 
   it("an unclear clip is settled by the AI, else B-roll; a silent clip is B-roll at once", () => {
@@ -161,8 +169,8 @@ describe("sorting the clips in a library", () => {
     const rows = d().prepare(a.sql).all(...a.params) as { roll: string }[];
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((r) => r.roll === "a")).toBe(true);
-    const b = buildAssetQuery("lib_r", { roll: "b", versions: ["ver-1"] });
-    expect(d().prepare(b.sql).all(...b.params)).toHaveLength(1); // ver-1: the lyrics over the sea
+    const b = buildAssetQuery("lib_r", { roll: "b", versions: ["ver-2"] });
+    expect(d().prepare(b.sql).all(...b.params)).toHaveLength(1); // ver-2: the lyrics over the sea
     const app = new Hono<{ Variables: AuthVars }>();
     app.use(async (c, next) => (c.set("user", { username: "ana", role: "user" } as never), next()));
     app.route("/api/library", searchApp);

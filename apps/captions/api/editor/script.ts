@@ -32,6 +32,8 @@ const SYSTEM = `You plan the edit of a video from its raw footage. The footage i
 
 Group the sentences into lines: a line is one thing the finished video says. A line's text is the words its best take speaks, not a summary: the cut keeps the words of each take that match it. For each line, list every take of it in the footage. A take is a run of consecutive sentences, first..last, from one source file, with a score from 0 to 1 for how usable it is. Sentences the video does not need belong to no line.
 
+When a script is given, cover every line of it that has a take in the footage in script order unless the brief asks to cut it, and score takes that match the script's wording higher than older or different readings. Include takes read off a phone or notes too: B-roll covers look-aways later.
+
 Then plan the versions asked for: each version is an order of line ids that makes a whole video. Versions may use different lines and orders. Follow the user's brief.
 
 Answer with JSON only, in this shape:
@@ -57,7 +59,7 @@ export interface ScriptInput {
 
 /** A revise's ask, as the shot-list revise says it (plan.ts revisePrompt): what the notes don't speak to stays. */
 const REVISE_ASK =
-  "Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don't speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line's takes), and a new line takes the place of each one that changes. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening), write all of its lines new.";
+  "Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don't speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line's takes), and a new line takes the place of each one that changes. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening, or to follow or restore the script), write all of its lines new.";
 
 export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
   const ids = Object.keys(i.titles);

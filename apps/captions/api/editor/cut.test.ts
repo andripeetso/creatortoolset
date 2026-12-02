@@ -197,4 +197,41 @@ describe("AI Editor cut", () => {
     expect(segments[0]![0] / fps).toBeLessThanOrEqual(w[0]!.s);
     expect(segments[0]![1] / fps).toBeGreaterThanOrEqual(w[1]!.e);
   });
+
+  it("keeps a completely quiet first word, quiet trailing word, and all-quiet take without cutting into a kept word across a tight gap", () => {
+    // "So" and "noise." are entirely below threshold; only the middle words are loud
+    const w: TimedWord[] = [
+      { w: "So", s: 0.5, e: 0.65 },
+      { w: "this", s: 0.7, e: 1.0 },
+      { w: "makes", s: 1.05, e: 1.35 },
+      { w: "noise.", s: 1.4, e: 1.75 },
+    ];
+    const e = loudness([w[1]!, w[2]!]);
+    const res = cutTake(w, 0, w.length, "So this makes noise.", e, fps);
+    expect(res.segments).toHaveLength(1);
+    expect(res.segments[0]![0] / fps).toBeLessThanOrEqual(w[0]!.s);
+    expect(res.segments[0]![1] / fps).toBeGreaterThanOrEqual(w[3]!.e);
+
+    // all-quiet take (every word below threshold) still yields a segment covering its words
+    const quiet = new Float32Array(e.length);
+    const quietRes = cutTake(w, 0, w.length, "So this makes noise.", quiet, fps);
+    expect(quietRes.segments).toHaveLength(1);
+    expect(quietRes.segments[0]![0] / fps).toBeLessThanOrEqual(w[0]!.s);
+    expect(quietRes.segments[0]![1] / fps).toBeGreaterThanOrEqual(w[3]!.e);
+
+    // tight 0-gap boundary next to a dropped word: between() must never step 2 frames into the kept word
+    const tight: TimedWord[] = [
+      { w: "old", s: 0.5, e: 1.0 },
+      { w: "keep", s: 1.0, e: 1.4 },
+      { w: "drop", s: 1.4, e: 1.9 },
+    ];
+    const te = new Float32Array(Math.ceil(2.5 * ENERGY_PER_SECOND));
+    // make dropped words loud and the kept word quiet so naive ±2 leeway would step inside "keep"
+    te.fill(0.5, Math.round(0.5 * ENERGY_PER_SECOND), Math.round(1.0 * ENERGY_PER_SECOND));
+    te.fill(0.5, Math.round(1.4 * ENERGY_PER_SECOND), Math.round(1.9 * ENERGY_PER_SECOND));
+    const tightRes = cutTake(tight, 1, 2, "keep", te, fps);
+    expect(tightRes.segments).toHaveLength(1);
+    expect(tightRes.segments[0]![0]).toBeLessThanOrEqual(frame(tight[1]!.s));
+    expect(tightRes.segments[0]![1]).toBeGreaterThanOrEqual(frame(tight[1]!.e));
+  });
 });

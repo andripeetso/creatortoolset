@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
-import { checkRender, pictureSeconds } from "./probe";
+import { checkRender, isMacPlaceholderProbe, mayHaveAudio, pictureSeconds } from "./probe";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "render-check-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -55,5 +55,22 @@ describe("checkRender", () => {
     const junk = path.join(dir, "junk.mp4");
     writeFileSync(junk, "not a video");
     expect(await checkRender(junk, { duration: 1, sound: false })).toEqual({ ok: false, why: "File could not be read" });
+  });
+});
+
+describe("Mac placeholder probes", () => {
+  it("treats both video (vcodec='mac') and audio-only (vcodec='') Mac placeholders as mayHaveAudio, never real silent probes", () => {
+    const macVideo = { format: "", vcodec: "mac", acodec: "" };
+    const macAudio = { format: "", vcodec: "", acodec: "" };
+    const silentMp4 = { format: "mov,mp4", vcodec: "h264", acodec: "" };
+    const silentNoFmt = { format: "", vcodec: "h264", acodec: "" };
+    expect(isMacPlaceholderProbe(macVideo)).toBe(true);
+    expect(isMacPlaceholderProbe(macAudio)).toBe(true);
+    expect(isMacPlaceholderProbe(silentMp4)).toBe(false);
+    expect(isMacPlaceholderProbe(silentNoFmt)).toBe(false);
+    expect(mayHaveAudio(macVideo)).toBe(true);
+    expect(mayHaveAudio(macAudio)).toBe(true);
+    expect(mayHaveAudio(silentMp4)).toBe(false);
+    expect(mayHaveAudio(silentNoFmt)).toBe(false);
   });
 });

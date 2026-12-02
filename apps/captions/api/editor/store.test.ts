@@ -95,3 +95,18 @@ describe("chat-picked AI on edits", () => {
     expect(readEdit(plain!.id)?.ai).toBeUndefined();
   });
 });
+
+describe("analysisStale", () => {
+  it("re-analyzes when analysis is missing, left a clip out, holds unversioned pairs, or sources changed", async () => {
+    const { analysisStale } = await import("./store");
+    const { PAIRS_VERSION } = await import("./sync");
+    const edit = { sources: ["v1", "v2"] };
+    expect(analysisStale(edit, null)).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: ["“Clip 0210” has no sound: left out"] })).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: ["“Clip 0210” could not be read by the Media Library: left out"] })).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: [], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } } })).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: [], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } }, pairsV: PAIRS_VERSION })).toBe(false);
+    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1"] })).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1", "v2"], pairsV: PAIRS_VERSION })).toBe(false);
+  });
+});
