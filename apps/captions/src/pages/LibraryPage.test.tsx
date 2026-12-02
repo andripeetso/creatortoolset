@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Collection } from "@contracts/library";
 
 // The Media Library page in a DOM, with a test plug-in that adds facets to it: the page reads them from webPlugins
 // (library-slots.ts), so the plug-in's facet groups must show once the library has loaded. Also: an empty library is its

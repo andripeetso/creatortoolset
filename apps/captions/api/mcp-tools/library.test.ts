@@ -313,7 +313,7 @@ describe("media_add_to_folder", () => {
     expect(empty).toEqual({ folder: expect.stringMatching(/^col_/), name: "Waiting for footage", made: true, added: 0 });
     const row = (await folders()).find((f) => f.id === empty.folder);
     expect(row).toMatchObject({ name: "Waiting for footage", kind: "manual", count: 0 });
-    expect(row?.rule).toBeUndefined();
+    expect(row).not.toHaveProperty("rule");
   });
 
   it("never files into Finals, by id or by name, nor into a folder that fills itself, and a refusal makes no folder", async () => {
