@@ -25,7 +25,6 @@ import {
   clampToWindow,
   clipPlayWindow,
   nudgeClipSpeed,
-  pauseOtherVideos,
   useClipPlaybackRate,
 } from "@/lib/clip-playback";
 import type { ClipWord } from "@/lib/clips";
@@ -279,7 +278,6 @@ export function ClipPlayer({
         )}
         onClick={toggle}
         onPlay={(e) => {
-          pauseOtherVideos(e.currentTarget);
           const v = e.currentTarget;
           const { lo, hi } = clipPlayWindow(v.duration || duration, start, end);
           if (atWindowEnd(v.currentTime, lo, hi)) v.currentTime = lo;

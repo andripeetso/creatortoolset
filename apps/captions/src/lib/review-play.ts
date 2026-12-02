@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { rateAt } from "@contracts/edit-timeline";
+import { registerPlayer } from "./one-player";
 import type { ReviewPlayPlan } from "./plugin";
 
 // How the Review player follows a plug-in's play plan (ReviewPlayPlan, in frames at plan.fps). Pure: the page applies
@@ -77,5 +78,12 @@ export function usePlanFollow(
     // eslint-disable-next-line react-hooks/exhaustive-deps -- follows the playhead; the plan is read as it is now
   }, [time]);
   useEffect(() => () => window.clearTimeout(holdTimer.current), []);
+  useEffect(() => registerPlayer({
+    pause: () => {
+      window.clearTimeout(holdTimer.current);
+      setHolding(0);
+    },
+    group: () => video.current?.closest?.("[data-media-group]") ?? null,
+  }), [video]);
   return { holding, endHold };
 }

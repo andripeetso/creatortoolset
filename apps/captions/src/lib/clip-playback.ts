@@ -69,13 +69,6 @@ export function useClipPlaybackRate(
   return { rate, setRate };
 }
 
-/** One video at a time in the page — the one that just started playing. */
-export function pauseOtherVideos(active: HTMLMediaElement) {
-  for (const v of document.querySelectorAll("video")) {
-    if (v !== active && !v.paused) v.pause();
-  }
-}
-
 /** Drop the media resource. Pause is not enough on iOS — src keeps fetching. */
 export function releaseVideo(v: HTMLVideoElement) {
   v.pause();

@@ -334,7 +334,7 @@ function Stage({ still, grade, cmp, wipe, setWipe, clip, clipEl, loading, onCanc
     return (
       <>
         <GradeFilter id="grade-hq-clip" from={SQUEEZE as Grade} to={grade} />
-        <video ref={clipEl} src={clip} autoPlay loop playsInline className="absolute inset-0 h-full w-full bg-black"
+        <video ref={clipEl} data-media-group src={clip} autoPlay loop playsInline className="absolute inset-0 h-full w-full bg-black"
           style={{ filter: "url(#grade-hq-clip)" }} onClick={(e) => (e.currentTarget.paused ? e.currentTarget.play() : e.currentTarget.pause())} />
         <span className={chip}>Full-quality clip · click to pause</span>
       </>

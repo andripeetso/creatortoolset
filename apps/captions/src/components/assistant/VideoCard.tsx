@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import type { AssistantMedia } from "@contracts/assistant";
 import { usePlayFrom, type Local } from "@/lib/play-here";
+import "@/lib/one-player";
 import type { ReviewView } from "@/lib/review";
 
 type Cut = NonNullable<AssistantMedia["cut"]>;
@@ -73,15 +74,12 @@ function CardVideo({ media: v }: { media: AssistantMedia }) {
   const play = usePlayFrom(v.src, v.cut && (() => cutLocal(v.cut!)));
   return (
     <video
-      data-chat-video
       src={play.src}
       onError={play.onError}
       poster={v.poster}
       controls
       playsInline
       preload="metadata"
-      // one at a time: starting this one pauses the others in the chat
-      onPlay={(e) => document.querySelectorAll<HTMLVideoElement>("video[data-chat-video]").forEach((x) => x !== e.currentTarget && x.pause())}
       className="mx-auto block max-h-80 max-w-full bg-black"
     />
   );

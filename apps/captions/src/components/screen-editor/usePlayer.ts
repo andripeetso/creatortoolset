@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { drawFrame, outputSize, trimOf, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "@/lib/screen-recording";
 import { frameReader, type FrameReader } from "@/lib/frame-reader";
 import { soundTracks } from "@/lib/screen-sound";
+import { registerPlayer } from "@/lib/one-player";
 import { Deck } from "./deck";
 import { SoundPlayer } from "./sound";
 
@@ -216,6 +217,7 @@ export function usePlayer(o: {
     setPlaying(false);
     s.dirty = true;
   }, [s]);
+  useEffect(() => registerPlayer({ pause, group: () => holder.current }), [pause]);
 
   // the videos: two elements each (deck.ts), made here so that they can take turns
   useEffect(() => {

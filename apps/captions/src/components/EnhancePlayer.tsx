@@ -270,7 +270,7 @@ export function EnhancePlayer({ session, mix, onMix }: {
   const waveLoading = !peaks[track];
 
   return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+    <div data-media-group className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
       {/* both always mounted: Web Audio takes each element once */}
       <audio ref={origRef} {...audioProps("original")} />
       <audio ref={enhRef} {...audioProps("enhanced")} />

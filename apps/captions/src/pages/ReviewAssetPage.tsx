@@ -883,7 +883,7 @@ function Review({
                 {versionLabel(version)}'s video was deleted to save space.
               </div>
             ) : version.status === "ready" ? (
-              <div ref={wrap} className={cn("relative", "overflow-hidden", pic.z > 1 && !drawMode && "cursor-grab active:cursor-grabbing")}
+              <div ref={wrap} data-media-group className={cn("relative", "overflow-hidden", pic.z > 1 && !drawMode && "cursor-grab active:cursor-grabbing")}
                 style={{ width: fit.w, height: fit.h, ...(pic.z > 1 ? { transform: `translate(${pic.x}px, ${pic.y}px) scale(${pic.z})`, transformOrigin: "0 0" } : {}) }}
                 onPointerDown={(e) => {
                   panned.current = false;

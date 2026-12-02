@@ -614,7 +614,7 @@ export function ScreenRecordingEditor({
               </div>
             )}
             {/* the videos themselves: the player makes them here, out of sight */}
-            <div ref={player.holder} />
+            <div ref={player.holder} data-media-group />
           </div>
 
           {look && events && (

@@ -87,7 +87,7 @@ export function NleRendered({
       if (playing && clock.state === "waiting" && !v.seeking && (rate > 0 ? v.readyState >= 3 : v.readyState >= 2)) {
         clock.ready();
       }
-      if (forwardPlay) {
+      if (forwardPlay && clock.state !== "stopped") {
         const clampedRate = Math.min(16, Math.max(0.0625, rate));
         if (Math.abs(v.playbackRate - clampedRate) > 0.005) v.playbackRate = clampedRate;
         if (v.paused && !v.seeking && v.readyState >= 2 && (v.readyState >= 3 || clock.state !== "waiting")) {

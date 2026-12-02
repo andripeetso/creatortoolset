@@ -4,7 +4,6 @@ import { playClipUrl } from "@/lib/clips";
 import { htmlToMarkdown, markdownToHtml } from "@/lib/document-html";
 import {
   loadClipSpeed,
-  pauseOtherVideos,
   releaseVideo,
 } from "@/lib/clip-playback";
 
@@ -41,7 +40,6 @@ export function DocumentWysiwyg({
       v.addEventListener("loadedmetadata", () => {
         v.playbackRate = rate;
       });
-      v.addEventListener("play", () => pauseOtherVideos(v));
       if (!media) releaseVideo(v);
     }
   }, [source, media]);

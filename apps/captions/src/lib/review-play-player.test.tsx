@@ -106,4 +106,21 @@ describe("the page's player follows a plan", () => {
     act(() => vi.advanceTimersByTime(1000));
     expect(video.play).not.toHaveBeenCalled();
   });
+
+  it("cancels a pending hold when another video starts playing", () => {
+    show({ plan, time: 199 / 25, playing: true });
+    show({ plan, time: 200 / 25, playing: true });
+    expect(follow.holding).toBe(10);
+    const other = document.body.appendChild(document.createElement("video"));
+    try {
+      act(() => {
+        other.dispatchEvent(new Event("play"));
+      });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(video.play).not.toHaveBeenCalled();
+      expect(follow.holding).toBe(0);
+    } finally {
+      other.remove();
+    }
+  });
 });

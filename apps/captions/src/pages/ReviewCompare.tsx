@@ -159,6 +159,7 @@ export function ReviewCompare({
       </header>
 
       <div
+        data-media-group
         className={cn("relative min-h-0 flex-1 bg-zinc-900 dark:bg-black", stacked ? "isolate" : "grid grid-rows-2 gap-1 md:grid-cols-2 md:grid-rows-1")}
         onPointerDown={(e) => {
           if (mode !== "wipe") return;

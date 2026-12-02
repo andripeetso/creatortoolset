@@ -23,6 +23,7 @@ import { downloadText } from "@/lib/download";
 import { MARKER_HEX, NleMarkerDialog } from "./NleMarkerDialog";
 import { CHAT_STEP, NleInspector, type NleAudioSlot, type NleProcessing } from "./NleInspector";
 import { NleClock, nleAudio } from "@/lib/nle/audio";
+import { pauseOtherPlayers, registerPlayer } from "@/lib/one-player";
 import { holdWaves } from "@/lib/waveform";
 import type { NleFile } from "./NlePlayer";
 import { NleGate, NleLayout, Panel } from "./NleLayout";
@@ -177,6 +178,7 @@ function useTransport(last: number, fps: number, loop: [number, number] | null) 
     clock.play(rate);
     let raf = 0;
     const step = () => {
+      if (clock.state === "stopped") return;
       const t = clock.tick();
       const lp = loopRef.current;
       const end = lastRef.current;
@@ -467,6 +469,20 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const sm = (source && srcMarks[source.path]) || NO_MARKS;
   const srcT = useTransport((srcFrames - 1) / sfps, sfps, loop ? loopPart(sm, srcFrames, sfps) : null);
   const viewerBodyRef = useRef<HTMLDivElement>(null);
+  const nlePlayer = useMemo(() => ({
+    pause: () => {
+      // Stop clocks immediately so a RAF tick before React commits cannot re-play NLE videos.
+      tln.clock.stop();
+      srcT.clock.stop();
+      tln.setPlaying(false);
+      srcT.setPlaying(false);
+    },
+    group: () => viewerBodyRef.current,
+  }), [tln.clock, srcT.clock, tln.setPlaying, srcT.setPlaying]);
+  useEffect(() => registerPlayer(nlePlayer), [nlePlayer]);
+  useEffect(() => {
+    if (tln.playing || srcT.playing) pauseOtherPlayers(nlePlayer);
+  }, [tln.playing, srcT.playing, nlePlayer]);
   const [viewerWidth, setViewerWidth] = useState<number | null>(null);
   useEffect(() => {
     const el = viewerBodyRef.current;
@@ -1282,7 +1298,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
                 )}
               </div>
             }>
-            <div ref={viewerBodyRef} data-dual-viewer={dualActive || undefined} className={cn("flex min-h-0 flex-1", dualActive && "divide-x divide-black/70")}>
+            <div ref={viewerBodyRef} data-media-group data-dual-viewer={dualActive || undefined} className={cn("flex min-h-0 flex-1", dualActive && "divide-x divide-black/70")}>
               {(dualActive || inSource) && sourcePane}
               {(dualActive || !inSource) && programPane}
             </div>
