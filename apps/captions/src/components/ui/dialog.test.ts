@@ -1,9 +1,13 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it } from "vitest"
-import { onWindowBar } from "./dialog"
+import { afterEach, expect, it, vi } from "vitest"
+import { onWindowBar, wakesWindow } from "./dialog"
 
 const press = (clientY: number) => ({ button: 0, clientY }) as PointerEvent
-afterEach(() => document.documentElement.classList.remove("mac-app"))
+afterEach(() => {
+  document.documentElement.classList.remove("mac-app")
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
 
 it("a press on the Mac app's top bar strip is a window drag", () => {
   document.documentElement.classList.add("mac-app")
@@ -26,8 +30,17 @@ it("the strip's height comes from the Mac app, and a full-screen window has none
   html.style.removeProperty("--ct-titlebar")
 })
 
-it("the click that brings the window to the front closes no dialog", async () => {
-  const { wakesWindow } = await import("./dialog")
+it("the click that brings the window to the front closes no dialog, then normal clicks do", () => {
+  vi.useFakeTimers()
+  expect(wakesWindow()).toBe(false)
+
+  const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false)
+  expect(wakesWindow()).toBe(true)
+
+  hasFocus.mockReturnValue(true)
   window.dispatchEvent(new Event("focus"))
   expect(wakesWindow()).toBe(true)
+
+  vi.advanceTimersByTime(150)
+  expect(wakesWindow()).toBe(false)
 })

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, LayoutGrid, RectangleHorizontal, X } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
+import { onWindowBar, wakesWindow } from "@/components/ui/dialog";
 import { CarouselSlideCard, slideChrome } from "./carousel-cards";
 import { layoutSourceHash, liveCompose, type CarouselLayoutSet } from "@/lib/carousel-layout";
 import { askUsageText } from "@/lib/workshop";
@@ -122,7 +123,14 @@ export function CarouselVisualizeModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3">
-      <div className="absolute inset-0 bg-black/70" onClick={onClose} />
+      <div
+        className="absolute inset-0 bg-black/70"
+        onPointerDown={(e) => {
+          if (e.button !== 0 || onWindowBar(e.nativeEvent) || wakesWindow()) return;
+          e.preventDefault();
+          onClose();
+        }}
+      />
       <div
         role="dialog"
         aria-labelledby="carousel-visualize-title"

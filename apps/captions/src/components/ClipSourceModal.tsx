@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { ExternalLink, Loader2, X } from "lucide-react";
 import { ClipBlockBody } from "@/components/ClipBlocks";
 import { ClipPlayer, type ClipPlayerHandle } from "@/components/ClipPlayer";
+import { onWindowBar, wakesWindow } from "@/components/ui/dialog";
 import {
   CLIP_BLOCK_CATALOG,
   clipChapters,
@@ -212,7 +213,7 @@ export function ClipSourceModal({
     <div
       className="fixed inset-0 z-[60] flex cursor-pointer items-end justify-center bg-black/50 p-0 backdrop-blur-[2px] sm:items-center sm:p-4 [transform:translateZ(0)]"
       onPointerDown={(e) => {
-        if (e.target !== e.currentTarget) return;
+        if (e.target !== e.currentTarget || onWindowBar(e.nativeEvent) || wakesWindow()) return;
         e.preventDefault();
         onClose();
       }}

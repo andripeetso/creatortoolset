@@ -52,10 +52,10 @@ export const onWindowBar = (e: PointerEvent) => {
   return e.clientY < (parseFloat(getComputedStyle(html).getPropertyValue("--ct-titlebar")) || 56)
 }
 
-let focusedAt = 0
+let focusedAt = -Infinity
 if (typeof window !== "undefined") window.addEventListener("focus", () => { focusedAt = performance.now() })
 /** The click that brings the window to the front (from another app or window) only focuses it: it closes no dialog. */
-export const wakesWindow = () => !document.hasFocus() || performance.now() - focusedAt < 500
+export const wakesWindow = () => !document.hasFocus() || performance.now() - focusedAt < 150
 
 function DialogContent({
   className,
