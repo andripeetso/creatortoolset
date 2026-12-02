@@ -115,6 +115,22 @@ describe("sorting the clips in a library", () => {
     expect(rollOf(later)).toBe(null);
   });
 
+  it("a Mac placeholder probe (vcodec='mac', empty acodec/format) is not misfiled as silent B-roll, and previously misfiled rows are re-sorted", async () => {
+    const macProbe = JSON.stringify({ duration: 30, width: 1080, height: 1920, fps: 30, rotation: 0, format: "", vcodec: "mac", acodec: "" });
+    const queued = clip("video", macProbe);
+    d().prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_r', ?, 'transcribe', 'queued', 'ana')").run(queued);
+    expect(sortRoll(d(), queued)).toBe(null);
+    expect(rollOf(queued)).toBe(null);
+    d().prepare("DELETE FROM jobs WHERE version_id = ?").run(queued);
+
+    const misfiled = clip("video", macProbe);
+    saveTranscript(d(), misfiled, "device", "en", talk);
+    d().prepare("UPDATE assets SET roll = 'b' WHERE current_version_id = ?").run(misfiled);
+    expect(rollOf(misfiled)).toBe("b");
+    await sortUnsorted(d());
+    expect(rollOf(misfiled)).toBe("a");
+  });
+
   it("footage put in the AI Editor's A-roll folder is A-roll for good, silent or not", async () => {
     const target = await footageTargetFor("ana");
     const v = clip("video", probe(12, false), target!.collectionId);

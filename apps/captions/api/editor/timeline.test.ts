@@ -261,4 +261,55 @@ describe("AI Editor timeline", () => {
     // 6 internal chunks (~1.6 s each): first 3 hold wide until >= 4 s elapsed (~4.9 s), then 3 hold punched in, then line 2 flips back to wide
     expect(zooms).toEqual([1, 1, 1, 1.15, 1.15, 1.15, 1]);
   });
+
+  it("keeps framing seamless when consecutive lines come continuously from the same take instead of toggling punch-in zoom", () => {
+    // Line 1 ends at 1.10 s, Line 2 starts right after at 1.22 s in the same take (ver_a), then Line 3 cuts to ver_b
+    const contWords: TimedWord[] = [
+      { w: "we", s: 0.5, e: 0.75 },
+      { w: "roll.", s: 0.85, e: 1.1 },
+      { w: "join", s: 1.22, e: 1.5 },
+      { w: "us.", s: 1.55, e: 1.85 },
+    ];
+    const contEnergy = new Float32Array(4 * ENERGY_PER_SECOND);
+    for (const w of contWords) contEnergy.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    const contSents: Sentence[] = [
+      { n: 1, src: "ver_a", text: "we roll.", s: 0.5, e: 1.1, w0: 0, w1: 1 },
+      { n: 2, src: "ver_a", text: "join us.", s: 1.22, e: 1.85, w0: 2, w1: 3 },
+      { n: 3, src: "ver_b", text: "now.", s: 0.5, e: 1.1, w0: 0, w1: 1 },
+    ];
+    const contLines: Line[] = [
+      { id: "L1", text: "we roll", takes: [{ first: 1, last: 1, score: 1 }] },
+      { id: "L2", text: "join us", takes: [{ first: 2, last: 2, score: 1 }] },
+      { id: "L3", text: "now", takes: [{ first: 3, last: 3, score: 1 }] },
+    ];
+    const plan: VersionPlan = {
+      name: "v1",
+      title: "Continuous",
+      lines: [
+        { line: "L1", take: { first: 1, last: 1, score: 1 } },
+        { line: "L2", take: { first: 2, last: 2, score: 1 } },
+        { line: "L3", take: { first: 3, last: 3, score: 1 } },
+      ],
+    };
+    const sources: Record<string, TimelineSource> = {
+      ver_a: sourceOf("ver_a", "Take A", { ...probe, fps: 25 }),
+      ver_b: sourceOf("ver_b", "Take B", { ...probe, fps: 25 }),
+    };
+    const { timeline } = buildTimeline({
+      name: "Continuous v1",
+      plan,
+      lines: contLines,
+      sentences: contSents,
+      sources,
+      words: { ver_a: contWords, ver_b: words },
+      energy: { ver_a: contEnergy, ver_b: energy },
+      punch: 1.15,
+      eyeline: {},
+    });
+    const [v0, v1, v2] = timeline.tracks.V1.items;
+    expect(v0!.zoom).toBeUndefined();
+    expect(v1!.zoom).toBeUndefined(); // same continuous take: no jump cut or zoom toggle
+    expect(v1!.in).toBe(v0!.in + v0!.len); // exact frame handoff, no audio overlap or gap
+    expect(v2!.zoom).toBe(1.15); // genuine cut to another take still punches in
+  });
 });

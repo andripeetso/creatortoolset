@@ -10,7 +10,7 @@ import { inSlideOrder, type Delivery } from "./lib/workshop/deliveries";
 import { createWorkshopShareApp, readShares, SHARES_FILE } from "./workshop-share";
 import path from "node:path";
 import { sessionOf, type AuthVars } from "./auth";
-import { AiProviderError, aiFor as route, completeWithFallback, streamWithFallback, type ProviderOpts, type StreamHooks } from "./ai-complete";
+import { AiProviderError, aiFor as route, aiScope, completeWithFallback, macLabelOf, streamWithFallback, type ProviderOpts, type StreamHooks } from "./ai-complete";
 import { DRIVERS, type Selection } from "../contracts/providers";
 import { CONTEXT_CAPACITY_CHARS } from "../contracts/knowledge";
 import { limitResetAt } from "../contracts/plans";
@@ -148,39 +148,41 @@ const onMac = (user: SessionUser, own?: Selection) => !!workshopAi(user, own).on
 const perplexityFor = (user: SessionUser) => keyFor(user, "PERPLEXITY_API_KEY").key;
 /** A Mac CLI that can search the web (Codex's read-only sandbox has no network, so research never runs on it). */
 const onWebMac = (user: SessionUser, own?: Selection) => onMac(user, own) && (workshopAi(user, own).mac?.provider?.driver ?? "claude") !== "codex";
-const researchFor = (user: SessionUser) => !!perplexityFor(user) || onWebMac(user);
+const researchFor = (user: SessionUser, own?: Selection) => !!perplexityFor(user) || onWebMac(user, own);
 const RESEARCH_OFF = "Needs an AI provider that can search the web or a Perplexity key";
-const researchLabel = (user: SessionUser) => (onWebMac(user) ? "Claude (Mac)" : "Perplexity");
-const macLabel = (u?: MacUsage) => (u ? `Claude (Mac) · ${(u.tokens / 1000).toFixed(1)}k tokens · $${u.costUsd.toFixed(2)} API-equivalent` : "Claude (Mac)");
+const researchLabel = (user: SessionUser, own?: Selection) => (onWebMac(user, own) ? macLabelOf(workshopAi(user, own)) : "Perplexity");
+const macLabel = (opts: ProviderOpts, u?: MacUsage) => (u ? `${macLabelOf(opts)} · ${(u.tokens / 1000).toFixed(1)}k tokens · $${u.costUsd.toFixed(2)} API-equivalent` : macLabelOf(opts));
 
 /**
- * Web research and the accuracy audit: an admin's go to Claude with web
- * search on the Mac while it is on (deep ones as background work), Perplexity
+ * Web research and the accuracy audit: an admin's go to their Mac AI with web
+ * search while it is on (deep ones as background work), Perplexity
  * otherwise or when the Mac misses. The same answer either way.
  */
 async function webResearch(
   user: SessionUser,
   system: string,
   prompt: string,
-  opts: { depth: ResearchDepth; jsonSchema?: Record<string, unknown>; signal?: AbortSignal },
+  opts: { depth: ResearchDepth; jsonSchema?: Record<string, unknown>; signal?: AbortSignal; ai?: Selection },
 ): Promise<ResearchAnswer & { usage?: MacUsage }> {
   if (opts.signal?.aborted) throw new Error("Stopped");
-  if (onWebMac(user)) {
+  const own = opts.ai ?? aiScope.getStore();
+  if (onWebMac(user, own)) {
+    const picked = workshopAi(user, own);
     try {
       let usage: MacUsage | undefined;
       const rules = MAC_RESEARCH[opts.depth] + (opts.jsonSchema ? "" : MAC_RESEARCH.sources);
       const text = await streamMacClaude(system + rules, prompt, opts.signal, () => {}, (u) => (usage = u), {
-        provider: workshopAi(user).mac?.provider,
+        provider: picked.mac?.provider,
         web: true,
         background: opts.depth === "deep",
         label: opts.jsonSchema ? "Workshop accuracy check" : "Workshop research",
       });
       const { content, citations } = opts.jsonSchema ? { content: text, citations: [] } : splitSources(text);
-      return { content, citations, searchResults: [], model: macLabel(usage), tokens: usage?.tokens ?? 0, usage };
+      return { content, citations, searchResults: [], model: macLabel(picked, usage), tokens: usage?.tokens ?? 0, usage };
     } catch (e) {
-      // only when Claude never took the question (unclaimed, or its limit): a Claude that answered is not run again on Perplexity
+      // only when the Mac AI never took the question (unclaimed, or its limit): one that answered is not run again on Perplexity
       if (opts.signal?.aborted || !(e instanceof MacClaudeError && MAC_MISS.has(e.kind)) || !perplexityFor(user)) throw e;
-      console.warn(`[workshop] Claude research failed, Perplexity instead: ${errorMessage(e)}`);
+      console.warn(`[workshop] Mac research failed, Perplexity instead: ${errorMessage(e)}`);
     }
   }
   const key = perplexityFor(user);
@@ -1390,12 +1392,12 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
 
     let research: ResearchNote | undefined;
     // Deep research switched on for this message: it runs first, the answer builds on it.
-    if (ask.deep && researchFor(user)) {
+    if (ask.deep && researchFor(user, session.ai)) {
       step(`Deep research on the web: "${ask.text.slice(0, 160)}"`);
-      await progress({ stage: "researching", provider: researchLabel(user), research: { question: ask.text, depth: "deep", status: "running" } }, true);
+      await progress({ stage: "researching", provider: researchLabel(user, session.ai), research: { question: ask.text, depth: "deep", status: "running" } }, true);
       const q = `${ask.text}\n\nContext: the piece is "${doc.title}" (${doc.kind})${doc.blocks[0] ? `, opening: ${doc.blocks[0].text.slice(0, 200)}` : ""}.`;
       try {
-        const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, q, { depth: "deep", signal });
+        const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, q, { depth: "deep", signal, ai: session.ai });
         addUsage(a.usage);
         research = { question: ask.text, depth: "deep", status: "done", answer: a.content.slice(0, 8000), citations: a.citations.slice(0, 20), model: a.model };
       } catch (e) {
@@ -1722,12 +1724,12 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         }
       }
       // A quick research question is a tool call: run it, hand the findings back, let the model finish.
-      if (plan.research?.depth === "quick" && approvedWeb && !research && researchFor(user)) {
+      if (plan.research?.depth === "quick" && approvedWeb && !research && researchFor(user, session.ai)) {
         const q = approvedWeb;
         step(`Checking on the web: "${q.slice(0, 200)}"`);
         await progress({ stage: "researching", text: plan.reply }, true);
         try {
-          const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, q, { depth: "quick", signal });
+          const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, q, { depth: "quick", signal, ai: session.ai });
           addUsage(a.usage);
           research = { question: q, depth: "quick", status: "done", answer: a.content.slice(0, 6000), citations: a.citations.slice(0, 20), model: a.model };
         } catch (e) {
@@ -1979,9 +1981,10 @@ async function runReview(session: SessionMeta, user: SessionUser, messageId: str
 /** Deep research the author confirmed: one long read on the web, the answer becomes a message the next turn can see. */
 async function runResearch(session: SessionMeta, user: SessionUser, messageId: string, question: string): Promise<void> {
   const signal = stopSignal(messageId);
+  const own = aiScope.getStore() ?? session.ai;
   try {
-    await patchMessage(session.id, messageId, { stage: "researching", provider: researchLabel(user) });
-    const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, question, { depth: "deep", signal });
+    await patchMessage(session.id, messageId, { stage: "researching", provider: researchLabel(user, own) });
+    const a = await webResearch(user, RESEARCH_QUESTION_SYSTEM, question, { depth: "deep", signal, ai: own });
     const sources = a.citations.slice(0, 20).map((u, i) => `[${i + 1}] ${u}`);
     if (signal.aborted) throw new Error("Stopped"); // a Stop while the answer was in flight stays a Stop
     await patchMessage(session.id, messageId, {
@@ -1989,7 +1992,7 @@ async function runResearch(session: SessionMeta, user: SessionUser, messageId: s
       stage: undefined,
       text: `Deep research — ${question}\n\n${a.content.slice(0, 8000)}${sources.length ? `\n\nSources:\n${sources.join("\n")}` : ""}`,
       research: { question, depth: "deep", status: "done", answer: a.content.slice(0, 8000), citations: a.citations.slice(0, 20), model: a.model },
-      provider: a.usage ? "Claude (Mac)" : undefined,
+      provider: a.usage ? macLabelOf(workshopAi(user, own)) : undefined,
       usage: a.usage,
     });
     bumpUsage(user.username, { aiRuns: 1 });
@@ -2005,6 +2008,7 @@ async function runResearch(session: SessionMeta, user: SessionUser, messageId: s
 /** The accuracy audit: the piece goes to the research model, verdicts come back onto the chat message. */
 async function runAudit(session: SessionMeta, user: SessionUser, messageId: string, input: AuditInput, target: AuditTarget): Promise<void> {
   const signal = stopSignal(messageId);
+  const own = aiScope.getStore() ?? session.ai;
   try {
     let text: string;
     let covered: { chars: number; total: number } | undefined;
@@ -2018,11 +2022,11 @@ async function runAudit(session: SessionMeta, user: SessionUser, messageId: stri
       if (!pack) throw new Error("Source not found");
       text = postAuditText(pack.handle, pack.kind, pack.markdown);
     }
-    await patchMessage(session.id, messageId, { stage: "researching", provider: researchLabel(user) });
+    await patchMessage(session.id, messageId, { stage: "researching", provider: researchLabel(user, own) });
     // on the Mac the check searches the web: a run with tools, so the app's own packs only (Perplexity has none)
-    const packText = await packInstructions(user.username, "workshop.review", session.projectId ?? null, { ai: workshopAi(user), tools: onWebMac(user) });
+    const packText = await packInstructions(user.username, "workshop.review", session.projectId ?? null, { ai: workshopAi(user, own), tools: onWebMac(user, own) });
     const system = packText ? `${AUDIT_SYSTEM}\n\n${packText}` : AUDIT_SYSTEM;
-    const answer = await webResearch(user, system, text, { depth: input.depth, jsonSchema: AUDIT_JSON_SCHEMA, signal });
+    const answer = await webResearch(user, system, text, { depth: input.depth, jsonSchema: AUDIT_JSON_SCHEMA, signal, ai: own });
     const result = { ...parseAuditResult(answer.content, answer.citations), ...(covered ? { covered } : {}) };
     if (signal.aborted) throw new Error("Stopped");
     await patchMessage(session.id, messageId, {
@@ -4000,7 +4004,9 @@ workshopApp.post("/sessions/:id/chat", async (c) => {
   };
   const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: input.docId, status: "thinking" };
   if (!(await startTurn(meta.id, [ask, reply], input.retryOf))) return c.json({ error: "Still working on the last message" }, 409);
-  void inJob([meta.owner, user.username], () => runTurn(meta, user, ask, reply.id), meta.id);
+  const turnAi = aiScope.getStore();
+  const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
+  void inJob([meta.owner, user.username], () => runTurn(runMeta, user, ask, reply.id), meta.id);
   return c.json({ ask, reply }, 202);
 });
 
@@ -4018,7 +4024,9 @@ workshopApp.post("/sessions/:id/chat/:messageId/stop", async (c) => {
 
 /** Put an audit on the chat and start it. Returns the two messages, or why it could not start. */
 async function beginAudit(meta: SessionMeta, user: SessionUser, input: AuditInput): Promise<{ ask: ChatMessage; reply: ChatMessage } | { error: string; status: 400 | 404 | 409 }> {
-  if (!researchFor(user)) return { error: RESEARCH_OFF, status: 400 };
+  const turnAi = aiScope.getStore();
+  const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
+  if (!researchFor(user, runMeta.ai)) return { error: RESEARCH_OFF, status: 400 };
   const doc = await readDoc(meta.id, input.docId);
   if (!doc) return { error: "Piece not found", status: 404 };
   let target: AuditTarget;
@@ -4042,7 +4050,7 @@ async function beginAudit(meta: SessionMeta, user: SessionUser, input: AuditInpu
   };
   const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: input.docId, status: "thinking", audit: { target, depth: input.depth } };
   if (!(await startTurn(meta.id, [ask, reply]))) return { error: "Still working on the last message", status: 409 };
-  void inJob([meta.owner, user.username], () => runAudit(meta, user, reply.id, input, target), meta.id);
+  void inJob([meta.owner, user.username], () => runAudit(runMeta, user, reply.id, input, target), meta.id);
   return { ask, reply };
 }
 
@@ -4206,12 +4214,14 @@ workshopApp.post("/sessions/:id/chat/:messageId/proposal", async (c) => {
     return { ...m, proposal };
   };
   if (action === "decline") return c.json({ message: await settle("declined") });
+  const turnAi = aiScope.getStore();
+  const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
   if (m.proposal.kind === "audit") {
-    const r = await beginAudit(meta, user, { docId: m.docId, depth });
+    const r = await beginAudit(runMeta, user, { docId: m.docId, depth });
     if ("error" in r) return c.json({ error: r.error }, r.status);
     return c.json({ message: await settle("accepted"), ...r }, 202);
   }
-  if (!researchFor(user)) return c.json({ error: RESEARCH_OFF }, 400);
+  if (!researchFor(user, runMeta.ai)) return c.json({ error: RESEARCH_OFF }, 400);
   const edited = typeof body?.question === "string" ? body.question.trim().slice(0, 600) : "";
   const question = edited || m.proposal.question || "";
   if (!question) return c.json({ error: "The proposal has no question" }, 400);
@@ -4221,7 +4231,7 @@ workshopApp.post("/sessions/:id/chat/:messageId/proposal", async (c) => {
     const ask: ChatMessage = { id: randomUUID(), role: "user", text: `Search the web: ${question}`, at: now, docId: m.docId, status: "done", web: question };
     const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: m.docId, status: "thinking" };
     if (!(await startTurn(meta.id, [ask, reply]))) return c.json({ error: "Still working on the last message" }, 409);
-    void inJob([meta.owner, user.username], () => runTurn(meta, user, ask, reply.id), meta.id);
+    void inJob([meta.owner, user.username], () => runTurn(runMeta, user, ask, reply.id), meta.id);
     const proposal: Proposal = { ...m.proposal, status: "accepted", depth, question };
     await patchMessage(meta.id, m.id, { proposal });
     return c.json({ message: { ...m, proposal }, ask, reply }, 202);
@@ -4229,7 +4239,7 @@ workshopApp.post("/sessions/:id/chat/:messageId/proposal", async (c) => {
   const ask: ChatMessage = { id: randomUUID(), role: "user", text: `Run deep research: ${question}`, at: now, docId: m.docId, status: "done" };
   const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: m.docId, status: "thinking", research: { question, depth: "deep", status: "running" } };
   if (!(await startTurn(meta.id, [ask, reply]))) return c.json({ error: "Still working on the last message" }, 409);
-  void inJob([meta.owner, user.username], () => runResearch(meta, user, reply.id, question), meta.id);
+  void inJob([meta.owner, user.username], () => runResearch(runMeta, user, reply.id, question), meta.id);
   return c.json({ message: await settle("accepted"), ask, reply }, 202);
 });
 

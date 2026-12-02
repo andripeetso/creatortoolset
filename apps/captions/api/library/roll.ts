@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AssetCard } from "../../contracts/library";
 import { libraryDb } from "./db";
-import type { ProbeSummary } from "./media/probe";
+import { mayHaveAudio, type ProbeSummary } from "./media/probe";
 import { FINISHED } from "./query";
 import type { Segment } from "./transcribe";
 import { inReview } from "./trash";
@@ -88,7 +88,7 @@ export function sortRoll(db: DatabaseSync, versionId: string): Roll | null {
   if (r.kind === "video" && p.vcodec && !p.cover && !r.finished && !inReview(r.asset_id)) {
     if (r.filed_roll === "a" || r.filed_roll === "b") roll = r.filed_roll;
     else if (r.hearing) return null;
-    else roll = decideRoll(rollFromSpeech(p.duration, !!p.acodec, r.segments ? (JSON.parse(r.segments) as Segment[]) : null), r.ai);
+    else roll = decideRoll(rollFromSpeech(p.duration, mayHaveAudio(p), r.segments ? (JSON.parse(r.segments) as Segment[]) : null), r.ai);
   }
   db.prepare("UPDATE assets SET roll = ? WHERE id = ?").run(roll, r.asset_id);
   return roll;
@@ -121,7 +121,9 @@ export async function sortUnsorted(db: DatabaseSync = libraryDb()): Promise<numb
       const rows = db
         .prepare(
           `SELECT a.id, a.current_version_id AS v FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-           WHERE a.kind = 'video' AND a.roll IS NULL AND v.probe IS NOT NULL AND a.id > ? ORDER BY a.id LIMIT 200`,
+           WHERE a.kind = 'video' AND v.probe IS NOT NULL AND a.id > ?
+             AND (a.roll IS NULL OR (a.filed_roll IS NULL AND a.roll = 'b' AND json_extract(v.probe, '$.vcodec') = 'mac' AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '' AND IFNULL(json_extract(v.probe, '$.format'), '') = ''))
+           ORDER BY a.id LIMIT 200`,
         )
         .all(after) as { id: string; v: string }[];
       if (!rows.length) return n;

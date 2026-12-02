@@ -8,7 +8,7 @@ import { WORK_V, type LibraryPackage, type LibraryResult, type LibraryTranscript
 import { env } from "../lib/env";
 import { sha256File } from "../lib/uploads";
 import { fingerprint } from "../library/fingerprint";
-import { looksLikeSong, probe, type ProbeSummary } from "../library/media/probe";
+import { isMacPlaceholderProbe, looksLikeSong, mayHaveAudio, probe, type ProbeSummary } from "../library/media/probe";
 import { farApart, isUnplayable, makeProxy, wantsProxy, type Keyed } from "../library/media/proxy";
 import { makeSprite } from "../library/media/sprite";
 import { makeThumb } from "../library/media/thumb";
@@ -117,7 +117,7 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
     const far = farApart(p);
     return { files: (await makeProxy(src, out("proxy.mp4"), !!p.cover || !p.vcodec, lib.proxy?.quality, far ? 0 : p.duration, far || isUnplayable(p))) ? { proxy: out("proxy.mp4") } : {} };
   }
-  if (kind === "wave") return { files: { wave: (await makeWave(src, out("wave.json"), !!p.acodec), out("wave.json")) } };
+  if (kind === "wave") return { files: { wave: (await makeWave(src, out("wave.json"), mayHaveAudio(p)), out("wave.json")) } };
   if (kind === "sprite") return { files: { sprite: (await makeSprite(src, out("sprite.jpg"), p.duration, p.turn), out("sprite.jpg")) } };
   if (kind === "fingerprint") return { files: {}, fingerprint: JSON.stringify(await fingerprint(src)) };
   if (kind === "transcribe" && hear) {
@@ -125,7 +125,8 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
     const wav = lib.audio !== "m4a";
     const sound = out(wav ? "sound.wav" : "sound.m4a");
     await cutSound(sound, src, soundArgs(wav));
-    return { files: {}, transcript: await hear(sound) };
+    const realProbe = isMacPlaceholderProbe(p) ? await probe(src).catch(() => undefined) : undefined;
+    return { files: {}, transcript: await hear(sound), ...(realProbe ? { probe: realProbe as unknown as Record<string, unknown> } : {}) };
   }
   throw new Error(`No library job ${kind} on this computer`);
 }

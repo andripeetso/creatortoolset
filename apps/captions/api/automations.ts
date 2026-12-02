@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { jobTurn, type AuthVars } from "./auth";
-import { chatBusy, chatOfTurn, isAdminHere, routeOf, runInChat, setRunEnded, toolsUrl } from "./assistant";
+import { aiOfTurn, chatBusy, chatOfTurn, hasTools, isAdminHere, routeOf, runInChat, setRunEnded, toolsUrl } from "./assistant";
 import { announceSoon } from "./lib/announce-soon";
 import { deviceName, isOnline } from "./lib/devices";
 import { env } from "./lib/env";
@@ -114,12 +114,12 @@ const view = (a: Automation, now = Date.now()) => {
 // what is missing, as Settings names it: the page shows it where New task would be, a task's row after "Skipped"
 const NO_AI = "Needs an AI provider";
 // a member's route never includes the team's AI (routeOf), and a member cannot add a computer for the team: say that instead
-const NO_AI_MEMBER = "Needs Claude Code on a computer";
-const NOT_CLAUDE = "Needs Claude Code";
+const NO_AI_MEMBER = "Needs an AI provider on a computer";
+const NO_TOOLS = "Needs an AI provider with tools";
 const AI_GONE = "AI provider not found or turned off";
 /** Why no task can run for this account, in plain words, or null. The page shows it before a task is built. */
 export const blockOf = (route: Route | null, admin = true): string | null =>
-  !route ? (admin ? NO_AI : NO_AI_MEMBER) : route.instance.driver !== "claude" ? NOT_CLAUDE : null;
+  !route ? (admin ? NO_AI : NO_AI_MEMBER) : !hasTools(route) ? NO_TOOLS : null;
 
 /**
  * Whether a task can run now: its route; `wait` when it can run later by itself (its computer is offline, its chat is
@@ -131,7 +131,7 @@ export function readiness(username: string, a: Automation): Readiness {
   const admin = isAdminHere(username);
   const route = routeOf(username, admin, a.ai);
   if (!route) return { skip: a.ai ? AI_GONE : admin ? NO_AI : NO_AI_MEMBER };
-  if (route.instance.driver !== "claude") return { skip: NOT_CLAUDE };
+  if (!hasTools(route)) return { skip: NO_TOOLS };
   const url = toolsUrl();
   if (!url) return { skip: "Needs the server's address (PUBLIC_ORIGIN, the server's own address, set in its settings)" };
   if (!isOnline(route.device)) return { wait: `${deviceName(route.device)} is offline` };
@@ -179,6 +179,7 @@ export async function runAutomation(username: string, a: Automation, ready: { ro
       preface: prefaceOf(a),
       // the run works in the task's workspace and is told its context, whatever the app has open then
       workspace: a.project,
+      ai: a.ai,
       fresh: a.destination !== "continue",
       route: ready.route,
       url: ready.url,
@@ -423,7 +424,8 @@ automationsApp.post("/", async (c) => {
   const turn = jobTurn(c.req.header("authorization"));
   const chat = turn ? chatOfTurn(username, turn) : null;
   const destination = fields.destination ?? (chat ? "continue" : "new_chat");
-  const ai = fields.ai === undefined ? routeOf(username, isAdminHere(username))?.selection : fields.ai;
+  const turnAi = aiOfTurn(username, turn);
+  const ai = fields.ai === undefined ? routeOf(username, isAdminHere(username), turnAi)?.selection : fields.ai;
   const now = Date.now();
   const a: Automation = {
     id: randomUUID(),
@@ -439,9 +441,9 @@ automationsApp.post("/", async (c) => {
     createdAt: now,
   };
   if (pastOnce(a, now)) return c.json({ error: PAST_ONCE }, 400);
-  // refused now rather than skipped at every run (readiness): the assistant on Codex has this route too
+  // refused now rather than skipped at every run (readiness): any tool-capable provider can run scheduled tasks
   const route = routeOf(username, isAdminHere(username), a.ai);
-  if (route && route.instance.driver !== "claude") return c.json({ error: NOT_CLAUDE }, 409);
+  if (route && !hasTools(route)) return c.json({ error: NO_TOOLS }, 409);
   writeAll(username, [...readAll(username), a]);
   return c.json(view(a), 201);
 });

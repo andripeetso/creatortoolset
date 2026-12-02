@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   creditBack,
   creditOut,
@@ -17,6 +18,13 @@ import type { LocalModel } from "../contracts/service-keys";
 import { PRICE_PER_MTOK } from "../contracts/model-prices";
 import { findUser, type SessionUser } from "./users";
 import { onComputer } from "./work/on-computer";
+
+/**
+ * Ambient AI selection for the current async execution (a chat turn's picked model propagated through MCP tool calls
+ * and background jobs it spawns). When set, `aiFor` and `completeVisionWithFallback` use it unless an explicit `own`
+ * selection overrides it.
+ */
+export const aiScope = new AsyncLocalStorage<Selection | undefined>();
 
 /**
  * Every AI call in the app. It goes to a provider (contracts/providers.ts: a coding-agent CLI on a Mac,
@@ -106,7 +114,7 @@ export function aiFor(who: Who, job: JobId, label: string, own?: Selection): Pro
   const role = typeof who === "string" ? findUser(who)?.role : who?.role;
   // nobody named: never the server's providers (background work names whose work it is)
   if (!name || role === "visitor") return { only: [], off: "This AI call names no account" };
-  const r = routeFor(name, role === "admin", job, own);
+  const r = routeFor(name, role === "admin", job, own ?? aiScope.getStore());
   if (!r) return onLocalModel(name, job, label) || onApiKey(name, job, label) || onBudget(name, job, label) || { only: [], off: "No AI for your account: add one in Settings → Providers, or your Anthropic key in Settings → API keys" };
   const { selection, instance } = r;
   return {

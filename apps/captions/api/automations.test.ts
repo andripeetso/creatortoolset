@@ -105,16 +105,29 @@ describe("scheduled tasks: REST, per account", () => {
     expect(on.nextRun).toBeGreaterThan(Date.now());
   });
 
-  it("an account whose AI is Codex is told when it makes a task that tasks run on Claude Code, not skipped at every run", async () => {
+  it("an account whose AI has no tools is told when it makes a task, while Codex and Antigravity are allowed", async () => {
     const { pairDevice } = await import("./lib/devices");
     const { saveSettings } = await import("./lib/providers");
     const { DEFAULT_SETTINGS } = await import("../contracts/providers");
     const erin = createUser("erin1", "password1");
     const mac = pairDevice("erin1", "Erin's Mac");
-    await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.device.id }], default: { instance: "codex", model: "gpt-x", effort: "high" } }, "erin1");
-    const r = await req({ auth: `Bearer ${newApiKey(erin, "full")}` }, "POST", "/automations", { schedule: everyHour, prompt: "p" });
+    await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "oc", driver: "opencode", name: "OpenCode", enabled: true, device: mac.device.id }], default: { instance: "oc", model: "oc-1", effort: "high" } }, "erin1");
+    const auth = `Bearer ${newApiKey(erin, "full")}`;
+    const r = await req({ auth }, "POST", "/automations", { schedule: everyHour, prompt: "p" });
     expect(r.status).toBe(409);
-    expect((await json(r)).error).toBe("Needs Claude Code");
+    expect((await json(r)).error).toBe("Needs an AI provider with tools");
+    await saveSettings({
+      ...structuredClone(DEFAULT_SETTINGS),
+      instances: [
+        { id: "codex", driver: "codex", name: "Codex", enabled: true, device: mac.device.id },
+        { id: "ag", driver: "antigravity", name: "Antigravity", enabled: true, device: mac.device.id },
+      ],
+      default: { instance: "codex", model: "gpt-x", effort: "high" },
+    }, "erin1");
+    expect((await req({ auth }, "POST", "/automations", { schedule: everyHour, prompt: "p", enabled: false })).status).toBe(201);
+    const ag = await req({ auth }, "POST", "/automations", { schedule: everyHour, prompt: "p", enabled: false, ai: { instance: "ag", model: "gemini-4-neon", effort: "high" } });
+    expect(ag.status).toBe(201);
+    expect((await json(ag)).ai).toEqual({ instance: "ag", model: "gemini-4-neon", effort: "high" });
   });
 
   it("keeps the AI it is given, and switching to a new chat each run forgets its chat", async () => {
@@ -310,10 +323,10 @@ describe("the scheduler", () => {
     expect(told).toContain("bobby automations"); // the open Settings page shows the skip without a reload
   });
 
-  it("says what is missing when no task can run: an AI provider, and for a team member Claude Code on a computer", async () => {
+  it("says what is missing when no task can run: an AI provider, and for a team member an AI provider on a computer", async () => {
     expect((await json(await req("bob", "GET", "/automations"))).blocked).toBe("Needs an AI provider");
     expect(blockOf(null, true)).toBe("Needs an AI provider");
-    expect(blockOf(null, false)).toBe("Needs Claude Code on a computer");
+    expect(blockOf(null, false)).toBe("Needs an AI provider on a computer");
   });
 });
 

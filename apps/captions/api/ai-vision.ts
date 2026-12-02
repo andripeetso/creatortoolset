@@ -2,6 +2,7 @@ import { creditBack } from "./credits";
 import {
   AiProviderError,
   aiFor,
+  aiScope,
   anyAiConfigured,
   anthropicParams,
   apiUsage,
@@ -15,7 +16,7 @@ import {
   serverAnswer,
   wrapFetchError,
 } from "./ai-complete";
-import type { JobId } from "../contracts/providers";
+import type { JobId, Selection } from "../contracts/providers";
 import { recordService } from "./lib/service-usage";
 import { recordUsage } from "./lib/mac-claude";
 import { addSpend } from "./lib/workspaces";
@@ -48,8 +49,9 @@ export async function completeVisionWithFallback<T>(
    * `label`: what the usage tally counts it as. `background`: nobody waits on it, so it queues behind what a person does.
    * `preferKey`: the account's own Anthropic key first, when it has one (bulk work: many at once, where a provider runs two).
    * `job`: whose provider answers (the Analyzer's unless said: the AI Editor's cards run as "editor").
+   * `ai`: an explicit model selection (e.g. from a chat or edit), overriding preferKey and default job routing.
    */
-  opts: { label?: string; background?: boolean; preferKey?: boolean; job?: JobId } = {},
+  opts: { label?: string; background?: boolean; preferKey?: boolean; job?: JobId; ai?: Selection } = {},
 ): Promise<{ value: T; provider: string }> {
   if (!images.length) throw new AiProviderError("No image to analyze", "FAILED", false);
   // on a computer: the server reads the pictures on the job's own route (work/serve.ts); the answer is parsed here
@@ -60,7 +62,8 @@ export async function completeVisionWithFallback<T>(
   const label = opts.label ?? "Image reading";
   const name = typeof who === "string" ? who : who?.username;
   const job = opts.job ?? "analyzer";
-  const picked = (opts.preferKey && name && onApiKey(name, job, label)) || aiFor(who, job, label);
+  const own = opts.ai ?? aiScope.getStore();
+  const picked = (!own && opts.preferKey && name && onApiKey(name, job, label)) || aiFor(who, job, label, own);
   // a local model answers text only: pictures go to the account's own Anthropic key when it has one, never to the local address
   const route = picked.localModel
     ? (name && onApiKey(name, job, label)) || { only: [], off: "A local model answers text only. To read pictures, connect your AI in Settings → Providers or add your Anthropic key in Settings → API keys" }

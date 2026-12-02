@@ -138,6 +138,7 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
   let shot = 0;
   let punchState = 0;
   let heldSince = 0;
+  let prev = null as { picSrc: string; picEnd: number; audioSrc: string } | null;
   for (const [k, { line, take }] of i.plan.lines.entries()) {
     const a = byN.get(take.first);
     const b = byN.get(take.last);
@@ -156,27 +157,41 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
     tl.markers.push({ rec, name: line, color: "BLUE", note: text.get(line) ?? "" });
     const roll = i.rolls?.[a.src];
     let firstInLine = true;
-    for (const [s, e] of cut.segments) {
+    for (const [rawS, e] of cut.segments) {
+      const rawLen = Math.round(((e - rawS) * fps) / src.fps);
+      if (rawLen <= 0) continue;
+      // every other line on the second camera (a new line, a new angle; inside a line punch-ins hide longer cuts), its
+      // separate mic under the picture: each where it holds this stretch
+      const rawAngle = k % 2 ? along(roll?.angles?.[0], rawS, rawLen, src, fps, i.sources) : null;
+      const rawMic = along(roll?.mic, rawS, rawLen, src, fps, i.sources);
+      const last: { picSrc: string; picEnd: number; audioSrc: string } | null = prev;
+      const continuous: boolean =
+        firstInLine &&
+        last !== null &&
+        !rawAngle &&
+        a.src === last.picSrc &&
+        (rawMic?.src ?? a.src) === last.audioSrc &&
+        Math.abs(rawS - last.picEnd) <= Math.round(0.25 * src.fps);
+      const s: number = continuous && last ? last.picEnd : rawS;
       const len = Math.round(((e - s) * fps) / src.fps);
       if (len <= 0) continue;
-      // toggle punch-in on a new script line, or on an internal pause cut once the current framing has held for PUNCH_HOLD_S
-      if (shot > 0 && (firstInLine || (rec - heldSince) / fps >= PUNCH_HOLD_S)) {
+      // toggle punch-in on a new script line (unless continuing the same take seamlessly), or on an internal pause cut once the current framing has held for PUNCH_HOLD_S
+      if (shot > 0 && (firstInLine ? !continuous : (rec - heldSince) / fps >= PUNCH_HOLD_S)) {
         punchState ^= 1;
         heldSince = rec;
       }
       firstInLine = false;
       const link = `c${shot + 1}`;
-      // every other line on the second camera (a new line, a new angle; inside a line punch-ins hide longer cuts), its
-      // separate mic under the picture: each where it holds this stretch
-      const angle = k % 2 ? along(roll?.angles?.[0], s, len, src, fps, i.sources) : null;
-      const mic = along(roll?.mic, s, len, src, fps, i.sources);
-      const pic = angle ?? { src: a.src, in: s };
+      const angle = continuous ? null : rawAngle;
+      const mic: { src: string; in: number } | null = continuous ? along(roll?.mic, s, len, src, fps, i.sources) : rawMic;
+      const pic: { src: string; in: number } = angle ?? { src: a.src, in: s };
       const ps = i.sources[pic.src]!;
       tl.sources[pic.src] = ps;
       if (mic) tl.sources[mic.src] = i.sources[mic.src]!;
       // a take with no picture (a voice recording) has nothing to punch in on
       tl.tracks.V1.items.push({ ...pic, len, rec, link, ...(ps.w ? framingOf(punchState, ps, W, H, i.punch, i.eyeline[pic.src] ?? DEFAULT_EYELINE) : {}) });
       tl.tracks.A1.items.push({ ...(mic ?? { src: a.src, in: s }), len, rec, link });
+      prev = { picSrc: pic.src, picEnd: pic.src === a.src ? e : pic.in + Math.round((len / fps) * ps.fps), audioSrc: (mic ?? { src: a.src }).src };
       rec += len;
       shot++;
     }

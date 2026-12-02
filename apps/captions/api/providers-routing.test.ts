@@ -111,3 +111,32 @@ describe("Media Library descriptions", () => {
     expect(routeFor("jordan", false, "library")?.instance.id).toBe("claude_a");
   });
 });
+
+describe("chat-picked model scope", () => {
+  it("routeFor honors an explicit workspace instance even when the user also has personal settings, and aiScope overrides every job", async () => {
+    const { aiScope } = await import("./ai-complete");
+    const ag = { id: "ag_alex", driver: "antigravity" as const, name: "Antigravity", enabled: true, device: alexMac };
+    await saveSettings({
+      instances: [instance("claude_alex", alexMac), ag],
+      default: { instance: "claude_alex", model: "claude-opus-5-5", effort: "high" },
+      jobs: { editor: { instance: "claude_alex", model: "claude-sonnet-5-5", effort: "medium" } },
+    });
+    await saveSettings(
+      { instances: [instance("claude_own", alexMac)], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" }, jobs: {} },
+      "alex",
+    );
+    const picked = { instance: "ag_alex", model: "gemini-4-neon", effort: "high" as const };
+    // Direct explicit pick resolves the workspace Antigravity instance instead of being shadowed by ownSettings
+    expect(routeFor("alex", true, "editor", picked)).toMatchObject({ scope: "workspace", instance: { id: "ag_alex", driver: "antigravity" }, selection: { model: "gemini-4-neon" } });
+    // Inside aiScope, every job runs on the chat-picked model; outside, normal settings apply
+    expect(aiFor({ username: "alex", role: "admin" }, "editor", "AI Editor").mac?.provider?.instance).toBe("claude_own");
+    aiScope.run(picked, () => {
+      for (const job of ["editor", "workshop", "notes", "analyzer"] as const) {
+        const opts = aiFor({ username: "alex", role: "admin" }, job, "Chat task");
+        expect(opts.mac?.provider?.instance).toBe("ag_alex");
+        expect(opts.mac?.provider?.model).toBe("gemini-4-neon");
+      }
+    });
+    expect(aiFor({ username: "alex", role: "admin" }, "editor", "AI Editor").mac?.provider?.instance).toBe("claude_own");
+  });
+});

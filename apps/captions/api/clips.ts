@@ -17,10 +17,12 @@ import {
 } from "./lib/uploads";
 import {
   AiProviderError,
+  aiScope,
   anyAiConfigured,
   completeWithFallback,
   aiFor,
 } from "./ai-complete";
+import type { Selection } from "../contracts/providers";
 import { deviceStatus, deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import { env } from "./lib/env";
@@ -92,11 +94,13 @@ async function finishUpload(
   if (!st.size) throw new Error("Empty recording");
   // in the workspace it was made in (the window's, or the chat's for one dropped in the assistant)
   const projectId = await currentWorkspaceId(user);
+  const ai = aiScope.getStore();
   const meta: Meta = {
     id,
     name,
     owner,
     ...(projectId ? { projectId } : {}),
+    ...(ai ? { ai } : {}),
     duration: 0,
     bytes: st.size,
     mime,
@@ -162,6 +166,8 @@ interface Meta {
   owner?: string;
   /** the workspace it was made in; absent on one from before workspaces (the first brand's) */
   projectId?: string;
+  /** the chat's picked AI model when this note was created from chat mode */
+  ai?: Selection;
   duration: number;
   bytes: number;
   mime: string;
@@ -597,7 +603,7 @@ async function generateBlock(
   }
   const words = await loadWords(meta.id);
   if (!words.length) throw new Error("Needs a transcript");
-  const ai = aiFor(meta.owner, "notes", "Video Notes");
+  const ai = aiFor(meta.owner, "notes", "Video Notes", aiScope.getStore() ?? meta.ai);
   const user = await noteMaterial(meta, words);
 
   if (kind === "summary") {
@@ -726,7 +732,7 @@ export async function noteFiled(id: string, made: NoteMade, files: Record<string
   if (active.get(id) !== meta) return void (await rm(wavPath(id), { force: true }).catch(() => {}));
   const user = ownerSession(meta);
   if (!user) return noteFailed(id, "The note's account is gone");
-  void noteText(meta, user, !!files.sound);
+  void (meta.ai ? aiScope.run(meta.ai, () => noteText(meta, user, !!files.sound)) : noteText(meta, user, !!files.sound));
 }
 
 /** The task failed for good: the note shows why. */
@@ -1311,7 +1317,9 @@ clipsApp.post("/:id/cleanup", async (c) => {
     return c.json({ error: "No transcript to clean" }, 400);
   }
   try {
-    const cleaned = await cleanupTranscriptWords(file.words, meta.owner ?? user.username);
+    const cleaned = await aiScope.run(aiScope.getStore() ?? meta.ai, () =>
+      cleanupTranscriptWords(file.words, meta.owner ?? user.username),
+    );
     const original = file.originalWords ?? file.words;
     const changed =
       cleaned.length !== file.words.length ||

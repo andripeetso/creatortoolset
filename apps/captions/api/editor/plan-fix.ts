@@ -2,7 +2,7 @@ import type { Critique, EditPlan, FootageIndex, IndexShot, IndexSource, PlanShot
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { timelineOf } from "../library/timeline";
 import { NeedsKey, wordsOf } from "../library/transcribe";
 import { styles } from "./generate";
@@ -113,7 +113,7 @@ async function buildFixIndex(edit: EditMeta, saved: PlannedVersion): Promise<{ i
       w,
       h,
       speech,
-      sound: p ? !!p.acodec : true,
+      sound: p ? mayHaveAudio(p) : true,
       shots: usableShots,
       ...(timeline.length ? { timeline } : {}),
       ...(typeof p?.capturedAt === "number" && Number.isFinite(p.capturedAt) ? { capturedAt: p.capturedAt } : {}),

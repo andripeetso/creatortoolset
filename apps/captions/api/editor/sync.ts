@@ -120,9 +120,15 @@ function percentile(sorted: number[], p: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
 }
 
+/** Minimum normalized cross-correlation score for a window match (and for cached pairs in rollsOf). */
+export const MIN_SCORE = 0.25;
+/** Minimum peak-to-background-RMS ratio so broadband/ambient noise or repeated takes cannot produce flat false peaks. */
+const MIN_SHARPNESS = 6;
+
 /**
  * Where `a`'s sound sits in `b`, or null. The shorter file's windows are correlated against the longer one in one
- * FFT pass each; at least 3 of 5 windows must land within 50 ms of one another, so agreement decides, not the score.
+ * FFT pass each using normalized cross-correlation; at least 3 of 5 windows must exceed MIN_SCORE, stand clearly above
+ * the background correlation floor (MIN_SHARPNESS), and agree on the offset within 50 ms.
  * Band-passed to 100-4000 Hz, the speech band, before matching.
  */
 export async function matchPair(a: string, b: string, signal?: AbortSignal): Promise<PairMatch | null> {
@@ -139,10 +145,19 @@ export async function matchPair(a: string, b: string, signal?: AbortSignal): Pro
   const FBi = new Float64Array(n);
   FBr.set(B);
   fft(FBr, FBi, false);
+  // prefix sums of B^2 so every lag's window energy is O(1) and argmax searches true normalized correlation
+  const B2 = new Float64Array(B.length + 1);
+  for (let i = 0; i < B.length; i++) B2[i + 1] = B2[i]! + B[i]! * B[i]!;
+  const maxLag = B.length - win;
+  const exclude = Math.round(AGREE_S * SYNC_RATE);
+  const norm = new Float64Array(maxLag + 1);
   const hits: { o: number; score: number }[] = [];
   for (let k = 0; k < WINDOWS; k++) {
     const s = Math.max(0, Math.floor((A.length * (k + 1)) / (WINDOWS + 1) - win / 2));
     const c = A.subarray(s, s + win);
+    let cn = 0;
+    for (let j = 0; j < win; j++) cn += c[j]! * c[j]!;
+    if (cn <= 1e-9) continue;
     // circular cross-correlation: corr[lag] = sum over j of B[lag + j] * c[j]
     const cr = new Float64Array(n);
     const ci = new Float64Array(n);
@@ -154,17 +169,31 @@ export async function matchPair(a: string, b: string, signal?: AbortSignal): Pro
       cr[i] = r;
     }
     fft(cr, ci, true);
-    let pos = 0;
-    for (let lag = 1; lag <= B.length - win; lag++) if (cr[lag]! > cr[pos]!) pos = lag;
-    let cn = 0;
-    let bn = 0;
-    for (let j = 0; j < win; j++) {
-      cn += c[j]! * c[j]!;
-      bn += B[pos + j]! * B[pos + j]!;
+    let pos = -1;
+    let bestScore = -Infinity;
+    for (let lag = 0; lag <= maxLag; lag++) {
+      const bn = B2[lag + win]! - B2[lag]!;
+      const sc = bn > 1e-9 ? cr[lag]! / Math.sqrt(cn * bn) : 0;
+      norm[lag] = sc;
+      if (sc > bestScore) {
+        bestScore = sc;
+        pos = lag;
+      }
     }
-    const score = cr[pos]! / (Math.sqrt(cn) * Math.sqrt(bn) + 1e-9);
-    hits.push({ o: (pos - s) / SYNC_RATE, score });
+    if (pos < 0 || bestScore < MIN_SCORE) continue;
+    let bgSq = 0;
+    let bgN = 0;
+    for (let lag = 0; lag <= maxLag; lag++) {
+      if (Math.abs(lag - pos) <= exclude) continue;
+      const v = norm[lag]!;
+      bgSq += v * v;
+      bgN++;
+    }
+    const bgRms = bgN > 0 ? Math.sqrt(bgSq / bgN) : 0;
+    if (bgRms > 0 && bestScore / bgRms < MIN_SHARPNESS) continue;
+    hits.push({ o: (pos - s) / SYNC_RATE, score: bestScore });
   }
+  if (hits.length < MIN_AGREE) return null;
   const agreeing = (h: { o: number }) => hits.filter((g) => Math.abs(g.o - h.o) <= AGREE_S).length;
   const best = hits.reduce((x, h) => (agreeing(h) > agreeing(x) ? h : x));
   const agree = hits.filter((h) => Math.abs(h.o - best.o) <= AGREE_S);
@@ -280,7 +309,7 @@ export function rollsOf(srcs: PairSource[], matched: Record<string, PairMatch | 
   const under = new Set<string>();
   for (const [a, b] of pairsToTry(srcs)) {
     const m = matched[`${a}~${b}`];
-    if (!m || under.has(a)) continue;
+    if (!m || m.score < MIN_SCORE || under.has(a)) continue;
     const r = rolls[a] ?? {};
     if (!srcs.find((s) => s.id === b)!.picture) {
       if (r.mic) continue;

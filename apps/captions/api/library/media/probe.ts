@@ -86,6 +86,17 @@ const SONG_TITLE = /\bofficial (music )?video\b|\bofficial audio\b|\blyric video
 /** A song, by its file's tags or its name: music, so it gets no transcript, description or duplicate check (worker.ts). */
 export const looksLikeSong = (title: string, p: ProbeSummary) => !!p.song || SONG_TITLE.test(title);
 
+/**
+ * Placeholder probe written when a file stays on a Mac without ffprobe metadata yet (library/on-mac.ts, library/held.ts):
+ * `vcodec: "mac"`, empty `format`, empty `acodec`. Not a real probe, so empty `acodec` does NOT mean silent.
+ */
+export const isMacPlaceholderProbe = (p: Pick<ProbeSummary, "vcodec" | "acodec" | "format"> | null | undefined): boolean =>
+  !!p && p.vcodec === "mac" && !p.format && !p.acodec;
+
+/** Whether a probed clip may carry audio: true when `acodec` is known or the probe is a Mac placeholder not yet ffprobed. */
+export const mayHaveAudio = (p: Pick<ProbeSummary, "vcodec" | "acodec" | "format"> | null | undefined): boolean =>
+  !!p && (!!p.acodec || isMacPlaceholderProbe(p));
+
 /** Reads an EBML file's DocType ("matroska" or "webm") from its header; null when it is neither. */
 export async function ebmlDocType(file: string): Promise<"matroska" | "webm" | null> {
   const f = await open(file, "r").catch(() => null);

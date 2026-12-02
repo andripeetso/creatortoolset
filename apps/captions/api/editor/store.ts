@@ -33,6 +33,8 @@ import { pluginsOffIn } from "../lib/plugin-workspaces";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { findUser, pictureOf, shownName, type SessionUser } from "../users";
 import { tallyInto, type Tally } from "../lib/mac-claude";
+import type { Selection } from "../../contracts/providers";
+import { aiScope } from "../ai-complete";
 import type { PairMatch, Roll } from "./sync";
 
 /**
@@ -68,6 +70,8 @@ export interface EditMeta extends EditBrief {
   feedback?: EditFeedback[];
   /** the person said to cut now (editor_run now): the plan takes the files the Media Library has ready and names the rest */
   now?: boolean;
+  /** the chat's picked AI model when the edit was created or last run from chat mode */
+  ai?: Selection;
   /** by version name: the name the person gave it and when it was deleted on the project page (PATCH versions/:name) */
   marks?: Record<string, VersionMark>;
   trashedAt?: number;
@@ -781,6 +785,7 @@ export async function createEdit(username: string, body: Record<string, unknown>
     ...brief,
     flags: { ...defaultFlags(), ...brief.flags },
     ...byToolAfter(undefined, brief, tool),
+    ...(aiScope.getStore() ? { ai: aiScope.getStore() } : {}),
   };
   mkdirSync(path.dirname(fileOf(e.id)), { recursive: true });
   await saveEdit(e);

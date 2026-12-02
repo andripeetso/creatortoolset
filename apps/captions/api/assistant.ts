@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AuthVars } from "./auth";
 import type { SessionUser } from "./users";
-import { aiFor, completeWithFallback } from "./ai-complete";
+import { aiFor, aiScope, completeWithFallback } from "./ai-complete";
 import { cleanTitle, sourceOf, TITLE_SYSTEM, titlePrompt, type TitleSource } from "./lib/chat-title";
 import { findUser } from "./users";
 import { jobTurn, mintJobToken, revokeJobTokens, touchJobTokens } from "./auth";
@@ -1095,7 +1095,7 @@ export const routeOf = (username: string, admin: boolean, ai?: Selection): Route
 const providerOf = (route: Route | null): AssistantProvider => (!route ? "none" : route.instance.driver === "claude" ? "claude" : "other");
 /** Claude Code, Codex, Gemini CLI, Grok and Antigravity run with this server's MCP tools (under a job token); the others answer from the message. */
 const TOOL_DRIVERS: string[] = ["claude", "codex", "gemini", "grok", "antigravity"];
-const hasTools = (route: Route | null) => !!route && TOOL_DRIVERS.includes(route.instance.driver);
+export const hasTools = (route: Route | null) => !!route && TOOL_DRIVERS.includes(route.instance.driver);
 
 /**
  * The open chat's view (the dock), or with `chat` that chat's (GET /chats/:id): its messages, and the key box only when
@@ -1249,6 +1249,10 @@ async function workspaceNow(username: string, find: () => Chat | null | undefine
 /** The workspace of the chat a reply is written in, as it is now (above), for its tools (mcp.ts) and what it is told; none for a reply that is not in a chat. */
 export const workspaceOfTurn = async (username: string, turn: string | null): Promise<string | undefined> =>
   turn ? workspaceNow(username, () => chatWithTurn(username, turn)) : undefined;
+
+/** The AI picked for the chat a reply is written in, for its tools (mcp.ts) and scheduled tasks (automations.ts). */
+export const aiOfTurn = (username: string, turn: string | null): Selection | undefined =>
+  turn ? chatWithTurn(username, turn)?.ai : undefined;
 
 // a reply that switches workspace (workshop_set_project) takes its chat along: its next tools work there
 onChatMoves((username, turn, id) => {
@@ -2138,12 +2142,12 @@ export function chatBusy(username: string, chat: string | undefined): boolean {
  */
 export async function runInChat(
   username: string,
-  o: { chat?: string; task: { id: string; name: string }; prompt: string; preface: string; fresh: boolean; route: Route; url: string; workspace?: string; cancel?: AbortSignal },
+  o: { chat?: string; task: { id: string; name: string }; prompt: string; preface: string; fresh: boolean; route: Route; url: string; workspace?: string; ai?: Selection; cancel?: AbortSignal },
 ): Promise<{ chat: string; text: string }> {
   const conv = load(username);
   let chat = chatOf(conv, o.chat);
   if (!chat) {
-    chat = { id: randomUUID(), messages: [], title: o.task.name, task: o.task.id };
+    chat = { id: randomUUID(), messages: [], title: o.task.name, task: o.task.id, ...(o.ai ? { ai: o.ai } : {}) };
     keepPast(username, conv, [chat, ...(conv.past ?? [])]);
   }
   // a new chat is the task's workspace's; one it continues stays where it is (a task never moves a chat)
@@ -2890,13 +2894,16 @@ assistantApp.post("/confirms/:id", async (c) => {
   else {
     answering.add(id);
     try {
-      // in the workspace of the chat it was asked in, as the reply's own calls were, while the account can still open it
-      const ws = await workspaceNow(u.username, () => {
+      // in the workspace and AI of the chat it was asked in, as the reply's own calls were, while the account can still open it
+      const findChat = () => {
         const v = load(u.username);
         return [v as Chat, ...(v.past ?? [])].find((x) => x.messages.some((m) => m.confirms?.some((y) => y.id === id)));
-      });
+      };
+      const ws = await workspaceNow(u.username, findChat);
+      const chatAi = findChat()?.ai;
       const run = () => confirmRunner!(u, c.req.raw.headers, publicOrigin(c), call.tool, call.args);
-      const r = await (ws ? workspaceScope.run({ id: ws }, run) : run());
+      const inAi = () => (chatAi ? aiScope.run(chatAi, run) : run());
+      const r = await (ws ? workspaceScope.run({ id: ws }, inAi) : inAi());
       Object.assign(q, { status: r.ok ? "done" : "failed", result: r.text.replace(/\s+/g, " ").trim().slice(0, 300) });
     } finally {
       answering.delete(id);

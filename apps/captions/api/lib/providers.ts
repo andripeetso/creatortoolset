@@ -438,6 +438,10 @@ function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, ow
  */
 export function routeFor(name: string | undefined, admin: boolean, job: JobId, own?: Selection): Route | null {
   if (!name) return null;
+  if (own) {
+    const chosen = routeForInstance(name, admin, job, own);
+    if (chosen?.instance.id === own.instance) return chosen;
+  }
   const mine = ownSettings(name);
   const r = mine && pick(name, mine, job, own);
   if (r) return r;

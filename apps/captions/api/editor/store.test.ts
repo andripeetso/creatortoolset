@@ -83,3 +83,15 @@ describe("why a step failed, as a person reads it", () => {
     expect(plainWhy(null)).toBeNull();
   });
 });
+
+describe("chat-picked AI on edits", () => {
+  it("createEdit records the active aiScope selection on the edit, and leaves it unset outside a scope", async () => {
+    const { aiScope } = await import("../ai-complete");
+    const { createEdit, readEdit } = await import("./store");
+    const picked = { instance: "ag_alex", model: "gemini-4-neon", effort: "high" as const };
+    const fromChat = await aiScope.run(picked, () => createEdit("alex", { name: "Chat cut" }, false, undefined, "alex"));
+    expect(readEdit(fromChat!.id)?.ai).toEqual(picked);
+    const plain = await createEdit("alex", { name: "Plain cut" }, false, undefined, "alex");
+    expect(readEdit(plain!.id)?.ai).toBeUndefined();
+  });
+});

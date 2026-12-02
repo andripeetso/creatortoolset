@@ -72,6 +72,16 @@ describe("matchPair", () => {
     const a = wav("other.wav", [noise(2, 20)]);
     expect(await matchPair(a, b)).toBeNull();
   });
+
+  it("rejects separate retakes that share a brief loud burst or speech cadence", async () => {
+    // Two separate takes with independent audio plus a brief identical clap/burst in the middle
+    const take1 = noise(10, 20).map((v) => v * 0.15);
+    const take2 = noise(11, 20).map((v) => v * 0.15);
+    const burst = noise(12, 0.2).map((v) => v * 0.9);
+    take1.set(burst, 5 * SYNC_RATE);
+    take2.set(burst, 11 * SYNC_RATE);
+    expect(await matchPair(wav("retake1.wav", [take1]), wav("retake2.wav", [take2]))).toBeNull();
+  });
 });
 
 describe("voiceChannel", () => {
@@ -126,5 +136,7 @@ describe("rolls: a camera take with its separate mic and second camera", () => {
     expect(rollsOf(srcs, {})).toEqual({ rolls: {}, under: new Set() });
     // one long mic under two camera takes: each plays it at its own moment
     expect(rollsOf(srcs, { "cam~mic": m(12.5), "far~mic": m(300) }).rolls).toEqual({ cam: { mic: { id: "mic", offset_s: 12.5 } }, far: { mic: { id: "mic", offset_s: 300 } } });
+    // weak cached scores from older sync runs (below MIN_SCORE) are ignored instead of falsely pairing cameras
+    expect(rollsOf(srcs, { "cam~osmo": { offset_s: 1.2, score: 0.14 } })).toEqual({ rolls: {}, under: new Set() });
   });
 });

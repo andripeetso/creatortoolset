@@ -775,7 +775,7 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     const stills = STILLS.flatMap((s) => (sent[s] ? [sent[s]] : []));
     const files = Object.fromEntries(Object.entries(sent).filter(([f]) => !STILLS.includes(f))) as Partial<Record<DerivedFile, string>>;
     const probes = job.kind === "send" || job.kind === "probe";
-    const probe = probes && r.probe && typeof r.probe === "object" ? (r.probe as unknown as ProbeSummary) : undefined;
+    const probe = (probes || job.kind === "transcribe") && r.probe && typeof r.probe === "object" ? (r.probe as unknown as ProbeSummary) : undefined;
     const fingerprint = (job.kind === "fingerprint" || job.kind === "send") && typeof r.fingerprint === "string" && r.fingerprint.length < 1_000_000 ? r.fingerprint : undefined;
     const hex = (x: unknown) => (typeof x === "string" && /^[0-9a-f]{64}$/.test(x) ? x : undefined);
     const sha256 = job.kind === "send" ? hex(r.sha256) : undefined;

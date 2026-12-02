@@ -14,7 +14,8 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { sessionOf, type AuthVars } from "./auth";
 import { sendFile } from "./lib/send-file";
-import { aiFor, anyAiConfigured, completeWithFallback, AiProviderError } from "./ai-complete";
+import { aiFor, aiScope, anyAiConfigured, completeWithFallback, AiProviderError } from "./ai-complete";
+import type { Selection } from "../contracts/providers";
 import type { MacUsage } from "./lib/mac-claude";
 import {
   anyVisionConfigured,
@@ -309,6 +310,7 @@ interface TranscriptWord {
 const active = new Map<string, PostMeta>();
 const aborts = new Map<string, AbortController>();
 const jobUsers = new Map<string, SessionUser>();
+const jobAi = new Map<string, Selection>();
 const jobKinds = new Map<string, JobType[]>();
 const accountJobKinds = new Map<string, AccountJobType[]>();
 const accountJobOpts = new Map<string, { count?: number; more?: boolean }>();
@@ -2615,6 +2617,13 @@ function enqueue(
 ): void {
   active.set(meta.id, meta);
   jobUsers.set(meta.id, user);
+  const ai = aiScope.getStore() ?? meta.ai;
+  if (ai) {
+    meta.ai = ai;
+    jobAi.set(meta.id, ai);
+  } else {
+    jobAi.delete(meta.id);
+  }
   const expanded = expandJobs(jobs);
   jobKinds.set(meta.id, expanded);
   jobOpts.set(meta.id, opts);
@@ -2639,6 +2648,9 @@ export function enqueueAccount(
 ): void {
   accountActive.set(meta.id, meta);
   jobUsers.set(`a:${meta.id}`, user);
+  const ai = aiScope.getStore();
+  if (ai) jobAi.set(`a:${meta.id}`, ai);
+  else jobAi.delete(`a:${meta.id}`);
   accountJobKinds.set(meta.id, jobs);
   accountJobOpts.set(meta.id, opts);
   meta.status = "processing";
@@ -2732,8 +2744,12 @@ function pump(): void {
     if (item.kind === "post" && !active.has(item.id)) continue;
     if (item.kind === "account" && !accountActive.has(item.id)) continue;
     running++;
-    const run = item.kind === "account" ? processAccount(item.id) : processPost(item.id);
+    const key = item.kind === "account" ? `a:${item.id}` : item.id;
+    const ai = jobAi.get(key) ?? (item.kind === "post" ? active.get(item.id)?.ai : undefined);
+    const start = () => (item.kind === "account" ? processAccount(item.id) : processPost(item.id));
+    const run = ai ? aiScope.run(ai, start) : start();
     void run.catch(() => {}).finally(() => {
+      if (!queue.some((q) => (q.kind === "account" ? `a:${q.id}` : q.id) === key)) jobAi.delete(key);
       running--;
       pump();
     });
@@ -2757,6 +2773,7 @@ function stopAccount(id: string): void {
   aborts.get(`a:${id}`)?.abort();
   aborts.delete(`a:${id}`);
   jobUsers.delete(`a:${id}`);
+  jobAi.delete(`a:${id}`);
   accountJobKinds.delete(id);
   accountJobOpts.delete(id);
   accountFollowUps.delete(id);

@@ -323,6 +323,8 @@ export interface PostMeta {
   owner?: string;
   /** Workspace project this research belongs to. Missing on older rows. */
   projectId?: string;
+  /** Chat's picked AI model when this post was queued from chat mode. */
+  ai?: import("../../../contracts/providers").Selection;
   status: PostStatus;
   step?: PostStep;
   /** 0..1 */

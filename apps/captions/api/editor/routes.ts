@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, type EditSlot, type EditStep, type EditSummary, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
+import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { picturesInChat } from "../assistant";
 import { libraryDb } from "../library/db";
@@ -20,7 +21,7 @@ import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { homeOf } from "../library/access";
 import { ensureLibraryProxies } from "../library/places";
 import { PLACES_MAX } from "../../contracts/places";
@@ -220,7 +221,7 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
     if (!probe) unread++;
     if (!row || !probe?.duration) continue;
-    ready.push({ id, src: sourceOf(id, row.title, probe), sound: !!probe.acodec });
+    ready.push({ id, src: sourceOf(id, row.title, probe), sound: mayHaveAudio(probe) });
   }
   const lead = ready.find((r) => r.src.w > 0)?.src ?? ready[0]?.src;
   const fps = lead?.fps || 25;
@@ -660,10 +661,11 @@ editorApp.post("/:id/run", async (c) => {
   const b = await body(c);
   const from = b.from ?? "analyze";
   if (!EDIT_STEPS.includes(from as EditStep)) return c.json({ error: "Unknown step", code: "invalid" }, 400);
+  const turnAi = aiScope.getStore();
   // now: cut from the footage the Media Library has ready and name the rest (plan.ts), for this run and until a run without it
-  if (!!b.now !== !!r.e.now) {
+  if (!!b.now !== !!r.e.now || (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai))) {
     const { now: _, ...rest } = r.e;
-    await saveEdit(b.now === true ? { ...rest, now: true } : rest);
+    await saveEdit({ ...(b.now === true ? { ...rest, now: true } : rest), ...(turnAi ? { ai: turnAi } : {}) });
   }
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:`, from as string, r.user, true, "edit_jobs");
   return c.json(viewFor(r, readEdit(r.e.id)!));
@@ -684,6 +686,11 @@ editorApp.post("/:id/feedback", async (c) => {
   if (text.length > EDIT_FEEDBACK_TEXT_MAX) return c.json({ error: `A note is ${EDIT_FEEDBACK_TEXT_MAX.toLocaleString("en-US")} characters at most`, code: "invalid" }, 400);
   const variant = newestDraft(r.e.id);
   await addFeedback(r.e.id, [{ at: Date.now(), from: "chat", by: c.get("user").username, ...(variant ? { variant } : {}), text }]);
+  const turnAi = aiScope.getStore();
+  if (turnAi) {
+    const cur = readEdit(r.e.id);
+    if (cur && JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
+  }
   const db = libraryDb();
   const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
   if (!busy) queueVersion(r.e, r.user);
@@ -704,6 +711,8 @@ editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
     | { version_id: string; kind: string }
     | undefined;
   if (!job) return notFound(c);
+  const turnAi = aiScope.getStore();
+  if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai)) await saveEdit({ ...r.e, ai: turnAi });
   // a failed or needs_key step starts again from zero; a queued, running or done one stays as it is
   enqueueJob(libraryDb(), r.e.workspaceId, job.version_id, job.kind, r.user, false, "edit_jobs");
   return c.json(viewFor(r));
@@ -732,6 +741,8 @@ editorApp.post("/:id/jobs", async (c) => {
   const vid = `${r.e.id}:${variant}`;
   // one step of an edit at a time, as Carry on and feedback wait: a preview of a cut still being drafted would be half of it
   if (db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id)) return c.json({ error: "This edit is still being made", code: "conflict" }, 409);
+  const turnAi = aiScope.getStore();
+  if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai)) await saveEdit({ ...r.e, ai: turnAi });
   // an edit in passes: a pass started here is recorded as the go would record it, so it is not offered again
   if (nextPass(r.e, variant) === kind) await markPasses(r.e.id, { [variant]: kind as Pass });
   enqueueJob(db, r.e.workspaceId, vid, kind, r.user, true, "edit_jobs");
@@ -1076,7 +1087,7 @@ editorApp.get("/:id/clips/:clip", async (c) => {
   const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
   const still = row?.kind === "image" && !!probe && probe.width > 0 && probe.height > 0;
   if (!row || (!probe?.duration && !still)) return c.json({ error: "This clip is not ready yet", code: "conflict" }, 409);
-  return c.json({ source: sourceOf(clip, row.title, probe!, row.kind), sound: still ? false : !!probe!.acodec });
+  return c.json({ source: sourceOf(clip, row.title, probe!, row.kind), sound: still ? false : mayHaveAudio(probe) });
 });
 
 /** The editor's sources' sound for Normalize and Lower Under Voice (sound.ts): `sources` are library version ids. */

@@ -16,7 +16,7 @@ import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
 import { samePicture } from "../library/look";
 import { PICTURE_FLOOR, pictureScores } from "../library/pictures";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { NeedsKey } from "../library/transcribe";
 import type { StepContext } from "./engine";
 import { fitted } from "./framing";
@@ -100,7 +100,7 @@ export function allBroll(edit: Pick<EditMeta, "sources" | "song" | "languages">)
   const langs = edit.languages?.length ? edit.languages : null;
   const q = libraryDb().prepare(
     `SELECT
-       a.filed_roll = 'b' OR (v.probe IS NOT NULL AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '') AS fixed,
+       a.filed_roll = 'b' OR (v.probe IS NOT NULL AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '' AND NOT (json_extract(v.probe, '$.vcodec') = 'mac' AND IFNULL(json_extract(v.probe, '$.format'), '') = '')) AS fixed,
        (SELECT t.language FROM transcripts t WHERE t.version_id = v.id) AS lang,
        EXISTS (SELECT 1 FROM transcripts t WHERE t.version_id = v.id) AS heard,
        EXISTS (SELECT 1 FROM descriptions d WHERE d.version_id = v.id AND d.source = 'ai' AND d.roll = 'b')
@@ -138,7 +138,7 @@ export function isPlanned(edit: EditMeta, sentences: Sentence[]): boolean {
   return !edit.sources.some((id) => {
     if (id === edit.song || isMusic(id)) return false;
     const p = JSON.parse((probe.get(id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null;
-    return speechShare(sentences.filter((s) => s.src === id), p?.acodec ? p.duration : 0) >= SPEECH_SHARE;
+    return speechShare(sentences.filter((s) => s.src === id), mayHaveAudio(p) ? p!.duration : 0) >= SPEECH_SHARE;
   });
 }
 
@@ -1537,7 +1537,7 @@ async function planContext(edit: EditMeta, actor: string, sentences: Sentence[],
   const probe = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
   for (const s of index.sources) {
     s.speech = s.dur > 0 && speechShare(sentences.filter((x) => x.src === s.id), s.dur) >= SPEECH_SHARE;
-    s.sound = !!(JSON.parse((probe.get(s.id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null)?.acodec;
+    s.sound = mayHaveAudio(JSON.parse((probe.get(s.id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null);
   }
   const song = songFor(edit, index);
   if (song) {

@@ -10,7 +10,7 @@ import { env } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { enqueueJob, prepareFirst } from "../library/jobs";
 import { ffmpegSlot } from "../library/media/run";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { askVersionIn, editorKey, editorRoute, heardForEditor, versionRoute, wordsOf, type TimedWord } from "../library/transcribe";
 import { eyelineOf } from "./eyeline";
 import { measurable } from "./media";
@@ -283,7 +283,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     }
     // a song is what the edit is cut to, not words (plan.ts)
     if (row.id === edit.song || isMusic(row.id)) continue;
-    if (!probe.acodec) {
+    if (!mayHaveAudio(probe)) {
       notes.push(`“${row.title}” has no sound: left out`);
       continue;
     }
@@ -393,7 +393,7 @@ export function pairsLeft(edit: Pick<EditMeta, "id" | "sources" | "song">): [str
   const read = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
   const srcs = edit.sources.filter((id) => id !== edit.song && !isMusic(id)).flatMap((id) => {
     const p = JSON.parse((read.get(id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null;
-    return p?.acodec ? [pairSource(id, p)] : [];
+    return mayHaveAudio(p) ? [pairSource(id, p!)] : [];
   });
   return pairsToTry(srcs).filter(([a, b]) => !(`${a}~${b}` in done));
 }

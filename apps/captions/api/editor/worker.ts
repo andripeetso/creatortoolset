@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { CARDS_DRAW_KIND, type DeviceJob } from "../../contracts/devices";
 import { isLimitLine, limitLine } from "../../contracts/plans";
-import { AiProviderError } from "../ai-complete";
+import { AiProviderError, aiScope } from "../ai-complete";
 import { MacClaudeError, usageIn } from "../lib/mac-claude";
 import { isOnline } from "../lib/devices";
 import { projectOf } from "../lib/project-of";
@@ -157,9 +157,10 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
   const beat = setInterval(() => extendLease(db, job.id, LEASE_S, Date.now(), T), BEAT_MS);
   beat.unref();
   try {
-    // a step runs in no request: its AI calls count under the edit's workspace (Settings → Usage)
+    // a step runs in no request: its AI calls count under the edit's workspace (Settings → Usage) and use its picked chat AI when set
     const workspace = (await projectOf({ username: ownerOf(edit) } as SessionUser).catch(() => null))?.(edit.projectId);
-    await usageIn(workspace, () => spending(job, () => step({ edit, job, variant, signal: ctl.signal })));
+    const run = () => usageIn(workspace, () => spending(job, () => step({ edit, job, variant, signal: ctl.signal })));
+    await (edit.ai ? aiScope.run(edit.ai, run) : run());
     if (ctl.signal.aborted) return true; // stopped: stopEdit already marked it
     if (job.kind === "script") await markRead(edit);
     // stopped while the note was saved: stopEdit already marked the row failed, so it is not finished or queued on

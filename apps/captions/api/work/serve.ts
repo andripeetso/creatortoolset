@@ -4,7 +4,7 @@
  */
 import type { JobId } from "../../contracts/providers";
 import type { PackSlot } from "../../contracts/packs";
-import { aiErrorJson, aiFor, completeWithFallback } from "../ai-complete";
+import { aiErrorJson, aiFor, aiScope, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../ai-vision";
 import { packInstructions } from "../lib/packs";
 import { skillText } from "../lib/skills";
@@ -45,7 +45,7 @@ async function heldEdit(job: JobRow): Promise<{ edit: EditMeta; actor: string }>
 /** The asker's own AI for the step, resolved here: the computer only names which use (the AI Editor's or the Analyzer's). */
 const useOf = (job: unknown): JobId => (job === "analyzer" || job === "library" ? job : "editor");
 const labelOf = (label: unknown) => (typeof label === "string" && label ? label.slice(0, 80) : "Editor");
-const routeFor = (actor: string, label = "Editor") => aiFor(whoFor(actor), "editor", label);
+const routeFor = (actor: string, label = "Editor", own?: EditMeta["ai"]) => aiFor(whoFor(actor), "editor", label, own);
 
 /**
  * One AI call of a computer's step: `{ system, user, job?, label?, retries?, images?, background?, preferKey? }`. The
@@ -54,7 +54,7 @@ const routeFor = (actor: string, label = "Editor") => aiFor(whoFor(actor), "edit
  */
 export async function serveAi(job: JobRow, body: unknown): Promise<unknown> {
   try {
-    const { actor } = await heldEdit(job);
+    const { edit, actor } = await heldEdit(job);
     const b = (body ?? {}) as Record<string, unknown>;
     if (typeof b.system !== "string" || typeof b.user !== "string") throw new Refused("An AI call needs its text");
     const use = useOf(b.job);
@@ -64,12 +64,13 @@ export async function serveAi(job: JobRow, body: unknown): Promise<unknown> {
       const r = await completeVisionWithFallback(b.system, b.user, images, undefined, (t) => t, whoFor(actor), {
         label,
         job: use,
+        ...(edit.ai ? { ai: edit.ai } : {}),
         ...(b.background === true ? { background: true } : {}),
         ...(b.preferKey === true ? { preferKey: true } : {}),
       });
       return { text: r.value, provider: r.provider, mac: r.provider !== "anthropic" };
     }
-    const route = aiFor(whoFor(actor), use, label);
+    const route = aiFor(whoFor(actor), use, label, edit.ai);
     const retries = typeof b.retries === "number" ? Math.max(0, Math.min(2, Math.floor(b.retries))) : 0;
     // ponytail: the call runs to its end even when the computer stops the step; pass the route's signal when that costs
     const text = await completeWithFallback(b.system, b.user, undefined, (t) => t, { ...route, ...(retries ? { retries } : {}) });
@@ -92,11 +93,11 @@ const CALLS: Record<string, (h: { edit: EditMeta; actor: string }, args: unknown
   // the edit's own workspace or none; a slot of the AI Editor's only
   packInstructions: ({ edit, actor }, [slot, projectId, tools]) => {
     if (typeof slot !== "string" || !slot.startsWith("editor.")) throw new Refused("Not an Editor slot");
-    return packInstructions(actor, slot as PackSlot, str(projectId) === edit.projectId ? edit.projectId : null, { ai: routeFor(actor), ...(tools === true ? { tools: true } : {}) });
+    return packInstructions(actor, slot as PackSlot, str(projectId) === edit.projectId ? edit.projectId : null, { ai: routeFor(actor, "Editor", edit.ai), ...(tools === true ? { tools: true } : {}) });
   },
   skillText: ({ edit, actor }, [ids, projectId, tools]) => {
     const names = Array.isArray(ids) ? ids.filter((x): x is string => typeof x === "string") : [];
-    return skillText(ownerOf(edit), names, str(projectId) === edit.projectId ? edit.projectId : null, tools === null ? undefined : { ai: routeFor(actor), ...(tools === true ? { tools: true } : {}) });
+    return skillText(ownerOf(edit), names, str(projectId) === edit.projectId ? edit.projectId : null, tools === null ? undefined : { ai: routeFor(actor, "Editor", edit.ai), ...(tools === true ? { tools: true } : {}) });
   },
   // the transcripts of the edit's own takes, for the look's word checks (critique.ts)
   editorWords: async ({ edit }) => Object.fromEntries(edit.sources.map((id) => [id, wordsOf(libraryDb(), id) ?? []])),
@@ -108,5 +109,7 @@ const CALLS: Record<string, (h: { edit: EditMeta; actor: string }, args: unknown
 export async function serveCall(job: JobRow, fn: string, args: unknown[]): Promise<unknown> {
   const read = Object.hasOwn(CALLS, fn) ? CALLS[fn] : undefined;
   if (!read) throw new Refused(`No such read: ${fn}`);
-  return read(await heldEdit(job), Array.isArray(args) ? args : []);
+  const h = await heldEdit(job);
+  const run = () => read(h, Array.isArray(args) ? args : []);
+  return h.edit.ai ? aiScope.run(h.edit.ai, run) : run();
 }
