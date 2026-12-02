@@ -137,6 +137,7 @@ impl Editor {
         app.disable_updates();
         app.creator.enabled = true;
         app.creator.embedded = true;
+        app.session.prefs.appearance.animations = false;
         // their own keys first: the Creator Toolset set is only where they never chose or changed one
         if let Some(dir) = &config.data_dir {
             app.session.shortcuts.set_dir(dir);
@@ -268,7 +269,7 @@ impl Editor {
             max_texture_side: Some(self.render.device.limits().max_texture_dimension_2d as usize),
             time: Some(self.started.elapsed().as_secs_f64()),
             predicted_dt: self.last_frame.map_or(1.0 / 60.0, |last| (now - last).as_secs_f32().clamp(1.0 / 240.0, 0.1)),
-            events: std::mem::take(&mut self.events),
+            events: self.translator.take_events(&mut self.events),
             hovered_files: self.hovered.clone(),
             dropped_files: std::mem::take(&mut self.dropped),
             focused: self.focused,
@@ -300,6 +301,9 @@ impl Editor {
             self.free(&mut output.textures_delta);
         }
         let mut delay = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+        if self.translator.scroll_open() {
+            delay = Duration::ZERO;
+        }
         if !self.visible {
             // nothing shows: at most one pass a second for its own work; a host request or a finished job still
             // wakes it at once (the repaint callback outside a frame)

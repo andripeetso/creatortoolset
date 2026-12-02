@@ -106,7 +106,24 @@ pub fn key(code: u16, chars: &str) -> Option<Key> {
         109 => "F10",
         103 => "F11",
         111 => "F12",
-        _ => chars,
+        _ => match chars {
+            // AppKit's charactersIgnoringModifiers still applies Shift; egui::Key has no variants for these
+            "<" => return Some(Key::Comma),
+            ">" => return Some(Key::Period),
+            "_" => return Some(Key::Minus),
+            "~" => return Some(Key::Backtick),
+            "\"" => return Some(Key::Quote),
+            ")" => return Some(Key::Num0),
+            "@" => return Some(Key::Num2),
+            "#" => return Some(Key::Num3),
+            "$" => return Some(Key::Num4),
+            "%" => return Some(Key::Num5),
+            "^" => return Some(Key::Num6),
+            "&" => return Some(Key::Num7),
+            "*" => return Some(Key::Num8),
+            "(" => return Some(Key::Num9),
+            _ => chars,
+        },
     };
     Key::from_name(named)
 }
@@ -118,15 +135,41 @@ pub struct Translator {
     /// Keys pressed with Command held: AppKit never sends their release, so they are let go with Command.
     held_with_command: Vec<Key>,
     composing: bool,
+    /// The previous frame opened a synthetic `TouchPhase::Start` scroll that still needs an `End`.
+    scroll_open: bool,
 }
 
 impl Default for Translator {
     fn default() -> Self {
-        Self { modifiers: Modifiers::NONE, held_with_command: Vec::new(), composing: false }
+        Self { modifiers: Modifiers::NONE, held_with_command: Vec::new(), composing: false, scroll_open: false }
     }
 }
 
 impl Translator {
+    /// Whether a follow-up frame is needed to close the synthetic scroll phase so hover tooltips resume.
+    pub fn scroll_open(&self) -> bool {
+        self.scroll_open
+    }
+
+    /// Drains queued events for one frame, prepending `TouchPhase::End` when the previous frame left a
+    /// synthetic scroll open.
+    pub fn take_events(&mut self, queued: &mut Vec<Event>) -> Vec<Event> {
+        let mut out = Vec::with_capacity(queued.len() + usize::from(self.scroll_open));
+        if self.scroll_open {
+            out.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: egui::Vec2::ZERO,
+                phase: egui::TouchPhase::End,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let has_scroll = queued.iter().any(|e| matches!(e, Event::MouseWheel { phase: egui::TouchPhase::Start, .. }));
+        out.append(queued);
+        self.scroll_open = has_scroll;
+        out
+    }
+
     /// The egui events of a pointer, wheel, key or text event; `None` for the others (size, focus, files).
     pub fn events(&mut self, event: &HostEvent, zoom: f32, paste: impl FnOnce() -> Option<String>) -> Option<Vec<Event>> {
         Some(match event {

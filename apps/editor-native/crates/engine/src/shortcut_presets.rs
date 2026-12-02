@@ -36,7 +36,6 @@ pub const RESOLVE: &[Entry] = &[
     ("edit.clear", "Backspace", ""),
     ("edit.rippleDelete", "Shift+Backspace", ""),
     ("edit.rippleDelete", "Delete", ""),
-    ("edit.rippleDelete", "Delete", "Timeline"),
     ("edit.clear", "Backspace", "Script"),
     ("edit.clear", "Delete", "Script"),
     ("edit.deselectAll", "Cmd+Shift+A", ""),
@@ -91,6 +90,8 @@ pub const RESOLVE: &[Entry] = &[
     // View
     ("view.zoomIn", "Cmd+=", ""),
     ("view.zoomOut", "Cmd+-", ""),
+    ("timeline.increaseVideoHeight", "", ""),
+    ("timeline.decreaseVideoHeight", "", ""),
     ("view.zoomToSequence", "Shift+Z", ""),
 ];
 
@@ -494,6 +495,8 @@ pub const FINAL_CUT: &[Entry] = &[
     ("sequence.snap", "N", ""),
     ("view.zoomIn", "Cmd+=", ""),
     ("view.zoomOut", "Cmd+-", ""),
+    ("timeline.increaseVideoHeight", "", ""),
+    ("timeline.decreaseVideoHeight", "", ""),
     ("view.zoomToSequence", "Shift+Z", ""),
     ("sequence.applyVideoTransition", "Cmd+T", ""),
     ("clip.speedDuration", "Cmd+R", ""),

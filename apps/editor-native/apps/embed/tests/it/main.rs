@@ -75,3 +75,65 @@ fn composed_text_is_committed_and_plain_text_is_typed() {
     let typed = t.events(&parse(r#"{"t":"text","s":"a"}"#), 1.0, || None).expect("text events");
     assert!(matches!(&typed[0], Event::Text(s) if s == "a"));
 }
+
+#[test]
+fn shifted_macos_punctuation_maps_to_base_keys() {
+    for (ch, expected) in [
+        ("<", Key::Comma),
+        (">", Key::Period),
+        ("_", Key::Minus),
+        ("~", Key::Backtick),
+        ("\"", Key::Quote),
+        (")", Key::Num0),
+        ("@", Key::Num2),
+        ("#", Key::Num3),
+        ("$", Key::Num4),
+        ("%", Key::Num5),
+        ("^", Key::Num6),
+        ("&", Key::Num7),
+        ("*", Key::Num8),
+        ("(", Key::Num9),
+    ] {
+        assert_eq!(key(0, ch), Some(expected), "{ch}");
+    }
+}
+
+#[test]
+fn scroll_applies_at_once_without_smoothing_and_clears_scrolling_next_frame() {
+    let ctx = egui::Context::default();
+    let mut t = Translator::default();
+    let mut queue = Vec::new();
+
+    let line = ctx.options(|o| o.input_options.line_scroll_speed);
+    for (json, expected_y) in [
+        // discrete wheel notch: full line_scroll_speed * lines lands in one frame
+        (r#"{"t":"scroll","dx":0,"dy":-3,"precise":false,"mods":0}"#, -3.0 * line),
+        // fast trackpad step (> 8 pt would otherwise be smoothed by egui)
+        (r#"{"t":"scroll","dx":0,"dy":-24,"precise":true,"mods":0}"#, -24.0),
+    ] {
+        queue.extend(t.events(&parse(json), 1.0, || None).expect("scroll events"));
+        let frame1 = egui::RawInput { events: t.take_events(&mut queue), ..Default::default() };
+        assert!(t.scroll_open());
+        let mut delta = egui::Vec2::ZERO;
+        ctx.run_ui(frame1, |ui| {
+            delta = ui.ctx().input(|i| i.smooth_scroll_delta);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(delta.y, expected_y, "full scroll lands in one frame: {json}");
+
+        // next frame with no further scroll sends TouchPhase::End so tooltips are not blocked
+        let frame2 = egui::RawInput { events: t.take_events(&mut queue), ..Default::default() };
+        assert!(!t.scroll_open());
+        let mut leftover = egui::Vec2::ZERO;
+        let mut scrolling = true;
+        ctx.run_ui(frame2, |ui| {
+            (leftover, scrolling) = ui.ctx().input(|i| (i.smooth_scroll_delta, i.is_scrolling()));
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(leftover, egui::Vec2::ZERO, "no smoothed tail on the following frame");
+        assert!(!scrolling, "scroll phase ended so hover tooltips resume");
+    }
+}
+

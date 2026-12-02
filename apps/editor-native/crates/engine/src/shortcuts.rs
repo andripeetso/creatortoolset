@@ -634,13 +634,13 @@ impl Shortcuts {
         Some(b)
     }
 
-    /// Apply a preset table: listed commands get exactly the listed keys, and a listed key is taken
-    /// away from whatever else had it in that context.
+    /// Apply a preset table: listed commands get exactly the listed keys (an empty key clears them),
+    /// and a listed key is taken away from whatever else had it in that context.
     fn apply_table(&self, b: &mut Vec<Binding>, table: &[Entry]) {
         let listed: Vec<&str> = table.iter().map(|e| e.0).filter(|c| self.known(c)).collect();
         b.retain(|x| !listed.contains(&x.command.as_str()));
         for (c, k, p) in table {
-            if !self.known(c) {
+            if !self.known(c) || k.is_empty() {
                 continue;
             }
             let nb = Binding::new(c, k, panel_opt(p));

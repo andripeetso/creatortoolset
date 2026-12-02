@@ -290,6 +290,7 @@ fn wheel_scroll(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, layout: &
             let v = &mut app.ui.timeline;
             v.target_pps = (v.target_pps * f).clamp(min_pps(seq.duration().seconds(), app.last_timeline_width), 24_000.0);
             app.tl.zoom_anchor = Some((anchor_t, p.x));
+            ctx.request_repaint();
         } else if w.delta != egui::Vec2::ZERO {
             let wheel_sideways = (app.session.prefs.timeline.mouse_scrolling == "horizontal") != w.command;
             let sideways = if w.delta.x.abs() > w.delta.y.abs() {
@@ -458,6 +459,7 @@ fn start_drag(
                 let f = if mods.alt { 1.0 / 2.0 } else { 2.0 };
                 app.ui.timeline.target_pps = (app.ui.timeline.target_pps * f).clamp(min_pps(seq.duration().seconds(), app.last_timeline_width), 24_000.0);
                 app.tl.zoom_anchor = Some((t.seconds(), p.x));
+                ctx.request_repaint();
             }
             None
         }

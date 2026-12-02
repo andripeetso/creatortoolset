@@ -20,6 +20,10 @@ fn with_ui_commands(s: &mut Session) {
         CommandInfo::new("playback.slowForward", "Shuttle Slow Right", &[], None),
         CommandInfo::new("playback.playAround", "Play Around", &[], None),
         CommandInfo::new("tool.razor", "Razor Tool", &[], Some("C")),
+        CommandInfo::new("view.zoomIn", "Zoom In", &["View"], Some("=")),
+        CommandInfo::new("view.zoomOut", "Zoom Out", &["View"], Some("-")),
+        CommandInfo::new("timeline.increaseVideoHeight", "Increase Video Tracks Height", &[], None),
+        CommandInfo::new("timeline.decreaseVideoHeight", "Decrease Video Tracks Height", &[], None),
         CommandInfo::new("app.keyboardShortcuts", "Keyboard Shortcuts…", &["Edit"], Some("Cmd+Alt+K")),
     ]);
 }
@@ -217,6 +221,9 @@ fn compat_presets_map_other_editors() {
     assert_eq!(s.shortcuts.primary("source.insert").as_deref(), Some("W"));
     assert_eq!(s.shortcuts.primary("tool.razor").as_deref(), Some("B"));
     assert!(s.shortcuts.primary("trim.rippleNext").is_none(), "W was taken by Insert");
+    for (key, command) in [("Cmd+=", "view.zoomIn"), ("Cmd+-", "view.zoomOut")] {
+        assert_eq!(s.shortcuts.resolve(&Chord::parse(key).unwrap(), Some("Timeline"), Platform::Mac).map(|b| b.command.clone()).as_deref(), Some(command), "{key} in Timeline");
+    }
     s.execute("shortcuts.loadPreset", json!({"name": "Avid Media Composer Compatible"})).unwrap();
     assert_eq!(s.shortcuts.primary("sequence.lift").as_deref(), Some("Z"));
     assert_eq!(s.shortcuts.for_command("markers.markIn").len(), 2, "I and E");
@@ -224,6 +231,9 @@ fn compat_presets_map_other_editors() {
     s.execute("shortcuts.loadPreset", json!({"name": "DaVinci Resolve Compatible"})).unwrap();
     for (key, command) in [("B", "tool.razor"), ("Cmd+B", "sequence.addEdit"), ("E", "trim.extendToPlayhead")] {
         assert_eq!(s.shortcuts.resolve(&Chord::parse(key).unwrap(), None, Platform::Mac).map(|b| b.command.clone()).as_deref(), Some(command), "{key}");
+    }
+    for (key, command) in [("Cmd+=", "view.zoomIn"), ("Cmd+-", "view.zoomOut")] {
+        assert_eq!(s.shortcuts.resolve(&Chord::parse(key).unwrap(), Some("Timeline"), Platform::Mac).map(|b| b.command.clone()).as_deref(), Some(command), "{key} in Timeline");
     }
     assert!(s.execute("shortcuts.loadPreset", json!({"name": "Nope"})).is_err());
     s.execute("shortcuts.loadPreset", json!({"name": "FilmCraft Default"})).unwrap();
@@ -463,6 +473,16 @@ fn creator_toolset_keys_start_only_where_no_set_was_saved() {
     assert_eq!(on(&s, "Space").as_deref(), Some("playback.toggle"));
     assert_eq!(on(&s, "L").as_deref(), Some("playback.forward"));
     assert_eq!(on(&s, "Cmd+K").as_deref(), Some("sequence.addEdit"));
+    // Timeline-focused Cmd+=/Cmd+- zoom instead of resizing video track height, and Delete ripple-deletes once
+    for (key, command) in [("Cmd+=", "view.zoomIn"), ("Cmd+-", "view.zoomOut"), ("Delete", "edit.rippleDelete")] {
+        let resolved = s.shortcuts.resolve(&Chord::parse(key).unwrap(), Some("Timeline"), Platform::Mac).map(|b| b.command.clone());
+        assert_eq!(resolved.as_deref(), Some(command), "{key} in Timeline");
+    }
+    assert_eq!(s.shortcuts.for_command("edit.rippleDelete").iter().filter(|b| b.keys == "Delete").count(), 1);
+    // V (trim.selectNearest) is bindable and visible in Keyboard Shortcuts
+    assert!(s.shortcuts.commands().iter().any(|c| c.id == "trim.selectNearest"));
+    let v_cmd = s.execute("shortcuts.get", json!({"command": "trim.selectNearest"})).unwrap();
+    assert_eq!(v_cmd["shortcuts"][0]["keys"], json!("V"));
     // someone who changed their keys keeps them
     let dir = temp_dir("creator");
     let mut own = Session::default();
