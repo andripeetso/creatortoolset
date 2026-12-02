@@ -1,7 +1,7 @@
 // Media resolution for the native FilmCraft editor (NativeEditorBridge.swift).
 // Resolves each TimelineSource (and take/library clip) to a real local file path:
-// 1. Local sources (`local == true`) with an existing `localPath` that passes MediaFiles.gate and blurredElsewhere.
-// 2. Confirmed local originals on this Mac (Places / hinted paths) gated by MediaFiles.gate and blurredElsewhere,
+// 1. Local sources (`local == true`) with an existing `localPath` that passes MediaFiles.gate.
+// 2. Confirmed local originals on this Mac (Places / hinted paths) gated by MediaFiles.gate,
 //    or this account's ProxyCache file for the open server.
 // 3. Authenticated download of `/api/library/media/<versionId>/play` (or `/thumb`) using Site cookies into a
 //    deterministic cache folder (`~/Library/Caches/Creator Toolset/NativeEditorMedia/<serverHash>/`), written
@@ -199,22 +199,17 @@ enum NativeEditorMedia {
         }
     }
 
-    /// Validates a local file path against MediaFiles security boundaries (blurredElsewhere + per-server grants + gate).
+    /// Validates a local file path against MediaFiles security boundaries (per-server grants + gate).
     static func resolveLocalOriginal(
         _ path: String,
         server: URL,
         workspace: String? = nil,
         extraGranted: [String] = [],
         proxyCacheFolder: String? = nil,
-        places: Places = .shared,
-        signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil },
-        reachable: (String) -> Bool = { Places.shared.reachable($0) }
+        places: Places = .shared
     ) -> String? {
         let serverKey = MediaFiles.serverKey(server)
         guard MediaFiles.isPlain(path) else { return nil }
-        guard MediaFiles.blurredElsewhere([path], server: serverKey, signedIn: signedIn, reachable: reachable) == nil else {
-            return nil
-        }
         let granted = MediaFiles.granted(server: serverKey, workspace: workspace) + extraGranted
         guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places) else {
             return nil

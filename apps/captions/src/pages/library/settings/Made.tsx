@@ -49,7 +49,7 @@ export const makeWhat = (m: Pick<LibraryMade, "missing" | "where">) =>
  */
 export function makeBody(m: LibraryMade): string {
   const runs = engineLine(m);
-  const what = m.kind === "blur" ? "each file plays only on its own computer until its blurred copy is made" : makeWhat(runs ? { missing: m.missing } : m);
+  const what = m.kind === "blur" ? "queues blurring on your Mac in the background" : makeWhat(runs ? { missing: m.missing } : m);
   return `${[runs, costWords(m), what].filter(Boolean).join(", ")}.`.replace(/^./, (c) => c.toUpperCase());
 }
 

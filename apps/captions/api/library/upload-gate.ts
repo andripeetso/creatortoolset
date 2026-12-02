@@ -38,9 +38,6 @@ export const REFUSED_PROXIES = "This library takes proxies only. Your computer m
 export const REFUSED_NO_PROXY = "This library keeps no proxies on the server.";
 export const REFUSED_PROOF = "These bytes are not the proxy your computer declared. Nothing was kept.";
 export const REFUSED_BLUR = "Blur faces is on for this workspace: only blurred videos leave your computer.";
-export const REFUSED_NOT_BLURRED = "These bytes are the original, not its blurred video. Nothing was kept.";
-export const REFUSED_NO_MAIN = "Blur faces is on for this workspace, and no computer has a Source media folder for it: add one in Settings → Folders.";
-export const REFUSED_COPY = "Blur faces is on for this workspace: the original is needed to blur it, not a smaller copy.";
 
 export type Received = { ok: true } | { ok: false; status: 409; body: { error: string; code: "upload_refused"; message: string } };
 
@@ -107,24 +104,6 @@ const HEX = /^[0-9a-f]{64}$/;
 export const proxyTooBig = (bytes: number, original: number | undefined): boolean => original !== undefined && bytes >= original;
 
 /**
- * Blur faces never blocks uploads, serving, sharing, or edits: kept as an always-ok helper for callers and plug-ins.
- */
-export function mayLeave(
-  _libraryId: string | null | undefined,
-  _file: { versionId?: string; blurredOf?: string | null; blurred?: boolean; blur?: Blur; asFilmed?: boolean } = {},
-): Received {
-  return { ok: true };
-}
-
-/** Public links and cards are never blocked by Blur faces. */
-export function mayGoPublic(_versionId: string): Received {
-  return { ok: true };
-}
-
-/** Anyone with write access to a library may choose whether a file or folder is kept as filmed. */
-export const mayKeepAsFilmed = (_username: string, _libraryId: string): boolean => true;
-
-/**
  * The blur answer a new file of `libraryId` is stored with (contracts Blur): `asked` false (or a final nobody answered
  * for) is kept as filmed ("no"); true is "yes"; null follows the library's Blur faces switch.
  */
@@ -141,9 +120,6 @@ export async function workspaceLibrary(owner: string, workspace?: string): Promi
   const libs = await librariesHere(owner, workspace).catch(() => []);
   return (libs.find((l) => blursFaces(l.id)) ?? libs[0])?.id ?? null;
 }
-
-/** Uploads are never held back by Blur faces: they follow the library's chosen Upload setting directly. */
-export const holdsOriginal = (_library: ReceiveInto, _origin: ReceiveOrigin): boolean => false;
 
 /** Any previously held original may still be pulled by the main computer until its master is there. */
 export const mayPull = (versionId: string): Received =>

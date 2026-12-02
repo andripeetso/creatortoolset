@@ -53,7 +53,7 @@ vi.mock("../lib/plugin", async (real) => ({
 const { sessionCookieFor } = await import("../auth");
 const { libraryDb, blobs } = await import("./db");
 const { libraryApp, serveGate } = await import("./routes");
-const { mayGoPublic, mayPull, mayReceive, mayServe, REFUSED_BLUR, REFUSED_COPY, REFUSED_NO_MAIN } = await import("./upload-gate");
+const { mayPull, mayReceive, mayServe, REFUSED_BLUR } = await import("./upload-gate");
 const { heldFile, resumeHeld, settleHeld } = await import("./held");
 const { versionSource } = await import("./access");
 const { toCard, CARD } = await import("./query");
@@ -205,7 +205,6 @@ describe("the gate: Blur faces never holds or refuses uploads; stored Upload dec
     expect(jobsOf(v)).toContain("probe");
     expect((await serveGate(v, "source", { key, what: "original" })).ok).toBe(true);
     expect((await mayServe({ id: LIB, versionId: v }, "original", { toComputer: true })).ok).toBe(true);
-    expect(mayGoPublic(v).ok).toBe(true);
     expect(await versionSource("tinyacrobatics", v)).toBeTruthy();
     const card = toCard(d.prepare(`SELECT ${CARD} FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.id = ?`).get(up.assetId!) as never);
     expect(card.held).toBeUndefined();
@@ -225,7 +224,7 @@ describe("the gate: Blur faces never holds or refuses uploads; stored Upload dec
     expect(await settleHeld(up.versionId!)).toBeNull();
     expect(mayPull(up.versionId!).ok).toBe(false);
     // unused helpers kept referenced cleanly
-    expect([REFUSED_BLUR, REFUSED_COPY, REFUSED_NO_MAIN, main.id, sams.id, asked, blur, one, keptAsFilmed, blurred, onServer, taskFor, taskTick, recordCopy].length).toBeGreaterThan(0);
+    expect([REFUSED_BLUR, main.id, sams.id, asked, blur, one, keptAsFilmed, blurred, onServer, taskFor, taskTick, recordCopy].length).toBeGreaterThan(0);
   });
 });
 

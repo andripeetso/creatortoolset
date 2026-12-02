@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { env } from "../lib/env";
 import { blobs, fileBlur, fileProxy, libraryDb, librarySetting, makesProxyOf, versionUpload, type ProxyAnswer } from "./db";
@@ -147,55 +146,17 @@ export async function patchFilmed(d: ReturnType<typeof libraryDb>, versionId: st
 /** Where the describe stills wait for the describe job (deleted once it has run). */
 export const framesDir = (versionId: string) => path.join(env.dataDir, "library", "mac-frames", versionId);
 
-/**
- * Blur faces: the stills of a clip not blurred yet, held in memory until its description and never kept here (P2.4). A
- * restart loses them; the clip is then described from its words. For the call they are written out (heldDir) and gone after.
- */
-const heldStills = new Map<string, { at: number; stills: Buffer[]; bytes: number }>();
-const HELD_DIR = path.join(tmpdir(), "ct-held-stills");
-const heldDir = (versionId: string) => path.join(HELD_DIR, versionId);
-/** At start: what a stopped server left there (its memory is gone with it). */
-export const clearHeldStills = () => rm(HELD_DIR, { recursive: true, force: true });
-/** At most this much held, and for this long: past either the oldest go first (described from its words then). */
-export const HELD_STILLS_BYTES = 256 * MB;
-export const HELD_STILLS_MS = 6 * 3600_000;
-
-/** Holds `stills` for `versionId`, dropping the expired and then the oldest past HELD_STILLS_BYTES. */
-export function holdStills(versionId: string, stills: Buffer[], now = Date.now()): void {
-  heldStills.delete(versionId);
-  heldStills.set(versionId, { at: now, stills, bytes: stills.reduce((n, b) => n + b.length, 0) });
-  let total = [...heldStills.values()].reduce((n, h) => n + h.bytes, 0);
-  for (const [id, h] of heldStills) {
-    if (now - h.at <= HELD_STILLS_MS && total <= HELD_STILLS_BYTES) break; // the rest are newer (Map keeps the order they came in)
-    heldStills.delete(id);
-    total -= h.bytes;
-  }
-}
-
-/** Whether this server holds stills for `versionId` (held in memory, or in framesDir), with no disk read past one stat. */
-export const hasMacFrames = (versionId: string, now = Date.now()): boolean => {
-  const h = heldStills.get(versionId);
-  return (!!h && now - h.at <= HELD_STILLS_MS) || existsSync(framesDir(versionId));
-};
+/** Whether this server holds stills for `versionId` in framesDir, with no disk read past one stat. */
+export const hasMacFrames = (versionId: string): boolean => existsSync(framesDir(versionId));
 
 /** The stills kept for `versionId`, in order; [] when there are none. */
 export async function macFrames(versionId: string): Promise<string[]> {
-  const h = heldStills.get(versionId);
-  if (h && Date.now() - h.at > HELD_STILLS_MS) heldStills.delete(versionId);
-  const held = heldStills.get(versionId)?.stills;
-  const dir = held ? heldDir(versionId) : framesDir(versionId);
-  if (held) {
-    await mkdir(dir, { recursive: true });
-    await Promise.all(held.map((b, i) => writeFile(path.join(dir, `${i}.jpg`), b)));
-  }
+  const dir = framesDir(versionId);
   const names = await readdir(dir).catch(() => [] as string[]);
   return names.filter((n) => n.endsWith(".jpg")).sort().map((n) => path.join(dir, n));
 }
-/** After a description's call, whatever it did: held stills written out for it are gone again (they stay in memory for a retry). */
-export const dropHeldCopy = (versionId: string) => rm(heldDir(versionId), { recursive: true, force: true });
 export const dropMacFrames = async (versionId: string) => {
-  heldStills.delete(versionId);
-  await Promise.all([rm(framesDir(versionId), { recursive: true, force: true }), dropHeldCopy(versionId)]);
+  await rm(framesDir(versionId), { recursive: true, force: true });
 };
 
 /**

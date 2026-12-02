@@ -112,8 +112,7 @@ enum MediaFiles {
         /// workspace ids; ["*"] for every workspace
         let workspaces: [String]
         let use: String
-        /// a Media folder's workspaces whose footage leaves only blurred, by name (RelayFolder.guarded); nil: the server
-        /// didn't say (an older one), read as guarded (blurredElsewhere fails closed)
+        /// a Media folder's workspaces with Blur faces enabled, by name (RelayFolder.guarded)
         var guarded: [String]? = nil
     }
 
@@ -176,16 +175,6 @@ enum MediaFiles {
     /// is host or host:port; an IPv6 host has colons of its own, so both readings are asked (never fails open).
     static func signedInServers(_ signedIn: (String) -> Bool) -> [String: [ServerFolder]] {
         (decoded(serversKey) as [String: [ServerFolder]]).filter { key, _ in signedIn(key) || key.lastIndex(of: ":").map { signedIn(String(key[..<$0])) } == true }
-    }
-
-    /// Why a drop or pick of `paths` on a page of `server` is refused: one of them lies in (or holds) a Media folder of a
-    /// workspace whose footage leaves only blurred (Blur faces, or a plug-in serves its media) on ANOTHER server this Mac
-    /// is signed in to: the page would upload it there unblurred. Nil when none does. A drag into that workspace's own
-    /// server is its own gate's (P2). A server that doesn't say which of its workspaces blur counts as all of them. Real
-    /// paths for a folder whose disk answers; by name for one that doesn't (a NAS away never holds the window up).
-    static func blurredElsewhere(_ paths: [String], server: String, signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil },
-                                 reachable: (String) -> Bool = { Places.shared.reachable($0) }) -> String? {
-        nil
     }
 
     /// "Allow on this Mac" (the page's folderGrant, a press): only a folder the server lists for this Mac.
@@ -296,15 +285,12 @@ enum MediaFiles {
         return folder
     }
 
-    /// {read: paths}: each path's readFolder on the reading list, unless it holds or is in another server's Media folder
-    /// that must be blurred (blurredElsewhere, as at the drop). The folders added.
+    /// {read: paths}: each path's readFolder on the reading list. The folders added.
     @discardableResult
-    static func allowReadGiven(_ paths: [String], server: String, signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil },
-                               reachable: (String) -> Bool = { Places.shared.reachable($0) }) -> [String] {
+    static func allowReadGiven(_ paths: [String], server: String) -> [String] {
         let folders = Array(Set(paths.compactMap { readFolder(for: $0, server: server) })).sorted()
-        let ok = folders.filter { blurredElsewhere([$0], server: server, signedIn: signedIn, reachable: reachable) == nil }
-        ok.forEach { allowRead($0, server: server) }
-        return ok
+        folders.forEach { allowRead($0, server: server) }
+        return folders
     }
 
     /// Settings → Folders' list of what this Mac reads for `server` besides the server's rows: each folder it was given (a

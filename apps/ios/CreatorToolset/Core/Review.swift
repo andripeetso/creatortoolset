@@ -206,28 +206,16 @@ enum ReviewStatus: String, CaseIterable, Identifiable {
     }
 }
 
-/// `POST /api/review/assets/:id/approval`. Approving a cut whose faces aren't blurred: the server refuses anyone but its
-/// owner (403, its line, thrown) and asks the owner first (409, its question: `.ask`); `asFilmed` is the owner's yes.
+/// `POST /api/review/assets/:id/approval`.
 enum ReviewApproval {
-    enum Answer {
-        case done(Data)
-        case ask(String)
-    }
-
     /// `version`: the one the press was about; the server refuses it when a newer one is in Review.
-    static func send(_ api: API, asset id: String, _ status: ReviewStatus, asFilmed: Bool = false, version: Int? = nil,
-                     session: URLSession = API.session) async throws -> Answer {
+    @discardableResult
+    static func send(_ api: API, asset id: String, _ status: ReviewStatus, version: Int? = nil,
+                     session: URLSession = API.session) async throws -> Data {
         var body: [String: Any] = ["status": status.rawValue]
-        if asFilmed { body["asFilmed"] = true }
         if let version { body["version"] = version }
         let request = api.request("/api/review/assets/\(id)/approval", method: "POST", json: body)
-        do {
-            return .done(try await api.data(request, session: session, coded: true))
-        } catch let refusal as CodedRefusal where refusal.code == "not_blurred" && status == .approved && !asFilmed {
-            return .ask(refusal.line)
-        } catch APIError.server(409, let line) where status == .approved && !asFilmed {
-            return .ask(line)   // a server from before the codes (no `code`): its only 409 here is that question
-        }
+        return try await api.data(request, session: session, coded: true)
     }
 }
 

@@ -2,28 +2,19 @@ import { useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import type { AssistantMedia } from "@contracts/assistant";
-import { confirmDialog } from "@/lib/dialogs";
 import { usePlayFrom, type Local } from "@/lib/play-here";
 import type { ReviewView } from "@/lib/review";
 
 type Cut = NonNullable<AssistantMedia["cut"]>;
 
-/** Approve on that Review video and version; a cut with unblurred faces asks its owner first, as Review does. The answer is
- *  why it did not go to Finals, when it did not (an owner's Approve sends it there). */
+/** Approve on that Review video and version. The answer is why it did not go to Finals, when it did not (an owner's Approve sends it there). */
 export async function approveCut(cut: Pick<Cut, "asset" | "n">): Promise<string | undefined> {
-  const post = async (asFilmed: boolean) => {
-    const r = await fetch(`/api/review/assets/${cut.asset}/approval`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "approved", version: cut.n, ...(asFilmed ? { asFilmed } : {}) }),
-    });
-    return { r, j: (await r.json().catch(() => null)) as { error?: string; code?: string; finals?: { error?: string } } | null };
-  };
-  let { r, j } = await post(false);
-  if (r.status === 409 && j?.code === "not_blurred") {
-    if (!(await confirmDialog({ title: j.error ?? "Approve it as filmed?", ok: "Approve as filmed" }))) throw new Error("");
-    ({ r, j } = await post(true));
-  }
+  const r = await fetch(`/api/review/assets/${cut.asset}/approval`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "approved", version: cut.n }),
+  });
+  const j = (await r.json().catch(() => null)) as { error?: string; finals?: { error?: string } } | null;
   if (!r.ok) throw new Error(j?.error || "Could not approve");
   return j?.finals?.error;
 }

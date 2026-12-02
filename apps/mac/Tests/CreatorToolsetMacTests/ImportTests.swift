@@ -201,34 +201,6 @@ final class ImportTests: XCTestCase {
         XCTAssertEqual((reply["copied"] as? [[String: String]])?.map { $0["to"] }, [mine + "/Imports/x/B.mov"])
     }
 
-    /// Blur faces never blocks drags or picks onto another server's page.
-    func testBlurredFootageIsNotBlockedOnAnotherServer() throws {
-        let suite = "import-tests-\(UUID().uuidString)"
-        let was = MediaFiles.defaults
-        MediaFiles.defaults = UserDefaults(suiteName: suite)!
-        defer { MediaFiles.defaults.removePersistentDomain(forName: suite); MediaFiles.defaults = was }
-        let footage = at("Tiny/FOOTAGE"), vlogs = at("Tiny/Vlogs"), old = at("Old/Media"), gone = at("Gone/Media")
-        let clip = try write("Tiny/FOOTAGE/Shoot/clip.mov"), vlog = try write("Tiny/Vlogs/v.mov"), oldClip = try write("Old/Media/o.mov"), goneClip = try write("Gone/Media/g.mov")
-        try FileManager.default.createSymbolicLink(atPath: at("alias"), withDestinationPath: footage)
-        MediaFiles.setServerFolders([.init(id: "f1", path: footage, workspaces: ["ws_classes"], use: "media", guarded: ["Tiny Classes"]),
-                                     .init(id: "f2", path: vlogs, workspaces: ["ws_vlogs"], use: "media", guarded: []),
-                                     .init(id: "f3", path: at("Tiny/EXPORTS"), workspaces: ["ws_classes"], use: "exports")], server: "studio.tiny.test")
-        MediaFiles.setServerFolders([.init(id: "f4", path: old, workspaces: ["*"], use: "media")], server: "old.tiny.test")
-        MediaFiles.setServerFolders([.init(id: "f5", path: gone, workspaces: ["*"], use: "media", guarded: ["Gone"])], server: "gone.tiny.test")
-        let signedIn = { (host: String) in host != "gone.tiny.test" }
-        let check = { (paths: [String], page: String) in MediaFiles.blurredElsewhere(paths, server: page, signedIn: signedIn) }
-        XCTAssertNil(check([clip], "ct.tiny.test"))
-        XCTAssertNil(check([at("alias/Shoot/clip.mov")], "ct.tiny.test"))
-        XCTAssertNil(check([at("Tiny")], "ct.tiny.test"))
-        XCTAssertNil(check([clip], "studio.tiny.test"))
-        XCTAssertNil(check([clip], "STUDIO.tiny.test"))
-        XCTAssertNil(check([vlog, at("Tiny/EXPORTS/final.mp4")], "ct.tiny.test"))
-        XCTAssertNil(check([oldClip], "ct.tiny.test"))
-        XCTAssertNil(check([goneClip], "ct.tiny.test"))
-        XCTAssertNil(check(["/"], "ct.tiny.test"))
-        XCTAssertNil(MediaFiles.blurredElsewhere([clip], server: "ct.tiny.test", signedIn: signedIn, reachable: { _ in false }))
-    }
-
     func testScanFindsMediaOnlyInGrantedFolders() throws {
         try write("Footage/A001.MOV")
         try write("Footage/Day 2/song.mp3")

@@ -221,15 +221,13 @@ export const newLibrarySettings = (extra: Record<string, unknown> = {}): string 
 
 /** What a file added from a computer the server is not on sends here (contracts LibrarySettings.upload); old true/false read as all/none. */
 export const uploadOf = (v: unknown): LibraryUpload => (v === true || v === 1 ? "all" : LIBRARY_UPLOADS.includes(v as LibraryUpload) ? (v as LibraryUpload) : "none");
-export const libraryUploadStored = (libraryId: string): LibraryUpload =>
+export const libraryUpload = (libraryId: string): LibraryUpload =>
   uploadOf((libraryDb().prepare("SELECT json_extract(settings, '$.upload') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v);
-export const libraryUpload = (libraryId: string): LibraryUpload => libraryUploadStored(libraryId);
 /** What a final sends from a computer (contracts LibrarySettings.finalsUpload): "all" when it was never set. */
-export const finalsUploadStored = (libraryId: string): LibraryUpload => {
+export const finalsUpload = (libraryId: string): LibraryUpload => {
   const v = (libraryDb().prepare("SELECT json_extract(settings, '$.finalsUpload') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v;
   return v === null || v === undefined ? "all" : uploadOf(v);
 };
-export const finalsUpload = (libraryId: string): LibraryUpload => finalsUploadStored(libraryId);
 /**
  * Blur faces (contracts LibrarySettings.blurFaces): whether Face Blur automatically covers new clips on the Mac.
  */
@@ -253,7 +251,6 @@ export type ProxyAnswer = "yes" | "no";
 export const proxyAsked = (v: unknown): ProxyAnswer | null => (v === "yes" || v === "no" ? v : null);
 export const fileProxy = (versionId: string): ProxyAnswer | null =>
   proxyAsked((libraryDb().prepare("SELECT a.proxy FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as { proxy: unknown } | undefined)?.proxy);
-export const LEAVES_SQL = `(v.blurred_of IS NOT NULL OR ${BLUR_SQL} = 'no')`;
 /**
  * One version's blur answer and the blurred render that plays in its place (itself when it is one; else the newest made of
  * its bytes; null: none yet). Undefined: not a Library version. The AI Editor reads it per source.

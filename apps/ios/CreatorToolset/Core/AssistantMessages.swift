@@ -218,8 +218,6 @@ struct AssistantVideoCard: View {
     @State private var approving = false
     @State private var approved = false
     @State private var problem: String?
-    /// The server's question before its owner approves a cut whose faces aren't blurred.
-    @State private var asFilmedAsk: String?
     /// One video of the chat plays at a time.
     private static weak var playing: AVPlayer?
 
@@ -291,10 +289,6 @@ struct AssistantVideoCard: View {
                 .padding(.bottom, 12)
             }
         }
-        .alert(asFilmedAsk ?? "", isPresented: Binding(get: { asFilmedAsk != nil }, set: { if !$0 { asFilmedAsk = nil } })) {
-            Button("Approve as filmed") { if let cut = media.cut { Task { await approve(cut, asFilmed: true) } } }
-            Button("Cancel", role: .cancel) {}
-        }
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .task(id: media.poster) {
@@ -307,16 +301,14 @@ struct AssistantVideoCard: View {
         }
     }
 
-    /// Approve on that Review video and version, no turn of the AI; a cut with unblurred faces asks its owner first.
-    private func approve(_ cut: AssistantMedia.Cut, asFilmed: Bool = false) async {
+    /// Approve on that Review video and version, no turn of the AI.
+    private func approve(_ cut: AssistantMedia.Cut) async {
         guard let api = AssistantModel.shared.chatAPI else { return }
         approving = true
         defer { approving = false }
         do {
-            switch try await ReviewApproval.send(api, asset: cut.asset, .approved, asFilmed: asFilmed, version: cut.n) {
-            case .ask(let line): asFilmedAsk = line
-            case .done: approved = true
-            }
+            try await ReviewApproval.send(api, asset: cut.asset, .approved, version: cut.n)
+            approved = true
             problem = nil
         } catch {
             problem = error.localizedDescription

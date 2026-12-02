@@ -40,8 +40,8 @@ const { sessionCookieFor } = await import("../auth");
 const { fileBlur, keepsOnlyOriginals, libraryDb, playOf, versionUpload } = await import("./db");
 const { libraryApp, serveGate, mediaFile } = await import("./routes");
 const { shareApp, publicShareApp } = await import("./shares");
-const { blurAtIntake, mayGoPublic, mayKeepAsFilmed, mayLeave, mayReceive, mayServe, REFUSED_BLUR, REFUSED_COPY, REFUSED_NO_MAIN, REFUSED_NOT_BLURRED, workspaceLibrary } = await import("./upload-gate");
-const { macFrames, dropHeldCopy, dropMacFrames, noPicture, putSprite, putThumb, strayStrips, holdStills, HELD_STILLS_BYTES, HELD_STILLS_MS } = await import("./on-mac");
+const { blurAtIntake, mayReceive, mayServe, REFUSED_BLUR, workspaceLibrary } = await import("./upload-gate");
+const { macFrames, dropMacFrames, noPicture, putSprite, putThumb, strayStrips } = await import("./on-mac");
 const { versionSource } = await import("./access");
 const { lightKey } = await import("../editor/reach");
 const { useFile } = await import("../assistant-files");
@@ -118,7 +118,7 @@ describe("settings: toggling Blur faces never resets Upload; member still can't 
 });
 
 describe("uploads and job files follow the chosen Upload setting with no Blur faces blockers", () => {
-  it("mayReceive follows stored Upload under Blur faces; mayLeave and mayGoPublic are always ok", () => {
+  it("mayReceive follows stored Upload under Blur faces", () => {
     const into = { id: "lib_kids" };
     for (const origin of ["person", "computer", "phone"] as const) {
       expect(mayReceive("original", into, origin).ok).toBe(true);
@@ -132,11 +132,7 @@ describe("uploads and job files follow the chosen Upload setting with no Blur fa
     expect(mayReceive("original", { id: "lib_kids_off" }, "computer").ok).toBe(false);
     expect(mayReceive("original", { id: "lib_kids_off" }, "phone").ok).toBe(true);
     expect(mayReceive("original", { id: "lib_plain" }, "person").ok).toBe(true);
-    expect(mayLeave("lib_kids", {}).ok).toBe(true);
-    expect(mayLeave("lib_plain", {}).ok).toBe(true);
-    expect(mayGoPublic("any").ok).toBe(true);
-    // keep unused exported constants referenced cleanly
-    expect([REFUSED_BLUR, REFUSED_COPY, REFUSED_NO_MAIN, REFUSED_NOT_BLURRED].every(Boolean)).toBe(true);
+    expect(REFUSED_BLUR).toBeTruthy();
   });
 
   it("an upload's start accepts browser, phone, Mac, and 720p copy uploads without blur refusals", async () => {
@@ -155,7 +151,6 @@ describe("uploads and job files follow the chosen Upload setting with no Blur fa
     expect(existsSync(path.join(dir, "library", "mac-frames", r.versionId))).toBe(true);
     const stills = await macFrames(r.versionId);
     expect(stills).toHaveLength(4);
-    await dropHeldCopy(r.versionId);
     await dropMacFrames(r.versionId);
     expect(await macFrames(r.versionId)).toHaveLength(0);
     // a card picture handed in later is taken too
@@ -185,8 +180,6 @@ describe("the blurred master: a version of its original's clip, linked on the fu
     const row = d.prepare("SELECT asset_id, blurred_of FROM asset_versions WHERE id = ?").get(b.versionId!) as { asset_id: string; blurred_of: string };
     expect(row).toEqual({ asset_id: orig.assetId, blurred_of: ORIG });
     expect(vOf(orig.assetId)).toBe(b.versionId);
-    expect(mayLeave("lib_kids", { versionId: b.versionId! }).ok).toBe(true);
-    expect(mayLeave("lib_kids", { versionId: orig.versionId }).ok).toBe(true);
     // the clip window tells the blurred copy from its original (Blurred | Original, ClipPanel.tsx)
     const { assetDetail } = await import("./search");
     const versions = assetDetail("lib_kids", orig.assetId, { role: "admin" })!.versions;
@@ -233,7 +226,6 @@ describe("serving and share links follow the chosen Upload setting without blur 
     const unblurred = await link(plain.assetId);
     expect(((await body(app.request(`/api/library/s/${unblurred}`))).items as { id: string }[]).map((i) => i.id)).toEqual([plain.assetId]);
     const kept = (await body(onMac("lib_kids", "Kept talk.mov", { blur: false }))) as { assetId: string; versionId: string };
-    expect(mayGoPublic(kept.versionId).ok).toBe(true);
     const keptToken = await link(kept.assetId);
     expect(((await body(app.request(`/api/library/s/${keptToken}`))).items as { id: string }[]).map((i) => i.id)).toEqual([kept.assetId]);
   });
@@ -337,7 +329,6 @@ describe("the workspace's library prefers one with Blur faces on, without blocki
     d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_two_old', 'tinyacrobatics', 'L', 'local', ?, 1)").run(JSON.stringify({ projectId: "ws_two", upload: "all" }));
     d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_two_new', 'tinyacrobatics', 'L', 'local', ?, 2)").run(JSON.stringify({ projectId: "ws_two", upload: "none", blurFaces: true }));
     expect(await workspaceLibrary("tinyacrobatics", "ws_two")).toBe("lib_two_new");
-    expect(mayLeave(await workspaceLibrary("tinyacrobatics", "ws_two"), { blurred: false }).ok).toBe(true);
   });
 });
 
@@ -402,7 +393,6 @@ describe("the chat dock under Blur faces", () => {
     expect(saved && "assetId" in saved, JSON.stringify(saved)).toBe(true);
     const { assetId, versionId } = saved as { assetId: string; versionId: string };
     expect(d.prepare("SELECT blur FROM assets WHERE id = ?").get(assetId)).toEqual({ blur: "no" });
-    expect(mayLeave("lib_kids", { versionId }).ok).toBe(true);
     const card = toCard(d.prepare(`SELECT ${CARD} FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.id = ?`).get(assetId) as never);
     expect(card).toMatchObject({ blur: "no" });
     expect(card.notBlurred).toBeUndefined();
@@ -428,7 +418,6 @@ describe("each file's blur answer, set at intake or changed later", () => {
 
   it("anyone with write access can set blur:false or blur:true at intake, and Finals default to blur:'no'", async () => {
     createUser("tinyadmin", "secret-tiny-admin", { role: "admin" });
-    expect([mayKeepAsFilmed("tinyacrobatics", "lib_kids"), mayKeepAsFilmed("tinyadmin", "lib_kids"), mayKeepAsFilmed("sam", "lib_kids")]).toEqual([true, true, true]);
     expect(blurAtIntake("tinyacrobatics", "lib_kids", false)).toBe("no");
     expect(blurAtIntake("tinyadmin", "lib_kids", false)).toBe("no");
     expect(blurAtIntake("sam", "lib_kids", false)).toBe("no");
@@ -467,22 +456,6 @@ describe("each file's blur answer, set at intake or changed later", () => {
     expect(queued).toEqual([f.versionId]);
     // existing proxies and pictures are preserved (no destructive dropUnblurred)
     expect(pictures(f.versionId).filter((k) => ["thumb", "sprite", "proxy"].includes(k))).toEqual(["proxy", "sprite", "thumb"]);
-  });
-});
-
-describe("held stills", () => {
-  it("are dropped oldest first past their size, and after their time", async () => {
-    const big = Buffer.alloc(HELD_STILLS_BYTES / 3);
-    holdStills("v_h1", [big], 0);
-    holdStills("v_h2", [big], 1);
-    holdStills("v_h3", [big], 2);
-    holdStills("v_h4", [big], 3); // past the size: v_h1 goes
-    expect(await macFrames("v_h1")).toEqual([]);
-    expect(await macFrames("v_h2")).toHaveLength(0); // expired by now (held at t=1)
-    holdStills("v_h5", [Buffer.from(JPEG, "base64")]);
-    expect(await macFrames("v_h5")).toHaveLength(1);
-    await dropMacFrames("v_h5");
-    expect(HELD_STILLS_MS).toBeGreaterThan(0);
   });
 });
 

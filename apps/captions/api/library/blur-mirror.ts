@@ -132,7 +132,7 @@ export function mirrorBlurred(db: DatabaseSync): number {
 function endPicturesOfOriginals(db: DatabaseSync): void {
   db.prepare(
     `UPDATE jobs SET state = 'stopped', lease_until = NULL, error = NULL
-     WHERE state = 'queued' AND kind IN ('thumb', 'sprite', 'proxy')
+     WHERE state = 'queued' AND kind IN ('send', 'thumb', 'sprite', 'proxy')
        AND EXISTS (SELECT 1 FROM asset_versions o JOIN assets a ON a.id = o.asset_id JOIN asset_versions b ON b.id = a.current_version_id WHERE o.id = jobs.version_id AND ${pairOn("b", "o")})`,
   ).run();
 }

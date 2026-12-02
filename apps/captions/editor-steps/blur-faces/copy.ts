@@ -1,5 +1,6 @@
 import path from "node:path";
 import { hostsNone } from "../../contracts/library";
+import { mirrorTo, originalOf } from "../../api/library/blur-mirror";
 import { libraryDb, versionUpload } from "../../api/library/db";
 import { enqueueJob } from "../../api/library/jobs";
 import { indexOnMac } from "../../api/library/on-mac";
@@ -35,10 +36,24 @@ export async function recordCopy(libraryId: string, owner: string, device: strin
     ...(m.width !== undefined ? { width: m.width } : {}), ...(m.height !== undefined ? { height: m.height } : {}),
     ...(m.thumb ? { thumb: m.thumb } : {}), ...(blurredOf ? { blurredOf } : {}),
   });
-  if ("versionId" in r && !hostsNone(versionUpload(r.versionId))) {
+  if ("versionId" in r) {
     const db = libraryDb();
-    db.prepare("UPDATE asset_versions SET from_path = ?, from_device = ? WHERE id = ?").run(m.path, device, r.versionId);
-    enqueueJob(db, libraryId, r.versionId, "send", owner);
+    if (blurredOf) {
+      const orig = originalOf(db, r.versionId);
+      if (orig) {
+        mirrorTo(db, orig, r.versionId);
+        // The blurred copy now plays in the original's place: stop queued upload/visual jobs still waiting on the original
+        // (analysis jobs stay on the original and mirror to the copy via blur-mirror.ts).
+        db.prepare(
+          `UPDATE jobs SET state = 'stopped', lease_until = NULL, error = NULL
+           WHERE version_id = ? AND kind IN ('send', 'thumb', 'sprite', 'proxy') AND state = 'queued'`,
+        ).run(orig);
+      }
+    }
+    if (!hostsNone(versionUpload(r.versionId))) {
+      db.prepare("UPDATE asset_versions SET from_path = ?, from_device = ? WHERE id = ?").run(m.path, device, r.versionId);
+      enqueueJob(db, libraryId, r.versionId, "send", owner);
+    }
   }
   return r;
 }

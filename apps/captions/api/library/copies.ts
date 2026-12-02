@@ -7,9 +7,10 @@ import type { CopyItem, LibraryCopy } from "../../contracts/library";
 import { deviceOf, isOnline } from "../lib/devices";
 import { walkOnMac } from "../lib/folder-list";
 import { wakeEditorPolls } from "../lib/mac-claude";
+import { emitEvent } from "../lib/events";
 import { pluginCopySources, type DeviceJobSlot } from "../lib/plugin";
 import { accountOf, libraryChanged, libraryRole } from "./access";
-import { blobs, libraryDb } from "./db";
+import { blobs, fileBlur, libraryDb } from "./db";
 import { triesOn } from "./places";
 import { downloadName } from "./routes";
 import { dropOriginal } from "./worker";
@@ -366,7 +367,7 @@ export const copyJob: DeviceJobSlot = {
     const c = db().prepare("SELECT path FROM library_copies WHERE id = ?").get(h.copy) as { path: string } | undefined;
     // the copy is the clip on that computer too: On this computer, Show in Finder and playing the original there find
     // it (a place it has there already stays; one its last look found gone is the copy now)
-    if (c && !h.item)
+    if (c && !h.item) {
       db()
         .prepare(
           `INSERT INTO version_places (version_id, device, path, bytes, sha256, confirmed_at, checked_at, state, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'copy')
@@ -375,6 +376,14 @@ export const copyJob: DeviceJobSlot = {
         )
         // a copy the computer hashed as it wrote it is verified there; without its sha256 it is only found (whereis.ts)
         .run(h.key, device, path.posix.join(c.path, done.rel), v.bytes, sha || null, now, now, sha ? "verified" : "found");
+      const fb = fileBlur(h.key);
+      if (fb?.blur === "yes" && !fb.blurredVersionId) {
+        const asset = db().prepare("SELECT a.library_id, a.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(h.key) as
+          | { library_id: string; created_by: string }
+          | undefined;
+        if (asset) emitEvent("library.version.blur", { libraryId: asset.library_id, versionId: h.key, owner: asset.created_by });
+      }
+    }
     end(h, { state: "ok", free: b.free });
     // an original a computer sent before (copy_sends) that every copy has now goes
     if (!h.item) void dropSent(h.key).catch((e: unknown) => console.error("[library] copies:", e));

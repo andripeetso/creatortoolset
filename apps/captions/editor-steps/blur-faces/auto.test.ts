@@ -16,11 +16,15 @@ vi.mock("../../api/ai-vision", () => ({
   completeVisionWithFallback: async (_s: string, _u: string, _i: unknown[], _sig: unknown, parse: (t: string) => unknown) => ({ value: parse(await ai.answer()), provider: "test" }),
 }));
 const macs = vi.hoisted(() => ({ online: new Set<string>(["mac-1"]), kinds: ["faceblur-intake"] as string[] }));
-vi.mock("../../api/lib/devices", async (real) => ({
-  ...(await real<typeof import("../../api/lib/devices")>()),
-  isOnline: (id: string) => macs.online.has(id),
-  listDevices: (keep: (d: unknown) => boolean) => [{ id: "mac-1", owner: "ana", name: "Ana's Mac", kinds: macs.kinds }].filter(keep),
-}));
+vi.mock("../../api/lib/devices", async (real) => {
+  const actual = await real<typeof import("../../api/lib/devices")>();
+  return {
+    ...actual,
+    deviceOf: (id: string) => (id === "mac-1" ? { id: "mac-1", owner: "ana", name: "Ana's Mac", kinds: macs.kinds } : actual.deviceOf(id)),
+    isOnline: (id: string) => macs.online.has(id),
+    listDevices: (keep: (d: unknown) => boolean) => [{ id: "mac-1", owner: "ana", name: "Ana's Mac", kinds: macs.kinds }].filter(keep),
+  };
+});
 
 const { Hono } = await import("hono");
 const { fileBlur, libraryDb, playOf } = await import("../../api/library/db");
@@ -449,5 +453,121 @@ describe("a file the server held for its blur", () => {
     expect(autoJobs.fail("mac-1", stuck.job.id, "The disk is full")).toBe(true);
     expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: stuck.v, failed: true, error: "The disk is full" });
     expect(row(stuck.v)).toEqual({ held: 1, source_key: `mac:${stuck.v}` });
+  });
+});
+
+describe("background blurring after upload and deduplicating AI analysis", () => {
+  it("sendLater -> recordDerived (clearing mac_path) still sweeps, claims via from_path, and attaches blurred version", async () => {
+    await settings({});
+    const { sendLater, recordDerived } = await import("../../api/library/derived");
+    const db = libraryDb();
+    const rawSha = "1".repeat(64);
+    const sent = sendLater("lib_a", "ana", {
+      filename: "SendLaterTake.mp4",
+      size: 1234,
+      fromPath: "/Volumes/Tiny/Footage/SendLaterTake.mp4",
+      device: "mac-1",
+      quick: "q-send-later",
+      sha256: rawSha,
+      blur: "yes",
+    });
+    expect("versionId" in sent).toBe(true);
+    const { assetId, versionId } = sent as { assetId: string; versionId: string };
+    const origFile = path.join(dir, "send-later-orig.mp4");
+    writeFileSync(origFile, "send-later-original-bytes");
+    await recordDerived(versionId, {
+      files: { original: origFile },
+      probe: { duration: 4, width: 1080, height: 1920, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" },
+      sha256: rawSha,
+    }, "ana");
+    // recordDerived clears mac_path/mac_device once the original lands on the server, keeping from_path/from_device
+    expect(db.prepare("SELECT mac_path, mac_device, from_path, from_device FROM asset_versions WHERE id = ?").get(versionId)).toEqual({
+      mac_path: null, mac_device: null, from_path: "/Volumes/Tiny/Footage/SendLaterTake.mp4", from_device: "mac-1",
+    });
+    expect(await sweep()).toBeGreaterThanOrEqual(1);
+    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId });
+    // isolate this clip's job so earlier unblurred test clips in lib_a are not claimed first
+    await resetAuto();
+    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    expect(await queueVersion(event(versionId))).toBe(true);
+    const job = autoJobs.claim(mac);
+    expect(job?.options?.path).toBe("/Volumes/Tiny/Footage/SendLaterTake.mp4");
+    ai.answer = async () => '{"blur": ["F1"]}';
+    expect(await autoJobs.answer("mac-1", job!.id, { faces: FACES.faces, sha256: rawSha })).toEqual({ reply: { blur: ["F1"] } });
+    const made = { path: "/Volumes/Tiny/Footage/Blurred/SendLaterTake blurred.mp4", size: 2222, quick: "q-send-later-blurred", duration: 4, width: 1080, height: 1920 };
+    expect(await autoJobs.answer("mac-1", job!.id, { made })).toEqual({ reply: { ok: true } });
+    const blurred = fileBlur(versionId)?.blurredVersionId;
+    expect(blurred).toBeTruthy();
+    expect((db.prepare("SELECT current_version_id AS c FROM assets WHERE id = ?").get(assetId) as { c: string }).c).toBe(blurred);
+  });
+
+  it("browser/phone upload with no mac_path or from_path gets queued and claimed once a copy lands in version_places on an owner Mac", async () => {
+    await settings({});
+    const db = libraryDb();
+    const v = await added("mp4");
+    db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL, from_path = NULL, from_device = NULL WHERE id = ?").run(v);
+    expect(await queueVersion(event(v))).toBe(false);
+    // owner's Mac receives a copy via Library Copies and records a verified original place
+    const copyPath = "/Volumes/Tiny/Copy/Shoot/phone-take.mp4";
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
+       VALUES (?, 'mac-1', 'copy-1', ?, 100, 'q-place', ?, ?, ?, 'verified', 'copy')`,
+    ).run(v, copyPath, now, now, now);
+    expect(await sweep()).toBeGreaterThanOrEqual(1);
+    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: v });
+    await resetAuto();
+    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    expect(await queueVersion(event(v))).toBe(true);
+    const job = autoJobs.claim(mac);
+    expect(job?.options?.path).toBe(copyPath);
+  });
+
+  it("recordCopy mirrors analysis via blur-mirror and stops queued upload/visual jobs on the superseded original", async () => {
+    await settings({});
+    const { recordCopy } = await import("./copy");
+    const db = libraryDb();
+    db.prepare("UPDATE libraries SET settings = json_set(settings, '$.transcribe', json('true'), '$.describe', json('true')) WHERE id = 'lib_a'").run();
+    const origSha = "2".repeat(64);
+    const origV = await added("mp4");
+    const assetId = (db.prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(origV) as { asset_id: string }).asset_id;
+    db.prepare("UPDATE asset_versions SET full_sha256 = ?, look_level = 'high', cuts_by = 'scene' WHERE id = ?").run(origSha, origV);
+    db.prepare("INSERT INTO transcripts (version_id, provider, language, text, segments, created_at, words, model) VALUES (?, 'whisper', 'en', 'hello everyone', '[]', 1, '[]', 'v3')").run(origV);
+    db.prepare("INSERT INTO search_segments (version_id, seg, text) VALUES (?, 0, 'hello everyone')").run(origV);
+    db.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at, roll, kind, stamp) VALUES (?, 'ai', 'Person jumping', 'openai', 1, 'broll', 'clip', 's1')").run(origV);
+    db.prepare("INSERT INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES (?, 0, 0, 'm1', 2, ?)").run(origV, Buffer.from([1, 2, 3, 4]));
+    db.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, action, clear, tags, text, ph, source, stamp, created_at, quality, flaws, camera) VALUES (?, 0, 0, 2, 'fast', 'jump', 1, 'outdoor', 'jumping', 'ph', 'ai', 's1', 1, 'good', '', 'handheld')").run(origV);
+    db.prepare("INSERT INTO timelines (version_id, events, level, model, error, at) VALUES (?, '[]', 'high', 'm1', NULL, 1)").run(origV);
+    db.prepare("INSERT INTO search_timeline (version_id, a, text) VALUES (?, 0, 'jump start')").run(origV);
+    // queued upload/visual jobs on the original should stop once superseded; pending ON_ORIGINAL analysis stays on the original
+    for (const kind of ["send", "proxy", "thumb", "sprite", "look"]) {
+      db.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_a', ?, ?, 'queued', 'ana')").run(origV, kind);
+    }
+    const r = await recordCopy("lib_a", "ana", "mac-1", { path: "/Volumes/Tiny/Footage/Blurred/carry blurred.mp4", size: 3333, quick: "q-carry-blurred", duration: 4, width: 1080, height: 1920 }, origSha);
+    expect("versionId" in r).toBe(true);
+    const blurredV = (r as { versionId: string }).versionId;
+    // analysis mirrored to blurred version
+    expect(db.prepare("SELECT text FROM transcripts WHERE version_id = ?").get(blurredV)).toEqual({ text: "hello everyone" });
+    expect(db.prepare("SELECT text FROM search_segments WHERE version_id = ?").get(blurredV)).toEqual({ text: "hello everyone" });
+    expect(db.prepare("SELECT text FROM descriptions WHERE version_id = ?").get(blurredV)).toEqual({ text: "Person jumping" });
+    expect(db.prepare("SELECT model FROM embeddings WHERE version_id = ?").get(blurredV)).toEqual({ model: "m1" });
+    expect(db.prepare("SELECT text FROM stretches WHERE version_id = ?").get(blurredV)).toEqual({ text: "jumping" });
+    await vi.waitFor(() => expect(db.prepare("SELECT text FROM search_stretches WHERE version_id = ?").get(blurredV)).toEqual({ text: "jumping" }));
+    expect(db.prepare("SELECT look_level, cuts_by FROM asset_versions WHERE id = ?").get(blurredV)).toEqual({ look_level: "high", cuts_by: "scene" });
+    expect(db.prepare("SELECT level FROM timelines WHERE version_id = ?").get(blurredV)).toEqual({ level: "high" });
+    expect(db.prepare("SELECT text FROM search_timeline WHERE version_id = ?").get(blurredV)).toEqual({ text: "jump start" });
+    // blurred version's transcribe/describe read done (not queued again); original's queued send/proxy/thumb/sprite stopped, look stays queued on original
+    expect(db.prepare("SELECT kind, state FROM jobs WHERE version_id = ? AND kind IN ('transcribe', 'describe') ORDER BY kind").all(blurredV)).toEqual([
+      { kind: "describe", state: "done" },
+      { kind: "transcribe", state: "done" },
+    ]);
+    expect(db.prepare("SELECT kind, state FROM jobs WHERE version_id = ? AND kind IN ('send', 'proxy', 'thumb', 'sprite', 'look') ORDER BY kind").all(origV)).toEqual([
+      { kind: "look", state: "queued" },
+      { kind: "proxy", state: "stopped" },
+      { kind: "send", state: "stopped" },
+      { kind: "sprite", state: "stopped" },
+      { kind: "thumb", state: "stopped" },
+    ]);
+    expect((db.prepare("SELECT current_version_id AS c FROM assets WHERE id = ?").get(assetId) as { c: string }).c).toBe(blurredV);
   });
 });

@@ -18,7 +18,7 @@ import { emitEvent } from "../lib/events";
 import { pluginDeviceJobs } from "../lib/plugin";
 import { rootAt } from "../lib/storage";
 import { accountOf, libraryChanged } from "./access";
-import { blobs, fileBlur, libraryDb, librarySetting, libraryUploadStored } from "./db";
+import { blobs, fileBlur, libraryDb, librarySetting, libraryUpload } from "./db";
 import { enqueueJob } from "./jobs";
 
 const dir = () => path.join(env.dataDir, "library", "held");
@@ -113,7 +113,7 @@ export async function settleHeld(versionId: string): Promise<"deleted" | "kept" 
     .get(versionId) as { lib: string; by: string } | undefined;
   const f = v && fileBlur(versionId);
   if (!v || !f || (f.blur === "yes" && !f.blurredVersionId)) return null;
-  const keep = f.blur === "no" && hostsOriginals(libraryUploadStored(v.lib)) && existsSync(heldFile(versionId));
+  const keep = f.blur === "no" && hostsOriginals(libraryUpload(v.lib)) && existsSync(heldFile(versionId));
   // nothing is awaited between the read above and this write: the hold is ended by the one answer that finds it
   if (!d.prepare("UPDATE asset_versions SET held = NULL WHERE id = ? AND held = 1 AND mac_path IS NOT NULL").run(versionId).changes) return null;
   if (keep) {

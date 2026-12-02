@@ -94,12 +94,11 @@ final class MediaFilesGateTests: XCTestCase {
     }
 
     func testUseWhereTheyAreReadsOnlyWhatThisMacWasGiven() {
-        let none = { (_: String) in false }
         let card = root.appendingPathComponent("Card").path, loose = root.appendingPathComponent("Downloads/b.mov").path
         MediaFiles.grantDropped([["path": card, "folder": true]], server: "s")
         MediaFiles.grantPicked([URL(fileURLWithPath: loose)], server: "s")
         // a dropped folder's file: that folder; a picked file alone never widens to its folder; anything else: nothing
-        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/sub/a.mov", loose, file, "/etc/x.mov"], server: "s", signedIn: none), [card])
+        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/sub/a.mov", loose, file, "/etc/x.mov"], server: "s"), [card])
         XCTAssertEqual(MediaFiles.reads("s"), [card])
         XCTAssertNil(MediaFiles.readFolder(for: card + "/../x.mov", server: "s"))
         // a whole home folder is never read from one file picked in it
@@ -111,7 +110,7 @@ final class MediaFilesGateTests: XCTestCase {
         let card = root.appendingPathComponent("Card").path
         MediaFiles.setServerFolders([.init(id: "f1", path: card + "/Media", workspaces: ["*"], use: "media", guarded: ["Tiny"])], server: "other.test")
         MediaFiles.grantDropped([["path": card, "folder": true]], server: "s")
-        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/a.mov"], server: "s", signedIn: { $0 == "other.test" }, reachable: { _ in false }), [card])
+        XCTAssertEqual(MediaFiles.allowReadGiven([card + "/a.mov"], server: "s"), [card])
         XCTAssertEqual(MediaFiles.reads("s"), [card])
     }
 

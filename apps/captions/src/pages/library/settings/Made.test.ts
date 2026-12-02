@@ -34,7 +34,7 @@ describe("What's made: a kind's state at a glance", () => {
   it("the Make confirm says the place once, and for a blur what waits", () => {
     expect(makeBody(m({ kind: "proxy", missing: 4, engine: "FFmpeg", where: "Studio Mac" }))).toBe("FFmpeg on Studio Mac, free, queues 4 jobs, and Cancel takes off the ones still waiting.");
     expect(makeBody(m({ kind: "blur", missing: 2, cost: "tokens", engine: "Face Blur", where: "the Mac that has each file" }))).toBe(
-      "Face Blur on the Mac that has each file, uses tokens, each file plays only on its own computer until its blurred copy is made.",
+      "Face Blur on the Mac that has each file, uses tokens, queues blurring on your Mac in the background.",
     );
   });
 });

@@ -166,14 +166,6 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
 
     // before super: the page's drop event (and its "dropped" ask) comes from inside super's handling
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        // footage of another server's Blur faces workspace never reaches this page, which would upload it unblurred (every
-        // file of the drag, not only the first 50 the page is told about)
-        if let refused = blurredElsewhere(sender.draggingPasteboard) {
-            drag.exited()
-            dragLeft(sender)   // the page's drop zone lets go, as when the drag leaves
-            refuse(refused)
-            return false
-        }
         if dragOver == .editor {
             drag.exited()
             dragOver = .nothing
@@ -183,33 +175,6 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         dragOver = .nothing
         drag.dropped()
         return super.performDragOperation(sender)
-    }
-
-    /// Cmd-V of files copied in Finder: the same check as a drop (the window gets the key before the Edit menu does).
-    /// shortcut: Edit → Paste chosen with the mouse isn't checked; a paste(_:) of our own once WebKit exposes it.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // Caps Lock and the like don't count: only ⌘ held, of the keys that change a shortcut
-        if event.type == .keyDown, event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, event.charactersIgnoringModifiers?.lowercased() == "v",
-           let refused = blurredElsewhere(NSPasteboard.general) {
-            refuse(refused)
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    /// The refusal line for a drag or a paste whose files lie in another server's Blur faces Media folder, else nil.
-    private func blurredElsewhere(_ board: NSPasteboard) -> String? {
-        guard let site else { return nil }
-        let urls = fileURLs(board)
-        return urls.isEmpty ? nil : MediaFiles.blurredElsewhere(urls.map(\.path), server: MediaFiles.serverKey(site()))
-    }
-
-    /// One line in a sheet over this window: why a drop or a pick didn't reach the page.
-    func refuse(_ line: String) {
-        let alert = NSAlert()
-        alert.messageText = line
-        alert.addButton(withTitle: "OK")
-        if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
     }
 
     // MARK: The editor under the page (EmbeddedEditorView.swift)

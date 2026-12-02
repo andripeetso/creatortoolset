@@ -29,7 +29,7 @@ import { dropLeftCopies, onTheirMac, takeMacSheets, takeWatchCopy } from "./mac-
 import { askedWatch, storeTimeline, sweepWatch, wantsWatch, watchAfter } from "./timeline";
 import { picturesHere, sheetPictures, startPictureCatchUp, wakePictures } from "./pictures";
 import { organizeOnProbe, refileAllShoots, rereadUploadedDates } from "./organize";
-import { dropHeldCopy, dropMacFrames, macFrames } from "./on-mac";
+import { dropMacFrames, macFrames } from "./on-mac";
 import { FINISHED } from "./query";
 import { backfillQuick, fillQuick } from "./locate";
 import { draining } from "../server-update";
@@ -695,19 +695,15 @@ async function run(job: JobRow): Promise<void> {
     if (job.kind === "look") return lookOnMac(db, v, job);
     if (job.kind !== "describe") throw new Error(`The file is on a Mac (${v.mac_path}), not on this server`);
     const p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
-    try {
-      const frames = await macFrames(v.id);
-      // its stills went with its first description: described again, it is written from its words (its shot
-      // descriptions, else the description it has and what is said)
-      if (!frames.length) {
-        if (!(await describeFromLines(db, v.id, job.actor))) throw new Error("The stills from the Mac were not found: add the file again in the Mac app");
-        if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
-      } else {
-        await describeFromStills(db, v.library_id, v.id, job.actor, frames, p?.duration);
-        await dropMacFrames(v.id);
-      }
-    } finally {
-      await dropHeldCopy(v.id); // Blur faces: stills held in memory are on disk only for the call, whatever it did
+    const frames = await macFrames(v.id);
+    // its stills went with its first description: described again, it is written from its words (its shot
+    // descriptions, else the description it has and what is said)
+    if (!frames.length) {
+      if (!(await describeFromLines(db, v.id, job.actor))) throw new Error("The stills from the Mac were not found: add the file again in the Mac app");
+      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+    } else {
+      await describeFromStills(db, v.library_id, v.id, job.actor, frames, p?.duration);
+      await dropMacFrames(v.id);
     }
     return;
   }

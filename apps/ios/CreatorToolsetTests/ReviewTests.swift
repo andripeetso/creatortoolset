@@ -157,63 +157,24 @@ final class ReviewTests: XCTestCase {
         XCTAssertEqual(asset.opening(7), 2)     // a version the video hasn't got: the newest
     }
 
-    // MARK: a cut whose faces aren't blurred
+    // MARK: approval
 
     private let api = API(server: URL(string: "https://review-approve.example.test/")!, cookie: "c")
 
-    func testTheOwnerIsAskedAndApprovesAsFilmed() async throws {
+    func testApproveReturnsUpdatedAssetInOnePost() async throws {
         ApprovalServer.bodies = []
-        ApprovalServer.answer = { body in
-            body["asFilmed"] as? Bool == true
-                ? (200, #"{"id":"a1","name":"Cut","approval":{"status":"approved","by":"sam"},"versions":[{"n":1,"name":"Cut.mp4","duration":8,"width":1080,"height":1920,"status":"ready","createdAt":1,"removed":false,"notBlurred":true,"approvedAsFilmed":{"by":"sam","at":2}}],"projectId":null,"createdAt":1}"#)
-                : (409, #"{"error":"The faces in this cut aren't blurred. Approve it as filmed?"}"#)
+        ApprovalServer.answer = { _ in
+            (200, #"{"id":"a1","name":"Cut","approval":{"status":"approved","by":"sam"},"versions":[{"n":1,"name":"Cut.mp4","duration":8,"width":1080,"height":1920,"status":"ready","createdAt":1,"removed":false}],"projectId":null,"createdAt":1}"#)
         }
-        guard case .ask(let line) = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session()) else {
-            return XCTFail("expected the question")
-        }
-        XCTAssertEqual(line, "The faces in this cut aren't blurred. Approve it as filmed?")
-        // Approve as filmed: the same approve again, with asFilmed
-        guard case .done(let data) = try await ReviewApproval.send(api, asset: "a1", .approved, asFilmed: true, session: ApprovalServer.session()) else {
-            return XCTFail("expected the approval")
-        }
-        XCTAssertEqual(ApprovalServer.bodies.count, 2)
+        let data = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session())
+        XCTAssertEqual(ApprovalServer.bodies.count, 1)
         XCTAssertEqual(ApprovalServer.bodies[0]["status"] as? String, "approved")
-        XCTAssertNil(ApprovalServer.bodies[0]["asFilmed"])
-        XCTAssertEqual(ApprovalServer.bodies[1]["status"] as? String, "approved")
-        XCTAssertEqual(ApprovalServer.bodies[1]["asFilmed"] as? Bool, true)
         let fresh = try JSONDecoder().decode(ReviewAsset.self, from: data)
         XCTAssertEqual(fresh.approval.status, "approved")
-        XCTAssertEqual(fresh.latest?.approvedAsFilmed, .init(by: "sam", at: 2))
     }
 
-    func testSomeoneElseGetsTheServersRefusal() async throws {
+    func testServerRefusalIsThrownDirectly() async throws {
         ApprovalServer.bodies = []
-        ApprovalServer.answer = { _ in (403, #"{"error":"Only the owner can approve a cut whose faces aren't blurred"}"#) }
-        do {
-            _ = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session())
-            XCTFail("expected the refusal")
-        } catch {
-            XCTAssertEqual(error.localizedDescription, "Only the owner can approve a cut whose faces aren't blurred")
-        }
-        XCTAssertEqual(ApprovalServer.bodies.count, 1)
-    }
-
-    func testTheCodesDecideWhetherToAsk() async throws {
-        ApprovalServer.bodies = []
-        ApprovalServer.answer = { _ in (409, #"{"error":"The faces in this cut aren't blurred. Approve it as filmed?","code":"not_blurred"}"#) }
-        guard case .ask(let line) = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session()) else {
-            return XCTFail("expected the question")
-        }
-        XCTAssertEqual(line, "The faces in this cut aren't blurred. Approve it as filmed?")
-        // owner_only: the server's line, never the question
-        ApprovalServer.answer = { _ in (403, #"{"error":"Only the owner can approve a cut whose faces aren't blurred","code":"owner_only"}"#) }
-        do {
-            _ = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session())
-            XCTFail("expected the refusal")
-        } catch {
-            XCTAssertEqual(error.localizedDescription, "Only the owner can approve a cut whose faces aren't blurred")
-        }
-        // another coded 409 is a plain refusal, not the question
         ApprovalServer.answer = { _ in (409, #"{"error":"This video was removed","code":"gone"}"#) }
         do {
             _ = try await ReviewApproval.send(api, asset: "a1", .approved, session: ApprovalServer.session())
@@ -221,6 +182,7 @@ final class ReviewTests: XCTestCase {
         } catch {
             XCTAssertEqual(error.localizedDescription, "This video was removed")
         }
+        XCTAssertEqual(ApprovalServer.bodies.count, 1)
     }
 
     func testAVersionWithUnblurredFacesShowsTheTag() throws {

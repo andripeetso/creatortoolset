@@ -9,7 +9,7 @@ import { env } from "../../api/lib/env";
 import { draining } from "../../api/server-update";
 import { chosenIn, FACE_PICK_SYSTEM } from "../../api/lib/face-pick";
 import { limitResetAt } from "../../contracts/plans";
-import { isOnline, listDevices } from "../../api/lib/devices";
+import { deviceOf, isOnline, listDevices } from "../../api/lib/devices";
 import { emitEvent, onEvent } from "../../api/lib/events";
 import { wakeEditorPolls } from "../../api/lib/mac-claude";
 import { definePlugin, requireGate } from "../../api/lib/plugin";
@@ -305,6 +305,19 @@ async function importsOn(owner: string, libraryId: string, device: string): Prom
  * the file is marked Blur faces and has no blurred render yet (api/library/db.ts fileBlur), and Face Blur is on in its
  * workspace. Never a copy this made, or a finished file made from a clip.
  */
+/** Resolves the path and device of `versionId` on an owner's Mac: direct mac/from columns, else a live original place row. */
+function placeOnMac(versionId: string, owner: string): { path: string; device: string } | null {
+  const db = libraryDb();
+  const v = db
+    .prepare("SELECT COALESCE(mac_path, from_path) AS p, COALESCE(mac_device, from_device) AS d FROM asset_versions WHERE id = ?")
+    .get(versionId) as { p: string | null; d: string | null } | undefined;
+  if (v?.p && v?.d) return { path: v.p, device: v.d };
+  const rows = db
+    .prepare("SELECT path, device FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone' ORDER BY state = 'verified' DESC, confirmed_at DESC")
+    .all(versionId) as { path: string; device: string }[];
+  return rows.find((r) => deviceOf(r.device)?.owner === owner) ?? null;
+}
+
 export async function queueVersion(ev: { libraryId: string; versionId: string; owner: string }): Promise<boolean> {
   const f = fileBlur(ev.versionId);
   if (f?.blur !== "yes" || f.blurredVersionId) return false;
@@ -316,16 +329,17 @@ export async function queueVersion(ev: { libraryId: string; versionId: string; o
   if (!(await pluginOnIn(faceBlur, e.owner, workspace))) return false;
   const db = libraryDb();
   const a = db
-    .prepare("SELECT a.kind, a.title, COALESCE(v.mac_path, v.from_path) AS mac_path, COALESCE(v.mac_device, v.from_device) AS mac_device FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL")
-    .get(e.versionId) as { kind: string; title: string; mac_path: string | null; mac_device: string | null } | undefined;
+    .prepare("SELECT a.kind, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL")
+    .get(e.versionId) as { kind: string; title: string } | undefined;
   if (!a || (a.kind !== "video" && a.kind !== "image")) return false;
-  if (!a.mac_path || !a.mac_device) return false;
+  const at = placeOnMac(e.versionId, e.owner);
+  if (!at) return false;
   if (db.prepare("SELECT 1 FROM derived_from WHERE version_id = ?").get(e.versionId)) return false;
-  const out = (await importsOn(e.owner, e.libraryId, a.mac_device)) ?? path.join(path.dirname(a.mac_path), "Blurred");
+  const out = (await importsOn(e.owner, e.libraryId, at.device)) ?? path.join(path.dirname(at.path), "Blurred");
   if (jobs().jobs[e.versionId]) return false; // queued meanwhile, by the other event
   const list = jobs();
   list.jobs[e.versionId] = {
-    n: list.next++, ...e, ...(workspace ? { workspace } : {}), title: a.title, kind: a.kind, state: "queued", mac: a.mac_device, out, since: Date.now(), tries: 0,
+    n: list.next++, ...e, ...(workspace ? { workspace } : {}), title: a.title, kind: a.kind, state: "queued", mac: at.device, out, since: Date.now(), tries: 0,
   };
   saveJobs();
   void wakeEditorPolls();
@@ -450,7 +464,17 @@ export const autoJobs = {
       }
       const s = settingsOf(j.owner, j.workspace);
       if (!s.who.trim()) continue; // Which faces not said for its workspace: it waits (Settings says so)
-      const v = libraryDb().prepare("SELECT COALESCE(mac_path, from_path) AS mac_path FROM asset_versions WHERE id = ?").get(j.versionId) as { mac_path: string | null } | undefined;
+      const v = libraryDb()
+        .prepare(
+          `SELECT COALESCE(
+             CASE WHEN mac_device = ? THEN mac_path END,
+             CASE WHEN from_device = ? THEN from_path END,
+             mac_path,
+             from_path,
+             (SELECT path FROM version_places WHERE version_id = asset_versions.id AND device = ? AND kind = 'original' AND state <> 'gone' ORDER BY state = 'verified' DESC, confirmed_at DESC LIMIT 1)
+           ) AS mac_path FROM asset_versions WHERE id = ?`,
+        )
+        .get(device.id, device.id, device.id, j.versionId) as { mac_path: string | null } | undefined;
       if (!v?.mac_path) continue;
       Object.assign(j, { state: "running", device: device.id, since: now });
       delete j.awayUntil;
@@ -532,7 +556,9 @@ export async function sweep(): Promise<number> {
   const rows = libraryDb()
     .prepare(
       `SELECT v.id, a.library_id, a.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-        WHERE a.trashed_at IS NULL AND a.kind IN ('video', 'image') AND v.blurred_of IS NULL AND COALESCE(v.mac_device, v.from_device) IS NOT NULL AND ${BLUR_SQL} = 'yes'`,
+        WHERE a.trashed_at IS NULL AND a.kind IN ('video', 'image') AND v.blurred_of IS NULL AND ${BLUR_SQL} = 'yes'
+          AND (COALESCE(v.mac_device, v.from_device) IS NOT NULL
+            OR EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'original' AND p.state <> 'gone'))`,
     )
     .all() as { id: string; library_id: string; created_by: string }[];
   let queued = 0;

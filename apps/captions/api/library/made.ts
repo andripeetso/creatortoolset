@@ -8,7 +8,7 @@ import { pluginDeviceJobs } from "../lib/plugin";
 import { libraryWorkspace, serverWorks } from "../work/server-work";
 import { libraryRole } from "./access";
 import { jobVersions } from "./blur-mirror";
-import { BLUR_SQL, keepsOnlyOriginals, libraryDb, librarySetting, libraryUploadStored } from "./db";
+import { BLUR_SQL, keepsOnlyOriginals, libraryDb, librarySetting, libraryUpload } from "./db";
 import { FINISHED, notFinished } from "./query";
 import { DESCRIBE_LABEL, whoFor } from "./describe";
 import { makeCost, makeMinutes } from "./estimate";
@@ -142,7 +142,7 @@ function missingOf(libraryId: string, kind: MadeKind, username: string): Missing
     .all(libraryId) as { id: string; probe: string; source_key: string; seconds: number }[];
   if (kind !== "proxy") return rows;
   if (keepsOnlyOriginals(libraryId)) return [];
-  const hosted = hostsProxies(libraryUploadStored(libraryId));
+  const hosted = hostsProxies(libraryUpload(libraryId));
   return rows.filter((r) => wantsProxy(JSON.parse(r.probe) as ProbeSummary, { cloud: hosted, on: true }));
 }
 

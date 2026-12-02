@@ -361,18 +361,11 @@ final class EditThreadModel: ObservableObject {
         await act { try await $0.send("/api/editor/\(self.id)/jobs/\(job.id)/go", json: language.map { ["language": $0] as [String: Any] } ?? [:]) }
     }
 
-    /// Approve on the newest cut's Review video (that version only). Nil when it went, else the server's question
-    /// before its owner approves a cut whose faces aren't blurred.
-    @discardableResult
-    func approve(_ ref: EditorProject.Draft.ReviewRef, asFilmed: Bool = false) async -> String? {
-        guard let api else { return nil }
-        var asked: String?
+    /// Approve on the newest cut's Review video (that version only).
+    func approve(_ ref: EditorProject.Draft.ReviewRef) async {
         await act { api in
-            if case .ask(let line) = try await ReviewApproval.send(api, asset: ref.asset, .approved, asFilmed: asFilmed, version: ref.n) {
-                asked = line
-            }
+            try await ReviewApproval.send(api, asset: ref.asset, .approved, version: ref.n)
         }
-        return asked
     }
 
     func sendToReview(_ draft: EditorProject.Draft) async {
@@ -421,8 +414,6 @@ struct EditThreadView: View {
     @StateObject private var model: EditThreadModel
     @State private var text = ""
     @State private var askResolve = false
-    /// The server's question before approving a cut with unblurred faces, and the cut it asked about.
-    @State private var asFilmedAsk: (line: String, ref: EditorProject.Draft.ReviewRef)?
     @State private var earlierOpen = false
     @State private var historyOpen = false
     /// Request changes: the box takes the keyboard.
@@ -461,12 +452,6 @@ struct EditThreadView: View {
             }
             .confirmationDialog("Open \(model.edit?.drafts.last?.name ?? "the cut") in Resolve on the Mac?", isPresented: $askResolve, titleVisibility: .visible) {
                 Button("Open in Resolve") { Task { await model.openInResolve() } }
-            }
-            .alert(asFilmedAsk?.line ?? "", isPresented: Binding(get: { asFilmedAsk != nil }, set: { if !$0 { asFilmedAsk = nil } })) {
-                Button("Approve as filmed") {
-                    if let ref = asFilmedAsk?.ref { Task { await model.approve(ref, asFilmed: true) } }
-                }
-                Button("Cancel", role: .cancel) {}
             }
             .onDisappear { voice.cancel() }
             .task {
@@ -645,7 +630,7 @@ struct EditThreadView: View {
             if let ref = draft.review, status != .approved, model.running == nil, model.queued.isEmpty {
                 HStack(spacing: 10) {
                     WideButton(title: ReviewAsset.approveTitle(model.review?.latest?.next), systemImage: "checkmark") {
-                        Task { asFilmedAsk = await model.approve(ref).map { ($0, ref) } }
+                        Task { await model.approve(ref) }
                     }
                     WideButton(title: "Request changes", kind: .plain) { focus += 1 }
                 }

@@ -7,9 +7,7 @@ import type { AssistantMedia } from "@contracts/assistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const confirmDialog = vi.fn();
-vi.mock("@/lib/dialogs", () => ({ confirmDialog: (...a: unknown[]) => confirmDialog(...a) }));
-const { VideoCards } = await import("./VideoCard");
+import { VideoCards } from "./VideoCard";
 
 const cut: AssistantMedia = { id: "review:a1:2", kind: "video", title: "Tiny tumbles · Draft 2", src: "/p", href: "/review/a1?v=2", cut: { asset: "a1", n: 2, next: "B-roll", editor: "/editor/e1/v1" } };
 let root: Root | undefined;
@@ -26,7 +24,6 @@ afterEach(() => {
   if (root) act(() => root!.unmount());
   host?.remove();
   vi.unstubAllGlobals();
-  confirmDialog.mockReset();
 });
 
 describe("a ready cut in the chat", () => {
@@ -46,17 +43,15 @@ describe("a ready cut in the chat", () => {
     expect(buttons()).toEqual([]);
   });
 
-  it("the next-pass button approves that version to start the pass; an unblurred cut asks first, as Review does", async () => {
+  it("the next-pass button approves that version to start the pass in one POST", async () => {
     const calls: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body));
-      calls.push(body);
-      return body.asFilmed ? new Response("{}") : new Response(JSON.stringify({ error: "Approve it as filmed?", code: "not_blurred" }), { status: 409 });
+      calls.push(JSON.parse(String(init.body)));
+      return new Response("{}");
     }));
-    confirmDialog.mockResolvedValue(true);
     show([cut]);
     await press(0);
-    expect(calls).toEqual([{ status: "approved", version: 2 }, { status: "approved", version: 2, asFilmed: true }]);
+    expect(calls).toEqual([{ status: "approved", version: 2 }]);
     expect(buttons()[0]).toBe("Adding B-roll");
   });
 });

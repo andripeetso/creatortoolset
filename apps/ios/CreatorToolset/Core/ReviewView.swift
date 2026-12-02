@@ -34,8 +34,6 @@ struct ReviewAssetView: View {
     @State private var sending = false
     @State private var deciding: ReviewStatus?
     @State private var deleting: ReviewComment?
-    /// The server's question before its owner approves a cut whose faces aren't blurred.
-    @State private var asFilmedAsk: String?
     /// The comment just written, or the one being answered: the list scrolls to it.
     @State private var scrollTarget: String?
     @State private var loadError: String?
@@ -129,10 +127,6 @@ struct ReviewAssetView: View {
             Button("Delete", role: .destructive) { Task { await delete(comment) } }
         } message: { comment in
             if comments.contains(where: { $0.parentId == comment.id }) { Text("Its replies go with it.") }
-        }
-        .alert(asFilmedAsk ?? "", isPresented: Binding(get: { asFilmedAsk != nil }, set: { if !$0 { asFilmedAsk = nil } })) {
-            Button("Approve as filmed") { Task { await decide(.approved, asFilmed: true) } }
-            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -633,19 +627,13 @@ struct ReviewAssetView: View {
 
     /// True when the server took it. It names the version on screen, so an older one is never approved by mistake.
     @discardableResult
-    private func decide(_ status: ReviewStatus, asFilmed: Bool = false) async -> Bool {
+    private func decide(_ status: ReviewStatus) async -> Bool {
         guard let api = ToolsetAPI.current else { return false }
         deciding = status
         defer { deciding = nil }
         let data: Data
         do {
-            switch try await ReviewApproval.send(api, asset: id, status, asFilmed: asFilmed, version: version) {
-            case .ask(let line):
-                asFilmedAsk = line
-                return false
-            case .done(let answer):
-                data = answer
-            }
+            data = try await ReviewApproval.send(api, asset: id, status, version: version)
             writeError = nil
         } catch {
             writeError = error.localizedDescription

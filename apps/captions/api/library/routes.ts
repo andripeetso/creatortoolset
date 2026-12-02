@@ -7,8 +7,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isPhoneSession, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { appendBody, freeBytes, gbSetting, sha256File, shortOfReserve } from "../lib/uploads";
-import { blurAtIntake, hasMembers, holdsOriginal, mayKeepAsFilmed, mayReceive, mayServe, REFUSED_COMPUTER_OFF, refuse, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
-import { dropHeld, holdFile, intakeOf, pullHeld, retryHeld, settleHeldIn, settleHeldOf } from "./held";
+import { blurAtIntake, hasMembers, mayReceive, mayServe, REFUSED_COMPUTER_OFF, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
+import { intakeOf, retryHeld, settleHeldIn, settleHeldOf } from "./held";
 import { readerOf } from "./reader";
 import { accountOf, addRole, ensureLibrary, givenLibrary, homeOf, inAskedWorkspace, librariesHere, libraryChanged, libraryRole, mayAdd, mayWrite, mediaReady } from "./access";
 import { uploadTarget } from "./upload-target";
@@ -16,7 +16,7 @@ import { currentWorkspaceId } from "../lib/workspace-scope";
 import { sharedHere, workspaceScope } from "../lib/workshop/workspace";
 import { expandCollection } from "./collections";
 import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stopQueued, unreadableOf } from "./made";
-import { blobs, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, libraryUploadStored, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
+import { blobs, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
 import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
@@ -44,7 +44,7 @@ import { buildAssetQuery, indexAsset, macPlace, markHere, pageOf, parseSearch, t
 import { fileRoll, rollFolder } from "./roll";
 // watch.ts imports from this file too: its functions are only called inside handlers, never while the files load
 import { IMPORT_WAIT_MS, takeFile, watchAllowed } from "./watch";
-import { dropMacFrames, indexOnMac, noPicture, parseOnMac, putSprite, putThumb, strayStrips } from "./on-mac";
+import { indexOnMac, noPicture, parseOnMac, putSprite, putThumb, strayStrips } from "./on-mac";
 import { followUpload, type Made, parseMade, recordMade, sendLater, sendsFromComputer, UPLOAD_TAKES } from "./derived";
 import { onUploadDone } from "./upload-done";
 import { deviceForToken, deviceOf, isOnline, listDevices } from "../lib/devices";
@@ -537,7 +537,7 @@ export async function fileDuplicate(libraryId: string, by: string, assetId: stri
  * the quick fingerprint and, for a 720p copy, the original's probe (derived.ts recordMade). Whatever fails here, the
  * version is probed by this server as any upload is: it never waits on a picture.
  */
-async function fileMade(row: UploadRow, versionId: string, held = false): Promise<void> {
+async function fileMade(row: UploadRow, versionId: string): Promise<void> {
   const made = madeOf(row);
   if (!made) return;
   const thumb = made.thumb ? path.join(stagingDir(), `${row.id}.thumb.jpg`) : null;
@@ -549,7 +549,7 @@ async function fileMade(row: UploadRow, versionId: string, held = false): Promis
     await recordMade(versionId, made, row.size, thumb, row.created_by);
   } catch (e) {
     console.error("[library] what the phone made:", e);
-    if (!held) enqueueJob(db(), row.library_id, versionId, "probe", row.created_by); // a held file is read on the main computer, never here
+    enqueueJob(db(), row.library_id, versionId, "probe", row.created_by);
   } finally {
     if (thumb) await rm(thumb, { force: true });
     db().prepare("UPDATE uploads SET made = NULL WHERE id = ?").run(row.id);
@@ -573,11 +573,6 @@ const sentBy = (row: UploadRow) => {
   const into = { id: row.library_id, collectionId: row.collection_id, blurredOf, ...(blur ? { blur } : {}) };
   const origin: ReceiveOrigin = row.from_path ? "computer" : row.origin === "phone" ? "phone" : "person";
   return { made, sender, blurredOf, into, origin };
-};
-/** Whether this upload's file is held for its blur (upload-gate.ts holdsOriginal): an original to blur, from a phone or a browser. */
-const holds = (row: UploadRow): boolean => {
-  const s = sentBy(row);
-  return !s.made && holdsOriginal(s.into, s.origin);
 };
 const receives = (row: UploadRow, got?: string) => {
   const { made, sender, into, origin } = sentBy(row);
@@ -658,8 +653,7 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     throw new Error("The bucket's copy is not the size that was declared");
   }
   const sha256 = await sha256File(await store.localCopy(key));
-  // a file to blur is held on this server's own disk, never in the bucket (startUpload sends it there): Blur faces went on while it uploaded
-  const proof = holds(row) ? refuse("Blur faces was turned on while this file uploaded. Add it again.") : receives(row, sha256);
+  const proof = receives(row, sha256);
   if (!proof.ok) {
     await store.delete(key); // not the copy it said it was: nothing of it is kept
     db().prepare("UPDATE uploads SET state = 'failed', made = NULL WHERE id = ?").run(row.id);
@@ -811,11 +805,8 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
   // the header only names the phone's file: the session must be the iPhone app's own (auth.ts isPhoneSession), never a browser's or a Mac's
   const phone = !from && c.req.header("x-ct-origin") === "phone" && isPhoneSession(c, user.username);
   const origin: ReceiveOrigin = from ? "computer" : phone ? "phone" : "person";
-  // a file to blur from a phone or a browser: held here for the main computer, whoever sends it (held.ts)
-  const hold = !made?.proxy && holdsOriginal(into, origin);
-  // a member's add is an upload, taken only where Hosted media takes it (UNIFIED-PRD §4.3, the §3.2 line under Off); one
-  // held goes to the owner's main computer under every Upload
-  if (!hold && !libraryRole(user.username, libraryId) && hostsNone(uploadFor({ id: libraryId, collectionId: collection }))) {
+  // a member's add is an upload, taken only where Hosted media takes it (UNIFIED-PRD §4.3, the §3.2 line under Off)
+  if (!libraryRole(user.username, libraryId) && hostsNone(uploadFor({ id: libraryId, collectionId: collection }))) {
     return c.json({ error: REFUSED_COMPUTER_OFF, code: "upload_refused", message: REFUSED_COMPUTER_OFF }, 409);
   }
   const gate = made?.proxy
@@ -824,9 +815,8 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
   if (!gate.ok) return c.json(gate.body, gate.status);
   await sweepStale();
   const staging = path.join(stagingDir(), id);
-  // a bucket library takes the bytes straight from the browser (presigned part PUTs); the server only starts and finishes.
-  // A held file never goes to the bucket: it waits on this server's own disk
-  const direct = hold ? undefined : libraryStore(libraryId).direct;
+  // a bucket library takes the bytes straight from the browser (presigned part PUTs); the server only starts and finishes
+  const direct = libraryStore(libraryId).direct;
   const started = direct ? await direct.start(sourceKeyOf(libraryId, id), size, { contentType: mimeOf(filename) }) : null;
   if (!started) {
     await mkdir(stagingDir(), { recursive: true });
@@ -1102,13 +1092,8 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
       return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
     }
     const versionId = randomUUID();
-    // a file to blur is held (held.ts): recorded as on a computer, with no file in the library's store, so nothing here
-    // plays, serves or cuts it. Its bytes wait for the main computer, and nothing is made of them before it has them
-    const hold = holds(row);
-    const sourceKey = hold ? `mac:${versionId}` : `libraries/${row.library_id}/v/${versionId}/source`;
-    const quick = hold ? (madeOf(row)?.quick ?? (await quickPrint(row.staging_path))) : null;
-    if (hold) await holdFile(versionId, row.staging_path);
-    else await blobs.put(sourceKey, row.staging_path); // same disk: a rename, the file moves into the library
+    const sourceKey = `libraries/${row.library_id}/v/${versionId}/source`;
+    await blobs.put(sourceKey, row.staging_path); // same disk: a rename, the file moves into the library
     const d = db();
     // the copy check again in the write (BEGIN IMMEDIATE takes the write lock now, across processes too): a finish of the same
     // bytes that landed while this file was moved in is the copy
@@ -1137,34 +1122,26 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
           proxy: proxyAsked(row.proxy),
           modifiedAt: row.modified_at,
         });
-        if (hold) {
-          d.prepare("DELETE FROM jobs WHERE version_id = ?").run(versionId);
-          d.prepare("UPDATE asset_versions SET held = 1, state = 'ready', quick = ? WHERE id = ?").run(quick, versionId);
-        } else if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(versionId); // fileMade queues what it needs
+        if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(versionId); // fileMade queues what it needs
         d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = ? WHERE id = ?").run(versionId, row.id);
         d.exec("COMMIT");
       }
     } catch (e) {
       d.exec("ROLLBACK");
       // no version row was written: the file moved in above is nothing the library points at, so it goes
-      if (hold) await dropHeld([versionId]);
-      else await blobs.delete(sourceKey).catch(() => {});
+      await blobs.delete(sourceKey).catch(() => {});
       throw e;
     }
     if (copy) {
-      if (hold) await dropHeld([versionId]);
-      else await blobs.delete(sourceKey).catch(() => {});
+      await blobs.delete(sourceKey).catch(() => {});
       await rm(row.staging_path, { force: true });
       db().prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(copy.current, row.id);
       uploadDone(row.id, copy.current);
       return c.json(await fileDuplicate(row.library_id, row.created_by, copy.id, copy.current, row.collection_id));
     }
-    await fileMade(row, versionId, hold);
+    await fileMade(row, versionId);
     uploadDone(row.id, versionId);
-    if (!hold) return c.json({ assetId, versionId });
-    // the file is in and held whatever comes of asking for it now: the next start, or the clip's Retry, asks again
-    await pullHeld(versionId).catch((e: unknown) => console.error("[library] a held file:", e));
-    return c.json({ assetId, versionId, held: true, libraryId: row.library_id });
+    return c.json({ assetId, versionId });
   } catch (e) {
     // only one still finishing: an upload whose file is already in the library stays done
     db().prepare("UPDATE uploads SET state = 'failed' WHERE id = ? AND state = 'finishing'").run(row.id);
@@ -1193,7 +1170,7 @@ libraryApp.get("/", async (c) => {
       settings: settingsOf(r.settings),
       ...(given ? { readOnly: true as const, ...(mayChange(user, "media") ? { canAdd: true as const } : {}) } : {}),
       ...((await hasMembers(r.id)) ? { shared: true as const } : {}),
-      mayKeepAsFilmed: mayKeepAsFilmed(user.username, r.id),
+      mayKeepAsFilmed: true,
     })),
   );
   // uploadTakes: an upload start here takes what a phone made of a video itself (derived.ts Made)
@@ -1386,12 +1363,12 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
   const back = proxy === true && s.proxyBack === true && !settingOn(libraryId, "proxy") && typeof since === "number";
   if (proxy === true && !settingOn(libraryId, "proxy") && !back) put(SINCE.proxy, Date.now());
   if (typeof proxy === "boolean") put("proxy", proxy);
-  if (back) for (const v of unproxied(libraryId, undefined, hostsProxies(libraryUploadStored(libraryId)))) if (makesProxyOf(libraryId, v.id)) enqueueJob(db(), libraryId, v.id, "proxy", v.created_by);
+  if (back) for (const v of unproxied(libraryId, undefined, hostsProxies(libraryUpload(libraryId)))) if (makesProxyOf(libraryId, v.id)) enqueueJob(db(), libraryId, v.id, "proxy", v.created_by);
   // proxies kept in the cloud are made for every video whatever the switch says (its row is hidden then). Where the
   // server keeps only proxies, a file it holds itself (uploaded by hand) keeps its waiting proxy: it is all that plays
   // of it, queued whatever the switch says (worker.ts onlyProxy), and nothing would queue it again
   if (proxy === false && !proxiesInCloud(libraryId)) {
-    const stored = libraryUploadStored(libraryId);
+    const stored = libraryUpload(libraryId);
     const onComputers = hostsProxies(stored) && !hostsOriginals(stored) ? " AND version_id IN (SELECT id FROM asset_versions WHERE source_key LIKE 'mac:%')" : "";
     db().prepare(`DELETE FROM jobs WHERE library_id = ? AND kind = 'proxy' AND state IN ('queued', 'failed', 'stopped')${onComputers}`).run(libraryId);
   }
@@ -1409,7 +1386,7 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
     storage_kind: LibrarySummary["storage"];
     settings: string;
   };
-  const updated: LibrarySummary = { id: libraryId, name: r.name, storage: r.storage_kind, settings: settingsOf(r.settings), mayKeepAsFilmed: mayKeepAsFilmed(c.get("user").username, libraryId) };
+  const updated: LibrarySummary = { id: libraryId, name: r.name, storage: r.storage_kind, settings: settingsOf(r.settings), mayKeepAsFilmed: true };
   return c.json(updated);
 }
 
@@ -1470,7 +1447,7 @@ libraryApp.post("/", async (c) => {
   db()
     .prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES (?, ?, ?, 'local', ?, ?)")
     .run(id, homeOf(user.username), name, newLibrarySettings(ws ? { projectId: ws } : {}), Date.now());
-  const created: LibrarySummary = { id, name, storage: "local", settings: settingsOf("{}"), mayKeepAsFilmed: mayKeepAsFilmed(user.username, id) };
+  const created: LibrarySummary = { id, name, storage: "local", settings: settingsOf("{}"), mayKeepAsFilmed: true };
   return c.json(created, 201);
 });
 
@@ -1787,17 +1764,6 @@ async function blurAll(libraryId: string): Promise<void> {
   for (const r of rows) {
     emitEvent("library.version.blur", { libraryId, versionId: r.versionId, owner: r.created_by });
   }
-}
-const UNBLURRED_KINDS = ["proxy", "looksheets"];
-export async function dropUnblurred(versionId: string): Promise<void> {
-  const d = db();
-  const v = d.prepare("SELECT source_key, blurred_of FROM asset_versions WHERE id = ?").get(versionId) as { source_key: string; blurred_of: string | null } | undefined;
-  if (!v || v.blurred_of) return;
-  const where = `version_id = ? AND kind IN (${UNBLURRED_KINDS.map(() => "?").join(", ")}) AND (storage_key IS NULL OR storage_key <> ?)`;
-  const rows = d.prepare(`SELECT storage_key FROM derivatives WHERE ${where}`).all(versionId, ...UNBLURRED_KINDS, v.source_key) as { storage_key: string | null }[];
-  d.prepare(`DELETE FROM derivatives WHERE ${where}`).run(versionId, ...UNBLURRED_KINDS, v.source_key);
-  for (const r of rows) if (r.storage_key) await blobs.delete(r.storage_key).catch(() => {});
-  await dropMacFrames(versionId);
 }
 
 /**

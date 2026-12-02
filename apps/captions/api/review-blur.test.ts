@@ -232,18 +232,10 @@ it("a shared project link (GET /p/:token) shows all videos in the project even w
   }
 });
 
-it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed, while pre-blur cuts stay NULL and mayLeave passes for both", async () => {
-  const { mayLeave } = await import("./library/upload-gate");
+it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed, while pre-blur cuts stay NULL", async () => {
   const preBlur = await cut(STORE, false, undefined, false);
   const blurred = await cut(STORE, false);
   const rowOf = (id: string) => libraryDb().prepare("SELECT blur, current_version_id FROM assets WHERE id = ?").get(id) as { blur: string | null; current_version_id: string };
   expect(rowOf(preBlur).blur).toBeNull();
   expect(rowOf(blurred).blur).toBe("no");
-  blurFaces(true);
-  try {
-    expect(mayLeave("lib_store", { versionId: rowOf(preBlur).current_version_id }).ok).toBe(true);
-    expect(mayLeave("lib_store", { versionId: rowOf(blurred).current_version_id }).ok).toBe(true);
-  } finally {
-    blurFaces(false);
-  }
 });
