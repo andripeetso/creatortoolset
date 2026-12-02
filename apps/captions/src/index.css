@@ -424,6 +424,8 @@ html:not(.dark) [data-nle] ::-webkit-scrollbar-thumb { background: #3f3f46; }
 :root {
   --tint: rgb(var(--violet-600));
   --tint-text: rgb(var(--t-violet-400));
+  /* the workspace's colour even inside the chat side, whose greys replace the violet shades (FeedbackBar) */
+  --workspace-tint: rgb(var(--violet-600));
 }
 /* a Home tile with work running (ToolsetHome Running): a light sweeps round the icon's rounded edge; work that waits, a still ring */
 @property --run-a { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
