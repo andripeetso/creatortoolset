@@ -221,6 +221,10 @@ fn compat_presets_map_other_editors() {
     assert_eq!(s.shortcuts.primary("sequence.lift").as_deref(), Some("Z"));
     assert_eq!(s.shortcuts.for_command("markers.markIn").len(), 2, "I and E");
     assert!(!s.shortcuts.modified);
+    s.execute("shortcuts.loadPreset", json!({"name": "DaVinci Resolve Compatible"})).unwrap();
+    for (key, command) in [("B", "tool.razor"), ("Cmd+B", "sequence.addEdit"), ("E", "trim.extendToPlayhead")] {
+        assert_eq!(s.shortcuts.resolve(&Chord::parse(key).unwrap(), None, Platform::Mac).map(|b| b.command.clone()).as_deref(), Some(command), "{key}");
+    }
     assert!(s.execute("shortcuts.loadPreset", json!({"name": "Nope"})).is_err());
     s.execute("shortcuts.loadPreset", json!({"name": "FilmCraft Default"})).unwrap();
     assert_eq!(s.shortcuts.primary("source.insert").as_deref(), Some(","));
@@ -442,6 +446,15 @@ fn creator_toolset_keys_start_only_where_no_set_was_saved() {
         ("1", "playback.reverse"),
         ("2", "playback.toggle"),
         ("3", "playback.forward"),
+        // DaVinci Resolve's Edit page under them
+        ("B", "tool.razor"),
+        ("Cmd+B", "sequence.addEdit"),
+        ("C", "sequence.addEdit"),
+        ("D", "clip.enable"),
+        ("N", "sequence.snap"),
+        ("S", "edit.rippleDelete"),
+        ("Shift+Backspace", "edit.rippleDelete"),
+        ("Backspace", "edit.clear"),
     ] {
         assert_eq!(on(&s, key).as_deref(), Some(command), "{key}");
     }

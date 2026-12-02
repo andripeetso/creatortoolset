@@ -148,6 +148,9 @@ impl Translator {
                 let unit = if *precise { MouseWheelUnit::Point } else { MouseWheelUnit::Line };
                 let delta = if *precise { vec2(dx / zoom, dy / zoom) } else { vec2(*dx, *dy) };
                 let source = if *precise { egui::MouseWheelSource::Trackpad } else { egui::MouseWheelSource::Wheel };
+                // no scroll smoothing: a Start ahead of each step puts egui "in touch", where it applies the step at once
+                // instead of spreading wheel notches and fast flicks over the next frames
+                out.push(Event::MouseWheel { unit, delta: egui::Vec2::ZERO, phase: egui::TouchPhase::Start, source, modifiers: self.modifiers });
                 out.push(Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, source, modifiers: self.modifiers });
                 out
             }

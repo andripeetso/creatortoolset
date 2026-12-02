@@ -24,20 +24,97 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("edit.clear", "Delete", "Script"),
 ];
 
-/// Creator Toolset's keys over FilmCraft Default, the ones its web editor has: the transport on 1 2 3 and, at the
-/// playhead, trim the start, cut and trim the end on Q W E. The multicam cameras 1 to 3 and Extend Edit lose their key.
-pub const CREATOR_TOOLSET: &[Entry] = &[
-    ("playback.reverse", "J", ""),
-    ("playback.reverse", "1", ""),
+/// DaVinci Resolve's Edit page keys (macOS) for the equivalent FilmCraft commands.
+pub const RESOLVE: &[Entry] = &[
+    // Tools
+    ("tool.selection", "A", ""),
+    ("tool.ripple", "T", ""),
+    ("tool.razor", "B", ""),
+    // Edit
+    ("sequence.addEdit", "Cmd+B", ""),
+    ("sequence.addEdit", "Cmd+\\", ""),
+    ("edit.clear", "Backspace", ""),
+    ("edit.rippleDelete", "Shift+Backspace", ""),
+    ("edit.rippleDelete", "Delete", ""),
+    ("edit.rippleDelete", "Delete", "Timeline"),
+    ("edit.clear", "Backspace", "Script"),
+    ("edit.clear", "Delete", "Script"),
+    ("edit.deselectAll", "Cmd+Shift+A", ""),
+    ("edit.pasteInsert", "Cmd+Shift+V", ""),
+    ("edit.pasteAttributes", "Alt+V", ""),
+    ("clip.enable", "D", ""),
+    ("clip.link", "Cmd+Alt+L", ""),
+    ("clip.speedDuration", "Cmd+R", ""),
+    ("sequence.linkedSelection", "Cmd+Shift+L", ""),
+    ("sequence.snap", "N", ""),
+    ("sequence.matchFrame", "F", ""),
+    ("sequence.applyVideoTransition", "Cmd+T", ""),
+    ("source.insert", "F9", ""),
+    ("source.overwrite", "F10", ""),
+    // Trim
+    ("trim.ripplePrevious", "Cmd+Shift+[", ""),
+    ("trim.rippleNext", "Cmd+Shift+]", ""),
+    ("trim.extendToPlayhead", "E", ""),
+    ("trim.selectNearest", "V", ""),
+    ("trim.toggleType", "U", ""),
+    ("trim.backward", ",", ""),
+    ("trim.forward", ".", ""),
+    ("trim.backwardMany", "Shift+,", ""),
+    ("trim.forwardMany", "Shift+.", ""),
+    // Marks and markers
+    ("markers.markIn", "I", ""),
+    ("markers.markOut", "O", ""),
+    ("markers.markClip", "X", ""),
+    ("markers.clearIn", "Alt+I", ""),
+    ("markers.clearOut", "Alt+O", ""),
+    ("markers.clearInOut", "Alt+X", ""),
+    ("markers.goToIn", "Shift+I", ""),
+    ("markers.goToOut", "Shift+O", ""),
+    ("markers.add", "M", ""),
+    ("markers.goPrev", "Shift+Up", ""),
+    ("markers.goNext", "Shift+Down", ""),
+    // Playhead and playback
+    ("playhead.stepBack", "Left", ""),
+    ("playhead.stepForward", "Right", ""),
+    ("playhead.stepBack5", "Shift+Left", ""),
+    ("playhead.stepForward5", "Shift+Right", ""),
+    ("playhead.prevEdit", "Up", ""),
+    ("playhead.nextEdit", "Down", ""),
+    ("playhead.start", "Home", ""),
+    ("playhead.end", "End", ""),
     ("playback.toggle", "Space", ""),
-    ("playback.toggle", "2", ""),
+    ("playback.reverse", "J", ""),
+    ("playback.stop", "K", ""),
     ("playback.forward", "L", ""),
+    ("playback.playAround", "/", ""),
+    ("playback.loop", "Cmd+/", ""),
+    // View
+    ("view.zoomIn", "Cmd+=", ""),
+    ("view.zoomOut", "Cmd+-", ""),
+    ("view.zoomToSequence", "Shift+Z", ""),
+];
+
+/// Creator Toolset's keys over [`RESOLVE`], the ones its web editor adds: the transport on 1 2 3; at the playhead
+/// trim the start, cut and trim the end on Q W E (C cuts too); S ripple deletes; R is Rate Stretch.
+pub const CREATOR_TOOLSET: &[Entry] = &[
+    ("playback.reverse", "1", ""),
+    ("playback.toggle", "2", ""),
     ("playback.forward", "3", ""),
     ("trim.ripplePrevious", "Q", ""),
-    ("sequence.addEdit", "Cmd+K", ""),
     ("sequence.addEdit", "W", ""),
+    ("sequence.addEdit", "C", ""),
+    ("sequence.addEdit", "Cmd+K", ""),
     ("trim.rippleNext", "E", ""),
+    ("edit.rippleDelete", "S", ""),
+    ("tool.rateStretch", "R", ""),
+    ("view.zoomIn", "=", ""),
+    ("view.zoomOut", "-", ""),
 ];
+
+/// The whole "Creator Toolset" table: [`RESOLVE`] with [`CREATOR_TOOLSET`] after it, so its keys win.
+pub fn creator_toolset() -> Vec<Entry> {
+    RESOLVE.iter().chain(CREATOR_TOOLSET).copied().collect()
+}
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes
 /// every entry whose command has no shortcut yet and whose key is free (the shortcut audit);
