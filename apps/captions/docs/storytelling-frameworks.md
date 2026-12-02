@@ -36,12 +36,12 @@ Shape (narrative, sets the order): Five-Stage Spine · Two Loops · Three-Act Re
 | A how-to | Reel · Utility Demo, Carousel · Step-by-Step |
 | Something funny | Reel · Deadpan Inversion |
 | Long-form | YouTube · Three-Act Revelation or Mini-Payoff Sections; Podcast · 60-Second Cold Open |
-| A carousel | Backwards Reveal (safest slide 2), Pixar Pitch, Promise-Picture-Proof-Push, Parent Case Study, Letter, Myth-Bust, Step-by-Step, I Was Wrong |
+| A carousel | Backwards Reveal (safest slide 2), Pixar Pitch, Promise-Picture-Proof-Push, Customer Case Study, Letter, Myth-Bust, Step-by-Step, I Was Wrong |
 | Ads, sales, email | Ad · Hook-Agitate-Solve-Prove-Ask, Sales · VSL, Sales · PASTOR, Email · Teach-Example-Exercise |
 | The last ten seconds | CTA · Reel Close, CTA · Next-Video Bridge |
 | The first ten seconds | Hooks · Component-First Hook Lab |
 
-Fit-check first (marketing-copy.md): walk the draft against the framework's
+Fit-check first: walk the draft against the framework's
 beats; if three of four already fire, augment surgically instead of
 restructuring. Forcing a framework on a working arc destroys the beats that
 carry the brand.
@@ -64,7 +64,7 @@ under "Rules for this piece".
   loop you don't close.
 - **Payoff last**: the answer lands in the final 5–10 s, then the CTA, then
   stop. No recap. A mid-video payoff needs an immediate re-hook.
-- **Write payoffs first** (Blackman): decide what the parent will do, then
+- **Write payoffs first** (Blackman): decide what the viewer will do, then
   write the hook, then the tension in between.
 - **One concept, one finding, one named researcher** per short piece.
 
@@ -92,18 +92,18 @@ new concrete detail, visual proof, restate the stakes; 6–12 words; at ~10 s,
 ### Reel · Origin Story
 Proof hook → Juxtaposition → Origin beat → Authority stack → Systemic
 revelation → Escalation → Accidental villain → Simple solution → Social-proof
-bridge → Identity close. Derived from the 4M-view origin reel. The accidental
-villain beat does three things in one move: names the villain, uses the word
-"accidentally", validates necessity ("many of these are necessary, and in some
-cases legally mandated"). The "not X, but Y" ban is suspended here, once, at
-the top. Gravity of problem ÷ simplicity of solution = shareability.
+bridge → Identity close. The accidental villain beat does three things in one
+move: names the villain, uses the word "accidentally", validates necessity
+("many of these are necessary, and in some cases legally mandated"). The
+"not X, but Y" ban is suspended here, once, at the top. Gravity of problem ÷
+simplicity of solution = shareability.
 
 ### Reel · Default Arc
-Extracted from 83 published scripts: personal confession or stance →
-acknowledge the objection → why the normal approach fails, naming the
-reader's own behaviour → the named researcher told as a story → the turn →
-personal proof → compressed thesis line → CTA to profile. Variants: Manifesto
-(one line per shot) and Sarcastic inversion (advice delivered backwards).
+Personal confession or stance → acknowledge the objection → why the normal
+approach fails, naming the reader's own behaviour → the named researcher told
+as a story → the turn → personal proof → compressed thesis line → CTA to
+profile. Variants: Manifesto (one line per shot) and Sarcastic inversion
+(advice delivered backwards).
 
 
 ### Reel · Stop, Hook, Journey, Payoff (Ernesto Perez)
@@ -127,8 +127,8 @@ delivering the promise, quick CTA before they notice the end). 250–400 words,
 spoken words only, teach how to do something, never a fear hook.
 
 ### Reel · Emotional Entry, then Reframe
-Feeling parents recognise → reframe as positive or surprising → one finding
-backs it → one thing to do → reassure after the ask. "Parents scroll past
+Feeling viewers recognise → reframe as positive or surprising → one finding
+backs it → one thing to do → reassure after the ask. "People scroll past
 information. They stop for feelings."
 
 ### Reel · Progressive Revelation
@@ -186,7 +186,7 @@ never generic praise. Priority quotes: hook, credibility, insight, curiosity.
 
 ### Carousel slide maps
 
-Common rules (carousel-mechanics.md): slide 1 carries most of the swipe-through
+Common rules: slide 1 carries most of the swipe-through
 and must not be split; slide 2 must work as a standalone entry; one idea per
 slide; cliffhanger bridges; a pattern interrupt at slides 3–4; loop the last
 slide back to the first; one CTA per warm-audience carousel (save/send or the
@@ -198,7 +198,7 @@ Rule") so it becomes reusable.
 - **Backwards Reveal** — S1 outcome → S2 negation ("and I didn't do any of these 5 things") → S3–7 myths → S8 what I did → S9 why → S10 how → S11 CTA.
 - **Pixar Pitch** — once upon a time / every day / until one day / because of that ×3 / until finally → mechanism → meaning → one thing today → CTA.
 - **Promise, Picture, Proof, Push** — show the after, don't sell the before.
-- **Parent Case Study** — headline, background, the moment, the wrong first try, the three things, where they are now, the pull-quote, how to start, CTA.
+- **Customer Case Study** — headline, background, the moment, the wrong first try, the three things, where they are now, the pull-quote, how to start, CTA.
 - **Letter with a Vulnerability Arc** — "Dear …" / specific moment / confident wrong claim / evidence / unfolding as witness / late reframe / "— the creator's name" / CTA.
 - **Myth-Bust** (highest shares and comments), **Step-by-Step** (saves), **I Was Wrong** (comments).
 
@@ -211,7 +211,7 @@ Rule") so it becomes reusable.
 
 ### CTAs and hook techniques
 
-- **CTA · Reel Close** — link to this script's insight → name the mechanism → how it's matched to the audience's stage → on-platform destination → reassurance after. Variants from cta-playbook.md: gap bridge (after a complete tip), mechanism reveal (after a why), objection dissolve (after reassurance), DM hook ("DM me TUMMY…"). Eight angles to rotate: progression, stage-match, weekly routine, environment, self-generated movement, science-built, time-efficient, what-comes-next. Swap test: if the CTA fits any script, rewrite. Mix: 75% profile/pinned, 15–20% DM, ≤10% comment (on pause), plus a pure-value piece every 8–10 scripts.
+- **CTA · Reel Close** — link to this script's insight → name the mechanism → how it fits where the audience is → on-platform destination → reassurance after. Common shapes: gap bridge (after a complete tip), mechanism reveal (after a why), objection dissolve (after reassurance), DM keyword hook. Swap test: if the CTA fits any script, rewrite.
 - **CTA · Next-Video Bridge** — link to the current video → widen the curiosity gap → promise a specific transformation → point to the next video.
-- **Hooks · Component-First Hook Lab** — target / transformation / stakes as three lines → combine → loop check → Visualise, Falsify, Only-you (3/3 strong, 2/3 workable, else rewrite) → spoken qualifier → five variations (A myth-bust, B knowledge gap, C "try this", D identity, E emotional entry). Banned shapes: "people assume X but…", questions on screen, "something every parent should know", hooks that give the answer. Gap sizing (Loewenstein): moderate — resolvable in 5–15 s.
+- **Hooks · Component-First Hook Lab** — target / transformation / stakes as three lines → combine → loop check → Visualise, Falsify, Only-you (3/3 strong, 2/3 workable, else rewrite) → spoken qualifier → five variations (A myth-bust, B knowledge gap, C "try this", D identity, E emotional entry). Banned shapes: "people assume X but…", questions on screen, "something everyone should know", hooks that give the answer. Gap sizing (Loewenstein): moderate — resolvable in 5–15 s.
 

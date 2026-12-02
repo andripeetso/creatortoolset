@@ -81,7 +81,7 @@ export const spaceOf = (d: { freeGb: number; totalGb?: number }, mark = true) =>
   </>
 );
 
-/** A drive as the Drive select names it: "BABY ACROBATICS · nas-name · 2.8 TB free" (a network share says whose it is). */
+/** A drive as the Drive select names it: "STUDIO DRIVE · nas-name · 2.8 TB free" (a network share says whose it is). */
 export const driveLabel = (d: Disk) => `${d.name}${d.network ? ` · ${d.server && d.server !== d.name ? d.server : "Network"}` : ""} · ${size(d.freeGb)} free`;
 /** Where a folder field starts once a drive is picked: the home folder on the system disk, else the drive's own folder. */
 export const driveStart = (d: Disk) => (d.path === "/" ? "~" : d.path.replace(/\/+$/, ""));

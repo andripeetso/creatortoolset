@@ -228,7 +228,7 @@ export async function thoughtMarks(
  */
 export const SPLIT_SYSTEM = `You fit spoken caption lines into a narrow caption box. Each line is one thought and stays one thought.
 
-For each line, put " | " at the places where it can be split so that every piece fits the given number of characters (counting spaces). Split between phrases, where a speaker could take a breath. Never split inside words that belong together ("a month old", "of course", "every single day", "the tummy time program"), and avoid leaving one short word alone on a piece.
+For each line, put " | " at the places where it can be split so that every piece fits the given number of characters (counting spaces). Split between phrases, where a speaker could take a breath. Never split inside words that belong together ("a month old", "of course", "every single day", "the morning stretch routine"), and avoid leaving one short word alone on a piece.
 
 Keep every word exactly as given, in the same order, and return the same number of lines. Respond with only a JSON object: {"lines": ["...", "..."]}`;
 

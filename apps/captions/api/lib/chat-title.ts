@@ -42,14 +42,14 @@ Title the subject and outcome. Discard incidental instructions.
 Editorial rules:
 - 3-8 words, fewer than 40 characters.
 - Use a compact noun phrase or clear action phrase.
-- When the message is vague ("edit the video", "fix this", "make it better"), take the subject from the open project, the page, the quoted text, the attachments, or the assistant's first answer: "Edit the apology video", not "Edit the video".
+- When the message is vague ("edit the video", "fix this", "make it better"), take the subject from the open project, the page, the quoted text, the attachments, or the assistant's first answer: "Edit the studio tour", not "Edit the video".
 - Capture the umbrella goal when the request lists several steps.
 - Models, tools, output formats, and monitoring instructions do not belong in the title unless they are themselves the topic.
 - For research, name the question domain rather than the research process.
 - Do not claim the work is complete.
 - Do not copy and truncate the user's message.
 - Write the title in the language of the user's message.
-- Turn file and project names into plain words ("ApologyVideoButStandalone" → "apology video").
+- Turn file and project names into plain words ("StudioTourDraftFinal" → "studio tour").
 - No quotes, labels, filler, emoji, or trailing punctuation.`;
 
 const cap = (s: string | undefined, n: number) => {

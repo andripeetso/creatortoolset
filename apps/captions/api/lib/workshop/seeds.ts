@@ -341,8 +341,8 @@ export const SEED_FRAMEWORKS: SeedFramework[] = [
       "Stop before it closes",
       "The ask: where the answer is (the app, the full video, the next post)",
     ],
-    whenToUse: "Promos for the app, a course or a longer video. A cut that holds back the payoff it promised makes people angry at the ask; one that delivered first makes the ask welcome. Cutting at the reaction drew angry comments; delivering the reaction and cutting before the second turn did not.",
-    example: "One stretch, shown in full → \"the next part is what to do when your back starts to ache\" → cut → the week-by-week plan is in the app, on the profile.",
+    whenToUse: "Promos for a product, a course or a longer video. A cut that holds back the payoff it promised makes people angry at the ask; one that delivered first makes the ask welcome.",
+    example: "One stretch, shown in full → \"the next part is what to do when your back starts to ache\" → cut → the week-by-week plan is in the full video, linked on the profile.",
   },
   {
     seedKey: "mtp",
