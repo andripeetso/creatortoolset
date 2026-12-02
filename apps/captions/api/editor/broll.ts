@@ -3,6 +3,8 @@ import { libraryDb } from "../library/db";
 import { savedQuery } from "../library/collections";
 import { NeedsKey, wordsOf } from "../library/transcribe";
 import { buildAssetQuery, cursorFor, MAX_LIMIT, type CardRow } from "../library/query";
+import { cosineTop, embedRoute, embedTexts, floorOf, rrf, type EmbedRoute } from "../library/embed";
+import { deviceEmbedModelKept } from "../lib/device-embed";
 import type { ProbeSummary } from "../library/media/probe";
 import { LOOKAWAY_KIND } from "../../contracts/devices";
 import { isOnline, listDevices } from "../lib/devices";
@@ -93,19 +95,50 @@ export function windowsOf(tl: Timeline): Window[] {
   return wins;
 }
 
+/** Extra matching hooks for B-roll placement: preferred start second inside a clip, and whole-cut topic fallback when a window's own words match nothing. */
+export interface BrollMatchOpts {
+  startAt?: (text: string, versionId: string) => number | undefined;
+  topic?: string;
+}
+
 /** The script line spoken at timeline frame `rec`, from the latest marker at or before it. */
 const lineAt = (tl: Timeline, rec: number): string =>
   tl.markers
     .filter((m) => m.rec <= rec)
     .sort((a, b) => b.rec - a.rec)[0]?.note ?? "";
 
-/** Candidates for one shot: best word matches first, then the rest from `turn`, each group least-shown first so clips don't repeat. */
-function pickOrder(clips: TimelineSource[], taken: Map<string, [number, number][]>, turn: number, rank: (text: string) => string[], text: string): TimelineSource[] {
+/** First free stretch of `frames` in `src`, preferring `sec` (a matched moment inside a long clip) before falling back to frame 0. */
+function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number): number | null {
+  if (sec && sec > 0) {
+    const from = Math.min(Math.round(sec * src.fps), Math.max(0, src.dur - frames));
+    const at = freeStart(used, frames, src.dur, from);
+    if (at !== null) return at;
+  }
+  return freeStart(used, frames, src.dur, 0);
+}
+
+/** Candidates for one shot: best matches for `text` (or `topic` when `text` matches nothing), then the rest from `turn`, least-shown first and preferring same orientation on fallback. */
+function pickOrder(
+  tl: Timeline,
+  clips: TimelineSource[],
+  taken: Map<string, [number, number][]>,
+  turn: number,
+  rank: (text: string) => string[],
+  text: string,
+  topic?: string,
+): { order: TimelineSource[]; matchedText: string } {
   const shown = (s: TimelineSource) => taken.get(s.versionId)?.length ?? 0;
-  const fits = rank(text).flatMap((id) => clips.filter((c) => c.versionId === id));
+  const sameSide = (s: TimelineSource) => (tl.width >= tl.height) === (s.w >= s.h);
+  const direct = text ? rank(text) : [];
+  const matchedText = direct.length ? text : (topic ?? "");
+  const ids = direct.length ? direct : (topic ? rank(topic) : []);
+  const fits = ids.flatMap((id) => clips.filter((c) => c.versionId === id));
   const rest = clips.map((_, k) => clips[(turn + k) % clips.length]!).filter((c) => !fits.includes(c));
-  // sort is stable: among clips shown equally often, the best fit (then the next in turn) stays first
-  return [...fits].sort((a, b) => shown(a) - shown(b)).concat(rest.sort((a, b) => shown(a) - shown(b)));
+  // sort is stable: among clips shown equally often, best fit stays first; among fallbacks, same orientation beats opposite
+  const order = [...fits]
+    .sort((a, b) => shown(a) - shown(b))
+    .concat(rest.sort((a, b) => shown(a) - shown(b) || Number(sameSide(b)) - Number(sameSide(a))));
+  return { order, matchedText };
 }
 
 /**
@@ -121,6 +154,7 @@ export function placeBroll(
   aways: [number, number][] = [],
   rank: (text: string) => string[] = () => [],
   said?: (rec: number, len: number) => string,
+  opts: BrollMatchOpts = {},
 ): BrollResult {
   const out = structuredClone(tl);
   const notes: string[] = [];
@@ -133,10 +167,10 @@ export function placeBroll(
   const placed: Item[] = [];
   let turn = 0;
   for (const w of windowsOf(tl)) {
-    const order = pickOrder(clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(tl, w.rec));
+    const { order, matchedText } = pickOrder(tl, clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(tl, w.rec), opts.topic);
     const pick = order.flatMap((src) => {
       const frames = Math.round((w.len * src.fps) / tl.fps);
-      const start = freeStart(taken.get(src.versionId) ?? [], frames, src.dur);
+      const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, opts.startAt?.(matchedText, src.versionId));
       return start === null ? [] : [{ src, start, frames }];
     })[0];
     if (!pick) {
@@ -149,11 +183,33 @@ export function placeBroll(
     turn = (clips.indexOf(pick.src) + 1) % clips.length;
   }
   out.tracks.V2.items = placed;
-  if (aways.length) notes.push(...coverAways(out, aways, clips, taken, rank, said, turn));
+  if (aways.length) notes.push(...coverAways(out, aways, clips, taken, rank, said, turn, opts));
   return { timeline: out, notes };
 }
 
 const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
+
+/** Splits one uncovered look-away `[a0, b0)` into snapped MIN..MAX cutaway windows clear of `occupied`, the hook, and the CTA. */
+function snapAway(tl: Timeline, occupied: [number, number][], cuts: number[], cta: number, end: number, a0: number, b0: number): Window[] {
+  const r = rulesAt(tl.fps);
+  const lo = Math.max(0, ...occupied.map(([, e]) => e).filter((e) => e <= a0));
+  const hi = Math.min(end, ...occupied.map(([s]) => s).filter((s) => s >= b0));
+  // onto the cutaway beside it when the face between would be a sliver, else onto a speaker cut near it
+  // never into the hook or the CTA, which keep the face
+  const first = Math.max(lo, r.hook);
+  const last = Math.min(hi, cta);
+  let a = Math.max(first, a0 - lo < r.gap ? lo : Math.min(a0, ...cuts.filter((c) => c <= a0 && a0 - c <= r.snap)));
+  let b = Math.min(last, hi - b0 < r.gap ? hi : Math.max(b0, ...cuts.filter((c) => c >= b0 && c - b0 <= r.snap)));
+  if (b - a < r.min) {
+    b = Math.min(last, a + r.min);
+    a = Math.max(first, b - r.min);
+  }
+  const n = Math.max(1, Math.ceil((b - a) / r.max));
+  return Array.from({ length: n }, (_, j) => {
+    const rec = a + Math.floor(((b - a) * j) / n);
+    return { rec, len: a + Math.floor(((b - a) * (j + 1)) / n) - rec };
+  });
+}
 
 /**
  * Covers every look-away the picture still shows (`out` is changed in place): from the cutaway before it or a speaker cut
@@ -169,6 +225,7 @@ export function coverAways(
   rank: (text: string) => string[] = () => [],
   said?: (rec: number, len: number) => string,
   startTurn = 0,
+  opts: BrollMatchOpts = {},
 ): string[] {
   const r = rulesAt(out.fps);
   const v1 = out.tracks.V1.items;
@@ -182,31 +239,20 @@ export function coverAways(
   let turn = startTurn;
   for (const [a0, b0] of subtract(need, out.tracks.V2.items.map((i): [number, number] => [i.rec, i.rec + i.len]))) {
     const v2 = out.tracks.V2.items;
-    const lo = Math.max(0, ...v2.map((i) => i.rec + i.len).filter((e) => e <= a0));
-    const hi = Math.min(end, ...v2.map((i) => i.rec).filter((s) => s >= b0));
-    // onto the cutaway beside it when the face between would be a sliver, else onto a speaker cut near it
-    // never into the hook or the CTA, which keep the face
-    const first = Math.max(lo, r.hook);
-    const last = Math.min(hi, cta);
-    let a = Math.max(first, a0 - lo < r.gap ? lo : Math.min(a0, ...cuts.filter((c) => c <= a0 && a0 - c <= r.snap)));
-    let b = Math.min(last, hi - b0 < r.gap ? hi : Math.max(b0, ...cuts.filter((c) => c >= b0 && c - b0 <= r.snap)));
-    if (b - a < r.min) {
-      b = Math.min(last, a + r.min);
-      a = Math.max(first, b - r.min);
-    }
-    const n = Math.max(1, Math.ceil((b - a) / r.max));
-    for (let j = 0; j < n; j++) {
-      const w = { rec: a + Math.floor(((b - a) * j) / n), len: a + Math.floor(((b - a) * (j + 1)) / n) - (a + Math.floor(((b - a) * j) / n)) };
-      const order = pickOrder(clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec));
+    const wins = snapAway(out, v2.map((i): [number, number] => [i.rec, i.rec + i.len]), cuts, cta, end, a0, b0);
+    const spanEnd = wins[wins.length - 1] ? wins[wins.length - 1]!.rec + wins[wins.length - 1]!.len : b0;
+    for (const w of wins) {
+      const { order, matchedText } = pickOrder(out, clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic);
       const pick = order.flatMap((src) => {
-        const start = freeStart(taken.get(src.versionId) ?? [], Math.round((w.len * src.fps) / out.fps), src.dur);
-        return start === null ? [] : [{ src, start }];
+        const frames = Math.round((w.len * src.fps) / out.fps);
+        const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, opts.startAt?.(matchedText, src.versionId));
+        return start === null ? [] : [{ src, start, frames }];
       })[0];
       if (!pick) {
-        left.push([w.rec, b]);
+        left.push([w.rec, spanEnd]);
         break;
       }
-      taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + Math.round((w.len * pick.src.fps) / out.fps)]]);
+      taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + pick.frames]]);
       out.sources[pick.src.versionId] = pick.src;
       v2.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec });
       turn = (clips.indexOf(pick.src) + 1) % clips.length;
@@ -265,7 +311,13 @@ export function coverWindows(tl: Timeline): CoverWindow[] {
  * followed by another. `said` gives the words spoken from a timeline frame on (saidUnder); without it a shot is
  * matched on its whole line.
  */
-export function placeCover(tl: Timeline, pool: TimelineSource[], rank: (text: string) => string[] = () => [], said?: (rec: number, len: number) => string): BrollResult {
+export function placeCover(
+  tl: Timeline,
+  pool: TimelineSource[],
+  rank: (text: string) => string[] = () => [],
+  said?: (rec: number, len: number) => string,
+  opts: BrollMatchOpts = {},
+): BrollResult {
   const out = structuredClone(tl);
   const clips = pool.filter((s, k) => s.dur > 0 && s.w > 0 && pool.findIndex((o) => o.versionId === s.versionId) === k);
   if (!clips.length) {
@@ -287,9 +339,9 @@ export function placeCover(tl: Timeline, pool: TimelineSource[], rank: (text: st
   for (let n = 0; n < queue.length; n++) {
     const w = queue[n]!;
     // matched on the words said under this shot when they are known (finer than its whole line), else on its line
-    const order = pickOrder(clips, taken, turn, rank, said?.(w.rec, w.len) || w.text);
+    const { order, matchedText } = pickOrder(tl, clips, taken, turn, rank, said?.(w.rec, w.len) || w.text, opts.topic);
     const free = order.flatMap((src) => {
-      const start = freeStart(taken.get(src.versionId) ?? [], Math.round((w.len * src.fps) / tl.fps), src.dur);
+      const start = freeMoment(taken.get(src.versionId) ?? [], Math.round((w.len * src.fps) / tl.fps), src, opts.startAt?.(matchedText, src.versionId));
       return start === null ? [] : [{ src, start }];
     })[0];
     if (free) {
@@ -340,7 +392,7 @@ interface CollectionRow {
 }
 
 /** Max videos loaded from a smart B-roll folder: large enough to search a whole library, bounded for SQLite and memory. */
-export const BROLL_POOL_MAX = 2000;
+export const BROLL_POOL_MAX = 10_000;
 
 /** Pages `buildAssetQuery` up to `BROLL_POOL_MAX` videos so a smart B-roll folder searches the whole library, not only its newest 200. */
 function queryBroll(libraryId: string, query: Parameters<typeof buildAssetQuery>[1]): CollectionRow[] {
@@ -388,7 +440,6 @@ const wordsIn = (text: string): string[] => [...new Set((text.toLowerCase().matc
  * Ranks `rows` against a shot's words by their title, tags and description (the library's search text), best first.
  * A word counts for more the fewer of the clips have it, and for nothing when they all do ("the"); a clip that shares
  * no word that counts is left out.
- * shortcut: word-level TF-IDF with simple plural folding, not semantic embeddings; upgrade to embed.ts cosine or a model planner when meaning-only matches are needed.
  */
 export function rankByWords(rows: { id: string }[]): (text: string) => string[] {
   const d = libraryDb();
@@ -409,6 +460,86 @@ export function rankByWords(rows: { id: string }[]): (text: string) => string[] 
       .sort((x, y) => y.score - x.score)
       .map((c) => c.id);
   };
+}
+
+/**
+ * Semantic + lexical B-roll ranker over `rows`: embeds every unique spoken window query once on `actor`'s embed route
+ * (matching the library's `embeddings` vectors) and fuses cosine hits with `rankByWords` via RRF, also recording the
+ * best matching moment (`start_s`) inside long clips. Falls back cleanly to `rankByWords` alone when there is no embed
+ * route, the on-device model is not downloaded yet, no vectors exist for `rows`, or embedding fails.
+ */
+export async function buildBrollRanker(
+  rows: { id: string }[],
+  actor: string,
+  queries: string[],
+  embedOverride?: (texts: string[], route: EmbedRoute) => Promise<Float32Array[]>,
+): Promise<{ rank: (text: string) => string[]; startAt: (text: string, versionId: string) => number | undefined }> {
+  const wordRank = rankByWords(rows);
+  const lexical = { rank: wordRank, startAt: () => undefined as number | undefined };
+  if (!rows.length) return lexical;
+  const qs = [...new Set(queries.map((q) => q.trim()).filter(Boolean))];
+  if (!qs.length) return lexical;
+  let route: EmbedRoute;
+  try {
+    route = embedRoute(actor);
+  } catch {
+    return lexical;
+  }
+  if (!embedOverride && "device" in route && !deviceEmbedModelKept()) return lexical;
+  const d = libraryDb();
+  const chunkRows: { version_id: string; start_s: number; vec: Float32Array }[] = [];
+  for (let i = 0; i < rows.length; i += 500) {
+    const slice = rows.slice(i, i + 500).map((r) => r.id);
+    const found = d
+      .prepare(`SELECT version_id, start_s, vec FROM embeddings WHERE model = ? AND dims > 0 AND version_id IN (${slice.map(() => "?").join(",")})`)
+      .all(route.model, ...slice) as { version_id: string; start_s: number; vec: Uint8Array }[];
+    for (const r of found) {
+      chunkRows.push({
+        version_id: r.version_id,
+        start_s: r.start_s,
+        vec: new Float32Array(Uint8Array.from(r.vec).buffer),
+      });
+    }
+  }
+  if (!chunkRows.length) return lexical;
+  const qVecs: Float32Array[] = [];
+  try {
+    for (let i = 0; i < qs.length; i += 100) qVecs.push(...(await (embedOverride ?? embedTexts)(qs.slice(i, i + 100), route)));
+  } catch {
+    return lexical;
+  }
+  if (qVecs.length !== qs.length) return lexical;
+  const floor = floorOf(route.model);
+  const semRank = new Map<string, string[]>();
+  const moments = new Map<string, Map<string, number>>();
+  qs.forEach((q, idx) => {
+    const top = cosineTop(qVecs[idx]!, chunkRows, 80, floor);
+    if (!top.length) return;
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    const starts = new Map<string, number>();
+    for (const hit of top) {
+      if (!seen.has(hit.version_id)) {
+        seen.add(hit.version_id);
+        ids.push(hit.version_id);
+        if (hit.start_s > 0) starts.set(hit.version_id, hit.start_s);
+      } else if (!starts.has(hit.version_id) && hit.start_s > 0) {
+        starts.set(hit.version_id, hit.start_s);
+      }
+    }
+    semRank.set(q, ids);
+    if (starts.size) moments.set(q, starts);
+  });
+  const rank = (text: string): string[] => {
+    const k = text.trim();
+    if (!k) return [];
+    const lex = wordRank(k);
+    const sem = semRank.get(k);
+    if (!sem?.length) return lex;
+    return lex.length ? rrf([sem, lex], (id) => id) : sem;
+  };
+  const startAt = (text: string, versionId: string): number | undefined => moments.get(text.trim())?.get(versionId);
+  return { rank, startAt };
 }
 
 /** How long the B-roll waits for a Mac to find the look-aways, and how often it looks again (seconds). */
@@ -485,9 +616,49 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   // a cut with a picture of its own: its look-aways first, so its B-roll covers them (a voice cut is all cover anyway)
   const look = cover ? { spans: [], notes: [] } : lookAways(edit, job.actor ?? "", variant, own);
   const spoken = Object.fromEntries([...new Set(own.tracks.V1.items.map((i) => i.src))].map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
-  const rank = rankByWords(rows);
   const said = saidUnder(own, spoken);
-  const placed = cover ? placeCover(own, pool, rank, said) : placeBroll(own, pool, look.spans, rank, said);
+  const col = edit.brollCollectionId
+    ? (libraryDb().prepare("SELECT kind FROM collections WHERE id = ?").get(edit.brollCollectionId) as { kind: string } | undefined)
+    : undefined;
+  const broad = !edit.brollCollectionId || col?.kind === "smart";
+  const topic = (
+    broad
+      ? [edit.brief, ...own.markers.map((m) => m.note)].filter(Boolean).join(" ").trim() ||
+        Object.values(spoken)
+          .flat()
+          .map((w) => w.w)
+          .join(" ")
+          .trim()
+      : (edit.brief ?? "").trim()
+  ).slice(0, 600);
+  const queryTexts: string[] = [];
+  if (topic) queryTexts.push(topic);
+  if (cover) {
+    for (const w of coverWindows(own)) queryTexts.push(said(w.rec, w.len) || w.text);
+  } else {
+    const baseWins = windowsOf(own);
+    for (const w of baseWins) queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
+    if (look.spans.length) {
+      const r = rulesAt(own.fps);
+      const v1 = own.tracks.V1.items;
+      const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
+      const cta = ctaOf(own, end);
+      const cuts = [...new Set(v1.flatMap((i) => [i.rec, i.rec + i.len]))];
+      const occ: [number, number][] = baseWins.map((w) => [w.rec, w.rec + w.len]);
+      const need = subtract(look.spans, [[0, r.hook], [cta, end]]);
+      for (const [a0, b0] of subtract(need, occ)) {
+        const wins = snapAway(own, occ, cuts, cta, end, a0, b0);
+        for (const w of wins) {
+          queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
+          occ.push([w.rec, w.rec + w.len]);
+        }
+      }
+    }
+  }
+  const { rank, startAt } = await buildBrollRanker(rows, job.actor ?? "", queryTexts);
+  if (signal.aborted) return;
+  const opts: BrollMatchOpts = { startAt, topic: topic || undefined };
+  const placed = cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts);
   const timeline = introAgain(draft.timeline, placed.timeline);
   const notes = [...look.notes, ...placed.notes];
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);

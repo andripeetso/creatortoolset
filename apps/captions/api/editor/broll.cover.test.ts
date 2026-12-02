@@ -208,4 +208,59 @@ describe("AI Editor: an edit of a voice with no picture", () => {
     expect(v2Srcs).not.toContain("ver_other_phone");
     expect(v2Srcs[0]).toBe("ver_mat");
   });
+
+  it("buildBrollRanker matches by semantic meaning with zero shared words, returns matched start_s, and falls back cleanly on error", async () => {
+    const { buildBrollRanker, placeBroll } = await import("./broll");
+    const { embedModel } = await import("../library/embed");
+    const { dropMyKeys, saveMyKey } = await import("../my-keys");
+    const d = libraryDb();
+    saveMyKey("mem-a", "OPENAI_API_KEY", "test-embed-key");
+    try {
+      const put = (vid: string, chunk: number, startS: number, v: number[]) => {
+        const f = Float32Array.from(v);
+        d.prepare("INSERT OR REPLACE INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES (?, ?, ?, ?, ?, ?)").run(
+          vid, chunk, startS, embedModel(), f.length, new Uint8Array(f.buffer),
+        );
+      };
+      put("ver_park", 0, 0, [1, 0, 0]);
+      put("ver_ramp", 0, 0, [0, 1, 0]);
+      put("ver_mat", 0, 0, [0, 0, 0.9]);
+      put("ver_mat", 1, 14, [0, 0, 1]); // best semantic match is at 14 s inside ver_mat
+
+      // Query shares ZERO lexical words with "Two hands unroll a blue mat", but vector matches ver_mat@14s
+      const query = "gymnastics warm up drill";
+      const rows = [{ id: "ver_park" }, { id: "ver_ramp" }, { id: "ver_mat" }];
+      const { rank, startAt } = await buildBrollRanker(rows, "mem-a", [query], async (texts) => texts.map(() => Float32Array.from([0, 0, 1])));
+      expect(rank(query)[0]).toBe("ver_mat");
+      expect(startAt(query, "ver_mat")).toBe(14);
+
+      // Verify placeBroll actually cuts at 14 * 30 = frame 420 on a 600-frame (20 s) clip
+      const tl = {
+        name: "sem",
+        fps: 30,
+        width: 1080,
+        height: 1920,
+        sources: { talk: { versionId: "talk", name: "talk", fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 } },
+        tracks: {
+          V1: { items: [{ src: "talk", in: 0, len: 120, rec: 0 }, { src: "talk", in: 120, len: 60, rec: 120 }] },
+          V2: { items: [] },
+          A1: { items: [] },
+          A2: { items: [] },
+        },
+        markers: [{ rec: 0, name: "L1", color: "BLUE", note: query }, { rec: 120, name: "L2", color: "BLUE", note: "End" }],
+      };
+      const pool = rows.map((r) => ({ versionId: r.id, name: r.id, fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 }));
+      const placed = placeBroll(tl, pool, [], rank, undefined, { startAt });
+      expect(placed.timeline.tracks.V2.items[0]).toMatchObject({ src: "ver_mat", in: 420 });
+
+      // Embedding failure gracefully falls back to lexical rankByWords
+      const fb = await buildBrollRanker(rows, "mem-a", ["blue mat"], async () => {
+        throw new Error("network down");
+      });
+      expect(fb.rank("blue mat")[0]).toBe("ver_mat");
+      expect(fb.startAt("blue mat", "ver_mat")).toBeUndefined();
+    } finally {
+      dropMyKeys("mem-a");
+    }
+  });
 });

@@ -21,7 +21,7 @@ import { refreshDescription } from "./describe";
 import { hitKey, meaningGettingReady, rrf, semanticHits } from "./embed";
 import { pictureHits } from "./pictures";
 import { enqueueJob, prepareFirst } from "./jobs";
-import { CARD, FINISHED, ftsQuery, indexAsset, markHere, parseSearch, toCard, type CardRow } from "./query";
+import { CARD, FINISHED, ftsQuery, indexAsset, markHere, parseSearch, rollClause, toCard, type CardRow } from "./query";
 import { filterClauses } from "./query";
 import { readerOf, viewerOf, visibleCards } from "./routes";
 import { assetRef, canSee, facetClauses } from "./sources";
@@ -214,8 +214,8 @@ searchApp.get("/:id/search", async (c) => {
   if (!q) return c.json({ error: "Type something to search for", code: "invalid" }, 400);
   const query = parseSearch(c.req.query(), user.username);
   const { roll } = query;
-  // footage only, by text and by meaning (query.ts FINISHED)
-  const where = [...searchClauses(query), { sql: `NOT ${FINISHED}`, params: [] }];
+  // footage only, by text and by meaning (query.ts FINISHED); narrow roll in SQL so the other roll never crowds out top hits
+  const where = [...searchClauses(query), ...(roll ? [rollClause(libraryId, roll)] : [{ sql: `NOT ${FINISHED}`, params: [] }])];
   const text = searchLibrary(libraryId, q, LIMIT, where);
   const [meaning, pictured] = await Promise.all([
     semanticHits(libraryId, q, user.username, where).catch(() => null),
@@ -228,7 +228,7 @@ searchApp.get("/:id/search", async (c) => {
   if (pictured.pending) c.header("X-Search-Pictures", "pending");
   const seen = await markHere(db(), await visibleCards(viewer, libraryId, hits.map((h) => h.asset)), query.device);
   const shown = new Map(seen.map((a) => [a.id, a]));
-  return c.json(hits.filter((h) => shown.has(h.asset.id) && (!roll || h.asset.roll === roll)).map((h) => ({ ...h, asset: shown.get(h.asset.id)! }))); // ponytail: narrowed after the top hits
+  return c.json(hits.filter((h) => shown.has(h.asset.id) && (!roll || h.asset.roll === roll)).map((h) => ({ ...h, asset: shown.get(h.asset.id)! })));
 });
 
 // GET /api/library/:id/tags → { tags: [{ tag, count }] }: every tag on a clip in the library (not in the trash), most used

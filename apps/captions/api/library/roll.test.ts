@@ -13,7 +13,7 @@ process.env.DATA_DIR = dir;
 delete process.env.APP_SECRET;
 const { libraryDb, openLibraryDb } = await import("./db");
 const { MIGRATIONS } = await import("./schema");
-const { buildAssetQuery, pageOf } = await import("./query");
+const { buildAssetQuery, indexAsset, pageOf } = await import("./query");
 const { expandCollection, collectionApp } = await import("./collections");
 const { recordVersion, saveToLibrary } = await import("./routes");
 const { saveTranscript } = await import("./transcribe");
@@ -281,7 +281,7 @@ describe("sorting the clips in a library", () => {
     });
     expect(rollOf(moved)).toBe("b");
 
-    // 3. Moving an existing folder under A-roll files its clips as A-roll
+    // 3. Moving an existing folder under A-roll files its clips as A-roll; moving it back out clears filed_roll and re-sorts
     d().prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_plain', 'lib_r', NULL, 'Takes', 'manual', NULL, 0, 'ana')").run();
     const inPlain = clip("video", probe(12, false), "col_plain");
     expect(sortRoll(d(), inPlain)).toBe("b");
@@ -291,11 +291,35 @@ describe("sorting the clips in a library", () => {
       body: JSON.stringify({ parentId: aroll }),
     });
     expect(rollOf(inPlain)).toBe("a");
+    await app.request("/api/library/lib_r/collections/col_plain", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ parentId: null }),
+    });
+    expect(rollOf(inPlain)).toBe("b");
 
-    // 4. Legacy misclassified row (roll='b', filed_roll=NULL) inside an A-roll subfolder is already excluded from B-roll queries AND fixed by sortUnsorted
+    // 4. Legacy misclassified row (roll='b', filed_roll=NULL) inside an A-roll subfolder is already excluded from B-roll queries AND search?roll=b, and fixed by sortUnsorted
     const legacy = clip("video", probe(85, true), "col_sub_a");
-    d().prepare("UPDATE assets SET roll = 'b', filed_roll = NULL WHERE current_version_id = ?").run(legacy);
+    d().prepare("UPDATE assets SET roll = 'b', filed_roll = NULL, title = 'ZebraToken clip' WHERE current_version_id = ?").run(legacy);
+    indexAsset(d(), assetOf(legacy));
     expect(brollRows("col_bs").map((r) => r.id)).not.toContain(legacy);
+
+    // Search with roll=b pushes roll filter into SQL: never leaks legacy A-roll subfolder clip and never lets 55 A-roll hits crowd out a B-roll hit
+    const search = new Hono<{ Variables: AuthVars }>();
+    search.use(async (c, next) => (c.set("user", { username: "ana", role: "user" } as never), next()));
+    search.route("/api/library", searchApp);
+    const bHit = clip("video", probe(12, false));
+    d().prepare("UPDATE assets SET title = 'ZebraToken wooden blocks', roll = 'b' WHERE current_version_id = ?").run(bHit);
+    indexAsset(d(), assetOf(bHit));
+    for (let i = 0; i < 55; i++) {
+      const aCrowder = clip("video", probe(12, true));
+      d().prepare("UPDATE assets SET title = 'ZebraToken ZebraToken A-roll', roll = 'a' WHERE current_version_id = ?").run(aCrowder);
+      indexAsset(d(), assetOf(aCrowder));
+    }
+    const bSearch = (await (await search.request("/api/library/lib_r/search?q=ZebraToken&roll=b")).json()) as { asset: { versionId: string } }[];
+    expect(bSearch.map((h) => h.asset.versionId)).toContain(bHit);
+    expect(bSearch.map((h) => h.asset.versionId)).not.toContain(legacy);
+
     await sortUnsorted(d());
     expect(rollOf(legacy)).toBe("a");
   });

@@ -256,4 +256,29 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     expect(timeline.tracks.V2.items).toEqual([]);
     expect(notes).toEqual([`${BROLL_NOTE}no clip with picture in the folder`]);
   });
+
+  it("cuts at a matched moment inside a long clip via opts.startAt, falls back to opts.topic, and prefers same orientation on fallback", () => {
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    tl.markers[0]!.note = "Roll out the mats";
+    tl.markers[1]!.note = "This part matters so much";
+    tl.markers[2]!.note = "Another generic thought";
+    const landscape: TimelineSource = { ...src("wide_random", 600), w: 3840, h: 2160 };
+    const vertical = src("vert_random", 600);
+    const longMat = src("long_mat", 3000); // 100 s at 30 fps
+    const topicClip = src("topic_clip", 600);
+
+    // 1. startAt jumps straight to 40 s (frame 1200) inside long_mat, and generic windows fall back to opts.topic
+    const rank = (t: string) => (t.includes("mats") ? ["long_mat"] : t.includes("foam blocks") ? ["topic_clip"] : []);
+    const startAt = (t: string, id: string) => (t.includes("mats") && id === "long_mat" ? 40 : undefined);
+    const { timeline: matched } = placeBroll(tl, [landscape, vertical, longMat, topicClip], [], rank, undefined, {
+      startAt,
+      topic: "foam blocks indoor play",
+    });
+    expect(matched.tracks.V2.items[0]).toMatchObject({ src: "long_mat", in: 1200 });
+    expect(matched.tracks.V2.items[1]!.src).toBe("topic_clip");
+
+    // 2. When neither window text nor topic matches, a vertical timeline prefers vertical over landscape
+    const { timeline: fallback } = placeBroll(tl, [landscape, vertical], [], () => []);
+    expect(fallback.tracks.V2.items[0]!.src).toBe("vert_random");
+  });
 });

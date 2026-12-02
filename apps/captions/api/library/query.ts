@@ -236,6 +236,18 @@ export function filterClauses(query: SearchQuery): { sql: string; params: (strin
   ];
 }
 
+/** SQL filter for `roll` ('a' or 'b'): excludes finished work and clips sitting inside any subfolder of the opposite roll. */
+export function rollClause(libraryId: string, roll: "a" | "b"): { sql: string; params: (string | number)[] } {
+  const other = roll === "a" ? "b" : "a";
+  return {
+    sql:
+      `a.roll = ? AND NOT ${FINISHED} AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ` +
+      `(WITH RECURSIVE sub(id) AS (SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1 ` +
+      `UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub))`,
+    params: [roll, libraryId, other],
+  };
+}
+
 /** The SQL for one page of a library's assets, with `limit + 1` rows so the caller knows there is a next page. */
 export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { sql: string; params: (string | number)[]; limit: number } {
   const where = ["a.library_id = ?", query.trashed ? "a.trashed_at IS NOT NULL" : "a.trashed_at IS NULL AND a.left_hidden_at IS NULL"];
@@ -262,13 +274,9 @@ export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { s
     params.push(query.to);
   }
   if (query.roll) {
-    const other = query.roll === "a" ? "b" : "a";
-    where.push(
-      `a.roll = ? AND NOT ${FINISHED} AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ` +
-        `(WITH RECURSIVE sub(id) AS (SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1 ` +
-        `UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub))`,
-    );
-    params.push(query.roll, libraryId, other);
+    const r = rollClause(libraryId, query.roll);
+    where.push(r.sql);
+    params.push(...r.params);
   }
   // footage only (owner, 2026-11-15: "the conversions and finals I don't want to appear in the media library"),
   // except a read of named versions (Review, Finals, the AI Editor)

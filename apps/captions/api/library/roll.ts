@@ -184,6 +184,30 @@ export function fileFolderRoll(db: DatabaseSync, libraryId: string, collectionId
   for (const r of rows) fileRoll(db, r.id, roll);
 }
 
+/** Re-sorts videos in `collectionId` and its subfolders whose roll was inherited from `oldRoll` once moved out of that roll folder. */
+export function unfileFolderRoll(db: DatabaseSync, libraryId: string, collectionId: string, oldRoll: Roll): void {
+  const rows = db
+    .prepare(
+      `WITH RECURSIVE sub(id) AS (
+         SELECT id FROM collections WHERE id = ? AND library_id = ?
+         UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
+       ),
+       still(id) AS (
+         SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1
+         UNION SELECT k.id FROM collections k JOIN still ON k.parent_id = still.id
+       )
+       SELECT DISTINCT a.id, a.current_version_id AS v FROM collection_items i JOIN assets a ON a.id = i.asset_id
+       WHERE i.collection_id IN (SELECT id FROM sub) AND a.library_id = ? AND a.filed_roll = ? AND a.current_version_id IS NOT NULL
+         AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN (SELECT id FROM still))`,
+    )
+    .all(collectionId, libraryId, libraryId, oldRoll, libraryId, oldRoll) as { id: string; v: string }[];
+  const clear = db.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?");
+  for (const r of rows) {
+    clear.run(r.id);
+    sortRoll(db, r.v);
+  }
+}
+
 /** The roll a saved search's stored query lists when it is a roll and nothing else (the A-roll and B-roll folders). */
 export function rollOf(query: string | null | undefined): Roll | null {
   const q = query ? (JSON.parse(query) as Record<string, unknown>) : null;

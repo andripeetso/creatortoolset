@@ -22,7 +22,7 @@ import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-fr
 import { externalCanSee, externalRefById } from "./refs";
 import { FINISHED, KINDS } from "./query";
 import { assetRef, canSee } from "./sources";
-import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll } from "./roll";
+import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileFolderRoll } from "./roll";
 import { workspaceIdOf } from "./describe";
 import { workspaceContext } from "../lib/workshop/context";
 import { canJudge, isSorting, LABEL as SMART_LABEL, ruleOf, sortFolder, suggestWays } from "./smart";
@@ -257,10 +257,12 @@ collectionApp.patch("/:id/collections/:cid", async (c) => {
     if (body.blur !== "no" && body.blur !== null) return c.json({ error: "blur is no or null", code: "invalid" }, 400);
     blur = body.blur;
   }
+  const oldRoll = parent !== row.parent_id && row.parent_id ? ancestorRoll(db(), libraryId, row.parent_id) : null;
   db().prepare("UPDATE collections SET name = ?, parent_id = ?, rule = ?, blur = ? WHERE id = ?").run(name, parent, rule, blur, row.id);
-  if (parent !== row.parent_id && parent) {
-    const movedRoll = ancestorRoll(db(), libraryId, parent);
-    if (movedRoll) fileFolderRoll(db(), libraryId, row.id, movedRoll);
+  if (parent !== row.parent_id) {
+    const newRoll = parent ? ancestorRoll(db(), libraryId, parent) : null;
+    if (newRoll && newRoll !== oldRoll) fileFolderRoll(db(), libraryId, row.id, newRoll);
+    else if (oldRoll && !newRoll) unfileFolderRoll(db(), libraryId, row.id, oldRoll);
   }
   if (body?.rule !== undefined && rule !== (row.rule ?? null)) startSort(libraryId, row.id, user);
   return c.json(toCollection({ ...row, name, parent_id: parent, rule, blur }));
