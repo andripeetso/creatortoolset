@@ -162,7 +162,7 @@ export function describePrompt(input: DescribeInput): { system: string; user: st
         ? []
         : [
             'turn is how many degrees clockwise the pictures must be turned to stand upright: 0 when they already are; 90, 180 or 270 only when clearly sideways or upside down (writing, a game\'s or an app\'s screen, the horizon, people standing or sitting all read on their side).',
-            'roll is "a" when a person talks to the camera (or to someone just beside it) through most of the clip, a take a video could be built on; else "b" (scenery, action, details, people not talking to the camera).',
+            'roll is "a" when a person delivers lines or talks through most of the clip — to the camera, to someone beside it, or reading a script, notes or phone into a mic (a talking or voiceover take a video could be built on); else "b" (scenery, action, details, silent or ambient shots, people going about an activity).',
             PLACE_RULE,
           ]),
       TAG_RULE,

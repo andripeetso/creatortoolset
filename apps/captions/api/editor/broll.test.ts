@@ -103,6 +103,27 @@ describe("B-roll placement (code rules, no model)", () => {
     expect(freeStart([[0, 53], [53, 100]], 60, 150)).toBeNull();
     expect(freeStart([], 60, 59)).toBeNull();
   });
+
+  it("picks cutaways that match what is spoken instead of blindly taking clips[0]", () => {
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    tl.markers[0]!.note = "Roll out the blue mat";
+    tl.markers[1]!.note = "Skip the foam ramp";
+    tl.markers[2]!.note = "Stacking wooden blocks";
+    const pool = [src("newest_unrelated", 1000), src("ramp_clip", 1000), src("blocks_clip", 1000), src("mat_clip", 1000)];
+    const rank = (text: string) =>
+      /mat/.test(text) ? ["mat_clip"] : /ramp/.test(text) ? ["ramp_clip"] : /blocks/.test(text) ? ["blocks_clip"] : [];
+    const items = placeBroll(tl, pool, [], rank).timeline.tracks.V2.items;
+    expect(items.map((i) => i.src)).toEqual(["mat_clip", "ramp_clip", "blocks_clip"]);
+  });
+
+  it("coverAways does not reset to clips[0] and repeat it when unused clips exist", () => {
+    const tl = fixture(shots, [0, 300]);
+    const pool = [src("c0", 1000), src("c1", 1000), src("c2", 1000), src("c3", 1000)];
+    // 3 regular windows use c0, c1, c2; the look-away cover at 90..114 must take unused c3, not repeat c0
+    const items = placeBroll(tl, pool, [[95, 125]]).timeline.tracks.V2.items;
+    expect(items).toHaveLength(4);
+    expect(new Set(items.map((i) => i.src))).toEqual(new Set(["c0", "c1", "c2", "c3"]));
+  });
 });
 
 /** A voice with no picture, 30 fps: one take on V1 and A1, a marker where each line starts (its note: what is said). */

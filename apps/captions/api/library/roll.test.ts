@@ -251,6 +251,54 @@ describe("sorting the clips in a library", () => {
     expect(rollOf(old)).toBe("a");
     expect(d().prepare("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'transcribe'").get()).toEqual({ n: 1 }); // only the first test's
   });
+
+  it("clips in a subfolder of A-roll inherit A-roll on upload, add, move, query and startup — never leaking into B-roll", async () => {
+    const aroll = (await footageTargetFor("ana"))!.collectionId;
+    const app = new Hono<{ Variables: AuthVars }>();
+    app.use(async (c, next) => (c.set("user", { username: "ana", role: "user" } as never), next()));
+    app.route("/api/library", collectionApp);
+    const assetOf = (ver: string) => (d().prepare("SELECT id FROM assets WHERE current_version_id = ?").get(ver) as { id: string }).id;
+
+    // 1. Subfolder created inside A-roll: clips uploaded into it are filed A-roll even when silent or described as B
+    d().prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_sub_a', 'lib_r', ?, 'ShootA', 'manual', NULL, 0, 'ana')").run(aroll);
+    const uploaded = clip("video", probe(30, false), "col_sub_a");
+    saveDescribed(d(), uploaded, { description: "Reads script off phone.", tags: [], roll: "b" }, "test");
+    expect(sortRoll(d(), uploaded)).toBe("a");
+
+    // 2. Existing B-roll clip added into A-roll subfolder becomes A-roll; removed back out re-sorts to B-roll
+    const moved = clip("video", probe(12, false));
+    expect(sortRoll(d(), moved)).toBe("b");
+    await app.request("/api/library/lib_r/collections/col_sub_a/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ assetIds: [assetOf(moved)] }),
+    });
+    expect(rollOf(moved)).toBe("a");
+    await app.request("/api/library/lib_r/collections/col_sub_a/items", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ assetIds: [assetOf(moved)] }),
+    });
+    expect(rollOf(moved)).toBe("b");
+
+    // 3. Moving an existing folder under A-roll files its clips as A-roll
+    d().prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_plain', 'lib_r', NULL, 'Takes', 'manual', NULL, 0, 'ana')").run();
+    const inPlain = clip("video", probe(12, false), "col_plain");
+    expect(sortRoll(d(), inPlain)).toBe("b");
+    await app.request("/api/library/lib_r/collections/col_plain", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ parentId: aroll }),
+    });
+    expect(rollOf(inPlain)).toBe("a");
+
+    // 4. Legacy misclassified row (roll='b', filed_roll=NULL) inside an A-roll subfolder is already excluded from B-roll queries AND fixed by sortUnsorted
+    const legacy = clip("video", probe(85, true), "col_sub_a");
+    d().prepare("UPDATE assets SET roll = 'b', filed_roll = NULL WHERE current_version_id = ?").run(legacy);
+    expect(brollRows("col_bs").map((r) => r.id)).not.toContain(legacy);
+    await sortUnsorted(d());
+    expect(rollOf(legacy)).toBe("a");
+  });
 });
 
 describe("the A-roll folder people already have", () => {

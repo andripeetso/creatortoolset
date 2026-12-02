@@ -262,8 +262,13 @@ export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { s
     params.push(query.to);
   }
   if (query.roll) {
-    where.push(`a.roll = ? AND NOT ${FINISHED}`);
-    params.push(query.roll);
+    const other = query.roll === "a" ? "b" : "a";
+    where.push(
+      `a.roll = ? AND NOT ${FINISHED} AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ` +
+        `(WITH RECURSIVE sub(id) AS (SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1 ` +
+        `UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub))`,
+    );
+    params.push(query.roll, libraryId, other);
   }
   // footage only (owner, 2026-11-15: "the conversions and finals I don't want to appear in the media library"),
   // except a read of named versions (Review, Finals, the AI Editor)

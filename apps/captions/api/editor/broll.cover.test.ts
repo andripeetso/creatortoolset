@@ -150,4 +150,62 @@ describe("AI Editor: an edit of a voice with no picture", () => {
     expect(jobs.some((j) => j.kind === "preview")).toBe(false);
     libraryDb().prepare("UPDATE assets SET roll = 'b' WHERE kind = 'video'").run();
   });
+
+  it("a talking-head edit matches B-roll to spoken words (including plurals) and excludes own sources and A-roll subfolders", async () => {
+    const d = libraryDb();
+    // smart B-roll and A-roll folders, plus an A-roll subfolder with a newer misclassified talking take
+    d.exec(`
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES
+        ('col_b_smart', 'lib_a', NULL, 'B-roll', 'smart', '{"roll":"b"}', 0, 'mem-a'),
+        ('col_a_smart', 'lib_a', NULL, 'A-roll', 'smart', '{"roll":"a"}', 0, 'mem-a'),
+        ('col_a_sub', 'lib_a', 'col_a_smart', 'ShootA', 'manual', NULL, 0, 'mem-a');
+    `);
+    const addVid = (v: string, title: string, desc: string, createdAt: number, roll: "a" | "b" = "b") => {
+      const a = v.replace("ver_", "ast_");
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at, roll) VALUES (?, 'lib_a', 'video', ?, 'mem-a', ?, ?)").run(a, title, createdAt, roll);
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES (?, ?, 1, ?, 1, ?, ?, 'ready', 'mem-a', ?)").run(
+        v, a, `libraries/lib_a/v/${v}/source`, `sha-${v}`, JSON.stringify(video), createdAt,
+      );
+      d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(v, a);
+      d.prepare("INSERT INTO descriptions (version_id, source, text, created_at) VALUES (?, 'ai', ?, 0)").run(v, desc);
+      indexAsset(d, a);
+    };
+    // talking source (misclassified as roll='b') + another video's phone-reading take inside A-roll subfolder (newest!)
+    addVid("ver_talk", "Take 1", "Person reads script on mats", 100, "b");
+    addVid("ver_other_phone", "Take 2 phone", "Person reads script off phone", 200, "b");
+    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_a_sub', 'ast_other_phone', 0, 'mem-a')").run();
+    const talkWords: TimedWord[] = [
+      { w: "Roll", s: 0.2, e: 0.8 }, { w: "out", s: 0.9, e: 1.4 }, { w: "the", s: 1.5, e: 1.8 }, { w: "mats", s: 1.9, e: 2.8 }, { w: "now.", s: 2.9, e: 3.5 },
+      { w: "Try", s: 4.0, e: 4.5 }, { w: "it", s: 4.6, e: 5.0 }, { w: "today.", s: 5.1, e: 6.0 },
+    ];
+    saveTranscript(d, "ver_talk", "deepgram", "en", [], talkWords);
+    const energy = new Float32Array(20 * ENERGY_PER_SECOND);
+    for (const w of talkWords) energy.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    writeFileSync(energyFile("ver_talk"), energy);
+    const e = (await createEdit("mem-a", { sources: ["ver_talk"], brollCollectionId: "col_b_smart" }))!;
+    await saveStep(e.id, "analysis", {
+      sentences: [
+        { n: 1, src: "ver_talk", text: "Roll out the mats now.", s: 0.2, e: 3.5, w0: 0, w1: 4 },
+        { n: 2, src: "ver_talk", text: "Try it today.", s: 4.0, e: 6.0, w0: 5, w1: 7 },
+      ],
+      notes: [],
+    });
+    await saveStep(e.id, "plan", {
+      lines: [
+        { id: "L1", text: "Roll out the mats now", takes: [{ first: 1, last: 1, score: 1 }] },
+        { id: "L2", text: "Try it today", takes: [{ first: 2, last: 2, score: 1 }] },
+      ],
+      plans: [{ name: "v1", title: "Talking", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }, { line: "L2", take: { first: 2, last: 2, score: 1 } }] }],
+      notes: [],
+    });
+    enqueueJob(d, "mem-a", `${e.id}:`, "draft", "mem-a", true, "edit_jobs");
+    while (await tick());
+    const tl = readDraft(e.id, "v1")!.timeline;
+    const v2Srcs = tl.tracks.V2.items.map((i) => i.src);
+    expect(v2Srcs.length).toBeGreaterThan(0);
+    // never the edit's own take, never the phone-reading take in A-roll's subfolder, and matches "mats" -> ver_mat!
+    expect(v2Srcs).not.toContain("ver_talk");
+    expect(v2Srcs).not.toContain("ver_other_phone");
+    expect(v2Srcs[0]).toBe("ver_mat");
+  });
 });

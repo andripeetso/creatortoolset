@@ -22,7 +22,7 @@ import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-fr
 import { externalCanSee, externalRefById } from "./refs";
 import { FINISHED, KINDS } from "./query";
 import { assetRef, canSee } from "./sources";
-import { fileRoll, rollFolder, rollOf, sortRoll } from "./roll";
+import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll } from "./roll";
 import { workspaceIdOf } from "./describe";
 import { workspaceContext } from "../lib/workshop/context";
 import { canJudge, isSorting, LABEL as SMART_LABEL, ruleOf, sortFolder, suggestWays } from "./smart";
@@ -258,6 +258,10 @@ collectionApp.patch("/:id/collections/:cid", async (c) => {
     blur = body.blur;
   }
   db().prepare("UPDATE collections SET name = ?, parent_id = ?, rule = ?, blur = ? WHERE id = ?").run(name, parent, rule, blur, row.id);
+  if (parent !== row.parent_id && parent) {
+    const movedRoll = ancestorRoll(db(), libraryId, parent);
+    if (movedRoll) fileFolderRoll(db(), libraryId, row.id, movedRoll);
+  }
   if (body?.rule !== undefined && rule !== (row.rule ?? null)) startSort(libraryId, row.id, user);
   return c.json(toCollection({ ...row, name, parent_id: parent, rule, blur }));
 });
@@ -420,14 +424,30 @@ async function changeItems(c: Ctx, add: boolean) {
     }
     return c.json({ added });
   }
+  const parentRoll = ancestorRoll(d, libraryId, row.id);
   if (!add) {
     const del = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ?");
     // taken out of a smart folder or a shoot's folder by hand: never filed there again (smart.ts, shoots.ts)
     const out = d.prepare("INSERT OR IGNORE INTO folder_out (collection_id, asset_id) VALUES (?, ?)");
+    const stillIn = parentRoll
+      ? d.prepare(
+          `SELECT 1 FROM collection_items WHERE asset_id = ? AND collection_id IN ${under(
+            "SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1",
+          )} LIMIT 1`,
+        )
+      : null;
+    const current = parentRoll ? d.prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND filed_roll = ?") : null;
     let removed = 0;
     for (const id of ids) {
       const n = del.run(row.id, id).changes as number;
       if (n && (row.rule || row.shoot)) out.run(row.id, id);
+      if (n && parentRoll && !stillIn!.get(id, libraryId, parentRoll)) {
+        const was = current!.get(id, parentRoll) as { v: string } | undefined;
+        if (was) {
+          d.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?").run(id);
+          sortRoll(d, was.v);
+        }
+      }
       removed += n;
     }
     return c.json({ removed });
@@ -446,6 +466,7 @@ async function changeItems(c: Ctx, add: boolean) {
     added += ins.run(row.id, id, pos, user.username).changes as number;
     mine.run(row.id, id);
     back.run(row.id, id);
+    if (parentRoll) fileRoll(d, id, parentRoll);
   }
   return c.json({ added });
 }

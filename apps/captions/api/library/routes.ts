@@ -41,7 +41,7 @@ import { assetRef, canSee, sourceById, SourceRefusal, sourcesVisibleTo } from ".
 import { externalAssetRef, externalRefById } from "./refs";
 import { offlineApp } from "../work/offline";
 import { buildAssetQuery, indexAsset, macPlace, markHere, pageOf, parseSearch, type CardRow } from "./query";
-import { fileRoll, rollFolder } from "./roll";
+import { ancestorRoll, fileRoll, rollFolder } from "./roll";
 // watch.ts imports from this file too: its functions are only called inside handlers, never while the files load
 import { IMPORT_WAIT_MS, takeFile, watchAllowed } from "./watch";
 import { indexOnMac, noPicture, parseOnMac, putSprite, putThumb, strayStrips } from "./on-mac";
@@ -248,7 +248,7 @@ export function fileInCollection(d: DatabaseSync, libraryId: string, assetId: st
     d.prepare("DELETE FROM folder_out WHERE collection_id = ? AND asset_id = ?").run(collectionId, assetId);
     if (ins.changes) changed = true;
   }
-  const roll = rollFolder(d, libraryId, collectionId);
+  const roll = ancestorRoll(d, libraryId, collectionId);
   if (roll) {
     const before = (d.prepare("SELECT roll FROM assets WHERE id = ?").get(assetId) as { roll: string | null } | undefined)?.roll;
     fileRoll(d, assetId, roll);

@@ -117,6 +117,14 @@ export async function sortUnsorted(db: DatabaseSync = libraryDb()): Promise<numb
   let after = "";
   try {
     db.prepare(`UPDATE assets AS a SET roll = NULL WHERE a.roll IS NOT NULL AND ${FINISHED}`).run();
+    // clips inside subfolders of A-roll/B-roll smart folders inherit that roll unless already filed
+    const rollFolders = db
+      .prepare("SELECT id, library_id, query FROM collections WHERE kind = 'smart' AND query IS NOT NULL")
+      .all() as { id: string; library_id: string; query: string }[];
+    for (const f of rollFolders) {
+      const roll = rollOf(f.query);
+      if (roll) fileFolderRoll(db, f.library_id, f.id, roll, true);
+    }
     for (;;) {
       const rows = db
         .prepare(
@@ -141,6 +149,39 @@ export async function sortUnsorted(db: DatabaseSync = libraryDb()): Promise<numb
 export function rollFolder(db: DatabaseSync, libraryId: string, collectionId: string): Roll | null {
   const row = db.prepare("SELECT query FROM collections WHERE id = ? AND library_id = ? AND kind = 'smart'").get(collectionId, libraryId) as { query: string | null } | undefined;
   return rollOf(row?.query);
+}
+
+/** The roll of `collectionId` itself or its nearest ancestor A-roll/B-roll smart folder (subfolders inside A-roll inherit A-roll). */
+export function ancestorRoll(db: DatabaseSync, libraryId: string, collectionId: string): Roll | null {
+  const seen = new Set<string>();
+  const read = db.prepare("SELECT parent_id, kind, query FROM collections WHERE id = ? AND library_id = ?");
+  for (let id: string | null = collectionId; id && !seen.has(id); ) {
+    seen.add(id);
+    const row = read.get(id, libraryId) as { parent_id: string | null; kind: string; query: string | null } | undefined;
+    if (!row) return null;
+    if (row.kind === "smart") {
+      const r = rollOf(row.query);
+      if (r) return r;
+    }
+    id = row.parent_id;
+  }
+  return null;
+}
+
+/** Files every raw video inside `collectionId` and its subfolders as `roll` (`onlyUnfiled`: keep clips already filed by hand). */
+export function fileFolderRoll(db: DatabaseSync, libraryId: string, collectionId: string, roll: Roll, onlyUnfiled = false): void {
+  const rows = db
+    .prepare(
+      `WITH RECURSIVE sub(id) AS (
+         SELECT id FROM collections WHERE id = ? AND library_id = ?
+         UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
+       )
+       SELECT DISTINCT a.id FROM collection_items i JOIN assets a ON a.id = i.asset_id
+       WHERE i.collection_id IN (SELECT id FROM sub) AND a.library_id = ? AND a.kind = 'video'
+         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}${onlyUnfiled ? " AND a.filed_roll IS NULL" : ""}`,
+    )
+    .all(collectionId, libraryId, libraryId) as { id: string }[];
+  for (const r of rows) fileRoll(db, r.id, roll);
 }
 
 /** The roll a saved search's stored query lists when it is a roll and nothing else (the A-roll and B-roll folders). */
