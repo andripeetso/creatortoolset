@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { bytesLabel } from "@/components/settings/KeptRows";
 import { confirmDialog } from "@/lib/dialogs";
-import { deleteEditForever, emptyEditorTrash, getEditorCleanup, listEditorTrash, restoreEdit, runEditorCleanup } from "@/lib/editor";
+import { CLEANUP_REASON_LABEL, CLEANUP_REASON_TONE, deleteEditForever, emptyEditorTrash, getEditorCleanup, listEditorTrash, restoreEdit, runEditorCleanup } from "@/lib/editor";
 import { timeAgo } from "@/lib/exports";
 import { useCachedLoad } from "@/lib/local-cache";
 import { restoreReviewAsset } from "@/lib/review";
@@ -14,26 +14,6 @@ import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 
 const ABANDONED = new Set<CleanupReason>(["rejected", "failed", "stopped", "no_draft"]);
-
-const REASON_LABEL: Record<CleanupReason, string> = {
-  rejected: "Rejected",
-  failed: "Failed",
-  stopped: "Stopped",
-  no_draft: "No draft",
-  draft: "Draft",
-  review: "In review",
-  approved: "Approved",
-};
-
-const REASON_TONE: Record<CleanupReason, string> = {
-  rejected: "bg-rose-500/10 text-rose-600 dark:text-rose-400",
-  failed: "bg-red-500/10 text-red-600 dark:text-red-400",
-  stopped: "bg-zinc-500/15 text-zinc-500",
-  no_draft: "bg-zinc-500/15 text-zinc-500",
-  draft: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-  review: "bg-sky-500/10 text-sky-600 dark:text-sky-400",
-  approved: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-};
 
 const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -244,8 +224,8 @@ export function CleanupDialog({
                           <div className="min-w-0 flex-1">
                             <p className="truncate font-medium text-foreground">{item.name}</p>
                             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                              <span className={cn("inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium", REASON_TONE[item.reason])}>
-                                {item.running ? "Running" : REASON_LABEL[item.reason]}
+                              <span className={cn("inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium", CLEANUP_REASON_TONE[item.reason])}>
+                                {item.running ? "Running" : CLEANUP_REASON_LABEL[item.reason]}
                               </span>
                               <span>{day(item.updatedAt)}</span>
                               {item.reviewIds.length > 0 && (

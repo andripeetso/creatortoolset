@@ -46,7 +46,7 @@ import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../co
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readMetaSync } from "./review";
-import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView, AssistantWork, CutState } from "../contracts/assistant";
+import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
  * The in-app assistant (the dock, src/components/assistant): an account's chats (the dock's open one and the earlier
@@ -2803,6 +2803,45 @@ assistantApp.post("/chats/:id/branch", async (c) => {
   return c.json({ id, chats: await chatsOf(u) });
 });
 
+/** Live Editor edits created in this chat, with disk sizes and safety flags for the Delete chat dialog. */
+assistantApp.get("/chats/:id/cleanup", async (c) => {
+  const u = c.get("user");
+  const conv = load(u.username);
+  const chat = chatOf(conv, c.req.param("id"));
+  if (!chat) return c.json({ error: "Chat not found" }, 404);
+  const createdIds = [
+    ...new Set(
+      chat.messages.flatMap((m) =>
+        (m.work ?? []).flatMap((w) => {
+          const hit = /^edit:([^:]+):new$/.exec(w.id);
+          return hit ? [hit[1]!] : [];
+        }),
+      ),
+    ),
+  ];
+  if (!createdIds.length) return c.json({ edits: [] } satisfies ChatCleanupView);
+  const otherEdits = new Set<string>();
+  const others: Array<{ id?: string; edit?: string | null; messages: AssistantMessage[] }> = [
+    ...(conv.id !== chat.id ? [conv] : []),
+    ...(conv.past ?? []).filter((p) => p.id !== chat.id),
+  ];
+  for (const other of others) {
+    if (other.edit) otherEdits.add(other.edit);
+    for (const m of other.messages) {
+      for (const w of m.work ?? []) {
+        const hit = /^edit:([^:]+)(?::|$)/.exec(w.id);
+        if (hit) otherEdits.add(hit[1]!);
+      }
+    }
+  }
+  const { inspectEditsForCleanup } = await import("./editor/cleanup");
+  const inspected = await inspectEditsForCleanup(u, createdIds);
+  const view: ChatCleanupView = {
+    edits: inspected.map((item) => (otherEdits.has(item.id) ? { ...item, inOtherChat: true } : item)),
+  };
+  return c.json(view);
+});
+
 /**
  * Stop a reply (the dock's Stop, or Steer to send a queued message now). { reply: id } stops that one: being written,
  * or waiting (for its videos, or its turn); without it, the one being written, else the first that waits. A waiting one
@@ -2935,17 +2974,17 @@ assistantApp.post("/past/:id/open", (c) => {
   return c.json(view(u.username, u.role === "admin"));
 });
 
-/** Delete an earlier conversation for good. */
+/** Delete a conversation for good (past or currently open). */
 assistantApp.delete("/past/:id", (c) => {
   const u = c.get("user");
   const conv = load(u.username);
-  const found = conv.past?.find((p) => p.id === c.req.param("id"));
+  const found = chatOf(conv, c.req.param("id"));
   if (!found) return c.json({ error: "Chat not found" }, 404);
   dropChats(u.username, new Set([found.id]));
   return c.json(view(u.username, u.role === "admin"));
 });
 
-/** Deletes these chats for good, with their pictures; the open one among them is emptied and a new one starts. */
+/** Deletes these chats for good, with their pictures and unreferenced uploads; the open one among them is emptied and a new one starts. */
 function dropChats(username: string, ids: ReadonlySet<string>): void {
   const conv = load(username);
   const gone = [{ id: conv.id!, messages: conv.messages }, ...(conv.past ?? [])].filter((c) => ids.has(c.id));
@@ -2954,11 +2993,17 @@ function dropChats(username: string, ids: ReadonlySet<string>): void {
     conv.messages = [];
     archive(username, conv); // with no messages it only starts a new chat
   }
+  const keptFiles = new Set(everyChat(conv).flatMap((l) => l.flatMap((m) => (m.files ?? []).map((f) => f.id))));
+  const dropFiles = new Set<string>();
   for (const c of gone) {
     dropImages(username, c.messages);
-    // a reply being written there stops; one waiting there is dropped by pump, and the next in line carries on
-    for (const m of c.messages) runsOf(username).get(m.id)?.abort();
+    for (const m of c.messages) {
+      for (const f of m.files ?? []) if (!keptFiles.has(f.id)) dropFiles.add(f.id);
+      // a reply being written there stops; one waiting there is dropped by pump, and the next in line carries on
+      runsOf(username).get(m.id)?.abort();
+    }
   }
+  for (const fid of dropFiles) void removeFile(username, fid).catch(() => {});
   save(username);
   void pump(username);
 }

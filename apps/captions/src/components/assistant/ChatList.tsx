@@ -8,12 +8,12 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { chatText, deletePast, getChat, pinChat, renameChat, settleChat, snoozeChat, unreadChat } from "@/lib/assistant";
-import { confirmDialog } from "@/lib/dialogs";
 import { localInput, snoozeChoices, snoozeLeft } from "@/lib/snooze";
 import { onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { draftPreview, hasDraftContent, type NewChatDraft } from "./chat-drafts";
+import { DeleteChatDialog } from "./DeleteChatDialog";
 import { WorkingFor } from "./WorkCards";
 import { WORK_ICONS } from "./work-icons";
 import { ChatFilterButton, useChatFilter, useWorkspaceMarks, WorkspaceBadge } from "./Workspaces";
@@ -145,6 +145,7 @@ export function ChatList({
   const [menuOf, setMenuOf] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [custom, setCustom] = useState<AssistantChat | null>(null);
+  const [deleting, setDeleting] = useState<AssistantChat | null>(null);
   const box = useRef<HTMLInputElement>(null);
   const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query), [chats, query, filter]);
   const shownDrafts = useMemo(() => {
@@ -233,14 +234,14 @@ export function ChatList({
       .write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })])
       .then(() => toast.success("Whole chat copied"), () => void text.then(() => toast.error("Could not copy"), (e: Error) => toast.error(e.message)));
   };
-  const remove = (c: AssistantChat) =>
-    void (async () => {
-      if (!(await confirmDialog({ title: `Delete "${chatTitle(c)}"?`, body: "The chat and its pictures are deleted.", ok: "Delete", danger: true }))) return;
-      // the open chat is put among the others first: only those can be deleted
-      await moveOn(c);
-      await deletePast(c.id);
-      reload();
-    })();
+  const remove = (c: AssistantChat) => setDeleting(c);
+  const deleteChat = async (c: AssistantChat) => {
+    // the open chat is put among the others first: only those can be deleted
+    await moveOn(c);
+    const r = await deletePast(c.id);
+    if (!r.ok) throw new Error(r.error);
+    reload();
+  };
 
   const snoozeItems = (c: AssistantChat, menu: "context" | "dropdown") => <SnoozeItems menu={menu} onPick={(until) => snooze(c, until)} onCustom={() => setCustom(c)} />;
 
@@ -538,6 +539,7 @@ export function ChatList({
       </div>
       {/* made anew for each chat it is opened for: its time starts an hour from then */}
       <SnoozeUntil key={custom?.id ?? ""} chat={custom} onClose={() => setCustom(null)} onPick={(until) => custom && snooze(custom, until)} />
+      <DeleteChatDialog chat={deleting} title={deleting ? chatTitle(deleting) : ""} onClose={() => setDeleting(null)} onDelete={deleteChat} />
     </div>
   );
 }

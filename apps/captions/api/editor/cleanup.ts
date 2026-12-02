@@ -113,6 +113,61 @@ async function trashedEditsFor(c: C): Promise<EditMeta[]> {
   return out;
 }
 
+const sortCleanup = <T extends CleanupEdit>(items: T[]): T[] =>
+  items.sort(
+    (a, b) =>
+      REASON_ORDER[a.reason] - REASON_ORDER[b.reason] ||
+      b.bytes + b.reviewBytes - (a.bytes + a.reviewBytes) ||
+      b.updatedAt - a.updatedAt,
+  );
+
+async function inspectLiveEdit(user: SessionUser, e: EditMeta): Promise<{ item: CleanupEdit; shared: boolean }> {
+  const metas = filedAssetsOf(e.id)
+    .map((id) => readMetaSync(id))
+    .filter((m): m is ReviewMeta => !!m);
+  const { reason, running } = classifyEdit(e, metas);
+  const live = metas.filter((m) => !m.deletedAt);
+  const reviewIds = live
+    .filter((m) => m.owner === user.username || user.role === "admin")
+    .map((m) => m.id);
+  const shared = live.some((m) => m.share?.enabled);
+  const bytes = await dirBytes(editDir(e.id));
+  let reviewBytes = 0;
+  for (const aid of reviewIds) {
+    reviewBytes += await dirBytes(path.join(env.dataDir, "review", aid));
+  }
+  return {
+    item: {
+      id: e.id,
+      name: e.name,
+      updatedAt: e.updatedAt,
+      bytes,
+      reviewBytes,
+      reason,
+      reviewIds,
+      ...(running ? { running: true as const } : {}),
+    },
+    shared,
+  };
+}
+
+/** Inspect specific live edits the caller may trash (used by chat delete cleanup preview). */
+export async function inspectEditsForCleanup(
+  user: SessionUser,
+  ids: readonly string[],
+): Promise<Array<CleanupEdit & { shared?: true }>> {
+  const items: Array<CleanupEdit & { shared?: true }> = [];
+  for (const id of new Set(ids)) {
+    const e = readEdit(id);
+    if (!e || e.trashedAt) continue;
+    const role = await editRole(user.username, e);
+    if (!role || !mayRename(user.username, e, role)) continue;
+    const { item, shared } = await inspectLiveEdit(user, e);
+    items.push(shared ? { ...item, shared: true } : item);
+  }
+  return sortCleanup(items);
+}
+
 editorCleanupApp.get("/cleanup", async (c) => {
   const scope = await resolveWorkspaceScope(c);
   if (scope.kind === "none") {
@@ -138,37 +193,10 @@ editorCleanupApp.get("/cleanup", async (c) => {
       continue;
     }
 
-    const metas = filedAssetsOf(e.id)
-      .map((id) => readMetaSync(id))
-      .filter((m): m is ReviewMeta => !!m);
-    const { reason, running } = classifyEdit(e, metas);
-    const reviewIds = metas
-      .filter((m) => !m.deletedAt && (m.owner === user.username || user.role === "admin"))
-      .map((m) => m.id);
-    const bytes = await dirBytes(editDir(e.id));
-    let reviewBytes = 0;
-    for (const aid of reviewIds) {
-      reviewBytes += await dirBytes(path.join(env.dataDir, "review", aid));
-    }
-    items.push({
-      id: e.id,
-      name: e.name,
-      updatedAt: e.updatedAt,
-      bytes,
-      reviewBytes,
-      reason,
-      reviewIds,
-      ...(running ? { running: true as const } : {}),
-    });
+    items.push((await inspectLiveEdit(user, e)).item);
   }
 
-  items.sort(
-    (a, b) =>
-      REASON_ORDER[a.reason] - REASON_ORDER[b.reason] ||
-      b.bytes + b.reviewBytes - (a.bytes + a.reviewBytes) ||
-      b.updatedAt - a.updatedAt,
-  );
-  const view: CleanupView = { items, trash: { count: trashCount, bytes: trashBytes } };
+  const view: CleanupView = { items: sortCleanup(items), trash: { count: trashCount, bytes: trashBytes } };
   return c.json(view);
 });
 

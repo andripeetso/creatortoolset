@@ -18,12 +18,14 @@
  *   POST /api/assistant/chats/:id/branch { from: message id } → { id, chats }: a new chat holding this one up to that message
  *   POST /api/assistant/chats/:id/limit  { resume: boolean } → { chats }: its reply a usage limit stopped carries on
  *                                        when the limit resets, or doesn't (404: no such reply is its newest)
+ *   GET  /api/assistant/chats/:id/cleanup → ChatCleanupView: live edits created in this chat, with disk sizes and safety flags
  * Replies in different chats are written at the same time, up to 3 per account (MAX_RUNNING, api/assistant.ts); in one
  * chat one at a time, in order. Stop ({ reply }), approvals and confirms are found by their own ids in any chat.
  */
 
 import type { Selection } from "./providers";
 import type { ActionNeeded } from "./library";
+import type { CleanupEdit } from "./editor";
 
 /** "none" = no AI connected yet (the dock can't talk), "claude" = Claude Code on a paired Mac (the only one for now), "other" = any other provider. */
 export type AssistantProvider = "none" | "claude" | "other";
@@ -364,4 +366,16 @@ export interface AssistantView {
   /** This server has the many-chats routes (GET /chats, /chats/:id, its /turn) and writes replies in different chats at
    *  the same time. Absent on older servers: there only the open chat routes exist and replies run one at a time. */
   chats?: true;
+}
+
+/** One live Editor edit created in a chat, shown in the Delete chat dialog so the user can move it to Trash too. */
+export interface ChatCleanupEdit extends CleanupEdit {
+  /** At least one of its live Review drafts has an active share link. */
+  shared?: true;
+  /** Another chat (e.g. a branch) also references this edit. */
+  inOtherChat?: true;
+}
+
+export interface ChatCleanupView {
+  edits: ChatCleanupEdit[];
 }

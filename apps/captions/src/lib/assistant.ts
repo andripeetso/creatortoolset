@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { AssistantImage, AssistantTurnInput, AssistantView } from "@contracts/assistant";
+import type { AssistantImage, AssistantTurnInput, AssistantView, ChatCleanupView } from "@contracts/assistant";
 import { snapshot } from "@/lib/page-context";
 import { bodyOf } from "@/lib/body";
 
@@ -110,6 +110,8 @@ export const navigated = () => call<AssistantView>("/navigated", "POST");
 export const startOver = () => call<AssistantView>("", "DELETE");
 export const openPast = (id: string) => call<AssistantView>(`/past/${encodeURIComponent(id)}/open`, "POST");
 export const deletePast = (id: string) => call<AssistantView>(`/past/${encodeURIComponent(id)}`, "DELETE");
+/** Live Editor edits created in this chat, for the Delete chat dialog. */
+export const getChatCleanup = (id: string) => call<ChatCleanupView>(`/chats/${encodeURIComponent(id)}/cleanup`);
 /** Settle a chat (done with it, kept) or bring it back; every device folds it the same way. */
 /** This chat is on screen now: what ended in it is no longer unread (the list's Done mark, on every device). */
 export const seenChat = (id: string) => call<unknown>(`/chats/${encodeURIComponent(id)}/seen`, "POST");

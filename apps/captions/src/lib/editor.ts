@@ -4,7 +4,7 @@ import type { AnimationStyle, AnimationStylesView, EditingStyle, EditingStyleInp
 import type { ItemEdit } from "@contracts/edit-timeline";
 import type { NleRun } from "./nle/commands";
 import type { NleTimeline } from "./nle/model";
-import type { CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Sentence, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
+import type { CleanupReason, CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Sentence, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
 import { bodyOf } from "@/lib/body";
 
 /** The Editor's calls to api/editor/routes.ts. */
@@ -199,4 +199,24 @@ export const emptyEditorTrash = (projectId?: string | null) =>
   send<{ ok: true; purged: number }>(`/api/editor/trash${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`, "DELETE");
 export const discardEditCut = (id: string, variant?: string) =>
   send<DiscardCutResult>(`${base(id)}/discard`, "POST", variant ? { variant } : {});
+
+export const CLEANUP_REASON_LABEL: Record<CleanupReason, string> = {
+  rejected: "Rejected",
+  failed: "Failed",
+  stopped: "Stopped",
+  no_draft: "No draft",
+  draft: "Draft",
+  review: "In review",
+  approved: "Approved",
+};
+
+export const CLEANUP_REASON_TONE: Record<CleanupReason, string> = {
+  rejected: "bg-rose-500/10 text-rose-600 dark:text-rose-400",
+  failed: "bg-red-500/10 text-red-600 dark:text-red-400",
+  stopped: "bg-zinc-500/15 text-zinc-500",
+  no_draft: "bg-zinc-500/15 text-zinc-500",
+  draft: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  review: "bg-sky-500/10 text-sky-600 dark:text-sky-400",
+  approved: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+};
 
