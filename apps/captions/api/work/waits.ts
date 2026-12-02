@@ -28,6 +28,7 @@ import { libraryDb } from "../library/db";
 import { firstClips, NOT_TRASHED, type JobRow } from "../library/jobs";
 import { lookHeldOn, placedOn, tookLookAfter, type PlaceRow } from "../library/mac-look";
 import { OWN, placesFor } from "../library/places";
+import { NOT_FINISHED_JOB } from "../library/query";
 import { MAC_WAITS } from "../library/shots";
 import { keySound } from "../library/transcribe";
 import { resolveDevice } from "../library/whereis";
@@ -698,8 +699,8 @@ function candidateJobs(libraryId: string, now: number): (JobRow & { source_key: 
     .prepare(
       `SELECT j.*, v.source_key FROM jobs j LEFT JOIN asset_versions v ON v.id = j.version_id
        WHERE j.library_id = ?
-         -- a clip in the trash, or hidden while it waits on Folders left out (library/report.ts), waits for nothing here
-         AND ${NOT_TRASHED}
+         -- a clip in the trash, hidden while it waits on Folders left out (library/report.ts), or finished Review/Finals work waits for nothing here
+         AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB}
          AND ((j.state = 'queued' AND j.run_after <= ? AND NOT ${HELD_SQL} AND j.kind IN (${marks}))
               OR (j.kind = 'look' AND j.state = 'needs_key' AND j.error = ?))
        ORDER BY j.id LIMIT 500`,

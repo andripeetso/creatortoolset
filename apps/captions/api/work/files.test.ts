@@ -94,4 +94,11 @@ describe("resolveFiles", () => {
     expect(again.mock.calls[0]![1].headers.range).toBe("bytes=4-");
     expect(readFileSync(proxyPath("vx"))).toEqual(full);
   });
+
+  it("reports a missing local-only file plainly without blaming the server for having no proxy", async () => {
+    const get = server({});
+    const missing: WorkFile = { id: "vlocal", title: "DJI_0236", bytes: 99, path: path.join(dir, "missing.mov") };
+    await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.toThrow("DJI_0236 is not on this computer");
+    await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.not.toThrow(/server.*proxy/i);
+  });
 });

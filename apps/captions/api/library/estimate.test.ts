@@ -471,4 +471,22 @@ describe("parallel lanes", () => {
       d.prepare("UPDATE assets SET trashed_at = 1 WHERE id IN ('ast-f1', 'ast-f2', 'ast-f3', 'ast-fly')").run();
     }
   });
+
+  it("finished Review videos do not appear in progress() or libraryStatus()", async () => {
+    d.prepare("DELETE FROM jobs WHERE state != 'done'").run();
+    await progress("lib_e", "local");
+    const statusBefore = libraryStatus("lib_e");
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, filed_roll, roll) VALUES ('ast-rev', 'lib_e', 'video', 'Review cut v1', 'ver-rev', 'local', 1, 'none', NULL)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver-rev', 'ast-rev', 1, 'k', 1, 'sha-rev', '{\"duration\":15}', 'ready', 'local', 1)").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_e', 'ver-rev', 'fingerprint', 'queued', 'local')").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_e', 'ver-rev', 'describe', 'running', 'local')").run();
+    try {
+      const p = await progress("lib_e", "local");
+      expect(p).toMatchObject({ left: 0, clips: 0, stages: [] });
+      expect(libraryStatus("lib_e")).toEqual(statusBefore);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE version_id = 'ver-rev'").run();
+      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-rev'").run();
+    }
+  });
 });

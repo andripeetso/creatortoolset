@@ -283,3 +283,19 @@ it("under Blur faces a shared project link (GET /p/:token) excludes unblurred vi
     blurFaces(false);
   }
 });
+
+it("mirrored Review videos mark assets.blur = 'no' when blurred/asFilmed so mayLeave passes, while pre-blur cuts stay NULL", async () => {
+  const { mayLeave } = await import("./library/upload-gate");
+  const preBlur = await cut(STORE, false, undefined, false);
+  const blurred = await cut(STORE, false);
+  const rowOf = (id: string) => libraryDb().prepare("SELECT blur, current_version_id FROM assets WHERE id = ?").get(id) as { blur: string | null; current_version_id: string };
+  expect(rowOf(preBlur).blur).toBeNull();
+  expect(rowOf(blurred).blur).toBe("no");
+  blurFaces(true);
+  try {
+    expect(mayLeave("lib_store", { versionId: rowOf(preBlur).current_version_id }).ok).toBe(false);
+    expect(mayLeave("lib_store", { versionId: rowOf(blurred).current_version_id }).ok).toBe(true);
+  } finally {
+    blurFaces(false);
+  }
+});

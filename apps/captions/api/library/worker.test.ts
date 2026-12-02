@@ -438,6 +438,19 @@ describe("strips of frames", () => {
     expect(await backfillSprite()).toBe(false);
   });
 
+  it("backfillSprite skips finished Review videos", async () => {
+    const { backfillSprite } = await import("./worker");
+    add("rev_spr", "video", { created: 12 });
+    d.prepare("UPDATE assets SET filed_roll = 'none', roll = NULL WHERE id = 'a_rev_spr'").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_a', 'rev_spr', 'fingerprint', 'done')").run();
+    try {
+      expect(await backfillSprite()).toBe(false);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE version_id = 'rev_spr'").run();
+      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'a_rev_spr'").run();
+    }
+  });
+
   it("backfillSprite, backfillThumb, and backfillStrayStrip do zero work when server video work is off, and skip disabled workspaces without blocking enabled ones", async () => {
     const { backfillSprite, backfillThumb } = await import("./worker");
     const { readServerWork, writeServerWork } = await import("../work/server-work");

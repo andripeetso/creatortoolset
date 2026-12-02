@@ -129,7 +129,7 @@ export async function resolveFiles(pkg: Pick<WorkPackage, "files">, o: ResolveOp
     if (here) out[f.id] = here;
     else if (f.original) throw new Error(needsOriginal(f.title));
     else if (sizeOf(proxyPath(f.id)) !== null && (!f.proxy?.bytes || sizeOf(proxyPath(f.id)) === f.proxy.bytes)) out[f.id] = proxyPath(f.id);
-    else if (!f.proxy) throw new Error(`${f.title} is not on this computer, and the server has no proxy of it`);
+    else if (!f.proxy) throw new Error(`${f.title} is not on this computer`);
     else fetch.push(f);
   }
   if (!fetch.length) return out;

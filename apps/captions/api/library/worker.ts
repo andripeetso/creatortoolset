@@ -8,7 +8,7 @@ import { blobs, fileBlur, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, l
 import { describeFromLines, describeSlot, describeVersion, workspaceIdOf } from "./describe";
 import { canEmbed, embedRoute, embedVersion, startEmbedCatchUp } from "./embed";
 import { fingerprint } from "./fingerprint";
-import { claimJob, defer, enqueueJob, extendLease, finishJob, firstClips, graceHeld, parkJob, requeueExpired, NOT_TRASHED, takingClips, wakeBudgetStops, WAITS_FOR_COMPUTER, WAITS_FOR_SERVER, type JobRow } from "./jobs";
+import { claimJob, defer, enqueueJob, extendLease, finishJob, firstClips, graceHeld, isAwayLine, parkJob, requeueExpired, NOT_TRASHED, takingClips, wakeBudgetStops, WAITS_FOR_COMPUTER, WAITS_FOR_SERVER, type JobRow } from "./jobs";
 import { ModelNotReady } from "../lib/device-transcribe";
 import { ComputerOff } from "../lib/computer-transcribe";
 import { AiProviderError } from "../ai-complete";
@@ -31,6 +31,7 @@ import { picturesHere, sheetPictures, startPictureCatchUp, wakePictures } from "
 import { organizeOnProbe, refileAllShoots, rereadUploadedDates } from "./organize";
 import { dropHeldCopy, dropMacFrames, macFrames } from "./on-mac";
 import { mayLeave } from "./upload-gate";
+import { FINISHED } from "./query";
 import { backfillQuick, fillQuick } from "./locate";
 import { draining } from "../server-update";
 import { backfillRoots } from "./places";
@@ -312,7 +313,7 @@ function leftToComputers(db: ReturnType<typeof libraryDb>, now: number, kinds: r
     placed.set(key, { how, at: now });
     if (how === "computer") {
       // a computer can take it now: its old "waits for" line goes, or the Activity counts it as away until a claim
-      if (j.error === WAITS_FOR_COMPUTER || j.error === WAITS_FOR_SERVER || /^(Only .+ can read |No computer can read )/.test(j.error ?? ""))
+      if (isAwayLine(j.error))
         db.prepare("UPDATE jobs SET error = NULL WHERE id = ?").run(j.id);
       out.push(j.id);
     }
@@ -471,7 +472,7 @@ export async function backfillSprite(): Promise<boolean> {
     db
       .prepare(
         `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
-         WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
+         WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND v.state = 'ready'
            AND (l.storage_kind = 'local' OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
            AND EXISTS (SELECT 1 FROM jobs f WHERE f.version_id = v.id AND f.kind = 'fingerprint')
            AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite')

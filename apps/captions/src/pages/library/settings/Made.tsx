@@ -53,16 +53,21 @@ export function makeBody(m: LibraryMade): string {
   return `${[runs, costWords(m), what].filter(Boolean).join(", ")}.`.replace(/^./, (c) => c.toUpperCase());
 }
 
-type Tone = "done" | "waiting" | "failed" | "off";
+type Tone = "done" | "queued" | "waiting" | "failed" | "off";
 /**
- * A kind's state at a glance: failed (Retry), waiting (what for, or which computer makes it), off for new files with
- * what is missing, not made yet, done. `on`: its switch for new files; `auto`: sorted by itself, so it has no Make.
+ * A kind's state at a glance: failed (Retry), waiting (amber: blocked, stopped, or missing), queued (neutral: in
+ * progress), off for new files with what is missing, done. `on`: its switch for new files; `auto`: sorted by itself,
+ * so it has no Make.
  */
 export function stateOf(m: LibraryMade, on: boolean, auto = false): { tone: Tone; text: string } {
   if (!on) return { tone: "off", text: m.missing ? `Off · ${n(m.missing)} missing` : "Off" };
   if (m.failed) return { tone: "failed", text: `${files(m.failed)} failed` };
   if (m.stopped) return { tone: "waiting", text: `${files(m.stopped)} stopped` };
-  if (m.queued) return { tone: "waiting", text: m.by ? `${files(m.queued)} queued for ${m.by}` : m.why ? `${files(m.queued)} waiting: ${m.why}` : `${files(m.queued)} queued` };
+  if (m.queued) {
+    if (m.by) return { tone: "queued", text: `${files(m.queued)} queued for ${m.by}` };
+    if (m.why) return { tone: "waiting", text: `${files(m.queued)} waiting: ${m.why}` };
+    return { tone: "queued", text: `${files(m.queued)} queued` };
+  }
   if (m.needs && m.missing) return { tone: "waiting", text: m.needs };
   if (m.missing) return { tone: "waiting", text: auto ? `${n(m.missing)} not sorted yet` : `${n(m.missing)} missing` };
   return { tone: m.have ? "done" : "off", text: m.have ? "Done" : "No files of this kind" };
@@ -81,11 +86,17 @@ export function healthOf(made: LibraryMade[], library: LibrarySummary): "done" |
     const k = MADE_KINDS.find((x) => x.kind === m.kind);
     return k && !k.auto ? [stateOf(m, onFor(k, library)).tone] : [];
   });
-  return tones.includes("failed") ? "failed" : tones.includes("waiting") ? "waiting" : "done";
+  return tones.includes("failed") ? "failed" : tones.includes("waiting") || tones.includes("queued") ? "waiting" : "done";
 }
 
-const ICON = { done: Check, waiting: Clock, failed: AlertCircle, off: CircleOff } as const;
-const COLOR = { done: "text-emerald-700 dark:text-emerald-400", waiting: "text-amber-700 dark:text-amber-400", failed: "text-red-600 dark:text-red-400", off: "text-muted-foreground" } as const;
+const ICON = { done: Check, queued: Clock, waiting: Clock, failed: AlertCircle, off: CircleOff } as const;
+const COLOR = {
+  done: "text-emerald-700 dark:text-emerald-400",
+  queued: "text-muted-foreground",
+  waiting: "text-amber-700 dark:text-amber-400",
+  failed: "text-red-600 dark:text-red-400",
+  off: "text-muted-foreground",
+} as const;
 
 function State({ tone, text, rest }: { tone: Tone; text: string; rest: string }) {
   const Icon = ICON[tone];

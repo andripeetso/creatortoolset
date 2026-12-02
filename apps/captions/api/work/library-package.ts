@@ -142,6 +142,8 @@ export interface LibRow extends FileRow {
   mime?: string | null;
   proxy_bytes: number | null;
   created_by?: string | null;
+  /** Lazily cached mayLeave(library_id, { versionId }) across peer ranks for this row. */
+  leaves?: boolean;
 }
 
 export function rowOf(versionId: string | null): LibRow | undefined {
@@ -179,12 +181,50 @@ lookReach.at = (device, r, folders) => {
   return f && "path" in f ? f.path : null;
 };
 
+/** Computers that just failed to find a job's local file on disk (job id → device id → at): skipped for 10 min so another peer with the file takes it instead of looping. */
+const MISSED_MS = 10 * 60_000;
+const missedLocal = new Map<number, Map<string, number>>();
+const missedOn = (jobId: number | undefined, deviceId: string, now = Date.now()): boolean => {
+  if (!jobId) return false;
+  const m = missedLocal.get(jobId);
+  const at = m?.get(deviceId);
+  if (at === undefined) return false;
+  if (now - at <= MISSED_MS) return true;
+  m!.delete(deviceId);
+  if (!m!.size) missedLocal.delete(jobId);
+  return false;
+};
+const noteMissedLocal = (jobId: number, deviceId: string, now = Date.now()): void => {
+  for (const [id, m] of missedLocal) {
+    for (const [dev, at] of m) if (now - at > MISSED_MS) m.delete(dev);
+    if (!m.size) missedLocal.delete(id);
+  }
+  let m = missedLocal.get(jobId);
+  if (!m) missedLocal.set(jobId, (m = new Map()));
+  m.set(deviceId, now);
+};
+const isMissingLocalError = (err: string): boolean =>
+  err.includes("is not on this computer") || err.includes("is not a media file on a share this computer reads");
+
+const leavesOf = (r: LibRow): boolean => (r.leaves ??= mayLeave(r.library_id, { versionId: r.id }).ok);
+
+function isVerifiedLocal(versionId: string, originDevice: string | null | undefined, deviceId: string): boolean {
+  const row = libraryDb()
+    .prepare(
+      `SELECT MAX(state IN ('verified', 'found')) AS ok, MAX(state = 'gone') AS gone, MAX(state = 'unchecked') AS un
+       FROM version_places WHERE version_id = ? AND device = ? AND kind = 'original'`,
+    )
+    .get(versionId, deviceId) as { ok: number | null; gone: number | null; un: number | null } | undefined;
+  if (row?.ok) return true;
+  return originDevice === deviceId && !(row?.gone && !row.un);
+}
+
 /**
- * How well computer `d` can take library job `job`: 3 has the file (on its disk, or on a share it has connected), 2 reads
- * the server's proxy, 1 downloads the original (proxy only, where its owner lets it), 0 never: also for a library not on
- * its list (Settings → Computers).
+ * How well computer `d` can take library job `job`: 4 has a verified/origin copy on its disk, 3 reaches the file via a
+ * shared folder or root path, 2 reads the server's proxy, 1 downloads the original (proxy only, where its owner lets
+ * it), 0 never: also for a library not on its list (Settings → Computers).
  */
-export function libraryRank(d: Device, job: Pick<JobRow, "kind" | "actor">, r: LibRow, folders: ReturnType<typeof foldersOf>, b: Balance): number {
+export function libraryRank(d: Device, job: Pick<JobRow, "kind" | "actor"> & { id?: number }, r: LibRow, folders: ReturnType<typeof foldersOf>, b: Balance): number {
   if (!takesLibrary(d) || !allowsLibrary(b, d.id, r.library_id)) return 0;
   if (LATER_KINDS.includes(job.kind) && !d.work?.libraryKinds?.includes(job.kind)) return 0;
   // only a transcript on the person's key: the speech road takes one on a computer's model, this server one on its own
@@ -192,13 +232,18 @@ export function libraryRank(d: Device, job: Pick<JobRow, "kind" | "actor">, r: L
   // a file indexed on a Mac is described here from the stills that Mac sent, or again from its words (library/worker.ts).
   // Stills lost (held in memory for Blur faces, gone with a restart) and never described: a computer with the file cuts them
   if (job.kind === "describe" && r.source_key.startsWith("mac:") && (hasMacFrames(r.id) || described(r.id))) return 0;
-  const at = fileFor(where(r), d.id, folders, isThisMachine);
-  if (at && "path" in at) return 3;
+  const w = where(r);
+  const at = fileFor(w, d.id, folders, isThisMachine);
+  if (at && "path" in at && !missedOn(job.id, d.id)) {
+    return isVerifiedLocal(r.id, w.mac_device, d.id) ? 4 : 3;
+  }
   if (job.kind === "send") return 0;
   // where the server keeps originals and no proxy (Originals alone, Blurred alone), the proxy of a file that came from a
   // computer is that computer's own to make and keep, from the file it has (on-mac.ts queues it). Never another one's,
   // which would download the whole original and keep a proxy the first never sees
   if (job.kind === "proxy" && (r.mac_device || r.from_device) && keptBeside(versionUpload(r.id))) return 0;
+  // Blur faces: an unblurred file's bytes never leave the server (GET /light and /original return 404)
+  if (!leavesOf(r)) return 0;
   // a probe reads the original's own header, never its proxy's
   if (job.kind !== "proxy" && job.kind !== "probe" && r.proxy) return 2;
   // the original only for the proxy, or a kind with no proxy to read (and none on its way)
@@ -211,11 +256,11 @@ export function libraryRank(d: Device, job: Pick<JobRow, "kind" | "actor">, r: L
  * keep the proxy it makes, or to download the server's proxy it reads. Such a job waits for the disk (waits.ts says so)
  * or goes to another computer; nothing is written to the internal disk in its place.
  */
-export function needsDisk(d: Device, job: Pick<JobRow, "kind">, r: LibRow, folders: ReturnType<typeof foldersOf>): boolean {
+export function needsDisk(d: Device, job: Pick<JobRow, "kind"> & { id?: number }, r: LibRow, folders: ReturnType<typeof foldersOf>): boolean {
   if (!d.work?.cache?.away || !LIBRARY_ON_COMPUTER.includes(job.kind)) return false;
   if (job.kind === "proxy") return keepsProxy(versionUpload(r.id));
   const at = fileFor(where(r), d.id, folders, isThisMachine);
-  return job.kind !== "probe" && !!r.proxy && !(at && "path" in at);
+  return job.kind !== "probe" && !!r.proxy && !(at && "path" in at && !missedOn(job.id, d.id)) && leavesOf(r);
 }
 
 /** The computers of `owner` that may take a library job now: `me`, and the others online, free, holding none, asking for work lately and not Off. */
@@ -267,7 +312,7 @@ export type LibraryDecision = { take: true } | { skip: "rank" | "balance"; by?: 
 /** The claim's per-job placement and load-balancing decision, with no claim and no database write. */
 export function decide(
   d: Device,
-  job: Pick<JobRow, "kind" | "actor">,
+  job: Pick<JobRow, "kind" | "actor"> & { id?: number },
   r: LibRow,
   peers: Device[],
   folders: ReturnType<typeof foldersOf>,
@@ -421,13 +466,15 @@ const keptBeside = (upload: LibraryUpload | null | undefined): boolean => hostsO
 
 function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof foldersOf>): LibraryPackage {
   const at = fileFor(where(r), d.id, folders, isThisMachine);
+  const leaves = leavesOf(r);
+  const localPath = at && "path" in at && !missedOn(job.id, d.id) ? at.path : undefined;
   const file: WorkFile = {
     id: r.id,
     title: r.title,
     bytes: r.bytes,
     ...(r.quick ? { quick: r.quick } : r.sha256.startsWith("mac:") ? { quick: r.sha256.slice(4) } : {}),
-    ...(at && "path" in at ? { path: at.path } : {}),
-    ...(r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
+    ...(localPath ? { path: localPath } : {}),
+    ...(leaves && r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
   };
   const upload = versionUpload(r.id);
   const send = job.kind === "send" && (hostsOriginals(upload) || hostsProxies(upload));
@@ -451,7 +498,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
       const p = f.reach[d.id]?.path ?? (f.origin.host === d.id ? f.origin.path : undefined);
       return p ? [p] : [];
     }),
-    ...(READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
+    ...(leaves && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
     ...(job.kind !== "send" ? (parsedProbe ? { probe: parsedProbe } : {}) : realProbe ? { probe: realProbe } : {}),
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
@@ -496,7 +543,7 @@ export function computerTakesLibrary(job: JobRow): boolean {
   const folders = foldersOf(job.actor);
   const balance = readBalanceSync(job.actor);
   if (own.some((x) => libraryRank(x, job, r, folders, balance) > 0)) return true;
-  if (starters.some((x) => libraryRank(lift(x), job, r, folders, balance) === 3)) return true;
+  if (starters.some((x) => libraryRank(lift(x), job, r, folders, balance) >= 3)) return true;
   // a later kind no computer of theirs runs yet (an older app): this server's, as before
   if (job.kind === "proxy" || (LATER_KINDS.includes(job.kind) && !own.some((x) => x.work?.libraryKinds?.includes(job.kind)) && !starters.length)) return false;
   const p = libraryDb().prepare("SELECT * FROM jobs WHERE version_id = ? AND kind = 'proxy' AND state IN ('queued', 'running')").get(r.id) as JobRow | undefined;
@@ -669,6 +716,44 @@ export async function acceptLibraryFile(
 }
 
 /**
+ * When a computer reports a job's local file is missing and another online peer can take the job — or this computer only
+ * had an unverified shared-folder guess while the verified/origin computer is asleep — record the miss so this computer
+ * skips it and release the job with no backoff or burned attempt.
+ */
+function handoffMissingLocal(job: JobRow, deviceId: string): boolean {
+  if (!job.actor) return false;
+  const r = rowOf(job.version_id);
+  if (!r) return false;
+  const now = Date.now();
+  const off = offOf(job.actor);
+  const folders = foldersOf(job.actor);
+  const balance = readBalanceSync(job.actor);
+  const w = where(r);
+  const peers = listDevices((x) => x.id !== deviceId && x.owner === job.actor && !off.has(x.id));
+  const onlineOther = peers.some((x) => {
+    if (!isOnline(x.id) || !(takesLibrary(x) || (polls(x, now) && startsForLibrary(x)))) return false;
+    const me = takesLibrary(x) ? x : lift(x, now);
+    if (r.kind === "image" && !me.work?.stills) return false;
+    return !needsDisk(me, job, r, folders) && libraryRank(me, job, r, folders, balance) > 0;
+  });
+  const waitingOnOwner =
+    !onlineOther &&
+    !isVerifiedLocal(r.id, w.mac_device, deviceId) &&
+    peers.some((x) => allowsLibrary(balance, x.id, r.library_id) && isVerifiedLocal(r.id, w.mac_device, x.id));
+  if (!onlineOther && !waitingOnOwner) return false;
+  noteMissedLocal(job.id, deviceId, now);
+  libraryDb()
+    .prepare(
+      `UPDATE jobs SET state = 'queued', held_by = NULL, claim_id = NULL, lease_until = NULL, run_after = 0, error = NULL,
+         attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END
+       WHERE id = ? AND state = 'running' AND claim_id IS ?`,
+    )
+    .run(job.id, job.claim_id ?? null);
+  libraryChanged(job.library_id);
+  return true;
+}
+
+/**
  * The job's result, filed while `deviceId` still holds it: the files and rows through recordDerived, then the job done.
  * "done", "failed" when the result was missing what its kind makes (or said it failed), "gone" when the job is not held.
  */
@@ -678,7 +763,10 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
   const db = libraryDb();
   const failed = (why: string) => (failLibrary(job, why), "failed" as const);
   try {
-    if ("error" in r.outcome) return failed(r.outcome.error);
+    if ("error" in r.outcome) {
+      if (isMissingLocalError(r.outcome.error) && handoffMissingLocal(job, deviceId)) return "failed";
+      return failed(r.outcome.error);
+    }
     const there = new Set(await readdir(incoming(jobId)).catch(() => [] as string[]));
     const sent = Object.fromEntries((r.files as string[]).filter((f) => there.has(f) && SENDS[job.kind]?.includes(f)).map((f) => [f, path.join(incoming(jobId), f)]));
     // the kind's own file, or the job is not done: a refused upload is a failed try, never a finished job with nothing
@@ -725,6 +813,7 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
       libraryChanged(job.library_id);
       return "done";
     }
+    missedLocal.delete(job.id);
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);
     return "done";
   } catch (e) {
@@ -755,6 +844,7 @@ function failLibrary(job: JobRow, error: string): true {
   void rm(incoming(job.id), { recursive: true, force: true }); // what it sent (a description's stills): not kept past the try
   finishJob(db, job.id, false, error, Date.now(), "jobs", job.claim_id);
   const after = db.prepare("SELECT state FROM jobs WHERE id = ?").get(job.id) as { state: string } | undefined; // gone when the clip was removed meanwhile
+  if (!after || after.state === "failed") missedLocal.delete(job.id);
   if (after?.state === "failed" && (job.kind === "send" || job.kind === "proxy")) {
     db.prepare(`UPDATE asset_versions SET state = 'failed' WHERE id = ?${job.kind === "send" ? " AND state != 'ready'" : ""}`).run(job.version_id);
   }

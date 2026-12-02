@@ -439,4 +439,48 @@ describe("what's made", () => {
       d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-toblur'").run();
     }
   });
+
+  it("finished Review videos are excluded from What's made, stopQueued, retryFailed, and unreadableOf", async () => {
+    const { unreadableOf } = await import("./made");
+    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.blurFaces', json('true')) WHERE id = 'lib_m'").run();
+    try {
+      const before = Object.fromEntries(await Promise.all((["blur", "sprite", "fingerprint", "describe"] as const).map(async (k) => [k, await row(k)])));
+      const v = clip("ast-review-fin");
+      d.prepare("UPDATE assets SET filed_roll = 'none', roll = NULL, blur = NULL WHERE id = 'ast-review-fin'").run();
+      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'fingerprint', 'queued', 'local')").run(v);
+      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'sprite', 'queued', 'local')").run(v);
+      for (const k of ["blur", "sprite", "fingerprint", "describe"] as const) {
+        const after = await row(k);
+        expect(after.have + after.missing + after.queued).toBe(before[k]!.have + before[k]!.missing + before[k]!.queued);
+      }
+      // Cancel and Retry on Media Library must not touch Review jobs
+      stopQueued("lib_m", "sprite", "local");
+      expect(job(v, "sprite")?.state).toBe("queued");
+      d.prepare("UPDATE jobs SET state = 'failed', error = 'x' WHERE version_id = ? AND kind = 'sprite'").run(v);
+      retryFailed("lib_m", "sprite");
+      expect(job(v, "sprite")?.state).toBe("failed");
+      d.prepare("UPDATE asset_versions SET state = 'failed' WHERE id = ?").run(v);
+      expect(unreadableOf("lib_m").some((u) => u.id === "ast-review-fin")).toBe(false);
+    } finally {
+      d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.blurFaces') WHERE id = 'lib_m'").run();
+      d.prepare("DELETE FROM jobs WHERE version_id = 'ver-ast-review-fin'").run();
+      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-review-fin'").run();
+    }
+  });
+
+  it("waitOf ignores transient retry errors on queued jobs while keeping rate-limit pauses", async () => {
+    const v = clip("ast-retry-err");
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, error, run_after) VALUES ('lib_m', ?, 'fingerprint', 'queued', 'local', 'Could not download clip (404)', ?)").run(
+      v,
+      Date.now() + 60_000,
+    );
+    try {
+      expect((await row("fingerprint")).why).toBeUndefined();
+      d.prepare("UPDATE jobs SET error = 'Your Claude plan''s weekly limit is reached; it resets 5pm.' WHERE version_id = ? AND kind = 'fingerprint'").run(v);
+      expect((await row("fingerprint")).why).toBe("Your Claude plan's weekly limit is reached; it resets 5pm.");
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+      d.prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'ast-retry-err'").run();
+    }
+  });
 });

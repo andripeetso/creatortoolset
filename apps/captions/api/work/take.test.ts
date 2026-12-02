@@ -388,6 +388,118 @@ describe("G1 taker gap and reach (tests 1–9, 9b)", () => {
     await revokeDevice(mac.device.id);
   });
 
+  it("under Blur faces an unblurred server-held file ranks 0 on a remote computer (never claimed to 404 on /original or /light)", async () => {
+    libraryDb()
+      .prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_blur_rank', 'tiny', 'BlurRank', 'local', ?, 0)")
+      .run(JSON.stringify({ upload: "originals", blurFaces: true }));
+    const { libraryRank, rowOf } = await import("./library-package");
+    const remote = pairDevice("tiny", "Remote Linux", undefined, "hw-remote-blur");
+    await report(remote.token, LINUX_MACHINE, "node");
+    setDeviceWork(remote.device.id, { v: WORK_V, steps: [], at: Date.now(), libraryAt: Date.now(), libraryKinds: ["fingerprint", "sprite"] });
+    const anyone = { off: [], originals: {}, libraries: {} } as never;
+    const unblurred = addVersion({ lib: "lib_blur_rank", proxy: true });
+    const job = enqueue("lib_blur_rank", unblurred, "fingerprint");
+    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(0);
+    // once kept as filmed (blur = 'no'), mayLeave is true and the remote computer can read its proxy
+    libraryDb().prepare("UPDATE assets SET blur = 'no' WHERE current_version_id = ?").run(unblurred);
+    expect(libraryRank(deviceOf(remote.device.id)!, job, rowOf(unblurred)!, [], anyone)).toBe(2);
+    libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(unblurred);
+    await revokeDevice(remote.device.id);
+  });
+
+  it("verified/origin local copy beats an unverified shared-folder peer (rank 4 vs 3), and a missing-local error immediately hands off to an online peer without backoff", async () => {
+    const { libraryRank, decide, applyLibraryResult, needsDisk, rowOf } = await import("./library-package");
+    const mac = pairDevice("tiny", "Mac Studio", "0.28.0", "hw-mac-verified");
+    const linux = pairDevice("tiny", "Linux Box", undefined, "hw-linux-shared");
+    await report(mac.token, MAC_MACHINE);
+    await report(linux.token, LINUX_MACHINE, "node");
+    const now = Date.now();
+    setDeviceWork(mac.device.id, { v: WORK_V, steps: [], at: now, libraryAt: now, library: true, libraryKinds: ["fingerprint", "sprite"] });
+    setDeviceWork(linux.device.id, { v: WORK_V, steps: [], at: now, libraryAt: now, library: true, libraryKinds: ["fingerprint", "sprite"] });
+    const anyone = { off: [], originals: {}, libraries: {} } as never;
+    const folders = [
+      {
+        id: "fld_shared",
+        name: "Shoots",
+        role: "footage" as const,
+        origin: { host: mac.device.id, path: "/Volumes/Shoots" },
+        mount: { share: "nas/shoots", sub: "" },
+        reach: { [linux.device.id]: { path: "/mnt/shoots", freeGb: 2000, totalGb: 4000 } },
+      },
+    ];
+    writeFolders("tiny", folders);
+    const v = addVersion({ sourceKey: "mac:verified", macPath: "/Volumes/Shoots/clip.mov", macDevice: mac.device.id });
+    const job = enqueue("lib_tiny", v, "fingerprint");
+    const macDev = deviceOf(mac.device.id)!;
+    const linuxDev = deviceOf(linux.device.id)!;
+    const r = rowOf(v)!;
+    try {
+      expect(libraryRank(macDev, job, r, folders, anyone)).toBe(4);
+      expect(libraryRank(linuxDev, job, r, folders, anyone)).toBe(3);
+      expect(decide(macDev, job, r, [macDev, linuxDev], folders, anyone, now)).toEqual({ take: true });
+      expect(decide(linuxDev, job, r, [macDev, linuxDev], folders, anyone, now)).toMatchObject({ skip: "rank", by: macDev });
+
+      // If linux had somehow held the job and reported the file missing locally, hand it off immediately with no backoff/error
+      libraryDb()
+        .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_miss', lease_until = ?, attempts = 1 WHERE id = ?")
+        .run(linux.device.id, now + 60_000, job.id);
+      const res = await applyLibraryResult(job.id, linux.device.id, { v: WORK_V, job: job.id, files: [], outcome: { error: "clip.mov is not on this computer" } }, "cl_miss");
+      expect(res).toBe("failed");
+      expect(libraryDb().prepare("SELECT state, held_by, run_after, error, attempts FROM jobs WHERE id = ?").get(job.id)).toEqual({
+        state: "queued",
+        held_by: null,
+        run_after: 0,
+        error: null,
+        attempts: 0,
+      });
+      // linux now skips this job so mac takes it; if a proxy appears while linux's cache disk is away, needsDisk blocks linux
+      expect(libraryRank(linuxDev, job, r, folders, anyone)).toBe(0);
+      expect(libraryRank(macDev, job, r, folders, anyone)).toBe(4);
+      const withProxy = { ...r, proxy: "k/proxy.mp4", leaves: true };
+      const awayLinux = { ...linuxDev, work: { ...linuxDev.work!, cache: { dir: "/mnt/cache", away: true } } };
+      expect(needsDisk(awayLinux, job, withProxy, folders)).toBe(true);
+
+      // Even if the origin Mac is offline (asleep), an unverified peer releases cleanly without burning attempts
+      const v2 = addVersion({ sourceKey: "mac:asleep", macPath: "/Volumes/Shoots/asleep.mov", macDevice: mac.device.id });
+      const job2 = enqueue("lib_tiny", v2, "fingerprint");
+      // Make mac offline by marking its lastSeen stale
+      vi.advanceTimersByTime(10 * 60_000);
+      await report(linux.token, LINUX_MACHINE, "node");
+      const now2 = Date.now();
+      setDeviceWork(linux.device.id, { v: WORK_V, steps: [], at: now2, libraryAt: now2, library: true, libraryKinds: ["fingerprint", "sprite"] });
+      libraryDb()
+        .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_asleep', lease_until = ?, attempts = 1 WHERE id = ?")
+        .run(linux.device.id, now2 + 60_000, job2.id);
+      await applyLibraryResult(job2.id, linux.device.id, { v: WORK_V, job: job2.id, files: [], outcome: { error: "asleep.mov is not on this computer" } }, "cl_asleep");
+      expect(libraryDb().prepare("SELECT state, held_by, run_after, error, attempts FROM jobs WHERE id = ?").get(job2.id)).toEqual({
+        state: "queued",
+        held_by: null,
+        run_after: 0,
+        error: null,
+        attempts: 0,
+      });
+
+      // When the verified origin itself misses with no online peer able to take it, fall through to failLibrary without poisoning missedLocal
+      const v3 = addVersion({ sourceKey: "mac:only", macPath: "/Users/tiny/LocalOnly/only.mov", macDevice: mac.device.id });
+      const job3 = enqueue("lib_tiny", v3, "fingerprint");
+      libraryDb()
+        .prepare("UPDATE jobs SET state = 'running', held_by = ?, claim_id = 'cl_only', lease_until = ?, attempts = 1 WHERE id = ?")
+        .run(mac.device.id, now2 + 60_000, job3.id);
+      await applyLibraryResult(job3.id, mac.device.id, { v: WORK_V, job: job3.id, files: [], outcome: { error: "only.mov is not on this computer" } }, "cl_only");
+      const afterOnly = libraryDb().prepare("SELECT state, run_after, error FROM jobs WHERE id = ?").get(job3.id) as { state: string; run_after: number; error: string | null };
+      expect(afterOnly.state).toBe("queued");
+      expect(afterOnly.run_after).toBeGreaterThan(now2);
+      expect(afterOnly.error).toContain("is not on this computer");
+      expect(libraryRank(macDev, job3, rowOf(v3)!, folders, anyone)).toBe(4);
+      libraryDb().prepare("DELETE FROM jobs WHERE id IN (?, ?)").run(job2.id, job3.id);
+    } finally {
+      writeFolders("tiny", []);
+      libraryDb().prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
+      await revokeDevice(mac.device.id);
+      await revokeDevice(linux.device.id);
+    }
+  });
+
   it("5. residue: a row stored as { v: 1, library: true } with no at is not a taker, computerTakesLibrary does not leave its server-held jobs, startsForLibrary is true, and its claim makes it a taker", async () => {
     const mac = pairDevice("tiny", "Mac Studio", "0.17.6", "hw-mac-5");
     await report(mac.token, MAC_MACHINE);

@@ -5,11 +5,11 @@ import { costWords, engineLine, healthOf, makeBody, makeWhat, missingWhy, stateO
 const m = (o: Partial<LibraryMade>): LibraryMade => ({ kind: "fingerprint", have: 0, missing: 0, queued: 0, cost: "free", ...o });
 
 describe("What's made: a kind's state at a glance", () => {
-  it("failed first, then waiting with what for or which computer, then off, missing, done", () => {
+  it("failed first, then waiting with what for, queued neutrally, off, missing, done", () => {
     expect(stateOf(m({ have: 3, failed: 2, queued: 1 }), true)).toEqual({ tone: "failed", text: "2 files failed" });
-    expect(stateOf(m({ queued: 19, by: "Studio Mac" }), true)).toEqual({ tone: "waiting", text: "19 files queued for Studio Mac" });
+    expect(stateOf(m({ queued: 19, by: "Studio Mac" }), true)).toEqual({ tone: "queued", text: "19 files queued for Studio Mac" });
     expect(stateOf(m({ queued: 1, why: "Studio Mac is offline" }), true)).toEqual({ tone: "waiting", text: "1 file waiting: Studio Mac is offline" });
-    expect(stateOf(m({ queued: 4 }), true).text).toBe("4 files queued");
+    expect(stateOf(m({ queued: 4 }), true)).toEqual({ tone: "queued", text: "4 files queued" });
     expect(stateOf(m({ missing: 5, needs: "Needs a Gemini API key" }), true)).toEqual({ tone: "waiting", text: "Needs a Gemini API key" });
     expect(stateOf(m({ have: 2, missing: 300 }), false)).toEqual({ tone: "off", text: "Off · 300 missing" });
     expect(stateOf(m({ missing: 3, failed: 1, needs: "Needs a Deepgram key" }), false).tone).toBe("off"); // off counts for nothing

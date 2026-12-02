@@ -59,6 +59,10 @@ const SHOWN = (version: string) =>
  * search, tag and place counts and folder counts leave it out; Review and Finals show it, and reads by id still find it.
  */
 export const FINISHED = `(a.filed_roll IS 'none' OR EXISTS (SELECT 1 FROM piece_items fp JOIN asset_versions fv ON fv.id = fp.version_id WHERE fv.asset_id = a.id))`;
+/** SQL: job `table`'s asset is footage, not finished Review/Finals work (hidden from the Media Library). */
+export const notFinished = (table = "j"): string =>
+  `NOT EXISTS (SELECT 1 FROM asset_versions fv JOIN assets a ON a.id = fv.asset_id WHERE fv.id = ${table}.version_id AND ${FINISHED})`;
+export const NOT_FINISHED_JOB = notFinished();
 
 /** In no folder: a folder is a plain collection (Finals, finals.ts, and a saved search's old item rows are not), and not
  * listed by the A-roll or B-roll folder either (filed there, the top level would show it twice). */

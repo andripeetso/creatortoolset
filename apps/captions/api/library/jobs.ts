@@ -17,6 +17,10 @@ export const MAX_ATTEMPTS = 3;
 export const WAITS_FOR_COMPUTER = "Waits for one of your computers. Open Creator Toolset on your Mac";
 export const WAITS_FOR_SERVER = "Video work is off on this server";
 
+/** Whether a queued job's error line is an intentional computer/server wait rather than a failure error. */
+export const isAwayLine = (error: string | null | undefined): boolean =>
+  error === WAITS_FOR_COMPUTER || error === WAITS_FOR_SERVER || /^(Only .+ can read |No computer can read )/.test(error ?? "");
+
 /** SQL: job `j`'s clip is out of the trash and not hidden while it waits on Folders left out (report.ts). Such a clip's
  *  jobs wait queued, for this server and every computer (no AI spent on it), and run again if it is restored or shown.
  *  Its own `v` and `a` aliases stay inside the subquery. */

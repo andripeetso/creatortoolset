@@ -12,6 +12,7 @@ import { NeedsKey, transcribeRoute } from "./transcribe";
 import { ON_ORIGINAL } from "./blur-mirror";
 import { BUDGET_STOP } from "../../contracts/service-usage";
 import { NOT_TRASHED, notTrashed, stillToCome, WAITS_FOR_COMPUTER, WAITS_FOR_SERVER } from "./jobs";
+import { FINISHED, NOT_FINISHED_JOB, notFinished } from "./query";
 import { LANES, LIMIT_LIKE, leaveToComputers, type WaitSnapshot } from "./worker";
 import { deviceOf, isThisMachine, listDevices } from "../lib/devices";
 import { ownerKeeps } from "../../src/lib/wording";
@@ -410,12 +411,12 @@ function statusOf(libraryId: string): WaitSnapshot | undefined {
 /** The whole library's state per step, for "how far is indexing, is anything broken": every clip in it, not one run. */
 export function libraryStatus(libraryId: string): LibraryStatus {
   const db = libraryDb();
-  const live = "FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.trashed_at IS NULL";
+  const live = `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND NOT ${FINISHED}`;
   const head = db.prepare(`SELECT COUNT(*) AS clips, IFNULL(SUM(v.state = 'failed'), 0) AS unreadable ${live}`).get(libraryId) as { clips: number; unreadable: number };
   const rows = db
     .prepare(
       `SELECT j.kind, SUM(j.state = 'done') AS done, SUM(j.state = 'failed') AS failed, SUM(j.state IN ('queued', 'running', 'needs_key')) AS open
-       FROM jobs j JOIN assets a ON a.current_version_id = j.version_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL GROUP BY j.kind`,
+       FROM jobs j JOIN assets a ON a.current_version_id = j.version_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} GROUP BY j.kind`,
     )
     .all(libraryId) as { kind: string; done: number; failed: number; open: number }[];
   const stages = STAGES.flatMap((kind) => {
@@ -474,7 +475,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   const rows = db
     .prepare(
       `SELECT kind, state, ${HELD} AS held, ${AWAY} AS away, ${CW} AS cw, ${QL} AS ql, (kind = 'look' AND state = 'needs_key' AND error = $mac) AS mac, COUNT(*) AS n, MIN(error) AS error
-       FROM jobs j WHERE library_id = ? AND state IN ('queued', 'running', 'needs_key') AND ${NOT_TRASHED} GROUP BY kind, state, held, away, cw, ql, mac`,
+       FROM jobs j WHERE library_id = ? AND state IN ('queued', 'running', 'needs_key') AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} GROUP BY kind, state, held, away, cw, ql, mac`,
     )
     .all({ ...away, ...look }, LIMIT_LIKE, libraryId) as { kind: string; state: string; held: number; away: number; cw: number; ql: number; mac: number; n: number; error: string | null }[];
   const pending = rows.filter((r) => (r.state !== "needs_key" || r.ql) && !r.held && !r.away);
@@ -488,7 +489,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   const made = pluginDeviceJobs().flatMap((j) => j.preparing?.(libraryId) ?? []);
   const comingRows = (
     db
-      .prepare("SELECT v.id, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL")
+      .prepare(`SELECT v.id, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL AND NOT ${FINISHED}`)
       .all(JSON.stringify(made.filter((m) => !m.failed && !m.waiting).map((m) => m.versionId)), libraryId) as { id: string; title: string }[]
   );
   const coming = comingRows.map((r) => r.id);
@@ -496,13 +497,13 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   // being prepared (left out, the strip said 47 clips beside "of 51" and closed while the last ones were being made)
   const flying = (
     db
-      .prepare("SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+      .prepare(`SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`)
       .all(JSON.stringify([...watching.keys()]), libraryId) as { id: string }[]
   ).map((r) => r.id);
   const left = pending.reduce((n, r) => n + r.n, 0) + toCome + coming.length + flying.length;
   // what the library's Stop reaches (made.ts stopQueued): a queued job of a kind with a Cancel, a file still on its way
   // and a look waiting to run again for its timeline (in the queue, or for its Mac): Stop puts it back as done
-  const relooks = (db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE library_id = ? AND ${notTrashed("jobs")} AND ${RELOOK_WAITS}`).get(libraryId, MAC_WAITS) as { n: number }).n;
+  const relooks = (db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE library_id = ? AND ${notTrashed("jobs")} AND ${notFinished("jobs")} AND ${RELOOK_WAITS}`).get(libraryId, MAC_WAITS) as { n: number }).n;
   const canStop = toCome > 0 || coming.length > 0 || pending.some((r) => r.state === "queued" && STOPPED.has(r.kind)) || relooks > 0;
   const waiting: LibraryProgress["waiting"] = rows
     .filter((r) => r.state === "needs_key" && !r.ql && !r.cw)
@@ -524,7 +525,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   // the ones the status classified, by step, class, reason, person and computer: "6 files · Mac Studio is offline"
   if (waitIds.length) {
     const byGroup = new Map<string, LibraryProgress["waiting"][number]>();
-    for (const { id, kind } of db.prepare(`SELECT id, kind FROM jobs WHERE library_id = ? AND ${CW}`).all(ids, libraryId) as { id: number; kind: string }[]) {
+    for (const { id, kind } of db.prepare(`SELECT id, kind FROM jobs j WHERE library_id = ? AND ${NOT_FINISHED_JOB} AND ${CW}`).all(ids, libraryId) as { id: number; kind: string }[]) {
       const c = snap!.byJob.get(id)!;
       if (c.wait === "queued") continue;
       const step = STEP_OF[kind] ?? "files";
@@ -564,7 +565,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
     return { done: 0, left: 0, clips: 0, share: 0, seconds: 0, waiting, stages: [] };
   }
   const open = db
-    .prepare(`SELECT DISTINCT version_id AS v FROM jobs j WHERE library_id = ? AND ${NOT_TRASHED} AND ((state IN ('queued', 'running') AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL})`)
+    .prepare(`SELECT DISTINCT version_id AS v FROM jobs j WHERE library_id = ? AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} AND ((state IN ('queued', 'running') AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL})`)
     .all({ ...away, ...look }, libraryId, LIMIT_LIKE) as { v: string }[];
   const run = runs.get(libraryId) ?? new Set<string>();
   runs.set(libraryId, run);
@@ -598,7 +599,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
        FROM (SELECT SUM(state IN ('done', 'failed', 'stopped')) AS fin, COUNT(*) AS n,
          MAX(kind = 'probe' AND state IN ('queued', 'running')) AS unread,
          version_id IN (SELECT value FROM json_each($flying)) AS is_flying FROM jobs j
-       WHERE library_id = ? AND version_id IN (SELECT value FROM json_each(?)) AND ${NOT_TRASHED} AND ${FRESH} AND ((state != 'needs_key' AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL}) GROUP BY version_id)`,
+       WHERE library_id = ? AND version_id IN (SELECT value FROM json_each(?)) AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} AND ${FRESH} AND ((state != 'needs_key' AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL}) GROUP BY version_id)`,
     )
     .get({ ...away, ...look, ...since, $flying: flyingJson }, libraryId, JSON.stringify([...run]), LIMIT_LIKE) as { s: number | null; clips: number; flying_in: number };
   // a clip of the run whose every step left is held, or that went to the trash, is through, as far as this computer goes;
@@ -609,13 +610,13 @@ export async function progress(libraryId: string, username: string): Promise<Lib
     .prepare(
       // still to do counts what waits for a key or a limit too (`waiting` says why), so a line never shrinks when one parks
       `SELECT kind, SUM(state = 'done') AS done, SUM(state = 'failed') AS failed, SUM(state IN ('queued', 'running', 'needs_key')) AS open
-       FROM jobs j WHERE library_id = ? AND version_id IN (SELECT value FROM json_each(?)) AND ${NOT_TRASHED} AND ${FRESH} GROUP BY kind`,
+       FROM jobs j WHERE library_id = ? AND version_id IN (SELECT value FROM json_each(?)) AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} AND ${FRESH} GROUP BY kind`,
     )
     .all(since, libraryId, JSON.stringify([...run])) as { kind: string; done: number; failed: number; open: number }[];
   const working = db
     .prepare(
       `SELECT j.kind, a.title FROM jobs j JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id
-       WHERE j.library_id = ? AND j.state = 'running' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL ORDER BY j.started_at`,
+       WHERE j.library_id = ? AND j.state = 'running' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} ORDER BY j.started_at`,
     )
     .all(libraryId) as { kind: string; title: string }[];
   const routes = routesOf(libraryId, username);

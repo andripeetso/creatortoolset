@@ -806,14 +806,18 @@ async function mirror(id: string): Promise<void> {
     }
   }
   const state = (x: Version) => (x.removed ? "missing" : x.status === "ready" ? "ready" : "failed");
+  const liveShown = shown.filter((x) => !x.removed);
+  // under Blur faces Review only takes cuts already blurred or kept as filmed (takesCut); leaving blur NULL makes BLUR_SQL
+  // treat them as unblurred raw footage, blocking /light and /original with 404. Pre-blur cuts with neither mark stay NULL
+  const blur = liveShown.length > 0 && liveShown.every((x) => x.blurred || x.asFilmed) ? "no" : null;
   d.exec("BEGIN");
   try {
     d.prepare(
       // a Review video is finished work (query.ts FINISHED): not footage, so the library's own pages leave it out
-      `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll)
-       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none')
-       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL`,
-    ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()));
+      `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur)
+       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?)
+       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur`,
+    ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()), blur);
     // out of the way first: a version's number changes with order, stack and unstack, and (asset, n) is unique
     d.prepare("UPDATE asset_versions SET n = -rowid WHERE asset_id = ?").run(id);
     for (const a of added) {

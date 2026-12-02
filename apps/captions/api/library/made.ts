@@ -9,11 +9,11 @@ import { libraryWorkspace, serverWorks } from "../work/server-work";
 import { libraryRole } from "./access";
 import { jobVersions } from "./blur-mirror";
 import { BLUR_SQL, keepsOnlyOriginals, libraryDb, librarySetting, libraryUploadStored } from "./db";
-import { FINISHED } from "./query";
+import { FINISHED, notFinished } from "./query";
 import { DESCRIBE_LABEL, whoFor } from "./describe";
 import { makeCost, makeMinutes } from "./estimate";
 import { embedRoute, modelFor } from "./embed";
-import { enqueueJob } from "./jobs";
+import { enqueueJob, isAwayLine } from "./jobs";
 import { wantsProxy } from "./media/proxy";
 import type { ProbeSummary } from "./media/probe";
 import { wakePictures } from "./pictures";
@@ -110,12 +110,12 @@ const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: str
       .join(", ")})))`,
   },
   // sorted by itself (roll.ts): raw videos only, finished work has none
-  roll: { of: `a.kind = 'video' AND NOT ${FINISHED}`, have: "a.roll IS NOT NULL" },
+  roll: { of: "a.kind = 'video'", have: "a.roll IS NOT NULL" },
 };
 
-/** The library's files now: current versions read, out of the trash, not hidden. */
+/** The library's files now: current versions read, out of the trash, not hidden, footage only (Review/Finals left out). */
 const LIVE = `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
-  WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.probe IS NOT NULL AND v.state NOT IN ('failed', 'missing')`;
+  WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND v.probe IS NOT NULL AND v.state NOT IN ('failed', 'missing')`;
 
 /** `kind`'s spec for `username`: search by meaning counts only vectors of the model their route makes now (a search compares only those). */
 function specOf(kind: MadeKind, username: string) {
@@ -302,7 +302,7 @@ export function stopQueued(libraryId: string, kind: MadeKind, username: string, 
   // kept as stopped, not deleted: a file with no job row is new to the sweeps (shots.ts sweepLook) and queued again.
   // A look that runs again for its timeline is the timelines' to cancel: stopped, the sweep would never take it again
   return Number(
-    db.prepare(`UPDATE jobs SET state = 'stopped', error = NULL WHERE library_id = ? AND kind = ? AND state = 'queued'${job === "look" ? ` AND ${FIRST_LOOK}` : ""}`).run(libraryId, job).changes,
+    db.prepare(`UPDATE jobs SET state = 'stopped', error = NULL WHERE library_id = ? AND kind = ? AND state = 'queued' AND ${notFinished("jobs")}${job === "look" ? ` AND ${FIRST_LOOK}` : ""}`).run(libraryId, job).changes,
   );
 }
 
@@ -321,6 +321,8 @@ export function stopBroll(libraryId: string): number {
       .run(libraryId, libraryId).changes,
   );
 }
+
+const isWaitLine = (error: string | null): error is string => !!error && (error.includes("limit is reached") || isAwayLine(error));
 
 /**
  * Why `kind`'s queued files in the library wait, from the computers' status (work/waits.ts): the first wait the person
@@ -351,7 +353,7 @@ export function waitOf(libraryId: string, kind: MadeKind, username: string): Pic
     const c = snap?.byJob.get(j.id);
     if (c && c.wait !== "queued" && c.reason) return c.actor === username ? { why: c.reason, ...(c.href ? { href: c.href } : {}) } : {};
     if (c?.device && !by && mine(c.device)) by = name(c.device);
-    if (!c && j.error && j.actor === username && !by) return { why: j.error };
+    if (!c && isWaitLine(j.error) && j.actor === username && !by) return { why: j.error };
   }
   return by ? { by } : {};
 }
@@ -393,7 +395,7 @@ export function retryFailed(libraryId: string, kind: string, again = false): num
   const rows = db
     .prepare(
       `SELECT j.version_id, IFNULL(j.actor, jv.created_by) AS actor FROM jobs j ${CLIP_OF_JOB}
-       WHERE j.library_id = ? AND j.kind = ? AND j.state = 'failed' AND j.version_id IN ${jobVersions(kind)} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL${again ? ` AND ${hasLines("j")}` : ""}`,
+       WHERE j.library_id = ? AND j.kind = ? AND j.state = 'failed' AND j.version_id IN ${jobVersions(kind)} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}${again ? ` AND ${hasLines("j")}` : ""}`,
     )
     .all(libraryId, kind) as { version_id: string; actor: string | null }[];
   for (const r of rows) enqueueJob(db, libraryId, r.version_id, kind, r.actor);
@@ -402,7 +404,7 @@ export function retryFailed(libraryId: string, kind: string, again = false): num
     .prepare(
       `UPDATE jobs SET state = 'queued', attempts = 0, run_after = 0, lease_until = NULL, error = NULL
        WHERE library_id = ? AND kind = ? AND state = 'stopped'${again ? ` AND ${hasLines()}` : ""} AND EXISTS (SELECT 1 FROM jobs j ${CLIP_OF_JOB}
-         WHERE j.id = jobs.id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND j.version_id IN ${jobVersions(kind)})`,
+         WHERE j.id = jobs.id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND j.version_id IN ${jobVersions(kind)})`,
     )
     .run(libraryId, kind).changes;
   return rows.length + Number(stopped);
@@ -439,7 +441,7 @@ export function retryFailedPictures(now = Date.now()): number {
       `SELECT j.library_id, j.version_id, j.kind, IFNULL(j.actor, v.created_by) AS actor FROM jobs j JOIN assets a ON a.current_version_id = j.version_id
        JOIN asset_versions v ON v.id = j.version_id
        WHERE j.kind IN ('thumb', 'sprite') AND j.state = 'failed' AND v.created_at > ?
-         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`,
     )
     .all(now - PICTURE_RETRY_DAYS * 86_400_000) as { library_id: string; version_id: string; kind: string; actor: string | null }[];
   for (const r of rows) enqueueJob(db, r.library_id, r.version_id, r.kind, r.actor);
@@ -448,7 +450,7 @@ export function retryFailedPictures(now = Date.now()): number {
 
 // the files Library status counts as unreadable (estimate.ts libraryStatus): a live clip whose current version failed
 const UNREADABLE = `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-  WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.state = 'failed'`;
+  WHERE a.library_id = ? AND a.trashed_at IS NULL AND NOT ${FINISHED} AND v.state = 'failed'`;
 
 /** Library status's Unreadable list: each file with the step that failed last and its error, by title. */
 export function unreadableOf(libraryId: string, limit = 500): LibraryUnreadable[] {
