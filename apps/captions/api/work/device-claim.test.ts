@@ -249,6 +249,23 @@ describe.skipIf(rootReplaced)("a step that reads video goes to one of the asker'
     expect(line).not.toContain("Update Creator Toolset");
     expect(line).not.toContain("Open Creator Toolset on your Mac");
     expect(line).toMatch(/^No online computer can read /);
+
+    // split footage across two ready online computers: neither can read both, so it still reports the missing footage
+    const mac2 = pairDevice("stuck", "Second Mac");
+    await report(mac2.token, BIG);
+    setDeviceWork(mac2.device.id, { v: WORK_V, steps: [] });
+    file("stuck", "ver_a", { on: mac.device.id });
+    file("stuck", "ver_b", { on: mac2.device.id });
+    const splitEdit = await newEdit("stuck", ["ver_a", "ver_b"]);
+    queue("stuck", splitEdit, "v1");
+    expect(waitLine("stuck", row(splitEdit, "v1"))).toMatch(/^No online computer can read /);
+
+    // preview pinned to an offline post device names that device instead of blaming the online computer's footage
+    const offMac = pairDevice("stuck", "Post Mac");
+    setDeviceWork(offMac.device.id, { v: WORK_V, steps: [] });
+    const { editDir } = await import("../editor/store");
+    writeFileSync(path.join(editDir(e), "post.json"), JSON.stringify({ v1: { on: offMac.device.id, files: {}, notes: [] } }));
+    expect(waitLine("stuck", { kind: "preview", version_id: `${e}:v1` })).toBe("Waits for Post Mac");
     settle();
   });
 

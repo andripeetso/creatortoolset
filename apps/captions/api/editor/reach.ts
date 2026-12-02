@@ -1,14 +1,14 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DeviceFootage } from "../../contracts/devices";
-import { hostsOriginals } from "../../contracts/library";
+import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { mayClaim, readBalance, type WorkerSeen } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
-import { fileProxy, keepsOnlyOriginals, libraryDb, librarySetting, playOf, versionUpload } from "../library/db";
+import { fileProxy, libraryDb, makesProxyOf, playOf, versionUpload } from "../library/db";
 import { mayLeave } from "../library/upload-gate";
 import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
@@ -63,10 +63,11 @@ export function lightKey(r: FileRow): string | null {
     }
   }
   if (!r.library_id) return null;
-  if (keepsOnlyOriginals(r.library_id)) return r.source_key;
   const playId = r.play ?? r.id;
+  const upload = versionUpload(playId);
+  if (hostsOriginals(upload) && !hostsProxies(upload)) return r.source_key;
   const asked = fileProxy(playId);
-  const proxyOff = asked === "no" || (asked !== "yes" && !librarySetting(r.library_id, "proxy"));
+  const proxyOff = asked === "no" || (asked !== "yes" && !makesProxyOf(r.library_id, playId));
   if (proxyOff) {
     const coming = !!libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'proxy' AND state IN ('queued', 'running')").get(playId);
     if (!coming) return r.source_key;

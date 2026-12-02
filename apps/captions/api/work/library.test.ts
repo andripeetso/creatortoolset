@@ -850,4 +850,38 @@ describe("transcribe reads the server original when no local copy or proxy exist
     expect(await res.text()).toBe("fake-video-bytes-for-transcribe");
     d.prepare("UPDATE jobs SET state = 'done', held_by = NULL WHERE version_id = ?").run(v);
   });
+
+  it("omits original from package and returns 404 on /original when Download originals is off for the device", async () => {
+    const { blobs } = await import("../library/db");
+    const { writeBalance } = await import("../lib/balance");
+    d.exec("UPDATE jobs SET state = 'done' WHERE state IN ('queued', 'running')");
+    const v = "ver_tx_no_orig";
+    const key = `libraries/lib_all/v/${v}/source`;
+    const srcFile = path.join(dir, "tx-no-orig.mp4");
+    writeFileSync(srcFile, "do-not-download-this-original");
+    const size = statSync(srcFile).size;
+    await blobs.put(key, srcFile);
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_all', 'video', 'LocalOnly', ?, 'tiny', 0)").run(`ast_${v}`, v);
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, from_path, from_device) VALUES (?, ?, 1, ?, ?, 'sha_tx_no', 'ready', 'tiny', 0, '/Volumes/Unplugged/clip.mp4', ?)").run(
+      v,
+      `ast_${v}`,
+      key,
+      size,
+      mac.device.id,
+    );
+    await writeBalance("tiny", { on: true, weights: {}, originals: { [mac.device.id]: false } });
+    try {
+      enqueueJob(d, "lib_all", v, "transcribe", "tiny");
+      const got = await claimAs(mac.token, { machine: MAC });
+      expect(got.lib?.job).toMatchObject({ kind: "transcribe", versionId: v });
+      expect(got.lib?.original).toBeUndefined();
+      const res = await app.request(`/api/devices/relay/work/lib/${got.lib!.job.id}/original`, {
+        headers: { authorization: `Bearer ${mac.token}`, "x-ct-claim": got.lib!.job.claim ?? "" },
+      });
+      expect(res.status).toBe(404);
+      d.prepare("UPDATE jobs SET state = 'done', held_by = NULL WHERE version_id = ?").run(v);
+    } finally {
+      await writeBalance("tiny", { on: true, weights: {} });
+    }
+  });
 });

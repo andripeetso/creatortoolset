@@ -214,5 +214,21 @@ describe.skipIf(rootReplaced)("a heavy step goes to a computer that can read its
     expect(lightKey(row({ id: "ver_ap_skip", source_key: "k_ap_skip", library_id: "lib_all_proxy", probe: heavy }))).toBeNull();
     // Upload "all" + proxy enabled: heavy clip without proxy is still not returned as lightKey
     expect(lightKey(row({ id: "ver_ap_on", source_key: "k_ap_on", library_id: "lib_all_proxy", probe: heavy }))).toBeNull();
+
+    // Pre-proxySince clip (created before Generate proxies was turned on) and Finals clip with finalsUpload: "originals" both return server original
+    libraryDb().exec(`
+      UPDATE libraries SET settings = '{"upload":"all","proxy":true,"proxySince":1000,"finalsUpload":"originals"}' WHERE id = 'lib_all_proxy';
+      INSERT INTO collections (id, library_id, parent_id, kind, name, created_at) VALUES ('col_finals', 'lib_all_proxy', NULL, 'manual', 'Finals', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at, blur, proxy, trashed_at) VALUES
+        ('ast_ap_new', 'lib_all_proxy', 'video', 'AfterProxySince', 'maker', 2000, NULL, NULL, NULL),
+        ('ast_ap_final', 'lib_all_proxy', 'video', 'FinalOrig', 'maker', 2000, NULL, NULL, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_ap_new', 'ast_ap_new', 1, 'k_ap_new', 500, 's5', 'ready', 'maker', 2000, '${heavy}'),
+        ('ver_ap_final', 'ast_ap_final', 1, 'k_ap_final', 500, 's6', 'ready', 'maker', 2000, '${heavy}');
+      INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_finals', 'ast_ap_final', 0, 'maker');
+    `);
+    expect(lightKey(row({ id: "ver_ap_on", source_key: "k_ap_on", library_id: "lib_all_proxy", probe: heavy }))).toBe("k_ap_on");
+    expect(lightKey(row({ id: "ver_ap_new", source_key: "k_ap_new", library_id: "lib_all_proxy", probe: heavy }))).toBeNull();
+    expect(lightKey(row({ id: "ver_ap_final", source_key: "k_ap_final", library_id: "lib_all_proxy", probe: heavy }))).toBe("k_ap_final");
   });
 });

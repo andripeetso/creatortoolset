@@ -373,7 +373,7 @@ export async function claimLibraryForComputer(d: Device, now = Date.now()): Prom
     const claim = randomUUID();
     db.prepare("UPDATE jobs SET held_by = ?, claim_id = ? WHERE id = ?").run(d.id, claim, got.id);
     libraryChanged(got.library_id); // its card says it is being worked on
-    return packageOf({ ...got, claim_id: claim }, r, d, folders);
+    return packageOf({ ...got, claim_id: claim }, r, d, folders, balance);
   }
   return null;
 }
@@ -464,7 +464,7 @@ export const keepsProxy = (upload: LibraryUpload | null | undefined): boolean =>
 /** The server takes the original and no proxy of it (Originals alone; under Blur faces, Blurred alone): its computer keeps the proxy beside the file it sent. */
 const keptBeside = (upload: LibraryUpload | null | undefined): boolean => hostsOriginals(upload) && !hostsProxies(upload);
 
-function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof foldersOf>): LibraryPackage {
+function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof foldersOf>, balance: Balance): LibraryPackage {
   const at = fileFor(where(r), d.id, folders, isThisMachine);
   const leaves = leavesOf(r);
   const localPath = at && "path" in at && !missedOn(job.id, d.id) ? at.path : undefined;
@@ -498,7 +498,7 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
       const p = f.reach[d.id]?.path ?? (f.origin.host === d.id ? f.origin.path : undefined);
       return p ? [p] : [];
     }),
-    ...(leaves && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
+    ...(leaves && takesOriginals(balance, d) && READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
     ...(job.kind !== "send" ? (parsedProbe ? { probe: parsedProbe } : {}) : realProbe ? { probe: realProbe } : {}),
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
@@ -914,6 +914,7 @@ libWorkApp.get("/:id/original", async (c) => {
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const job = await heldSeen(idOf(c), d.id, claimOf(c));
   if (!job) return GONE(c);
+  if (!takesOriginals(readBalanceSync(d.owner), d)) return c.json({ error: "Not found" }, 404);
   const r = READS_ORIGINAL.includes(job.kind) && mayLeave(job.library_id, { versionId: job.version_id! }).ok ? rowOf(job.version_id) : undefined;
   return r && !r.source_key.startsWith("mac:") ? serveBlob(c, r.source_key, "application/octet-stream") : c.json({ error: "Not found" }, 404);
 });

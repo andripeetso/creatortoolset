@@ -17,7 +17,7 @@ import { atFor, computers, editOf, either, foldersOf, jobFiles, lightKey, ONLINE
 import { downloadsAllowFor } from "./offline";
 import { readEdit, readStep } from "../editor/store";
 import { claimsFresh, mayClaim, offOf, readBalance, type WorkerSeen } from "../lib/balance";
-import { isOnline, listDevices } from "../lib/devices";
+import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { pluginEditorSteps } from "../lib/plugin";
 import { folderFor } from "../lib/storage";
 import { libraryDb } from "../library/db";
@@ -169,10 +169,14 @@ export function workWaitLine(owner: string, job: Pick<JobRow, "kind" | "version_
     }
     return "Needs the original files: open Creator Toolset on the Mac that has them";
   }
+  if (job.kind === "preview") {
+    const on = (readStep(editOf(job), "post")?.[variantOf(job)] as { on?: string } | undefined)?.on;
+    if (on && !online.some((c) => c.x.id === on)) return `Waits for ${deviceOf(on)?.name ?? "the computer that ran post"}`;
+  }
   if (ready.length && rows.length) {
     const serverRuns = serverOpen({ ...job, actor: owner });
     const allows = downloadsAllowFor(owner);
-    const missing = rows.find((r) => ready.every((c) => !atFor(r, c.x.id, folders, allows, serverRuns)));
+    const missing = rows.find((r) => ready.some((c) => !atFor(r, c.x.id, folders, allows, serverRuns)));
     if (missing && !serverRuns) {
       const at = missing.mac_path ?? missing.source_path;
       const what = (at && ((folderFor(at, folders, missing.mac_device ?? undefined) ?? folderFor(at, folders))?.folder.name ?? path.basename(at))) || "this footage";
