@@ -1120,7 +1120,8 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   };
 }
 
-const working = (c: Chat) => c.messages.some((m) => m.status === "thinking");
+// a reply being written, or a card it started (an edit, an export) still running: the chat is not done yet
+const working = (c: Chat) => c.messages.some((m) => m.status === "thinking" || m.work?.some((w) => w.status === "running"));
 
 /** A reply in the chat waits for the person: an Allow / Deny, a Yes / No card, or a key's box. */
 function asking(conv: Conv, c: Chat, now = Date.now()): boolean {

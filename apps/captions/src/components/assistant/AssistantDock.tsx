@@ -252,6 +252,8 @@ export function AssistantDock() {
   const last = view?.messages.at(-1);
   const viewThinking = last?.status === "thinking";
   const thinking = !activeDraft && viewThinking;
+  // the dot: a reply being written, or a card it started (an edit, an export) still running, never the green "ready"
+  const busyDot = thinking || (!activeDraft && !!view?.messages.some((m) => m.work?.some((w) => w.status === "running")));
   // a reply is written on the server from the Mac's answer, and a scheduled task may post in the chat any time: the
   // server says when the conversation changed (api/assistant.ts) and it is read again then, never on a timer. Also
   // in a hidden window: a reply that finishes there is still read aloud
@@ -1253,8 +1255,8 @@ export function AssistantDock() {
           title={!view ? "" : !activeDraft && view.messages.length && !leaving ? (chats?.find((c) => c.open)?.title ?? "Assistant") : chatTitle({ title: "", count: 0 })}
           dot={!activeDraft && !!view?.messages.length && !leaving && (
             <span className="relative flex size-2.5 shrink-0" aria-hidden>
-              {thinking && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
-              <span className={cn("relative size-2.5 rounded-full", thinking ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+              {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
+              <span className={cn("relative size-2.5 rounded-full", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
             </span>
           )}
           onNew={() => void newChat()}
@@ -1279,8 +1281,8 @@ export function AssistantDock() {
         title="Drag to move · against the right edge to dock · double-click to dock or float"
       >
         <span className="relative flex size-2.5" aria-hidden>
-          {thinking && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
-          <span className={cn("relative size-2.5 rounded-full transition-colors duration-500", thinking ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
+          {busyDot && <span className="absolute inset-0 rounded-full bg-[color-mix(in_srgb,var(--tint)_70%,transparent)] motion-safe:animate-ping" />}
+          <span className={cn("relative size-2.5 rounded-full transition-colors duration-500", busyDot ? "bg-[var(--tint)]" : connected ? "bg-emerald-500" : "bg-muted-foreground/50")} />
         </span>
         <span className="flex-1 text-sm font-semibold tracking-tight">Assistant</span>
         <NoToolsNote view={view} />

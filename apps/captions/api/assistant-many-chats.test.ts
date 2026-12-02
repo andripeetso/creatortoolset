@@ -481,6 +481,8 @@ describe("a chat's menu in the list: pin, snooze, rename, mark unread, and looki
     await p.answer(job.id, "Cut.");
     await settled(p, a);
     expect((await of(p, a)).on).toEqual({ kind: "review", title: "Barefoot reel v2" });
+    // the reply ended but its edit still runs: the chat still shows as working, not done
+    expect(await of(p, a)).toMatchObject({ working: true });
     expect((await of(p, await answered(p, "Nothing made here"))).on).toBeUndefined();
   });
 
