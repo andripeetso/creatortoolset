@@ -30,6 +30,7 @@ const LABEL: Record<KeptKind, [title: string, one: string, many: string]> = {
   designs: ["Designs", "design", "designs"],
   "captions-trash": ["Deleted Caption Studio projects", "project", "projects"],
   "review-trash": ["Deleted Review videos", "video", "videos"],
+  "editor-trash": ["Deleted Editor edits", "edit", "edits"],
   library: ["Media Library", "item", "items"],
   "chat-pictures": ["Chat pictures", "picture", "pictures"],
   exports: ["Exported videos", "video", "videos"],
@@ -76,6 +77,7 @@ function ShareBar({ name, bytes, total }: { name: string; bytes: number; total: 
 const ASK: Partial<Record<KeptKind, [thing: string, kept: string]>> = {
   "captions-trash": ["deleted Caption Studio project", "This cannot be undone."],
   "review-trash": ["deleted Review video", "This cannot be undone."],
+  "editor-trash": ["deleted Editor edit", "This cannot be undone."],
   "chat-pictures": ["chat picture", "The chats are not deleted."],
   exports: ["exported video", "The projects are not deleted."],
   "chat-videos": ["chat video", "A video sent on to another tool is not deleted."],

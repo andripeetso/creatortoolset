@@ -1722,9 +1722,10 @@ reviewApp.delete("/assets/:id", async (c) => {
 });
 
 /** Into the trash as it is; its share link stops working until it's restored. */
-async function trashAsset(id: string): Promise<void> {
+export async function trashAsset(id: string): Promise<boolean> {
   for (const [key, child] of children) if (key.startsWith(`${id}/`)) child.kill("SIGKILL");
   let owner = "";
+  let moved = false;
   await withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return;
@@ -1733,9 +1734,13 @@ async function trashAsset(id: string): Promise<void> {
     await mkdir(path.join(ROOT, "trash"), { recursive: true });
     await rename(assetDir(id), trashDir(id));
     await writeJson(path.join(trashDir(id), "meta.json"), { ...meta, deletedAt: Date.now() });
+    moved = true;
   });
-  await syncLibrary(id);
-  if (owner) emitEvent("review.approval", { asset: id, owner, status: "removed" });
+  if (moved) {
+    await syncLibrary(id);
+    if (owner) emitEvent("review.approval", { asset: id, owner, status: "removed" });
+  }
+  return moved;
 }
 
 // ---------- trash ----------
@@ -1764,6 +1769,18 @@ reviewApp.get("/trash", async (c) => {
   );
   metas.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
   return c.json(metas.map((m) => ({ ...publicAsset(m, true), deletedAt: m.deletedAt })));
+});
+
+/** Empty the current workspace's Review trash in one call. */
+reviewApp.delete("/trash", async (c) => {
+  const user = c.get("user");
+  const ids = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
+  const here = await inWorkspace(user.username);
+  const metas = (await Promise.all(ids.map(readTrashed))).filter(
+    (m): m is Meta => !!m && m.owner === user.username && here.video(m),
+  );
+  await emptyReviewTrash(metas.map((m) => m.id));
+  return c.json({ ok: true, purged: metas.length });
 });
 
 reviewApp.get("/trash/:id/thumb", async (c) => {
@@ -1809,6 +1826,21 @@ export async function emptyReviewTrash(ids: string[]): Promise<void> {
     await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
     await syncLibrary(id);
   }
+}
+
+/** Delete a Review video (live or already in trash) permanently, freeing its files and dropping it from the library. */
+export async function purgeReviewAsset(id: string): Promise<boolean> {
+  const live = await readMeta(id);
+  if (live) {
+    await purgeVideo(live);
+    emitEvent("review.approval", { asset: id, owner: live.owner, status: "removed" });
+    return true;
+  }
+  const binned = await readTrashed(id);
+  if (!binned) return false;
+  await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
+  await syncLibrary(id);
+  return true;
 }
 
 /** The trash empties itself after TRASH_DAYS; an upload nobody resumed goes after UPLOAD_DAYS. */

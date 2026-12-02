@@ -18,7 +18,7 @@ const show = (media: AssistantMedia[]) => {
   act(() => root!.render(<MemoryRouter><VideoCards media={media} /></MemoryRouter>));
   return host;
 };
-const buttons = () => [...host!.querySelectorAll("button")].map((b) => b.textContent);
+const buttons = () => [...host!.querySelectorAll("button")].map((b) => b.textContent || b.getAttribute("aria-label") || "");
 const press = (i: number) => act(async () => void host!.querySelectorAll("button")[i]!.click());
 afterEach(() => {
   if (root) act(() => root!.unmount());
@@ -27,9 +27,9 @@ afterEach(() => {
 });
 
 describe("a ready cut in the chat", () => {
-  it("plays with Open in Review, Open in Editor, next-pass and Reject buttons when a pass waits; a plain video keeps Open and no buttons", () => {
+  it("plays with Open in Review, Open in Editor, next-pass, Reject, and Move to trash buttons when a pass waits; a plain video keeps Open and no buttons", () => {
     const el = show([cut, { ...cut, id: "v", cut: undefined }]);
-    expect(buttons()).toEqual(["Add B-roll", "Reject"]);
+    expect(buttons()).toEqual(["Add B-roll", "Reject", "Move to trash"]);
     const links = [...el.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
     expect(links).toEqual([
       ["Tiny tumbles · Draft 2", "/review/a1?v=2"], ["Open in Review", "/review/a1?v=2"], ["Open in Editor", "/editor/e1/v1"],
@@ -37,10 +37,10 @@ describe("a ready cut in the chat", () => {
     ]);
   });
 
-  it("a cut without a next pass has no Approve button, without its timeline has no Open in Editor, and keeps Reject", () => {
+  it("a cut without a next pass has no Approve button, without its timeline has no Open in Editor, and keeps Reject and Move to trash", () => {
     const el = show([{ ...cut, cut: { asset: "a1", n: 2 } }]);
     expect([...el.querySelectorAll("a")].map((a) => a.textContent)).toEqual(["Tiny tumbles · Draft 2", "Open in Review"]);
-    expect(buttons()).toEqual(["Reject"]);
+    expect(buttons()).toEqual(["Reject", "Move to trash"]);
   });
 
   it("the next-pass button approves that version to start the pass in one POST", async () => {
@@ -67,12 +67,30 @@ describe("a ready cut in the chat", () => {
     expect(calls).toEqual([{ url: "/api/review/assets/a1/approval", body: { status: "rejected", version: 1 } }]);
     expect(el.querySelector("video")).toBeNull();
     expect(el.textContent).toContain("Rejected");
-    expect(buttons()).toEqual(["Restore", "Show"]);
+    expect(buttons()).toEqual(["Restore", "Delete", "Show"]);
 
     await press(0); // Restore
     expect(calls[1]).toEqual({ url: "/api/review/assets/a1/approval", body: { status: "needs_review", version: 1 } });
     expect(el.querySelector("video")).not.toBeNull();
-    expect(buttons()).toEqual(["Reject"]);
+    expect(buttons()).toEqual(["Reject", "Move to trash"]);
+  });
+
+  it("Delete moves both the Review draft and its Editor edit to trash and collapses to In trash", async () => {
+    const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ mode: "edit", editId: "e1" }));
+    }));
+    const el = show([{ ...cut, cut: { asset: "a1", n: 1, editor: "/editor/e1/v1", state: "rejected" } }]);
+    expect(buttons()).toEqual(["Restore", "Delete", "Show"]);
+    await press(1); // Delete
+    expect(calls).toEqual([
+      { url: "/api/review/assets/a1", method: "DELETE", body: undefined },
+      { url: "/api/editor/e1/discard", method: "POST", body: { variant: "v1" } },
+    ]);
+    expect(el.textContent).toContain("In trash");
+    expect(el.querySelector("video")).toBeNull();
+    expect(buttons()).toEqual([]);
   });
 
   it("collapses a replaced cut with a link to the newer draft and expands on Show", async () => {
@@ -102,7 +120,7 @@ describe("a ready cut in the chat", () => {
     expect(items[1]!.textContent).toContain("Making Draft 2");
   });
 
-  it("shows Changes requested and Approved badges on active cuts, hides Reject when approved, and collapses removed cuts without Show", () => {
+  it("shows Changes requested and Approved badges on active cuts, hides Reject/Delete when approved, and collapses removed cuts without Show", () => {
     const el = show([
       { ...cut, id: "c1", cut: { asset: "a1", n: 1, state: "changes" } },
       { ...cut, id: "c2", cut: { asset: "a2", n: 1, state: "approved" } },
@@ -110,9 +128,9 @@ describe("a ready cut in the chat", () => {
     ]);
     const items = [...el.querySelectorAll("li")];
     expect(items[0]!.textContent).toContain("Changes requested");
-    expect([...items[0]!.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Reject"]);
+    expect([...items[0]!.querySelectorAll("button")].map((b) => b.textContent || b.getAttribute("aria-label"))).toEqual(["Reject", "Move to trash"]);
     expect(items[1]!.textContent).toContain("Approved");
-    expect([...items[1]!.querySelectorAll("button")].map((b) => b.textContent)).toEqual([]);
+    expect([...items[1]!.querySelectorAll("button")]).toHaveLength(0);
     expect(items[2]!.textContent).toContain("In trash");
     expect(items[2]!.querySelector("video")).toBeNull();
     expect([...items[2]!.querySelectorAll("button")]).toHaveLength(0);

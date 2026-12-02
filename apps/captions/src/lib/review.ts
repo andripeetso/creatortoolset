@@ -456,6 +456,7 @@ export const listReviewTrash = () => call<ReviewAsset[]>("/api/review/trash");
 export const restoreReviewAsset = (id: string) =>
   call<ReviewAsset>(`/api/review/trash/${id}/restore`, send("POST"));
 export const deleteForever = (id: string) => call<{ ok: true }>(`/api/review/trash/${id}`, send("DELETE"));
+export const emptyReviewTrash = () => call<{ ok: true; purged: number }>("/api/review/trash", send("DELETE"));
 export const trashThumbUrl = (id: string) => `/api/review/trash/${id}/thumb`;
 
 // ---------- notifications ----------

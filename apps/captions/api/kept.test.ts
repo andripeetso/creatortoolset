@@ -212,3 +212,20 @@ it("Storage › Workspaces: an owner's library counts under the owner's first wo
     delete process.env.CT_SERVER;
   }
 });
+
+it("counts active and trashed Editor edits separately and Empty clears only editor-trash", async () => {
+  put("editor/edit-live/edit.json", JSON.stringify({ id: "edit-live", name: "Live", createdBy: "tiny" }));
+  put("editor/edit-live/preview.mp4", 1200);
+  put("editor/edit-old/edit.json", JSON.stringify({ id: "edit-old", name: "Old", createdBy: "tiny", trashedAt: Date.now() }));
+  put("editor/edit-old/preview.mp4", 2400);
+
+  expect((await row(tiny, "editor")).items).toBe(1);
+  expect((await row(tiny, "editor-trash")).items).toBe(1);
+  expect((await row(tiny, "editor-trash")).bytes).toBeGreaterThanOrEqual(2400);
+
+  await emptyKept("editor-trash", tiny);
+  expect(has("editor/edit-live/preview.mp4")).toBe(true);
+  expect(has("editor/edit-old/preview.mp4")).toBe(false);
+  expect((await row(tiny, "editor-trash")).items).toBe(0);
+});
+

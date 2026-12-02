@@ -4,7 +4,7 @@ import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { byProject } from "@/lib/by-project";
 import { useWorkspace } from "@/lib/workspace";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { Check, ChevronRight, Clapperboard, Folder, Loader2, PanelLeft, Plus } from "lucide-react";
+import { Check, ChevronRight, Clapperboard, Folder, Loader2, PanelLeft, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import type { EditSummary } from "@contracts/editor";
 import { MAX_MOMENTS, MAX_VERSIONS, MOMENT_SHAPES, type MomentShape } from "@contracts/editor";
@@ -32,7 +32,7 @@ import { EditorDefaultsButton } from "@/components/settings/EditorDefaultsDialog
 import { FootageFolderCard } from "@/components/FootageFolderCard";
 import { Picture } from "@/components/Picture";
 import { AccountAvatar } from "@/components/settings/AccountSection";
-import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
+import { BrowseBar, NewFolderButton, TrashLink } from "@/components/browse/Bar";
 import { FolderTrail, ToolFolderCards, ToolFolderRows, ToolFolderSidebar } from "@/components/browse/ToolFolders";
 import { askRename } from "@/components/browse/browse";
 import { useToolFolders, type ToolFoldersState } from "@/lib/folders";
@@ -40,6 +40,7 @@ import { FolderGrid, GridFrame, ItemCard } from "@/components/browse/Grid";
 import { undoable } from "@/lib/undo";
 import { byName, matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
 import { AnimationStyles, type OpenAnimation } from "./editor/AnimationStyles";
+import { CleanupDialog, EditorTrashView } from "./editor/CleanupDialog";
 import { EditingStyles, StyleSheet, SuggestButton, type OpenStyle } from "./editor/EditingStyles";
 import { FirstWay } from "./editor/FirstWay";
 import { FromScript } from "./editor/FromScript";
@@ -209,6 +210,8 @@ function EditorList() {
   const [openAnimation, setOpenAnimation] = useState<OpenAnimation>(null);
   const asked = params.get("tab");
   const tab = asked === "styles" || asked === "animation" ? asked : "edits";
+  const trash = tab === "edits" && params.get("trash") === "1";
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   // an AI answers in the assistant: a first style is set up by talking to it
   const chat = useAssistant((s) => s.connected);
   // /editor?tab=styles|animation&style=<id> opens that style's sheet (the assistant, after it saved one). The style is
@@ -352,12 +355,32 @@ function EditorList() {
     );
   }
 
+  if (trash) {
+    return (
+      <div className="flex min-h-dvh flex-col">
+        <AppBar tool="Editor" to="/editor" trail="Trash">
+          <ProjectSwitcher />
+        </AppBar>
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6">
+          <EditorTrashView projectId={project} editable={editable} onChanged={() => void list.refresh()} />
+        </main>
+      </div>
+    );
+  }
+
   const sidebar = <ToolFolderSidebar state={folders} top="All edits" />;
   return (
     <div className="flex min-h-dvh flex-col">
       <AppBar tool="Editor">
         {/* the list is the current project's edits, so the project is picked here too, as in the Workshop */}
         <ProjectSwitcher />
+        {editable && (
+          <Button size="sm" variant="outline" onClick={() => setCleanupOpen(true)}>
+            <Trash2 className="h-4 w-4" />
+            Clean up
+          </Button>
+        )}
+        <TrashLink to="/editor?trash=1" title="Trash" />
         {editable && <EditorDefaultsButton slots={["grade"]} />}
       </AppBar>
       {tabs}
@@ -487,6 +510,7 @@ function EditorList() {
         </main>
       </div>
       <NewEditSheet open={creating} onClose={() => setCreating(false)} start={start} styles={styleList.data} onStyles={styleList.refresh} dropped={dropped} />
+      {editable && <CleanupDialog open={cleanupOpen} onOpenChange={setCleanupOpen} projectId={project} onChanged={() => void list.refresh()} />}
     </div>
   );
 }

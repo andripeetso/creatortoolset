@@ -297,7 +297,7 @@ export function failForDevice(device: string, id: number, why: string): boolean 
 }
 
 /** Days an edit stays in the trash (LIBRARY_TRASH_DAYS, default 14). Read per call (AGENTS: process.env at the point of use). */
-function trashDays(): number {
+export function trashDays(): number {
   const raw = process.env.LIBRARY_TRASH_DAYS;
   const v = raw === undefined || raw.trim() === "" ? NaN : Number(raw);
   return Number.isFinite(v) && v >= 0 ? v : 14;

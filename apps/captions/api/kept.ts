@@ -110,7 +110,9 @@ async function itemsOf(kind: KeptKind, u: Who, stores: Stores): Promise<Item[]> 
     case "enhance":
       return owned(at("enhance"));
     case "editor":
-      return owned(at("editor"), undefined, "edit.json", "createdBy");
+      return owned(at("editor"), (m) => !m.trashedAt, "edit.json", "createdBy");
+    case "editor-trash":
+      return owned(at("editor"), (m) => !!m.trashedAt, "edit.json", "createdBy");
     case "analyzer":
       return owned(at("instagram"));
     case "workshop": {
@@ -178,6 +180,7 @@ async function keepDaysOf(kind: KeptKind): Promise<number | undefined> {
   if (kind === "chat-videos") return 7;
   if (kind === "captions-trash") return (await import("./projects")).PROJECT_TRASH_DAYS;
   if (kind === "review-trash") return (await import("./review")).REVIEW_TRASH_DAYS;
+  if (kind === "editor-trash") return (await import("./editor/worker")).trashDays();
   return undefined;
 }
 
@@ -273,6 +276,11 @@ export async function emptyKept(kind: KeptKind, u: Who, device?: string): Promis
   const listed = (await measure(u)).find((r) => r.kind === kind)?.listed ?? [];
   if (kind === "captions-trash") return (await import("./projects")).emptyProjectTrash(listed.map((i) => i.id));
   if (kind === "review-trash") return (await import("./review")).emptyReviewTrash(listed.map((i) => i.id));
+  if (kind === "editor-trash") {
+    const { purgeEdit } = await import("./editor/store");
+    for (const i of listed) await purgeEdit(i.id);
+    return;
+  }
   if (kind === "exports") return (await import("./exports")).removeFinishedExports(u.username, listed.flatMap((i) => i.paths));
   if (kind === "look-sheets") return (await import("./library/mac-look")).emptyLookSheets(u.username);
   // a chat's pictures and videos are plain files of this account's own folder

@@ -47,13 +47,14 @@ import { voiceApp } from "./voice";
 import { editorChatApp } from "./chat";
 import { cardsApp } from "./cards/routes";
 import { nativeSessionApp } from "./native-session";
+import { editorCleanupApp } from "./cleanup";
 import { clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile } from "./cards/state";
 import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } from "./todo";
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
 import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./style-proposals";
 import { stopEdit } from "./worker";
-import { onEvent } from "../lib/events";
+import { emitEvent, onEvent } from "../lib/events";
 import { readComments, readMeta } from "../review";
 import { inProjectOf, projectOf } from "../lib/project-of";
 import { sharedHere } from "../lib/workshop/workspace";
@@ -492,6 +493,7 @@ editorApp.route("/chat", editorChatApp);
 editorApp.route("/", cardsApp);
 // native Metal editor single round-trip hydration bundle (native-session.ts)
 editorApp.route("/", nativeSessionApp);
+editorApp.route("/", editorCleanupApp);
 
 /** Carry on, for an edit in passes: every drafted version's next pass is queued (and recorded as done); 409 while it is being made, or when no pass is left. */
 editorApp.post("/:id/pass", async (c) => {
@@ -1218,6 +1220,7 @@ editorApp.post("/:id/restore", async (c) => {
   if (!mayRename(user, e, role)) return c.json(NOT_YOURS, 403);
   const { trashedAt: _, ...rest } = e;
   await saveEdit(rest);
+  emitEvent("editor.changed", { edit: e.id });
   return c.json({ ok: true });
 });
 
@@ -1252,5 +1255,6 @@ editorApp.delete("/:id", async (c) => {
   if (!mayRename(r.user, r.e, r.role)) return c.json(NOT_YOURS, 403);
   stopEdit(r.e.id);
   await saveEdit({ ...r.e, trashedAt: Date.now() });
+  emitEvent("editor.changed", { edit: r.e.id });
   return c.json({ ok: true });
 });

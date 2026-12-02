@@ -1,13 +1,57 @@
 import { useEffect, useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router";
-import { ArrowRight, ArrowUpRight, Loader2, RotateCcw, X } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Loader2, RotateCcw, Trash2, X } from "lucide-react";
 import type { AssistantMedia, CutState } from "@contracts/assistant";
+import type { DiscardCutResult } from "@contracts/editor";
 import { usePlayFrom, type Local } from "@/lib/play-here";
 import "@/lib/one-player";
 import { undoable } from "@/lib/undo";
 import type { ReviewView } from "@/lib/review";
 
 type Cut = NonNullable<AssistantMedia["cut"]>;
+
+/** Parse `/editor/<editId>/<variant>` from a cut's editor link. */
+function editorRef(href?: string): { editId: string; variant?: string } | null {
+  if (!href) return null;
+  const m = /^\/editor\/([^/?#]+)(?:\/([^/?#]+))?/.exec(href);
+  return m ? { editId: m[1]!, variant: m[2] } : null;
+}
+
+/** Move a cut's Review video and its Editor edit (or variant, if the edit has siblings) to trash. */
+async function trashCut(cut: Pick<Cut, "asset" | "editor">): Promise<DiscardCutResult | null> {
+  const r = await fetch(`/api/review/assets/${encodeURIComponent(cut.asset)}`, { method: "DELETE" });
+  if (!r.ok && r.status !== 404) {
+    const j = (await r.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(j?.error || "Could not move draft to trash");
+  }
+  const ed = editorRef(cut.editor);
+  if (!ed) return null;
+  const er = await fetch(`/api/editor/${encodeURIComponent(ed.editId)}/discard`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(ed.variant ? { variant: ed.variant } : {}),
+  });
+  return er.ok ? ((await er.json().catch(() => null)) as DiscardCutResult | null) : null;
+}
+
+/** Undo of trashCut: restore the Review video and its Editor edit/variant. */
+async function untrashCut(cut: Pick<Cut, "asset">, discarded: DiscardCutResult | null): Promise<void> {
+  const r = await fetch(`/api/review/trash/${encodeURIComponent(cut.asset)}/restore`, { method: "POST" });
+  if (!r.ok && r.status !== 404) {
+    const j = (await r.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(j?.error || "Could not restore draft");
+  }
+  if (!discarded) return;
+  if (discarded.mode === "edit") {
+    await fetch(`/api/editor/${encodeURIComponent(discarded.editId)}/restore`, { method: "POST" });
+  } else if (discarded.variant) {
+    await fetch(`/api/editor/${encodeURIComponent(discarded.editId)}/versions/${encodeURIComponent(discarded.variant)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trashed: false }),
+    });
+  }
+}
 
 /** Set approval status on that Review video and version. Returns Finals error if any on approve. */
 export async function setCutApproval(cut: Pick<Cut, "asset" | "n">, status: "approved" | "rejected" | "needs_review"): Promise<string | undefined> {
@@ -31,13 +75,14 @@ const btn = "rounded-full px-3 py-1.5 text-center text-xs font-medium transition
 const outline = "whitespace-nowrap border hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]";
 const primary = "bg-[var(--tint)] text-white hover:opacity-90";
 
-/** A ready cut's own buttons: Open in Review, Open in Editor (that version's timeline), a next-pass button when another pass waits, and Reject. Final approval stays in Review. */
+/** A ready cut's own buttons: Open in Review, Open in Editor (that version's timeline), a next-pass button when another pass waits, Reject, and Trash. Final approval stays in Review. */
 function CutButtons({
   media,
   cut,
   state,
   open,
   onReject,
+  onDelete,
   rejecting,
   rejectError,
 }: {
@@ -46,6 +91,7 @@ function CutButtons({
   state?: CutState;
   open: (e: MouseEvent, href: string) => void;
   onReject?: () => void;
+  onDelete?: () => void;
   rejecting: boolean;
   rejectError: string;
 }) {
@@ -92,6 +138,18 @@ function CutButtons({
             <span>Reject</span>
           </button>
         )}
+        {onDelete && state !== "approved" && (
+          <button
+            type="button"
+            disabled={rejecting || passState === "busy"}
+            onClick={onDelete}
+            aria-label="Move to trash"
+            title="Move draft and edit to trash"
+            className={`${btn} shrink-0 flex items-center justify-center border px-2 text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive`}
+          >
+            <Trash2 className="size-3.5 shrink-0" aria-hidden />
+          </button>
+        )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
     </div>
@@ -128,7 +186,7 @@ const COLLAPSED = new Set<CutState>(["replaced", "updating", "rejected", "remove
 
 function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEvent, href: string) => void }) {
   const cut = v.cut!;
-  const [override, setOverride] = useState<"active" | "rejected" | undefined>(undefined);
+  const [override, setOverride] = useState<"active" | "rejected" | "removed" | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -163,6 +221,22 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
       setOverride("active");
       setExpanded(false);
       undoable("restored", () => setCutApproval(cut, "rejected").then(() => setOverride("rejected")));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    const prev = state === "rejected" ? "rejected" : "active";
+    setBusy(true);
+    setError("");
+    try {
+      const discarded = await trashCut(cut);
+      setOverride("removed");
+      setExpanded(false);
+      undoable("moved to trash", () => untrashCut(cut, discarded).then(() => setOverride(prev)));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -223,10 +297,23 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {state === "rejected" && (
-              <button type="button" disabled={busy} onClick={() => void restore()} className={`${chipBtn} inline-flex items-center gap-1`}>
-                <RotateCcw className="size-3 shrink-0" aria-hidden />
-                <span>Restore</span>
-              </button>
+              <>
+                <button type="button" disabled={busy} onClick={() => void restore()} className={`${chipBtn} inline-flex items-center gap-1`}>
+                  <RotateCcw className="size-3 shrink-0" aria-hidden />
+                  <span>Restore</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void remove()}
+                  aria-label="Move to trash"
+                  title="Move draft and edit to trash"
+                  className={`${chipBtn} inline-flex items-center gap-1 hover:border-destructive/50 hover:text-destructive`}
+                >
+                  <Trash2 className="size-3 shrink-0" aria-hidden />
+                  <span>Delete</span>
+                </button>
+              </>
             )}
             {state !== "removed" && (
               <button type="button" onClick={() => setExpanded((x) => !x)} className={chipBtn}>
@@ -276,7 +363,7 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
         )}
         {v.duration ? <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{clock(v.duration)}</span> : null}
       </div>
-      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} rejecting={busy} rejectError={error} />
+      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
     </li>
   );
 }

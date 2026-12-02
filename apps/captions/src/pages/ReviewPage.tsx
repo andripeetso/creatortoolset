@@ -58,6 +58,7 @@ import {
   deleteForever,
   deleteReviewAsset,
   deleteReviewProject,
+  emptyReviewTrash,
   isFinished,
   listReviewAssets,
   listReviewProjects,
@@ -1259,9 +1260,29 @@ function TrashView({ editable, onRestored }: { editable: boolean; onRestored: ()
   return (
     <>
       {error && <p className="mb-4 text-sm text-red-400">{error}</p>}
-      <p className="mb-4 text-sm text-zinc-500">
-        {items.length ? "Videos in the trash are deleted after 30 days." : "No deleted videos"}
-      </p>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm text-zinc-500">
+          {items.length ? "Videos in the trash are deleted after 30 days." : "No deleted videos"}
+        </p>
+        {editable && items.length > 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              void confirmDialog({
+                title: "Empty the trash?",
+                body: `Every video in the trash (${items.length}) is deleted forever.`,
+                ok: "Empty trash",
+                danger: true,
+              }).then((yes) => {
+                if (yes) void run(emptyReviewTrash());
+              });
+            }}
+          >
+            <Trash2 /> Empty trash
+          </Button>
+        )}
+      </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {items.map((a) => (
           <div key={a.id} className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">

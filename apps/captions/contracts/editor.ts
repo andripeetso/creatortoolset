@@ -683,3 +683,39 @@ export interface EditFeedback {
 /** Notes one edit keeps, and the characters of each. */
 export const EDIT_FEEDBACK_MAX = 60;
 export const EDIT_FEEDBACK_TEXT_MAX = 4000;
+
+/** Why an edit stands out in Editor's cleanup view (abandoned categories sort first). */
+export type CleanupReason = "rejected" | "failed" | "stopped" | "no_draft" | "review" | "approved";
+
+export interface CleanupEdit {
+  id: string;
+  name: string;
+  updatedAt: number;
+  /** Disk bytes in the edit folder itself. */
+  bytes: number;
+  /** Disk bytes in its filed Review asset folders. */
+  reviewBytes: number;
+  reason: CleanupReason;
+  reviewIds: string[];
+  running?: true;
+}
+
+export interface CleanupView {
+  items: CleanupEdit[];
+  trash: { count: number; bytes: number };
+}
+
+export interface TrashedEdit {
+  id: string;
+  name: string;
+  trashedAt: number;
+  bytes: number;
+  versionCount: number;
+}
+
+export interface DiscardCutResult {
+  mode: "edit" | "variant";
+  editId: string;
+  variant?: string;
+}
+
