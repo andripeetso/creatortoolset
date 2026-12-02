@@ -14,7 +14,7 @@ import { readHere } from "./shoots";
 import { organizeOnProbe } from "./organize";
 import { tagSoundType } from "./sfx-type";
 import { settleSoundKind } from "./sound-kind";
-import { kindOf, mimeOf, modifiedOf, recordVersion } from "./routes";
+import { fileDuplicate, kindOf, mimeOf, modifiedOf, recordVersion } from "./routes";
 import { deviceOf } from "../lib/devices";
 import { rootAt } from "../lib/storage";
 import { confirmPlaces, OWN } from "./places";
@@ -23,7 +23,7 @@ import { readerOf } from "./reader";
 import { assetRef, canSee } from "./sources";
 import { hostsProxies, type Blur } from "../../contracts/library";
 import { mayLeave } from "./upload-gate";
-import { showHidden } from "./trash";
+import { showHidden, UNUSABLE_TRASH_SQL } from "./trash";
 
 /**
  * A file indexed where it is on the person's Mac, for a server that is not on that Mac (the Mac app's Media Library
@@ -205,7 +205,12 @@ export const dropMacFrames = async (versionId: string) => {
  * upload's too, or the same path and size; the caller's computer then has it here: a place, places.ts), else the new
  * asset, ready at once with its pictures, its description queued when the library has that on.
  */
-export async function indexOnMac(libraryId: string, by: string, x: OnMacIndex): Promise<{ assetId: string; versionId: string } | { duplicateOf: string } | { duplicate: true }> {
+export async function indexOnMac(
+  libraryId: string,
+  by: string,
+  x: OnMacIndex,
+  opts?: { reportTrashed?: boolean },
+): Promise<{ assetId: string; versionId: string } | { duplicateOf: string; filed?: true } | { duplicate: true; trashed?: true }> {
   const d = libraryDb();
   // the computer the file is on, when it is the caller's: the file's root from its disks, and its place
   const device = x.device ? deviceOf(x.device) : undefined;
@@ -214,11 +219,12 @@ export async function indexOnMac(libraryId: string, by: string, x: OnMacIndex): 
     .prepare(
       `SELECT a.id, v.id AS version, a.trashed_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id
        WHERE a.library_id = ? AND (v.sha256 = ? OR v.sha256 = ? OR v.full_sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.mac_path = ? AND v.bytes = ?))
+         ${opts?.reportTrashed ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
        ORDER BY a.trashed_at IS NOT NULL LIMIT 1`,
     )
     .get(libraryId, `mac:${x.quick}`, x.sha256 ?? "-", x.sha256 ?? "-", x.quick, x.size, x.path, x.size) as { id: string; version: string; trashed_at: number | null } | undefined;
-  // in the trash: it stays there (Restore brings it back), never a new clip, and its id is not shown
-  if (dup?.trashed_at) return { duplicate: true };
+  // in the trash (and usable): it stays there (Restore brings it back), never a new clip, and its id is not shown
+  if (dup?.trashed_at) return opts?.reportTrashed ? { duplicate: true, trashed: true } : { duplicate: true };
   if (dup) {
     // a clip the caller may not see is never named: no id, no place (the id alone would say it is there)
     const viewer = await readerOf(by, libraryId);
@@ -226,7 +232,7 @@ export async function indexOnMac(libraryId: string, by: string, x: OnMacIndex): 
     if (mine) await confirmPlaces(libraryId, viewer, mine, [{ versionId: dup.version, path: x.path, quick: x.quick }]);
     // a file outside the folders left out (route and indexForDevice refuse those): one hidden while it waited is here after all
     showHidden(dup.id);
-    return { duplicateOf: dup.id };
+    return fileDuplicate(libraryId, by, dup.id, dup.version, x.collectionId);
   }
   const at = mine && rootAt(x.path, mine.report?.machine?.disks);
   const versionId = randomUUID();

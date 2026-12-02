@@ -12,12 +12,12 @@ import { freeBytes, sha256File } from "../lib/uploads";
 import { addRole, ensureLibrary, givenLibrary, librariesHere, libraryChanged, libraryRole } from "./access";
 import { blobs, blursFaces, libraryDb, type ProxyAnswer } from "./db";
 import { enqueueJob, folderWalks, takingClips, watchedFolders } from "./jobs";
-import { kindOf, recordVersion } from "./routes";
+import { fileDuplicate, kindOf, recordVersion } from "./routes";
 import { copyFilesOn, keptOut, knownCopy, leftOutFor, librariesOf, mediaFoldersOf, mediaForLibrary, settleLeft, settleSilent, useOf } from "./report";
 import { sendLater, sendsFromComputer } from "./derived";
 import { indexOnMac } from "./on-mac";
 import { pointSource } from "./locate";
-import { showHidden } from "./trash";
+import { showHidden, UNUSABLE_TRASH_SQL } from "./trash";
 import { blurAtIntake, uploadFor } from "./upload-gate";
 import { findUser, type SessionUser } from "../users";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
@@ -362,12 +362,18 @@ function serial<T>(libraryId: string, job: () => Promise<T>): Promise<T> {
  * A file into the library once: one already taken at this size and mtime gives its version again (null when it was
  * never taken), anything else is ingested and remembered in `watch_seen`. `fresh` = whether it was ingested now.
  */
-export function takeFile(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null }, file: string, size: number, mtime: number): Promise<{ versionId: string | null; fresh: boolean }> {
+export function takeFile(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean }, file: string, size: number, mtime: number): Promise<{ versionId: string | null; fresh: boolean }> {
   return serial(libraryId, async () => {
     const seen = db().prepare("SELECT size, mtime, version_id FROM watch_seen WHERE library_id = ? AND path = ?").get(libraryId, file) as
       | { size: number; mtime: number; version_id: string | null }
       | undefined;
-    if (seen && seen.size === size && seen.mtime === mtime) return { versionId: seen.version_id, fresh: false };
+    if (seen && seen.size === size && seen.mtime === mtime) {
+      const brokenTrash =
+        f.skipBrokenTrash &&
+        seen.version_id &&
+        db().prepare(`SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND ${UNUSABLE_TRASH_SQL}`).get(seen.version_id);
+      if (!brokenTrash) return { versionId: seen.version_id, fresh: false };
+    }
     const versionId = await ingest(libraryId, f, file, size, seen?.version_id ?? null);
     db()
       .prepare(
@@ -466,7 +472,7 @@ watchApp.post("/import-folder", async (c) => {
           const trashed = db()
             .prepare(
               `SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-               WHERE a.library_id = ? AND a.trashed_at IS NOT NULL AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (? IN (v.mac_path, v.from_path) AND v.bytes = ?)) LIMIT 1`,
+               WHERE a.library_id = ? AND a.trashed_at IS NOT NULL AND NOT ${UNUSABLE_TRASH_SQL} AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (? IN (v.mac_path, v.from_path) AND v.bytes = ?)) LIMIT 1`,
             )
             .get(libraryId, `mac:${f.quick}`, f.quick, f.size, f.path, f.size);
           if (trashed) {
@@ -483,15 +489,18 @@ watchApp.post("/import-folder", async (c) => {
             blur,
           });
           const versionId = "versionId" in r ? r.versionId : currentOf(r.duplicateOf);
+          if ("duplicateOf" in r) await fileDuplicate(libraryId, user.username, r.duplicateOf, versionId, collectionId);
           imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
         } else {
-          const r = await indexOnMac(libraryId, user.username, { ...f, device: res.device, collectionId, blur });
+          const r = await indexOnMac(libraryId, user.username, { ...f, device: res.device, collectionId, blur }, { reportTrashed: true });
           if ("versionId" in r) imported.push({ file: f.path, versionId: r.versionId });
           else if ("duplicateOf" in r) {
             const versionId = currentOf(r.duplicateOf);
             imported.push(versionId ? { file: f.path, versionId } : { file: f.path, error: "Already in the Media Library" });
-          } else {
+          } else if ("trashed" in r && r.trashed) {
             imported.push({ file: f.path, error: "In the trash in the Media Library: restore it there to use it" });
+          } else {
+            imported.push({ file: f.path, error: "Already in the Media Library" });
           }
         }
       } catch (e) {
@@ -779,7 +788,7 @@ async function ingestCopy(libraryId: string, f: WatchFolder & { copyTo?: string 
 }
 
 /** One file into the library: a new asset, or version n+1 of the asset this path made before. Returns the version id. */
-async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null }, file: string, size: number, priorVersion: string | null): Promise<string> {
+async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean }, file: string, size: number, priorVersion: string | null): Promise<string> {
   if (f.mode === "reference" && f.copyTo) return ingestCopy(libraryId, f, file, size, priorVersion);
   await mkdir(stagingDir(), { recursive: true });
   const staged = path.join(stagingDir(), `watch-${randomUUID()}`);
@@ -798,6 +807,7 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
       .prepare(
         `SELECT v.id, v.asset_id, v.state, v.source_key, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id
          WHERE a.library_id = ? AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?))
+           ${f.skipBrokenTrash ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
          ORDER BY a.trashed_at IS NOT NULL, v.state = 'missing' DESC, v.created_at LIMIT 1`,
       )
       .get(libraryId, sha256, quick, size) as { id: string; asset_id: string; state: string; source_key: string; source_path: string | null } | undefined;

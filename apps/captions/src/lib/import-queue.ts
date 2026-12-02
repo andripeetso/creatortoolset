@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { kindOf } from "@contracts/library";
-import { audioOf, checkUpload, getEstimate, uploadFile } from "@/lib/library";
+import { audioOf, changeFolderItems, checkUpload, getEstimate, uploadFile } from "@/lib/library";
 import { quickPrint, shapeOf } from "@/lib/onMac";
 import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, pathOnMac } from "@/lib/thisMac";
 import { going } from "@/pages/library/Placeholders";
@@ -140,6 +140,13 @@ export function cancelImports(keys: number[]): void {
   useImportQueue.setState((s) => ({ items: s.items.map((u) => (keys.includes(u.key) && going(u) ? { ...u, status: "cancelled", error: undefined } : u)) }));
 }
 
+/** Dismiss: removes finished/failed items from the queue (e.g. a completed duplicate notice or failed card). */
+export function dismissImports(keys: number[]): void {
+  if (!keys.length) return;
+  const drop = new Set(keys);
+  useImportQueue.setState((s) => ({ items: s.items.filter((u) => !drop.has(u.key)) }));
+}
+
 async function send(u: QueueItem, retry = false): Promise<void> {
   if (cancelled.has(u.key) && !retry) return;
   // on its way already (Retry pressed twice)
@@ -159,7 +166,27 @@ async function send(u: QueueItem, retry = false): Promise<void> {
         : null
       : await gates.server(() => alreadyThere(lib, u.file, () => ctl.signal.aborted || patch(u.key, { status: "checking", error: undefined })).catch(() => null));
     ctl.signal.throwIfAborted();
-    if (dup) return patch(u.key, { status: "duplicate", sent: u.file.size, error: undefined, assetId: dup });
+    if (dup) {
+      if (u.folderId) {
+        const added = await gates.server(() =>
+          changeFolderItems(lib, u.folderId!, [dup], true).then(
+            (x) => x.added ?? 0,
+            (e) => {
+              const code = (e as { code?: string }).code;
+              if (code === "not_found" || code === "conflict") return 0;
+              throw e;
+            },
+          ),
+        );
+        ctl.signal.throwIfAborted();
+        if (added > 0) {
+          patch(u.key, { status: "added", sent: u.file.size, error: undefined, assetId: dup });
+          for (const fn of landed) fn(lib, u.folderId);
+          return;
+        }
+      }
+      return patch(u.key, { status: "duplicate", sent: u.file.size, error: undefined, assetId: dup });
+    }
     // copied into the library's folder on this Mac first (the Mac app does it), then taken in from there
     if (u.copyTo && here) {
       const from = here;
@@ -172,12 +199,19 @@ async function send(u: QueueItem, retry = false): Promise<void> {
       patch(u.key, { status: "uploading", sent: 0, error: undefined });
       return uploadFile(lib, u.file, (sent, inPlace) => patch(u.key, { sent, inPlace }), u.folderId, at, { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload });
     });
-    patch(u.key, r.duplicateOf || r.duplicate ? { status: "duplicate", sent: u.file.size, assetId: r.duplicateOf ?? undefined } : { status: "added", sent: u.file.size, assetId: r.assetId });
+    patch(
+      u.key,
+      r.filed && r.duplicateOf
+        ? { status: "added", sent: u.file.size, assetId: r.duplicateOf }
+        : r.duplicateOf || r.duplicate
+          ? { status: "duplicate", sent: u.file.size, assetId: r.duplicateOf ?? undefined }
+          : { status: "added", sent: u.file.size, assetId: r.assetId },
+    );
     for (const fn of landed) fn(lib, u.folderId);
   } catch (e) {
     if (ctl.signal.aborted) {
       if (mine()) patch(u.key, { status: "cancelled", error: undefined });
-    } else patch(u.key, { status: "failed", error: message(e), final: ["too_large", "not_uploaded"].includes((e as { code?: string }).code ?? "") });
+    } else patch(u.key, { status: "failed", error: message(e), final: ["too_large", "not_uploaded", "in_trash"].includes((e as { code?: string }).code ?? "") });
   } finally {
     if (mine()) controllers.delete(u.key);
   }

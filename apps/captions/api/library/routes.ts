@@ -222,17 +222,7 @@ export function recordVersion(
   ).run(o.versionId, assetId, n, o.sourceKey, o.sourcePath ?? null, o.size, o.sha256, mimeOf(o.filename), o.by, now, o.fromPath ?? null, o.fromDevice ?? null, o.origin ?? null, o.modifiedAt ?? null);
   if (o.blurredOf) d.prepare("UPDATE asset_versions SET blurred_of = ? WHERE id = ?").run(o.blurredOf, o.versionId);
   d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(o.versionId, assetId);
-  if (o.collectionId && d.prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(o.collectionId, o.libraryId)) {
-    d.prepare(
-      `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
-       SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
-    ).run(o.collectionId, assetId, o.by, o.collectionId);
-  }
-  const roll = o.collectionId ? rollFolder(d, o.libraryId, o.collectionId) : null; // uploaded into the A-roll folder: filed as A-roll
-  if (roll) fileRoll(d, assetId, roll);
-  // uploaded into Finals (a project's final, AddFinalDialog): finished from the start, never footage in the Media Library
-  else if (o.collectionId && d.prepare("SELECT 1 FROM collections WHERE id = ? AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals'").get(o.collectionId))
-    fileRoll(d, assetId, "none");
+  fileInCollection(d, o.libraryId, assetId, o.collectionId, o.by);
   indexAsset(d, assetId);
   enqueueJob(d, o.libraryId, o.versionId, "probe", o.by);
   // the library's copies take it as soon as the caller's transaction is in (copies.ts)
@@ -240,6 +230,36 @@ export function recordVersion(
   // a blurred copy joined the clip: an original the server held for it (held.ts) goes, once the transaction is in
   if (o.blurredOf) setImmediate(() => void settleHeldOf(assetId).catch((e: unknown) => console.error("[library] a held file:", e)));
   return assetId;
+}
+
+/**
+ * Places `assetId` into `collectionId` (a manual folder, A-roll/B-roll smart folder, or Finals) when dropped or added
+ * there, clearing any prior folder_out/by_ai flag. Returns true when it newly added the clip to that folder or changed its roll.
+ */
+export function fileInCollection(d: DatabaseSync, libraryId: string, assetId: string, collectionId: string | null | undefined, by: string): boolean {
+  if (!collectionId) return false;
+  let changed = false;
+  if (d.prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(collectionId, libraryId)) {
+    const ins = d
+      .prepare(
+        `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
+         SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
+      )
+      .run(collectionId, assetId, by, collectionId);
+    d.prepare("UPDATE collection_items SET by_ai = 0 WHERE collection_id = ? AND asset_id = ?").run(collectionId, assetId);
+    d.prepare("DELETE FROM folder_out WHERE collection_id = ? AND asset_id = ?").run(collectionId, assetId);
+    if (ins.changes) changed = true;
+  }
+  const roll = rollFolder(d, libraryId, collectionId);
+  if (roll) {
+    const before = (d.prepare("SELECT roll FROM assets WHERE id = ?").get(assetId) as { roll: string | null } | undefined)?.roll;
+    fileRoll(d, assetId, roll);
+    const after = (d.prepare("SELECT roll FROM assets WHERE id = ?").get(assetId) as { roll: string | null } | undefined)?.roll;
+    if (after === roll && before !== roll) changed = true;
+  } else if (d.prepare("SELECT 1 FROM collections WHERE id = ? AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals'").get(collectionId)) {
+    fileRoll(d, assetId, "none");
+  }
+  return changed;
 }
 
 /**
@@ -517,6 +537,18 @@ function duplicateOf(row: UploadRow, sha256: string): { id: string; current: str
     .get(row.library_id, sha256, sha256, made?.quick ?? null, made?.proxy?.size ?? row.size) as { id: string; current: string | null } | undefined;
 }
 
+/** When a duplicate is dropped into a folder, file it there only if the caller may edit folders and write this clip. */
+export async function fileDuplicate(libraryId: string, by: string, assetId: string, versionId: string | null | undefined, collectionId: string | null | undefined): Promise<{ duplicateOf: string; filed?: true }> {
+  if (collectionId) {
+    const vid = versionId ?? (db().prepare("SELECT current_version_id AS v FROM assets WHERE id = ?").get(assetId) as { v: string | null } | undefined)?.v;
+    if (vid && (await mayWrite(by, libraryId, assetId, vid)) && fileInCollection(db(), libraryId, assetId, collectionId, by)) {
+      libraryChanged(libraryId);
+      return { duplicateOf: assetId, filed: true };
+    }
+  }
+  return { duplicateOf: assetId };
+}
+
 /**
  * After the version of an upload with what the phone made was recorded (its probe job held back): files the card picture,
  * the quick fingerprint and, for a 720p copy, the original's probe (derived.ts recordMade). Whatever fails here, the
@@ -663,7 +695,7 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     await store.delete(key); // not metered yet, so no usage to take back
     db().prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(dup.current, row.id);
     uploadDone(row.id, dup.current);
-    return c.json({ duplicateOf: dup.id });
+    return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
   }
   meter(row.library_id, row.size); // the bytes went to the bucket around blobs.put, so the usage is counted here
   const d = db();
@@ -788,7 +820,7 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
     typeof body.quick === "string" && /^[0-9a-f]{64}$/.test(body.quick) && sendsFromComputer(libraryId, filename, collection, blur)
   ) {
     const r = sendLater(libraryId, user.username, { filename, size, fromPath: from, device: sender.id, quick: body.quick, collectionId: collection, blur, proxy: proxyAsked(body.proxy) });
-    return c.json("versionId" in r ? { ...r, sent: true } : r);
+    return c.json("versionId" in r ? { ...r, sent: true } : await fileDuplicate(libraryId, user.username, r.duplicateOf, null, collection));
   }
   // what the phone made of the file itself (derived.ts Made): only to a library this server files it for
   const made = await parseMade(body);
@@ -904,7 +936,7 @@ libraryApp.post("/:id/in-place", async (c) => {
   if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(collectionId, libraryId)) {
     return c.json({ error: "Not found", code: "not_found" }, 404);
   }
-  const folder = { path: path.dirname(real), mode: "reference" as const, collectionId, addedBy: user.username, blur: blurAtIntake(user.username, libraryId, body.blur, collectionId), proxy: proxyAsked(body.proxy) };
+  const folder = { path: path.dirname(real), mode: "reference" as const, collectionId, addedBy: user.username, blur: blurAtIntake(user.username, libraryId, body.blur, collectionId), proxy: proxyAsked(body.proxy), skipBrokenTrash: true };
   const taking = takeFile(libraryId, folder, real, s.size, Math.floor(s.mtimeMs));
   taking.catch((e) => console.error("[library] in place:", real, e instanceof Error ? e.message : e));
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -920,10 +952,10 @@ libraryApp.post("/:id/in-place", async (c) => {
         .get(got.versionId) as { source_path: string | null; id: string; trashed_at: number | null } | undefined)
     : undefined;
   if (!v) return c.json({ error: "Could not add the file", code: "conflict" }, 409);
-  if (v.trashed_at) return c.json({ error: "In the trash in the Media Library: restore it there to use it", code: "conflict" }, 409);
+  if (v.trashed_at) return c.json({ error: "In the trash in the Media Library: restore it there to use it", code: "in_trash" }, 409);
   // this very file, taken now (or by the call this one asks again for); anything else was in the library already
   if (v.source_path === real && (got.fresh || body.again === true)) return c.json({ assetId: v.id, versionId: got.versionId });
-  return c.json({ duplicateOf: v.id });
+  return c.json(await fileDuplicate(libraryId, user.username, v.id, got.versionId, collectionId));
 });
 
 /**
@@ -956,10 +988,12 @@ libraryApp.post("/:id/on-mac", async (c) => {
     if (!col) return c.json({ error: "Not found", code: "not_found" }, 404);
     if (col.kind !== "manual" && !rollFolder(db(), libraryId, x.collectionId)) return c.json({ error: "Clips cannot be moved into a saved search", code: "conflict" }, 409);
   }
-  const made = await indexOnMac(libraryId, user.username, x);
+  const made = await indexOnMac(libraryId, user.username, x, { reportTrashed: true });
+  if ("trashed" in made && made.trashed) return c.json({ error: "In the trash in the Media Library: restore it there to use it", code: "in_trash" }, 409);
   // a final kept as filmed with nobody asked (blurAtIntake): until then it waited for Face Blur, whose answer sent it on.
   // With no such wait it follows Upload now (derived.ts followUpload), or it stayed on that Mac and no phone or link played it
   if (blursFaces(libraryId) && x.blur === "no" && raw?.blur == null && "versionId" in made) followUpload(made.versionId);
+  if ("versionId" in made) libraryChanged(libraryId);
   return c.json(made);
 });
 
@@ -1092,7 +1126,7 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
       await rm(row.staging_path, { force: true });
       db().prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(dup.current, row.id);
       uploadDone(row.id, dup.current);
-      return c.json({ duplicateOf: dup.id });
+      return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
     }
     const versionId = randomUUID();
     // a file to blur is held (held.ts): recorded as on a computer, with no file in the library's store, so nothing here
@@ -1150,7 +1184,7 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
       await rm(row.staging_path, { force: true });
       db().prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(copy.current, row.id);
       uploadDone(row.id, copy.current);
-      return c.json({ duplicateOf: copy.id });
+      return c.json(await fileDuplicate(row.library_id, row.created_by, copy.id, copy.current, row.collection_id));
     }
     await fileMade(row, versionId, hold);
     uploadDone(row.id, versionId);

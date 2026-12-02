@@ -40,6 +40,9 @@ export function trashHeld(assetId: string, now = Date.now()): string | null {
   return shared ? "behind a share link" : null;
 }
 
+/** SQL predicate for a trashed version that failed or never finished uploading/processing (never usable via Restore). */
+export const UNUSABLE_TRASH_SQL = "(a.trashed_at IS NOT NULL AND (v.state = 'failed' OR (v.source_key LIKE 'mac:%' AND v.state <> 'ready')))";
+
 /** A clip found again outside a folder left out (the same file added, uploaded or read where it is): shown again where it
  *  was hidden while it waited (report.ts hideLeft). */
 export const showHidden = (assetId: string) =>

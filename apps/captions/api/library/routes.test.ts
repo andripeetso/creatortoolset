@@ -360,7 +360,15 @@ describe("library: a file added where it is (picked in the Mac app on its own se
     libraryDb().prepare("UPDATE assets SET trashed_at = ? WHERE id = ?").run(Date.now(), assetId);
     const r = await add({ path: moved, size: 3000 });
     expect(r.status).toBe(409);
-    expect(await read(r)).toMatchObject({ error: expect.stringMatching(/trash/) });
+    expect(await read(r)).toMatchObject({ error: expect.stringMatching(/trash/), code: "in_trash" });
+
+    // a failed trashed version is unusable via Restore: re-dropping creates a fresh clip instead of returning 409
+    libraryDb().prepare("UPDATE asset_versions SET state = 'failed' WHERE id = ?").run(versionId);
+    const retry = await add({ path: moved, size: 3000 });
+    expect(retry.status).toBe(200);
+    const fresh = (await read(retry)) as { assetId?: string; versionId?: string };
+    expect(fresh.assetId).toBeTruthy();
+    expect(fresh.assetId).not.toBe(assetId);
   });
 });
 
@@ -466,5 +474,27 @@ describe("upload races and failures", () => {
     expect((await writing).status).toBe(204);
     expect((await cancel()).status).toBe(204);
     expect(existsSync(staged)).toBe(false);
+  });
+});
+
+describe("filing duplicates into folders (fileDuplicate / fileInCollection)", () => {
+  it("only files a duplicate when the caller has folder write permission (mayWrite) and never falsely reports filed for a photo in A-roll", async () => {
+    const { fileDuplicate, fileInCollection } = await import("./routes");
+    const d = libraryDb();
+    d.prepare("INSERT INTO collections (id, library_id, name, kind, created_at) VALUES ('col_dup_test', 'lib_a', 'Folder', 'manual', 0)").run();
+    d.prepare("INSERT INTO collections (id, library_id, name, kind, rule, created_at) VALUES ('col_aroll_test', 'lib_a', 'A-roll', 'smart', '{\"roll\":\"a\"}', 0)").run();
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_dup_img', 'lib_a', 'image', 'Photo', 'v_dup_img', 'owner-a', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_dup_img', 'a_dup_img', 1, 'k_img', 10, 's_img', 'ready', 'owner-a', 0)").run();
+
+    // non-owner (no libraryRole / mayWrite) cannot file an existing clip into a manual folder
+    expect(await fileDuplicate("lib_a", "stranger", "a_dup_img", "v_dup_img", "col_dup_test")).toEqual({ duplicateOf: "a_dup_img" });
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = 'col_dup_test' AND asset_id = 'a_dup_img'").get()).toBeUndefined();
+
+    // owner can file it once, then a second drop does not report filed
+    expect(await fileDuplicate("lib_a", "owner-a", "a_dup_img", "v_dup_img", "col_dup_test")).toEqual({ duplicateOf: "a_dup_img", filed: true });
+    expect(await fileDuplicate("lib_a", "owner-a", "a_dup_img", "v_dup_img", "col_dup_test")).toEqual({ duplicateOf: "a_dup_img" });
+
+    // dropping a photo into A-roll is skipped by fileRoll and must not falsely return true
+    expect(fileInCollection(d, "lib_a", "a_dup_img", "col_aroll_test", "owner-a")).toBe(false);
   });
 });

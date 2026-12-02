@@ -75,6 +75,47 @@ describe("POST /api/library/:id/on-mac", () => {
     expect(moved.duplicateOf).toBe(again.duplicateOf);
   });
 
+  it("files an existing live clip into the dropped manual folder and reports filed once", async () => {
+    const d = libraryDb();
+    d.prepare("INSERT INTO collections (id, library_id, name, kind, created_at) VALUES ('col_drop', 'lib_a', 'Christmas', 'manual', 0)").run();
+    const first = (await (await post({ ...clip, collectionId: "col_drop" })).json()) as { duplicateOf?: string; filed?: boolean };
+    expect(first.duplicateOf).toBeTruthy();
+    expect(first.filed).toBe(true);
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = 'col_drop' AND asset_id = ?").get(first.duplicateOf!)).toBeTruthy();
+    // dropping into the same folder again does not report filed
+    const second = (await (await post({ ...clip, collectionId: "col_drop" })).json()) as { duplicateOf?: string; filed?: boolean };
+    expect(second.duplicateOf).toBe(first.duplicateOf);
+    expect(second.filed).toBeUndefined();
+  });
+
+  it("returns 409 in_trash when a usable matching clip is in the library's Trash", async () => {
+    const d = libraryDb();
+    const trashedClip = { ...clip, name: "trashed.mp4", path: "/Volumes/Tiny Drive/FOOTAGE/trashed.mp4", quick: "d".repeat(64) };
+    const created = (await (await post(trashedClip)).json()) as { assetId: string };
+    d.prepare("UPDATE assets SET trashed_at = ? WHERE id = ?").run(Date.now(), created.assetId);
+    const res = await post(trashedClip);
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error?: string; code?: string };
+    expect(body.code).toBe("in_trash");
+    expect(body.error).toMatch(/trash/i);
+  });
+
+  it("ignores a failed or unprocessed sendLater clip in Trash so re-dropping creates a fresh clip in the target folder", async () => {
+    const d = libraryDb();
+    const q = "e".repeat(64);
+    const pathOnDisk = "/Volumes/Tiny Drive/FOOTAGE/failed-send.mp4";
+    // simulate a sendLater clip that never finished uploading (state = 'processing', source_key = 'mac:...') and was deleted to Trash
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES ('a_broken_trash', 'lib_a', 'video', 'failed-send', 'v_broken_trash', 'owner-a', 0, ?)").run(Date.now());
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, quick, mac_path, state, created_by, created_at) VALUES ('v_broken_trash', 'a_broken_trash', 1, 'mac:v_broken_trash', ?, ?, ?, ?, 'processing', 'owner-a', 0)").run(clip.size, `mac:${q}`, q, pathOnDisk);
+    const res = await post({ ...clip, name: "failed-send.mp4", path: pathOnDisk, quick: q, collectionId: "col_drop" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { assetId?: string; versionId?: string };
+    expect(body.assetId).toBeTruthy();
+    expect(body.assetId).not.toBe("a_broken_trash");
+    expect(body.versionId).toBeTruthy();
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = 'col_drop' AND asset_id = ?").get(body.assetId!)).toBeTruthy();
+  });
+
   it("is refused to someone who isn't in the library", async () => {
     expect((await post({ ...clip, quick: "c".repeat(64) }, "stranger")).status).toBe(404);
   });

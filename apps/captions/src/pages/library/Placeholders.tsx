@@ -35,7 +35,7 @@ export const placeholderShown = (u: Upload, onPage: (assetId: string) => boolean
   going(u) || u.status === "failed" || (u.status === "added" && !!u.assetId && !onPage(u.assetId));
 
 /** `gallery`: the Gallery's cell (its name on the picture, `wide` two cells); else the clip card's frame with the name under it. */
-export function PlaceholderTile({ upload: u, onRetry, onCancel, gallery, wide }: { upload: Upload; onRetry: () => void; onCancel: () => void; gallery?: boolean; wide?: boolean }) {
+export function PlaceholderTile({ upload: u, onRetry, onCancel, onDismiss, gallery, wide }: { upload: Upload; onRetry: () => void; onCancel: () => void; onDismiss?: () => void; gallery?: boolean; wide?: boolean }) {
   const failed = u.status === "failed";
   // the copy's bytes show how far it is; the other steps run the bar without a length
   const part = u.status === "copying" || (u.status === "uploading" && !u.inPlace) ? u.sent / Math.max(1, u.file.size) : null;
@@ -61,10 +61,13 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, gallery, wide }:
         {done(u) && <Check aria-label="Added" className="absolute left-2 top-2 h-4 w-4 text-emerald-500" />}
         {failed && <AlertCircle aria-label="Not added" className="absolute left-2 top-2 h-4 w-4 text-red-500" />}
         {failed && (
-          <div className="absolute inset-0 flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-            <Button size="sm" variant="secondary" onClick={onRetry}>
-              Retry
-            </Button>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-2 text-center">
+            {u.error && <span className="line-clamp-3 text-[11px] font-medium leading-tight text-red-400">{u.error}</span>}
+            {!u.final && (
+              <Button size="sm" variant="secondary" onClick={onRetry}>
+                Retry
+              </Button>
+            )}
           </div>
         )}
         {(going(u) || failed) && (
@@ -75,7 +78,8 @@ export function PlaceholderTile({ upload: u, onRetry, onCancel, gallery, wide }:
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              {failed && <DropdownMenuItem onSelect={onRetry}>Retry</DropdownMenuItem>}
+              {failed && !u.final && <DropdownMenuItem onSelect={onRetry}>Retry</DropdownMenuItem>}
+              {failed && onDismiss && <DropdownMenuItem onSelect={onDismiss}>Dismiss</DropdownMenuItem>}
               {going(u) && <DropdownMenuItem onSelect={onCancel}>Cancel</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>
@@ -112,3 +116,32 @@ export function ImportSummary({ line, onCancelAll }: { line: string; onCancelAll
     </div>
   );
 }
+
+/** After a drop finishes: why anything didn't land (skipped duplicates or errors). Null while going or when all landed. */
+export function outcomeLine(uploads: readonly Upload[], inFolder = false): string | null {
+  const batch = uploads.filter((u) => u.status !== "cancelled");
+  if (batch.some(going)) return null;
+  const failed = batch.filter((u) => u.status === "failed");
+  const dups = batch.filter((u) => u.status === "duplicate");
+  if (!failed.length && !dups.length) return null;
+  const parts: string[] = [];
+  if (failed.length) {
+    const label = `${failed.length.toLocaleString()} ${failed.length === 1 ? "clip" : "clips"} not added`;
+    const reasons = new Set(failed.map((u) => u.error?.trim()).filter(Boolean));
+    parts.push(reasons.size === 1 ? `${label} — ${[...reasons][0]}` : label);
+  }
+  if (dups.length) {
+    parts.push(`${dups.length.toLocaleString()} ${dups.length === 1 ? "file" : "files"} already ${inFolder ? "in this folder" : "in the library"}`);
+  }
+  return parts.join(" · ");
+}
+
+export function ImportOutcome({ line, error, onDismiss }: { line: string; error?: boolean; onDismiss: () => void }) {
+  return (
+    <div role={error ? "alert" : "status"} className={cn("flex items-center gap-3 text-xs", error ? "text-red-500 dark:text-red-400" : "text-zinc-500")}>
+      <span>{line}</span>
+      <button type="button" className="underline-offset-4 hover:underline" onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
+  );

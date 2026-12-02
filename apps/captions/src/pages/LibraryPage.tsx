@@ -1093,17 +1093,20 @@ export default function LibraryPage() {
   const tabbed = view === "gallery" && tabs.some((t) => t.active);
   // a drop's files as cards (./library/Placeholders.tsx), first in the folder they were dropped in, until each clip's own card is here
   const onPage = (id: string) => shown.some((a) => a.id === id);
-  const pending = trash || narrowed ? [] : uploads.filter((u) => placeholderShown(u, onPage) && (u.folderId ?? null) === (into ?? null));
+  const folderUploads = trash || narrowed ? [] : uploads.filter((u) => (u.folderId ?? null) === (into ?? null));
+  const pending = folderUploads.filter((u) => placeholderShown(u, onPage));
   // the folders above the clips, where the clips are not in the same grid (the Gallery, photos)
   const folderCards = shownFolders.length > 0 && <FolderGrid size="small" columns={columns}>{shownFolders.map((c) => <FolderCard key={c.id} {...folderProps(c)} covers={(c.covers ?? []).map((src) => ({ src }))} lines={c.sounds} />)}</FolderGrid>;
-  const placeholders = pending.map((u) => <PlaceholderTile key={`up-${u.key}`} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} />);
+  const placeholders = pending.map((u) => <PlaceholderTile key={`up-${u.key}`} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} onDismiss={() => dismissImports([u.key])} />);
   // in the Gallery each takes its clip's cell: the file's own shape once read, the library's usual one before
   const usual = commonAspect(shown);
   const galleryLead = pending.map((u) => {
     const wide = placeholderWide(u, usual);
-    return { key: `up-${u.key}`, wide, node: <PlaceholderTile gallery wide={wide} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} /> };
+    return { key: `up-${u.key}`, wide, node: <PlaceholderTile gallery wide={wide} upload={u} onRetry={() => retryImport(u.key)} onCancel={() => cancelImports([u.key])} onDismiss={() => dismissImports([u.key])} /> };
   });
   const importLine = summaryLine(uploads, queue.startedAt, Date.now(), queue.usd);
+  const importOutcome = outcomeLine(folderUploads, !!into);
+  const importFailed = folderUploads.some((u) => u.status === "failed");
   const tile = (a: AssetCard) => (
     <ClipPick key={a.id} picked={picks.picked.has(a.id)} onPick={pickOf(a)} menu={menuFor(a)}>
       <AssetTile asset={a} onOpen={() => openClip(a)} drag={dragOf(a)} ownShape={kind === "image"} />
@@ -1345,6 +1348,13 @@ export default function LibraryPage() {
                   </p>
                 )}
                 {importLine ? <ImportSummary line={importLine} onCancelAll={() => cancelImports(uploads.filter(going).map((u) => u.key))} /> : <LibraryProgressBar libraryId={library.id} />}
+                {!importLine && importOutcome && (
+                  <ImportOutcome
+                    line={importOutcome}
+                    error={importFailed}
+                    onDismiss={() => dismissImports(folderUploads.filter((u) => u.status === "failed" || u.status === "duplicate").map((u) => u.key))}
+                  />
+                )}
                 {!firstScreen && !settling && <CantRead {...waitingFolders} />}
                 {statusOpen && !readOnly && (
                   <LibraryStatusDialog

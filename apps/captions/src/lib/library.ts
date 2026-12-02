@@ -399,6 +399,8 @@ export const pieceVersions = (pieces: Piece[]): string[] => pieces.flatMap((p) =
 export interface UploadResult {
   assetId?: string;
   duplicateOf?: string;
+  /** already in the library, and placed into the folder it was dropped in */
+  filed?: true;
   /** already in the library, as a clip this account may not see (no id) */
   duplicate?: true;
 }
@@ -498,10 +500,10 @@ export async function uploadFile(
       ...blurAsked(opts.asFilmed, opts.askBlur, opts.proxy),
     }),
     signal,
-  }).then((r) => json<{ id: string; offset: number; chunkSize: number; direct?: { partSize: number; urls: string[] }; sent?: true; assetId?: string; duplicateOf?: string }>(r));
+  }).then((r) => json<{ id: string; offset: number; chunkSize: number; direct?: { partSize: number; urls: string[] }; sent?: true; assetId?: string; duplicateOf?: string; filed?: true }>(r));
   if (init.sent || init.duplicateOf) {
     onProgress(file.size);
-    return init.duplicateOf ? { duplicateOf: init.duplicateOf } : { assetId: init.assetId! };
+    return init.duplicateOf ? { duplicateOf: init.duplicateOf, ...(init.filed ? { filed: true as const } : {}) } : { assetId: init.assetId! };
   }
   const url = `/api/library/uploads/${init.id}`;
   // cancelled: the server drops what it has (DELETE), so nothing picks it up again. A chunk the server is still

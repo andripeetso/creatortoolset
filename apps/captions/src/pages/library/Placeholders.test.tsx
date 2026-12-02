@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PlaceholderTile, commonAspect, placeholderShown, placeholderWide, summaryLine } from "./Placeholders";
+import { ImportOutcome, PlaceholderTile, commonAspect, outcomeLine, placeholderShown, placeholderWide, summaryLine } from "./Placeholders";
 import type { Upload } from "./Uploads";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -62,12 +62,35 @@ describe("the cards of a drop", () => {
     expect(host!.querySelector('[aria-label="Added"]')).not.toBeNull();
   });
 
-  it("a failed card has its red mark and Retry", () => {
+  it("a failed card shows its error visibly with Retry, except when refused for good (final)", () => {
     const retry = vi.fn();
     const el = mount(<PlaceholderTile upload={up(1, "failed", { error: "The share went away" })} onRetry={retry} onCancel={() => {}} />);
     expect(el.querySelector('[aria-label="Not added"]')).not.toBeNull();
+    expect(el.textContent).toContain("The share went away");
     act(() => [...el.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
     expect(retry).toHaveBeenCalledTimes(1);
+    act(() => root!.render(<PlaceholderTile upload={up(1, "failed", { error: "In the trash", final: true })} onRetry={retry} onCancel={() => {}} />));
+    expect(el.textContent).toContain("In the trash");
+    expect([...el.querySelectorAll("button")].find((b) => b.textContent === "Retry")).toBeUndefined();
+  });
+});
+
+describe("the post-drop outcome line", () => {
+  it("is hidden while going or when everything landed, and explains duplicates and failures once done", () => {
+    expect(outcomeLine([up(1, "uploading"), up(2, "duplicate")], true)).toBeNull();
+    expect(outcomeLine([up(1, "added")], true)).toBeNull();
+    expect(outcomeLine([up(1, "duplicate"), up(2, "duplicate")], true)).toBe("2 files already in this folder");
+    expect(outcomeLine([up(1, "duplicate")], false)).toBe("1 file already in the library");
+    expect(outcomeLine([up(1, "failed", { error: "In the trash" }), up(2, "failed", { error: "In the trash" })], true)).toBe("2 clips not added — In the trash");
+    expect(outcomeLine([up(1, "failed", { error: "Too large" }), up(2, "failed", { error: "In the trash" }), up(3, "duplicate")], true)).toBe("2 clips not added · 1 file already in this folder");
+  });
+
+  it("renders ImportOutcome with Dismiss", () => {
+    const dismiss = vi.fn();
+    const el = mount(<ImportOutcome line="2 files already in this folder" onDismiss={dismiss} />);
+    expect(el.textContent).toContain("2 files already in this folder");
+    act(() => el.querySelector("button")!.click());
+    expect(dismiss).toHaveBeenCalledTimes(1);
   });
 });
 
