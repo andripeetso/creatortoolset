@@ -1,4 +1,4 @@
-import { hostsOriginals, hostsProxies, PICTURE_FILE, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
+import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
 import { importHash, importThumb, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
 
 /**
@@ -69,13 +69,14 @@ export async function shapeOf(file: File, ms = 5000): Promise<number | null> {
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(new Error("timed out")), ms);
   try {
-    if (file.type.startsWith("image/") || /\.(jpe?g|png|heic|webp|gif|tiff?)$/i.test(file.name)) {
+    const kind = kindOf(file.name);
+    if (file.type.startsWith("image/") || kind === "image") {
       const img = new Image();
       img.src = url;
       await Promise.race([img.decode(), new Promise((_, no) => stop.signal.addEventListener("abort", no, { once: true }))]);
       return img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : null;
     }
-    if (file.type.startsWith("audio/") || /\.(mp3|m4a|wav|aac|ogg|opus|flac)$/i.test(file.name)) return null;
+    if (file.type.startsWith("audio/") || kind === "audio") return null;
     const el = document.createElement("video");
     el.muted = true;
     el.preload = "metadata";
@@ -146,9 +147,10 @@ export async function readIndex(file: File | MacFile, signal?: AbortSignal, path
   const url = file instanceof File ? URL.createObjectURL(file) : file.url;
   const type = file instanceof File ? file.type : "";
   try {
+    const kind = kindOf(file.name);
     // a picture: the window's own decode, else the Mac's (HEIC, RAW); none from either is listed with no picture, and its card says so
-    if (type.startsWith("image/") || PICTURE_FILE.test(file.name)) return (await pictureIndex(file, url, path)) ?? { frames: [] };
-    const audio = type.startsWith("audio/") || /\.(mp3|m4a|wav|aac|ogg|opus|flac)$/i.test(file.name);
+    if (type.startsWith("image/") || kind === "image") return (await pictureIndex(file, url, path)) ?? { frames: [] };
+    const audio = type.startsWith("audio/") || kind === "audio";
     const el = document.createElement(audio ? "audio" : "video") as HTMLVideoElement;
     el.muted = true;
     el.preload = "auto";
@@ -216,19 +218,20 @@ export const deviceHere = async () => ((await thisMacBridge()?.postMessage("stat
  * the file's blur answer is no (contracts Blur). `askBlur`: Blur faces ticked for this import where the library doesn't blur:
  * its answer is yes.
  */
-export async function indexOnMac(libraryId: string, file: File | MacFile, path: string, collectionId?: string, signal?: AbortSignal, blur = false, asFilmed = false, askBlur = false, proxy?: "yes" | "no", workspace?: string): Promise<{ assetId?: string; duplicateOf?: string; duplicate?: true }> {
+export async function indexOnMac(libraryId: string, file: File | MacFile, path: string, collectionId?: string, signal?: AbortSignal, blur = false, asFilmed = false, askBlur = false, proxy?: "yes" | "no", workspace?: string, upload?: "no"): Promise<{ assetId?: string; duplicateOf?: string; duplicate?: true }> {
+  const needsBlur = blur && kindOf(file.name) !== "audio";
   const [quick, read, device, sha256] = await Promise.all([
     file instanceof File ? quickPrint(file) : file.quick,
     readIndex(file, signal, path),
     deviceHere(),
-    blur ? importHash([path]).then((h) => h[path]) : undefined,
+    needsBlur ? importHash([path]).then((h) => h[path]) : undefined,
   ]);
   signal?.throwIfAborted();
-  const index = blur ? { ...read, thumb: undefined, sprite: undefined } : read;
+  const index = needsBlur ? { ...read, thumb: undefined, sprite: undefined } : read;
   const r = await fetch(`/api/library/${libraryId}/on-mac`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
-    body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...index, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}) }),
+    body: JSON.stringify({ name: file.name, path, size: file.size, quick, device, collectionId, ...index, ...(file instanceof File ? { modified: file.lastModified } : {}), ...(sha256 ? { sha256 } : {}), ...(asFilmed ? { blur: false } : askBlur ? { blur: true } : {}), ...(proxy ? { proxy } : {}), ...(upload ? { upload } : {}) }),
     signal,
   });
   const body = (await r.json().catch(() => ({}))) as { assetId?: string; duplicateOf?: string; duplicate?: true; error?: string };
@@ -241,7 +244,7 @@ export async function indexOnMac(libraryId: string, file: File | MacFile, path: 
  * this Mac sends its proxy, and the file too for "all" (the server's send job). { assetId } or { duplicateOf }.
  */
 export async function addFromMac(libraryId: string, file: File | MacFile, path: string, collectionId: string | undefined, upload: LibraryUpload, blur = false, asFilmed = false, workspace?: string): Promise<{ assetId?: string; duplicateOf?: string }> {
-  const skipSend = (blur && !asFilmed) || (!hostsOriginals(upload) && PICTURE_FILE.test(file.name));
+  const skipSend = (blur && !asFilmed) || (!hostsOriginals(upload) && kindOf(file.name) === "image") || RAW_FILE.test(file.name);
   const fromDevice = !skipSend && (hostsOriginals(upload) || hostsProxies(upload)) ? await deviceHere() : undefined;
   if (fromDevice) {
     const r = await fetch(`/api/library/${libraryId}/uploads`, {

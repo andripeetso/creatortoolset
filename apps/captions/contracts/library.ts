@@ -165,8 +165,8 @@ export interface SearchQuery {
   orientation?: "vertical" | "horizontal";
   /** the asker's own computer (`?device=`, the Mac app's id on this server): cards on it get `here` */
   device?: string;
-  /** where the clips are (`?location=`): `here` = on the asker's computer (its file or proxy, or a clip it keeps offline, `versions`); `server` = a copy the server holds (its source is not a computer's). None: all. A saved search's old `here: true` reads as `here` (savedQuery) */
-  location?: "here" | "server";
+  /** where the clips are (`?location=`): `here` = on this computer; `here-only` = only on this computer (not on server); `server` = on server; `server-only` = only on server (not on this computer). None: all. A saved search's old `here: true` reads as `here` (savedQuery) */
+  location?: "here" | "here-only" | "server" | "server-only";
   /** only clips that computer last found gone (`?missing=1`, api/library/places.ts): not where they were, their disk there */
   missing?: true;
   /** only clips with every one of these tags (`?tag=a,b`) */
@@ -1162,5 +1162,6 @@ export function failedWords(step: string, error: string): string {
   if (step === "thumb") return "Could not make the picture";
   if (step === "wave") return "Could not read the sound";
   if (step === "proxy") return "Could not make the proxy";
+  if (step === "send") return "Could not upload the file";
   return "Could not prepare the file";
 }

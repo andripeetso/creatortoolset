@@ -13,7 +13,7 @@ import { pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useWorkspace } from "@/lib/workspace";
 import { faceBlurOn } from "@/pages/library/face-blur";
 import { useImportQuestion, type ImportLook } from "@/pages/library/Import";
-import { importOptions, type ImportChoice, type Processing } from "@/pages/library/ImportChoices";
+import { fileLooks, importOptions, type ImportChoice, type Processing } from "@/pages/library/ImportChoices";
 import { readDropped } from "@/pages/library/LibraryDrop";
 import { summaryLine } from "@/pages/library/Placeholders";
 
@@ -69,13 +69,32 @@ export async function readyVersion(libraryId: string, key: number, alive: () => 
 
 export interface PreparedIngest {
   look: ImportLook;
-  outside: { files: File[]; rows: string[]; readGiven: boolean; count: number };
+  outside: { files: File[]; rows: string[]; readGiven: boolean; count: number; copyFolder?: string; cameraCard?: boolean; outsidePaths?: string[] };
   /** Initial toggle state shown to the user (proxy auto-enabled if any clip needs a proxy). */
   start: Processing;
   /** The library's own defaults, used by importOptions so explicit overrides are preserved. */
   libraryStart: Processing;
   blurOffered: boolean;
+  proxyOffered: boolean;
   refusedReason: string | null;
+}
+
+/** Processing defaults and which ticks apply for the files chosen in Step 1 of the AI Editor ingest funnel. */
+export function ingestProcessing(
+  entries: Pick<LocalEntry, "fileName" | "playable">[],
+  library: Pick<LibrarySummary, "settings" | "mayKeepAsFilmed"> | null,
+  canBlur: boolean,
+): { start: Processing; libraryStart: Processing; blurOffered: boolean; proxyOffered: boolean } {
+  const looks = entries.map((e) => fileLooks({ name: e.fileName }));
+  const libraryBlurs = !!library?.settings.blurFaces;
+  const libraryDefaultProxy = !!library && makesProxies(library.settings);
+  const needsProxy = entries.some((e, i) => !e.playable && looks[i]!.video);
+  return {
+    start: { blur: libraryBlurs, proxy: libraryDefaultProxy || needsProxy },
+    libraryStart: { blur: libraryBlurs, proxy: libraryDefaultProxy },
+    blurOffered: canBlur && (!libraryBlurs || !!library?.mayKeepAsFilmed) && looks.some((l) => l.visual),
+    proxyOffered: looks.some((l) => l.video),
+  };
 }
 
 /**
@@ -219,12 +238,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
 
   /** Step 2 setup: inspects selected local files for copy/in-place location and library processing defaults. */
   const prepareIngest = async (entries: LocalEntry[]): Promise<PreparedIngest> => {
-    const libraryBlurs = !!library?.settings.blurFaces;
-    const libraryDefaultProxy = !!library && makesProxies(library.settings);
-    const needsProxy = entries.some((e) => !e.playable);
-    const start: Processing = { blur: libraryBlurs, proxy: libraryDefaultProxy || needsProxy };
-    const libraryStart: Processing = { blur: libraryBlurs, proxy: libraryDefaultProxy };
-    const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed);
+    const { start, libraryStart, blurOffered, proxyOffered } = ingestProcessing(entries, library, faceBlur && !!thisMacBridge());
     const refusedReason = !library
       ? "Needs a Media Library before processing files."
       : addRefused(library)
@@ -238,7 +252,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     }
     const look = await importQ.prepare(files, paths.size ? paths : undefined);
     const outside = await importQ.outside(look, files);
-    return { look, outside, start, libraryStart, blurOffered, refusedReason };
+    return { look, outside, start, libraryStart, blurOffered, proxyOffered, refusedReason };
   };
 
   /** Step 3 execution: queues selected local files through the real Media Library import queue. */
@@ -250,7 +264,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
     const attached = entries.filter((e): e is LocalEntry & { file: File } => !!e.file);
     if (!attached.length) return new Map();
     const files = attached.map((e) => e.file);
-    const copies = await importQ.answer(prepared.look, prepared.outside, choice.copy);
+    const copies = await importQ.answer(prepared.look, prepared.outside, choice.copy, choice.copyFolder);
     if (!copies) return null;
 
     const sent = library.settings ? uploadSent(library.settings) : "none";
@@ -263,6 +277,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
       macRemote,
       onMac,
       hostsOriginals: hostsOriginals(sent),
+      readOnly: library.readOnly,
     });
 
     addImports(files, {

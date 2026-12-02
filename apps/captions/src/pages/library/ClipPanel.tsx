@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ChevronDown, Clapperboard, Clock, Copy, Download, FileText, FolderInput, FolderOpen, Images, Link2, MoreHorizontal, Pencil, RotateCcw, RotateCw, ScanFace, Share2, Trash2, X } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
-import { LIBRARY_WORDS, NEEDS, type AssetCard, type AssetDetail, type SearchHit, type SimilarMatch, type TagCount } from "@contracts/library";
+import { failedWords, LIBRARY_WORDS, NEEDS, type AssetCard, type AssetDetail, type SearchHit, type SimilarMatch, type TagCount } from "@contracts/library";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -13,7 +13,7 @@ import { useWorkspace } from "@/lib/workspace";
 import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur";
 import { clipHref } from "./folders";
 import { fmtBytes } from "@/lib/exports";
-import { alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
+import { alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
 import { placeLine } from "@/lib/wording";
@@ -470,6 +470,32 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
           )}
         </div>
       )}
+      {(() => {
+        const sendJob = detail?.jobs.find((j) => j.kind === "send" && j.state === "failed");
+        const failedSend = detail ? !!sendJob : a.failed?.step === "send";
+        if (!failedSend) return null;
+        const err = detail ? sendJob?.error : a.failed?.error;
+        return (
+          <div className="flex items-center justify-between gap-2 text-xs text-amber-500">
+            <span>{failedWords("send", err ?? "")}</span>
+            {!fixed && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7"
+                onClick={() =>
+                  void retryUpload(libraryId, a.id).then(
+                    () => setReread((n) => n + 1),
+                    (e: unknown) => onError(message(e)),
+                  )
+                }
+              >
+                Retry
+              </Button>
+            )}
+          </div>
+        );
+      })()}
       <TagEditor libraryId={libraryId} asset={a} readOnly={fixed} onSaved={saved} onError={onError} />
       {!placeWord && a.state === "missing" && (
         <p className="text-xs text-zinc-400">

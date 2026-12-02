@@ -9,7 +9,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { createCollection, deleteCollection } from "@/lib/library";
 import { undoable } from "@/lib/undo";
-import { confirmDialog } from "@/lib/dialogs";
 import { setFolderRule, suggestWays } from "./api";
 
 /**
@@ -259,7 +258,6 @@ export function FolderSettingsDialog({
     if (ruleShown && wanted !== (folder.rule ?? null)) changes.rule = wanted;
     if (blur !== undefined && blurs !== blur) changes.blur = blurs;
     if (offline !== undefined && keeps !== offline) changes.offline = keeps;
-    if (changes.blur === false && !(await confirmDialog({ title: "Turn off Blur faces?", body: "Clips in this folder will not be blurred. Faces will show in previews and to your team.", ok: "Turn off" }))) return;
     setBusy(true);
     try {
       if (Object.keys(changes).length > 0) await onSave(folder, changes);

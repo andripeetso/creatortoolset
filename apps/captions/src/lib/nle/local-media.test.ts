@@ -23,9 +23,14 @@ describe("local-media helpers", () => {
     expect(canUseCtLocal("/Users/tiny/Movies/a.mov")).toBe(true);
     expect(canUseCtLocal("/Users/tiny/Movies/a.mp4")).toBe(true);
     expect(canUseCtLocal("/Users/tiny/Movies/a.png")).toBe(true);
-    expect(canUseCtLocal("/Users/tiny/Movies/a.webm")).toBe(false);
-    expect(canUseCtLocal("/Users/tiny/Movies/a.mkv")).toBe(false);
-    expect(canUseCtLocal("/Users/tiny/Movies/a.ogg")).toBe(false);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.webm")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.mkv")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.avi")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.aac")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.ogg")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.opus")).toBe(true);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.mts")).toBe(false);
+    expect(canUseCtLocal("/Users/tiny/Movies/a.wmv")).toBe(false);
     expect(canUseCtLocal(undefined)).toBe(false);
     expect(stripExtension("/Users/tiny/clip 01.final.mov")).toBe("clip 01.final");
   });
@@ -37,7 +42,7 @@ describe("local-media helpers", () => {
     })());
     const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const probe = vi.fn(async (f: Pick<File, "name" | "type">) =>
-      f.name.endsWith(".mkv")
+      f.name.endsWith(".mts")
         ? { seconds: 5, w: 1920, h: 1080, sound: true, playable: false }
         : f.name.endsWith(".png")
           ? { seconds: 5, w: 1080, h: 1920, sound: false, playable: true }
@@ -65,9 +70,9 @@ describe("local-media helpers", () => {
     const e1Again = await reg.register(f1, "/Users/tiny/take1.mp4", 30);
     expect(e1Again.key).toBe(e1.key);
 
-    // .mkv is not in Mac ctlocal allowlist -> falls back to blob:, and unplayable codec gets calm why message
-    const f2 = new File(["b"], "screen.mkv", { type: "video/x-matroska", lastModified: 200 });
-    const e2 = await reg.register(f2, "/Users/tiny/screen.mkv", 30);
+    // .mts is not in Mac ctlocal allowlist -> falls back to blob:, and unplayable codec gets calm why message
+    const f2 = new File(["b"], "camera.mts", { type: "video/mp2t", lastModified: 200 });
+    const e2 = await reg.register(f2, "/Users/tiny/camera.mts", 30);
     expect(e2.blobUrl).toBe("blob:test-1");
     expect(reg.urlFor(e2.key)).toEqual({
       url: "",

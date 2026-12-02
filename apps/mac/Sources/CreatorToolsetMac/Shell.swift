@@ -337,6 +337,7 @@ final class Shell: NSObject, ObservableObject {
             case "connect.link": Task { done(self.thisMacState(problem: await self.setReach(true))) }
             case "connect.unlink": Task { done(self.thisMacState(problem: await self.setReach(false))) }
             case "folder": done(self.chooseFolder())
+            case "folder:copy": done(self.chooseFolder(copy: true))
             // Settings → Folders' "This Mac" on a server it isn't on yet (a press): paired, the AI left as it is
             case "pair": Task { if !self.pairedHere { try? await self.pairThisMac() }; self.syncRunners(); done(self.thisMacState()) }
             case "files": done(pickedFilesReply(self.pickedFiles, here: self.runsHere && self.server != nil))

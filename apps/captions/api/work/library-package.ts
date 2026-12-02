@@ -433,6 +433,16 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
   const send = job.kind === "send" && (hostsOriginals(upload) || hostsProxies(upload));
   const asked = fileProxy(r.id);
   const proxyOn = asked !== "no" && (asked === "yes" || (!keepsOnlyOriginals(r.library_id) && librarySetting(r.library_id, "proxy")));
+  const parsedProbe = r.probe ? (JSON.parse(r.probe) as Record<string, unknown>) : undefined;
+  const realProbe = parsedProbe && parsedProbe.vcodec !== "mac" && Boolean(parsedProbe.format || parsedProbe.vcodec || parsedProbe.acodec) ? parsedProbe : undefined;
+  const have: NonNullable<LibraryPackage["have"]> = send
+    ? [
+        ...(libraryDb().prepare("SELECT kind FROM derivatives WHERE version_id = ?").all(r.id) as { kind: string }[])
+          .map((x) => x.kind)
+          .filter((k): k is NonNullable<LibraryPackage["have"]>[number] => ["proxy", "thumb", "wave", "sprite", "fingerprint"].includes(k)),
+        ...(r.sha256 && !r.sha256.startsWith("mac:") ? (["sha256"] as const) : []),
+      ]
+    : [];
   return {
     v: WORK_V,
     job: { id: job.id, kind: job.kind, versionId: r.id, libraryId: r.library_id, actor: job.actor ?? d.owner, ...(job.claim_id ? { claim: job.claim_id } : {}) },
@@ -442,11 +452,12 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
       return p ? [p] : [];
     }),
     ...(READS_ORIGINAL.includes(job.kind) && !r.source_key.startsWith("mac:") && (job.kind === "proxy" || job.kind === "probe" || !r.proxy) ? { original: { bytes: r.bytes } } : {}),
-    ...(r.probe && job.kind !== "send" ? { probe: JSON.parse(r.probe) as Record<string, unknown> } : {}),
+    ...(job.kind !== "send" ? (parsedProbe ? { probe: parsedProbe } : {}) : realProbe ? { probe: realProbe } : {}),
     ...(job.kind === "transcribe" ? { audio: keySound(job.actor, r.id) ?? "wav" } : {}),
     ...(send
       ? {
           partBytes: PART_BYTES,
+          ...(have.length ? { have } : {}),
           // older workers read only "proxies" | "all": Originals only is sent as "all" with no proxy (UNIFIED-PRD §4.2, E9)
           upload: hostsProxies(upload) && !hostsOriginals(upload) ? "proxies" : "all",
           // the add's own answer (db.ts fileProxy): Skip processing makes none, Generate proxies one; else the switch.
@@ -458,8 +469,8 @@ function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof
             .get(r.id, ...Object.values(SOUNDS).map((s) => s.tag)),
         }
       : {}),
-    // a proxy job encodes at the library's Proxy quality (media/proxy.ts makeProxy)
-    ...(job.kind === "proxy" ? { proxy: { cloud: false, on: false, quality: libraryProxyQuality(r.library_id) } } : {}),
+    // a proxy job encodes at the library's Proxy quality (media/proxy.ts makeProxy) and sends big proxies in parts too
+    ...(job.kind === "proxy" ? { partBytes: PART_BYTES, proxy: { cloud: false, on: false, quality: libraryProxyQuality(r.library_id) } } : {}),
     // the server hosts no proxies (Upload off, or Originals only): a proxy is made here and kept in this computer's
     // cache, never sent (cache.ts keepProxy); the editor plays it from there
     ...(job.kind === "proxy" && keepsProxy(upload) ? { keepProxy: true } : {}),
@@ -612,6 +623,7 @@ export async function acceptLibraryFile(
   const before = mayReceive(kind, into, "computer", { sender, ...(must ? { proof: { sha256: declared ?? "" } } : {}) });
   if (!before.ok) return before;
   const cap = name === "original" ? (r?.bytes ?? 0) : name === "proxy" ? FILE_MAX : SMALL_MAX;
+  if (part && part.size > cap) return false;
   await mkdir(incoming(jobId), { recursive: true });
   const out = path.join(incoming(jobId), name);
   // a part goes on the end of what came before it, and only there: a part out of order fails the send, which tries again
@@ -627,12 +639,18 @@ export async function acceptLibraryFile(
     },
   });
   try {
-    await pipeline(body, capped(cap - at), tally, createWriteStream(out, { flags: at > 0 ? "a" : "w" }));
+    await pipeline(body, capped((part ? part.size : cap) - at), tally, createWriteStream(out, { flags: at > 0 ? "a" : "w" }));
   } catch {
     await rm(out, { force: true });
     return false;
   }
-  if (part && at + bytes < part.size) return true; // more parts to come: the checks below are of the whole file
+  if (part) {
+    if (bytes === 0 || at + bytes > part.size) {
+      await rm(out, { force: true });
+      return false;
+    }
+    if (at + bytes < part.size) return true; // more parts to come: the checks below are of the whole file
+  }
   const got = at > 0 ? await sha256File(out) : hash.digest("hex");
   bytes += at;
   const allowLarger = name === "proxy" && mayBeLargerProxy(r);
@@ -695,8 +713,11 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
          ON CONFLICT (version_id, device, kind, folder_id) DO UPDATE SET state = 'verified', checked_at = excluded.checked_at`,
       ).run(job.version_id!, deviceId, now, now);
     }
-    await recordDerived(job.version_id!, { files, ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
+    const keepSource = job.kind === "send" && r.unsent?.file === "original";
+    const skipProxy = job.kind === "send" && r.unsent?.file === "proxy";
+    await recordDerived(job.version_id!, { files, ...(keepSource ? { keepSource } : {}), ...(skipProxy ? { skipProxy } : {}), ...(probe ? { probe } : {}), ...(fingerprint ? { fingerprint } : {}), ...(sha256 ? { sha256 } : {}), ...(quick ? { quick } : {}) }, job.actor);
     if (files.thumb) wakePictures();
+    sortAfter(job);
     // what was made is filed and the clip is ready; only its upload failed: the send is tried again after its wait, and
     // a last failed try leaves the clip ready with the reason on the job (never "failed", which says the file is unreadable)
     if (job.kind === "send" && r.unsent) {
@@ -705,7 +726,6 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
       return "done";
     }
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);
-    sortAfter(job);
     return "done";
   } catch (e) {
     // no AI for it: parked, as the server's own run parks it; a usage limit or a busy AI waits, never fails (library/worker.ts)
@@ -735,7 +755,9 @@ function failLibrary(job: JobRow, error: string): true {
   void rm(incoming(job.id), { recursive: true, force: true }); // what it sent (a description's stills): not kept past the try
   finishJob(db, job.id, false, error, Date.now(), "jobs", job.claim_id);
   const after = db.prepare("SELECT state FROM jobs WHERE id = ?").get(job.id) as { state: string } | undefined; // gone when the clip was removed meanwhile
-  if (after?.state === "failed" && (job.kind === "send" || job.kind === "proxy")) db.prepare("UPDATE asset_versions SET state = 'failed' WHERE id = ?").run(job.version_id);
+  if (after?.state === "failed" && (job.kind === "send" || job.kind === "proxy")) {
+    db.prepare(`UPDATE asset_versions SET state = 'failed' WHERE id = ?${job.kind === "send" ? " AND state != 'ready'" : ""}`).run(job.version_id);
+  }
   libraryChanged(job.library_id);
   return true;
 }

@@ -4,15 +4,17 @@ import { AlertCircle, Check, CheckCircle2, Film, Image as ImageIcon, Loader2, Mu
 import { LIBRARY_WORDS, type LibrarySummary } from "@contracts/library";
 import { hasLocalSources, type TimelineSource } from "@contracts/editor";
 import type { NleControl } from "@/components/nle/NleEditor";
+import { folderName } from "@/components/LibraryProcessing";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { confirmDialog } from "@/lib/dialogs";
 import { cancelImports, useImportQueue, type QueueItem } from "@/lib/import-queue";
 import type { LocalEntry } from "@/lib/nle/local-media";
 import type { NleTimeline } from "@/lib/nle/model";
 import { localSourcesSummary, relinkTimelineSource, removeUnusedSources, type LocalUsage } from "@/lib/nle/relink";
+import { thisMacBridge } from "@/lib/thisMac";
+import { pickCopyFolder, releaseCopyFolder, type PickedCopyFolder } from "@/pages/library/Import";
 import type { ImportChoice } from "@/pages/library/ImportChoices";
 import { dropOf, readyVersion, type PreparedIngest } from "./DraftFiles";
 
@@ -116,6 +118,8 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   const [blur, setBlur] = useState(false);
   const [proxy, setProxy] = useState(false);
   const [where, setWhere] = useState<"copy" | "here">("copy");
+  const [pickedFolder, setPickedFolder] = useState<PickedCopyFolder | undefined>(undefined);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [saveAfter, setSaveAfter] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -124,6 +128,8 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
   const [finalizing, setFinalizing] = useState<FinalizingState>("idle");
   const finalizedRef = useRef(false);
   const aliveRef = useRef(true);
+  const pickedFolderRef = useRef<PickedCopyFolder | undefined>(undefined);
+  pickedFolderRef.current = pickedFolder;
   const cancelledKeysRef = useRef<Set<string>>(new Set());
   const attachKeyRef = useRef<string | null>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
@@ -133,6 +139,10 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      if (pickedFolderRef.current) {
+        releaseCopyFolder(pickedFolderRef.current);
+        pickedFolderRef.current = undefined;
+      }
     };
   }, []);
 
@@ -230,6 +240,8 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
       setBlur(prep.start.blur);
       setProxy(prep.start.proxy);
       setWhere("copy");
+      setPickedFolder(undefined);
+      setFolderError(null);
       setSaveAfter(true);
       setStep(2);
     } finally {
@@ -310,25 +322,45 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
     await finishRowWithVersion(localKey, versionId);
   };
 
+  const releasePickedFolder = () => {
+    if (pickedFolderRef.current) {
+      releaseCopyFolder(pickedFolderRef.current);
+      pickedFolderRef.current = undefined;
+    }
+    setPickedFolder(undefined);
+    setFolderError(null);
+  };
+
+  const handlePickCopyFolder = async () => {
+    if (!prepared) return;
+    setFolderError(null);
+    const res = await pickCopyFolder(prepared.outside.outsidePaths);
+    if (!res || !aliveRef.current) return;
+    if ("error" in res) {
+      setFolderError(res.error);
+      return;
+    }
+    if (pickedFolder && pickedFolder.path !== res.path) releaseCopyFolder(pickedFolder);
+    setPickedFolder(res);
+    setWhere("copy");
+  };
+
   const startProcessing = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting || !prepared || !library || prepared.refusedReason) return;
     setSubmitting(true);
     try {
-      if (
-        prepared.start.blur &&
-        !blur &&
-        !(await confirmDialog({
-          title: "Turn off Blur faces?",
-          body: "These files will not be blurred. Faces will show in previews and to the team.",
-          ok: "Turn off",
-        }))
-      ) {
-        return;
-      }
       if (!aliveRef.current) return;
+      const copy = where === "copy";
+      const chosen = copy ? pickedFolder : undefined;
+      if (!copy && pickedFolder) releasePickedFolder();
+      // once handed to queueIngest/copyTarget, copyTarget owns any failure rollback
+      if (chosen) {
+        pickedFolderRef.current = undefined;
+        setPickedFolder(undefined);
+      }
       const entries = selectedEntries.flatMap(({ entry }) => (entry?.file ? [entry] : []));
-      const keyMap = await queueIngest(entries, prepared, { blur, proxy, copy: where === "copy" });
+      const keyMap = await queueIngest(entries, prepared, { blur, proxy, copy, ...(chosen ? { copyFolder: chosen } : {}) });
       if (!keyMap || !aliveRef.current) return;
 
       const initialRows: ProcessRow[] = entries.flatMap((entry) => {
@@ -470,15 +502,25 @@ function FunnelBody(props: LocalIngestFunnelProps & { timeline: NleTimeline }) {
               blur={blur}
               proxy={proxy}
               where={where}
+              pickedFolder={pickedFolder?.path}
+              folderError={folderError}
+              canPickFolder={!prepared.outside.copyFolder && !!thisMacBridge()}
               willSave={willSave}
               mustSave={mustSave}
               submitting={submitting}
               onBlurChange={setBlur}
               onProxyChange={setProxy}
               onWhereChange={setWhere}
+              onPickCopyFolder={() => void handlePickCopyFolder()}
               onSaveAfterChange={(v) => !mustSave && setSaveAfter(v)}
-              onBack={() => setStep(1)}
-              onCancel={onClose}
+              onBack={() => {
+                releasePickedFolder();
+                setStep(1);
+              }}
+              onCancel={() => {
+                releasePickedFolder();
+                onClose();
+              }}
               onSubmit={(e) => void startProcessing(e)}
             />
           )}
@@ -731,12 +773,16 @@ function SetupOptionsStep({
   blur,
   proxy,
   where,
+  pickedFolder,
+  folderError,
+  canPickFolder,
   willSave,
   mustSave,
   submitting,
   onBlurChange,
   onProxyChange,
   onWhereChange,
+  onPickCopyFolder,
   onSaveAfterChange,
   onBack,
   onCancel,
@@ -749,17 +795,27 @@ function SetupOptionsStep({
   blur: boolean;
   proxy: boolean;
   where: "copy" | "here";
+  pickedFolder?: string;
+  folderError?: string | null;
+  canPickFolder: boolean;
   willSave: boolean;
   mustSave: boolean;
   submitting: boolean;
   onBlurChange: (checked: boolean) => void;
   onProxyChange: (checked: boolean) => void;
   onWhereChange: (where: "copy" | "here") => void;
+  onPickCopyFolder: () => void;
   onSaveAfterChange: (checked: boolean) => void;
   onBack: () => void;
   onCancel: () => void;
   onSubmit: (e: FormEvent) => void;
 }) {
+  const targetFolder = prepared.outside.copyFolder ?? pickedFolder;
+  const copyLine = targetFolder
+    ? `Copied once into ${folderName(targetFolder)}/Imports.`
+    : canPickFolder
+      ? "Choose a Media folder to copy into."
+      : "Copied once into your Media folder.";
   return (
     <form onSubmit={onSubmit} className="flex flex-col gap-4">
       {prepared.refusedReason ? (
@@ -777,34 +833,38 @@ function SetupOptionsStep({
         </div>
       )}
 
-      <div className="flex flex-col gap-2.5">
-        <div className="text-xs font-medium text-zinc-400">Processing</div>
-        <div role="group" aria-label="Processing" className="flex flex-col gap-3">
-          {prepared.blurOffered && (
-            <div className="flex items-start gap-2.5 text-sm">
-              <Checkbox id="funnel-blur" checked={blur} onCheckedChange={(v) => onBlurChange(v === true)} className="mt-0.5" />
-              <span className="flex flex-col gap-0.5">
-                <label htmlFor="funnel-blur" className="font-medium">
-                  {LIBRARY_WORDS.blurFaces.label}
-                </label>
-                <span className="text-xs text-zinc-500">{LIBRARY_WORDS.blurFaces.tip}</span>
-                <Link to="/settings/blur-faces" className="w-fit text-xs text-violet-500 hover:underline">
-                  Face Blur settings
-                </Link>
-              </span>
-            </div>
-          )}
-          <div className="flex items-start gap-2.5 text-sm">
-            <Checkbox id="funnel-proxy" checked={proxy} onCheckedChange={(v) => onProxyChange(v === true)} className="mt-0.5" />
-            <span className="flex flex-col gap-0.5">
-              <label htmlFor="funnel-proxy" className="font-medium">
-                {LIBRARY_WORDS.generateProxies.label}
-              </label>
-              <span className="text-xs text-zinc-500">{LIBRARY_WORDS.generateProxies.tip}</span>
-            </span>
+      {(prepared.blurOffered || prepared.proxyOffered) && (
+        <div className="flex flex-col gap-2.5">
+          <div className="text-xs font-medium text-zinc-400">Processing</div>
+          <div role="group" aria-label="Processing" className="flex flex-col gap-3">
+            {prepared.blurOffered && (
+              <div className="flex items-start gap-2.5 text-sm">
+                <Checkbox id="funnel-blur" checked={blur} onCheckedChange={(v) => onBlurChange(v === true)} className="mt-0.5" />
+                <span className="flex flex-col gap-0.5">
+                  <label htmlFor="funnel-blur" className="font-medium">
+                    {LIBRARY_WORDS.blurFaces.label}
+                  </label>
+                  <span className="text-xs text-zinc-500">{LIBRARY_WORDS.blurFaces.tip}</span>
+                  <Link to="/settings/blur-faces" className="w-fit text-xs text-violet-500 hover:underline">
+                    Face Blur settings
+                  </Link>
+                </span>
+              </div>
+            )}
+            {prepared.proxyOffered && (
+              <div className="flex items-start gap-2.5 text-sm">
+                <Checkbox id="funnel-proxy" checked={proxy} onCheckedChange={(v) => onProxyChange(v === true)} className="mt-0.5" />
+                <span className="flex flex-col gap-0.5">
+                  <label htmlFor="funnel-proxy" className="font-medium">
+                    {LIBRARY_WORDS.generateProxies.label}
+                  </label>
+                  <span className="text-xs text-zinc-500">{LIBRARY_WORDS.generateProxies.tip}</span>
+                </span>
+              </div>
+            )}
           </div>
         </div>
-      </div>
+      )}
 
       {prepared.outside.count > 0 && (
         <div className="flex flex-col gap-2.5">
@@ -823,7 +883,15 @@ function SetupOptionsStep({
                 <label htmlFor="funnel-where-copy" className="font-medium">
                   Copy to Media Library
                 </label>
-                <span className="text-xs text-zinc-500">Copied once into the Media folder.</span>
+                <span className="text-xs text-zinc-500">{copyLine}</span>
+                {!prepared.outside.copyFolder && canPickFolder && (
+                  <span className="mt-1 flex flex-col gap-1">
+                    <Button type="button" size="xs" variant="outline" className="w-fit" onClick={onPickCopyFolder}>
+                      {pickedFolder ? "Change folder" : "Choose folder"}
+                    </Button>
+                    {folderError && <span className="text-xs text-red-400">{folderError}</span>}
+                  </span>
+                )}
               </span>
             </div>
             <div className="flex items-start gap-2.5 text-sm">
@@ -833,6 +901,9 @@ function SetupOptionsStep({
                   Use where they are
                 </label>
                 <span className="text-xs text-zinc-500">Their folders are added to Folder access.</span>
+                {prepared.outside.cameraCard && (
+                  <span className="text-xs text-amber-500">Files on a camera card go offline when the card is ejected.</span>
+                )}
               </span>
             </div>
           </RadioGroup>

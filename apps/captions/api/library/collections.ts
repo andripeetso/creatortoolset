@@ -80,7 +80,11 @@ export function savedQuery(raw: unknown): SearchQuery {
     ...(num(r.filmedTo) !== undefined ? { filmedTo: num(r.filmedTo) } : {}),
     ...(typeof r.place === "string" && /^[A-Z]{2}$/.test(r.place) ? { place: r.place } : {}),
     ...(r.orientation === "vertical" || r.orientation === "horizontal" ? { orientation: r.orientation } : {}),
-    ...(r.location === "here" || r.location === "server" ? { location: r.location } : r.here === true ? { location: "here" as const } : {}),
+    ...(r.location === "here" || r.location === "here-only" || r.location === "server" || r.location === "server-only"
+      ? { location: r.location }
+      : r.here === true
+        ? { location: "here" as const }
+        : {}),
     ...(r.unfiled === true ? { unfiled: true } : {}),
   };
 }

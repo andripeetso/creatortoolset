@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { kindOf } from "@contracts/library";
 import { audioOf, checkUpload, getEstimate, uploadFile } from "@/lib/library";
 import { quickPrint, shapeOf } from "@/lib/onMac";
 import { importCancel, importCopy, importProgress, NOT_A_COPY_FOLDER, pathOnMac } from "@/lib/thisMac";
@@ -17,10 +18,14 @@ export interface QueueItem extends Upload {
   libraryId: string;
   /** indexed where it is on this Mac (the Mac app, a server elsewhere, uploading off), never uploaded */
   mac: boolean;
+  /** photo in a remote proxies-only library: index on Mac when its path is known, else upload as person */
+  macImage?: true;
   /** the library has Blur faces on (lib/onMac.ts indexOnMac) */
   blur?: boolean;
   /** Blur faces unticked for this import: the file's blur answer is no (contracts Blur) */
   asFilmed?: boolean;
+  /** Upload to server unticked: indexed where it is, nothing of it ever sent */
+  upload?: "no";
   /** Blur faces ticked for this import where the library doesn't blur: the file's blur answer is yes */
   askBlur?: boolean;
   /** the add's proxy answer (the add sheet): yes Generate proxies, no Skip processing */
@@ -63,9 +68,13 @@ export interface AddOptions {
   /** copied here first (the library's Source media on this Mac) */
   copies?: Map<File, string>;
   mac: boolean;
+  /** index photos on this Mac when their path is known (a remote proxies-only library refuses computer image uploads) */
+  macImages?: boolean;
   blur?: boolean;
   /** Blur faces unticked for this import (owner or admin only, LibrarySummary.mayKeepAsFilmed) */
   asFilmed?: boolean;
+  /** Upload to server unticked: kept on this computer, nothing of it sent (ImportChoices importOptions) */
+  upload?: "no";
   /** Blur faces ticked for this import where the library doesn't blur */
   askBlur?: boolean;
   /** the add's proxy answer: yes Generate proxies, no Skip processing */
@@ -80,8 +89,10 @@ export function addImports(files: File[], o: AddOptions): void {
     key: ++lastKey,
     libraryId: o.libraryId,
     mac: o.mac,
+    ...(!o.mac && o.macImages && kindOf(file.name) === "image" ? { macImage: true as const } : {}),
     ...(o.blur ? { blur: true } : {}),
     ...(o.asFilmed ? { asFilmed: true } : {}),
+    ...(o.upload ? { upload: o.upload } : {}),
     ...(o.askBlur ? { askBlur: true } : {}),
     ...(o.proxy ? { proxy: o.proxy } : {}),
     file,
@@ -142,7 +153,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
     let here = u.path ?? (await pathOnMac(u.file));
     // a file in the library already never goes, nor is taken in where it is (a failed check: the server checks too).
     // Indexed on the Mac it is matched by its first and last MiB, so no gigabytes are hashed here
-    const dup = u.mac
+    const dup = u.mac || (u.macImage && here)
       ? u.copyTo
         ? await gates.server(async () => (await checkUpload(lib, u.file.size, `mac:${await quickPrint(u.file)}`).catch(() => null))?.duplicateOf ?? null)
         : null
@@ -159,7 +170,7 @@ async function send(u: QueueItem, retry = false): Promise<void> {
     const r = await gates.index(() => {
       ctl.signal.throwIfAborted();
       patch(u.key, { status: "uploading", sent: 0, error: undefined });
-      return uploadFile(lib, u.file, (sent, inPlace) => patch(u.key, { sent, inPlace }), u.folderId, at, { signal: ctl.signal, onMac: u.mac, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy });
+      return uploadFile(lib, u.file, (sent, inPlace) => patch(u.key, { sent, inPlace }), u.folderId, at, { signal: ctl.signal, onMac: u.mac, macImage: u.macImage, blur: u.blur, asFilmed: u.asFilmed, askBlur: u.askBlur, proxy: u.proxy, upload: u.upload });
     });
     patch(u.key, r.duplicateOf || r.duplicate ? { status: "duplicate", sent: u.file.size, assetId: r.duplicateOf ?? undefined } : { status: "added", sent: u.file.size, assetId: r.assetId });
     for (const fn of landed) fn(lib, u.folderId);

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setCurrentWorkspace } from "./current-workspace";
-import { allowOtherDevices, cacheFolder, chooseCacheFolder, droppedOnMac, installInMacAi, onThisMac, pathOnMac } from "./thisMac";
+import { allowOtherDevices, cacheFolder, chooseCacheFolder, chooseCopyFolderOnMac, droppedOnMac, installInMacAi, onThisMac, pathOnMac } from "./thisMac";
 
 const bridgeWith = (postMessage: (m: string) => Promise<unknown>) => vi.stubGlobal("window", { webkit: { messageHandlers: { thisMac: { postMessage } } } });
 
@@ -151,4 +151,18 @@ it("a chat's drop tells the Mac app the workspace it was made in, so the AI Edit
   await droppedOnMac();   // setup's folder or the Library's own drop: nothing for the AI Editor to copy
   expect(asked).toEqual(["dropped"]);
   setCurrentWorkspace(null);
+});
+
+it("chooseCopyFolderOnMac asks folder:copy, returns null on cancel, falls back to folder on older Mac apps, and undefined in a browser", async () => {
+  const asked: string[] = [];
+  bridgeWith(async (m) => (asked.push(m), { path: "/Volumes/SSD/Media" }));
+  expect(await chooseCopyFolderOnMac()).toBe("/Volumes/SSD/Media");
+  bridgeWith(async (m) => (asked.push(m), { path: null }));
+  expect(await chooseCopyFolderOnMac()).toBeNull();
+  // older Mac app answers unknown asks with state (no `path` key) -> falls back to "folder"
+  bridgeWith(async (m) => (asked.push(m), m === "folder:copy" ? { aiOn: false, paired: false } : { path: "/Volumes/SSD/Old" }));
+  expect(await chooseCopyFolderOnMac()).toBe("/Volumes/SSD/Old");
+  expect(asked).toEqual(["folder:copy", "folder:copy", "folder:copy", "folder"]);
+  vi.stubGlobal("window", {});
+  expect(await chooseCopyFolderOnMac()).toBeUndefined();
 });

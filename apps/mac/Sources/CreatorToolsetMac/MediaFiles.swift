@@ -288,7 +288,10 @@ enum MediaFiles {
         drop(folder, server: server, from: key)
         drop(folder, server: server, from: pickedKey)
         drop(folder, server: server, from: readsKey)
-        if !allPicks().contains(folder) { saveRoots(rootGrants.filter { $0.path != folder }) }
+        if !allPicks().contains(folder) {
+            saveRoots(rootGrants.filter { $0.path != folder })
+            Imports.unchoose(folder)
+        }
     }
 
     /// The folders allowed in this app's own open panel (Allow folder): a file inside one is imported where it is, never

@@ -1,5 +1,5 @@
 import { useState, type DragEvent, type ReactNode } from "react";
-import { PICTURE_FILE, type LibrarySummary } from "@contracts/library";
+import { kindOf, type LibrarySummary } from "@contracts/library";
 import { droppedFiles } from "@/components/assistant/draft";
 import { droppedOnMac, thisMacBridge } from "@/lib/thisMac";
 import { pathsInDrop } from "@/lib/onMac";
@@ -12,9 +12,8 @@ import { holdsMediaFolder } from "./Import";
  * whether files are held over it and the dialog. A drag of the type `ignore` (the page's own clips) is not a drop of files.
  */
 
-/** The files the library takes from a folder (the server's own kinds, api/library/routes.ts kindOf; watch.ts filesIn skips the rest too). */
-const AV = /\.(mp4|mov|m4v|webm|mkv|avi|mp3|m4a|wav|aac|ogg|opus|flac)$/i;
-export const MEDIA = { test: (name: string) => AV.test(name) || PICTURE_FILE.test(name) };
+/** The files the library takes from a folder (the server's own kinds, contracts/library.ts kindOf; watch.ts filesIn skips the rest too). */
+export const MEDIA = { test: (name: string) => kindOf(name) !== "doc" };
 
 /** A file of a dropped folder (a loose file's webkitRelativePath is empty or absent). */
 const inFolder = (f: File) => (f.webkitRelativePath || "").includes("/");

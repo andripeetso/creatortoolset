@@ -102,6 +102,23 @@ export async function chooseFolderOnMac(): Promise<string | null | undefined> {
   return pathAskOnMac("folder");
 }
 
+/**
+ * Choose a Media folder to copy imported files into (ThisMacBridge.swift chooseFolder(copy: true)): same open panel
+ * as chooseFolderOnMac, with copy-destination wording. Falls back to chooseFolderOnMac on an older Mac app that
+ * answers unknown asks with its state (no `path` key).
+ */
+export async function chooseCopyFolderOnMac(): Promise<string | null | undefined> {
+  const bridge = thisMacBridge();
+  if (!bridge) return undefined;
+  try {
+    const reply = (await (bridge.postMessage("folder:copy") as unknown as Promise<{ path?: string | null }>)) ?? {};
+    if ("path" in reply) return reply.path ?? null;
+    return pathAskOnMac("folder");
+  } catch {
+    return null;
+  }
+}
+
 /** A folder picked in the Mac app's open panel, with the names of the folders in it and beside it (a Mac app from before
  *  sends no names: then nothing is known to be there). */
 export type PickedFolder = { path: string; children?: string[]; siblings?: string[] };

@@ -8,6 +8,7 @@ import type { PlaceCheck } from "@contracts/places";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth";
 import { ClipPanel } from "./ClipPanel";
+import { GalleryTile } from "./Gallery";
 
 // The clip panel's File row and Location menu (docs/media-library-proxies-prd.md R2, L4 to L6): a Tiny Acrobatics clip on a
 // server elsewhere, opened in the Mac app on the computer that blurred it. One chain: Original → Blurred → Proxy.
@@ -33,7 +34,7 @@ const detail = {
   sourcePath: BLURRED,
 } as unknown as AssetDetail;
 
-const server = vi.hoisted(() => ({ detail: null as unknown }));
+const server = vi.hoisted(() => ({ detail: null as unknown, retryUpload: vi.fn(async () => ({ ok: true as const })) }));
 vi.mock("@/lib/library", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/library")>()),
   getAsset: async () => server.detail,
@@ -42,6 +43,7 @@ vi.mock("@/lib/library", async (importOriginal) => ({
   listLibraries: async () => [],
   relatedAssets: async () => [],
   alikeShots: async () => [],
+  retryUpload: server.retryUpload,
   useLibraryChanges: () => {},
 }));
 
@@ -90,14 +92,14 @@ afterEach(async () => {
   useAuth.setState({ kind: "mac" });
 });
 
-async function open(inTrash = false) {
+async function open(inTrash = false, readOnly = false) {
   await act(async () =>
     r.render(
       // the panel is drawn in the clip's window (ClipView): its title needs one around it
       <MemoryRouter>
         <Sheet open>
           <SheetContent>
-            <ClipPanel libraryId="lib" asset={card} startAt={0} inTrash={inTrash} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
+            <ClipPanel libraryId="lib" asset={card} startAt={0} inTrash={inTrash} readOnly={readOnly} moveTo={[]} onTrash={() => {}} onMove={async () => {}} onSaved={() => {}} onError={(e) => errors.push(e)} />
           </SheetContent>
         </Sheet>
       </MemoryRouter>,
@@ -228,3 +230,48 @@ describe("Open on timeline", () => {
     useAuth.setState({ me: null });
   });
 });
+
+describe("failed server upload", () => {
+  it("shows the failed upload message and Retry in ClipPanel (hidden when readOnly) and the amber badge on GalleryTile", async () => {
+    server.retryUpload.mockClear();
+    const failedCard: AssetCard = { ...card, state: "ready", failed: { step: "send", error: "The server refused the original (413)" } };
+    server.detail = {
+      ...detail,
+      failed: failedCard.failed,
+      jobs: [{ kind: "send", state: "failed", error: "The server refused the original (413)" }],
+    };
+
+    // editable user sees the message and Retry calls retryUpload; once detail reloads with queued send, banner clears even if card prop still has failed
+    await open(false, false);
+    expect(document.body.textContent).toContain("File too large for the server");
+    const retryBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Retry");
+    expect(retryBtn).toBeDefined();
+    server.detail = { ...detail, jobs: [{ kind: "send", state: "queued" }] };
+    await act(async () => retryBtn!.click());
+    await act(async () => {});
+    expect(server.retryUpload).toHaveBeenCalledWith("lib", "a1");
+    expect(document.body.textContent).not.toContain("File too large for the server");
+    expect([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Retry")).toBeUndefined();
+
+    // read-only user sees the message without Retry
+    server.detail = {
+      ...detail,
+      failed: failedCard.failed,
+      jobs: [{ kind: "send", state: "failed", error: "The server refused the original (413)" }],
+    };
+    await act(async () => r.unmount());
+    r = createRoot(host);
+    await open(false, true);
+    expect(document.body.textContent).toContain("File too large for the server");
+    expect([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Retry")).toBeUndefined();
+
+    // GalleryTile renders the amber badge on a ready clip with failed send
+    await act(async () => r.unmount());
+    r = createRoot(host);
+    const genericFailed: AssetCard = { ...card, state: "ready", failed: { step: "send", error: "The server refused the original (500)" } };
+    await act(async () => r.render(<GalleryTile asset={genericFailed} onOpen={() => {}} ownShape={false} />));
+    expect(host.textContent).toContain("Could not send the original");
+    expect(host.querySelector(".bg-amber-500")).not.toBeNull();
+  });
+});
+

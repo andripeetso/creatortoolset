@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Collection } from "@contracts/library";
 import { suggestWays } from "./api";
 import { createCollection } from "@/lib/library";
-import { AUTOMATIC, automaticAbout, NewFolderDialog, ReorganizeDialog } from "./SmartFolders";
+import { AUTOMATIC, automaticAbout, FolderSettingsDialog, NewFolderDialog, ReorganizeDialog } from "./SmartFolders";
 
 vi.mock("./api", () => ({ suggestWays: vi.fn(), setFolderRule: vi.fn() }));
 vi.mock("@/lib/library", () => ({ createCollection: vi.fn(async () => ({ id: "col_new" })), deleteCollection: vi.fn() }));
@@ -137,5 +137,22 @@ describe("New folder", () => {
     await act(async () => box().click());
     await act(async () => button("Create")!.click());
     expect(createCollection).toHaveBeenLastCalledWith("lib_1", { name: "Vertical" });
+  });
+});
+
+describe("Folder settings", () => {
+  it("turning off Blur faces saves directly without a second confirmation", async () => {
+    const onSave = vi.fn(async () => {});
+    const onClose = vi.fn();
+    await act(async () =>
+      root.render(
+        <FolderSettingsDialog folder={folders[0]} name rule={false} blur={true} onClose={onClose} onSave={onSave} />,
+      ),
+    );
+    const toggle = document.querySelector<HTMLElement>('[role="dialog"] [role="checkbox"]')!;
+    await act(async () => toggle.click());
+    await act(async () => button("Save")!.click());
+    expect(onSave).toHaveBeenCalledWith(folders[0], { blur: false });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

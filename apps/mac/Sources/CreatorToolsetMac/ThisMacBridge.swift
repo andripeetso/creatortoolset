@@ -8,7 +8,7 @@ import Foundation
 /// "dropped" is answered by the window itself (AppWebView.dragItems). These have parts of their own:
 /// "install:<claude|codex>:<key>" (installAsk), "ai-install:<id>" (aiInstallAsk), "native-editor:…" (NativeEditorBridge.swift),
 /// and the Media Library's "import:…" (Import.swift).
-let thisMacAsks = ["state", "start", "access", "access:off", "folder", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
+let thisMacAsks = ["state", "start", "access", "access:off", "folder", "folder:copy", "download:location", "download:choose", "download:show", "cache:location", "cache:choose", "cache:show", "dropped", "files", "connect", "connect.link", "connect.unlink", "ai-install-progress", "pair"]
 
 /// The files picked in this app's open panel for the page (Shell runOpenPanelWith), newest first, each once, at most
 /// `cap`: the page asks where they are after the panel closes, and a second pick must not lose the first's while that
@@ -131,17 +131,19 @@ extension Shell {
         return thisMacState(problem: await setOtherDevices(true))
     }
 
-    /// "folder" from the page (FootageFolderCard, "Choose a folder", setup's Library folder): this Mac's own open panel for
-    /// one folder. The reply is { path, children, siblings } (the folder names in it and beside it), or { path: null } when
-    /// cancelled. Choosing it is what lets this app read the folder; the server then adds it
-    /// to the Library's watch list (api/library/watch.ts), which reads it in place.
-    @MainActor func chooseFolder() -> [String: Any] {
+    /// "folder" or "folder:copy" from the page (FootageFolderCard, "Choose a folder", setup's Library folder, or an import
+    /// with no Media folder yet): this Mac's own open panel for one folder. The reply is { path, children, siblings } (the
+    /// folder names in it and beside it), or { path: null } when cancelled. Choosing it is what lets this app read the
+    /// folder; the server then adds it to the Library's watch list (api/library/watch.ts), which reads it in place.
+    @MainActor func chooseFolder(copy: Bool = false) -> [String: Any] {
         let open = NSOpenPanel()
         open.canChooseDirectories = true
         open.canChooseFiles = false
         open.canCreateDirectories = true
         open.prompt = "Choose"
-        open.message = "Choose the folder with your videos. Nothing is moved."
+        open.message = copy
+            ? "Choose a Media folder on this Mac or an external drive. Imported files are copied into its Imports folder."
+            : "Choose the folder with your videos. Nothing is moved."
         guard open.runModal() == .OK, let url = open.url else { return ["path": NSNull()] }
         // another server's Blur faces Media folder never becomes this server's folder (its scans would send pictures of it)
         if let refused = MediaFiles.blurredElsewhere([url.path], server: MediaFiles.serverKey(base)) {

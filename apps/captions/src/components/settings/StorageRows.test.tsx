@@ -246,11 +246,11 @@ describe("Folder access (the Mac app's read list)", () => {
   const draw = (folders: string[], reads: string[]) =>
     renderToStaticMarkup(<AllowedRows list={{ folders, reads }} busy={false} onAsk={() => async () => {}} onRemove={async () => {}} />);
 
-  it("lists each folder this Mac reads, each with its menu; a dropped one has no warning and no Allow", () => {
+  it("lists only folders explicitly in Folder access (reads), excluding transient dropped folders", () => {
     const html = draw(["/Volumes/NAS/FOOTAGE", "/Users/tiny/Downloads"], ["/Volumes/NAS/FOOTAGE"]);
     expect(html).toContain(">This Mac<");
     expect(html).toContain('aria-label="Actions for FOOTAGE"');
-    expect(html).toContain('aria-label="Actions for Downloads"');
+    expect(html).not.toContain('aria-label="Actions for Downloads"');
     expect(html).not.toContain("Copied on import");
     expect(html).not.toContain(">Allow<");
   });
@@ -260,6 +260,6 @@ describe("Folder access (the Mac app's read list)", () => {
     const html = draw(folders, folders);
     expect(html.match(/aria-label="Actions for F\d"/g)).toEqual([6, 5, 4, 3, 2].map((i) => `aria-label="Actions for F${i}"`));
     expect(html).toContain("Show 2 more");
-    expect(draw(folders.slice(0, 5), [])).not.toContain("more");
+    expect(draw([], folders.slice(0, 5))).not.toContain("more");
   });
 });

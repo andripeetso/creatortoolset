@@ -128,11 +128,19 @@ describe("mayReceive: original bytes only where somebody chose to send them", ()
     expect(mayReceive("original", { id: "lib_all" }, "computer").ok).toBe(true);
   });
 
-  it("a clip kept on its computer at its add: nothing of it is taken, though its library uploads everything", () => {
+  it("a clip kept on its computer at its add: nothing of it is taken, blurred copy included, though its library uploads everything", () => {
+    const fullSha = "a".repeat(64);
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_blur_all', 'tinyacrobatics', 'BA', 'local', '{"upload":"originals","blurFaces":true}', 0)`).run();
     d.prepare(`INSERT INTO assets (id, library_id, kind, title, created_by, created_at, upload) VALUES ('a_kept', 'lib_all', 'video', 'Roll', 'tinyacrobatics', 0, 'no')`).run();
     d.prepare(`INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, created_by, created_at, state) VALUES ('v_kept', 'a_kept', 1, 'mac:v_kept', 500, 'mac:k', 'tinyacrobatics', 0, 'ready')`).run();
     for (const k of ["original", "proxy"] as const) expect(mayReceive(k, { id: "lib_all", versionId: "v_kept" }, "computer").ok, k).toBe(false);
     expect(mayReceive("original", { id: "lib_all" }, "computer").ok).toBe(true); // the library's other clips still go
+
+    // under Blur faces + Blurred uploads, a blurred copy referencing a clip with upload='no' is also refused
+    d.prepare(`INSERT INTO assets (id, library_id, kind, title, created_by, created_at, upload) VALUES ('a_kept_blur', 'lib_blur_all', 'video', 'Private', 'tinyacrobatics', 0, 'no')`).run();
+    d.prepare(`INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, full_sha256, created_by, created_at, state) VALUES ('v_kept_blur', 'a_kept_blur', 1, 'mac:v_kept_blur', 500, 'mac:kb', ?, 'tinyacrobatics', 0, 'ready')`).run(fullSha);
+    expect(mayReceive("original", { id: "lib_blur_all", blurredOf: fullSha }, "computer").ok).toBe(false);
+    expect(mayReceive("original", { id: "lib_blur_all", blurredOf: "b".repeat(64) }, "computer").ok).toBe(true);
   });
 
   it("a final follows the Finals setting (all when unset); derivatives and served bytes always pass; This Mac takes its own", () => {

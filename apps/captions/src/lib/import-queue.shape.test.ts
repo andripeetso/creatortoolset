@@ -21,4 +21,17 @@ describe("a drop's file shape", () => {
     await vi.waitFor(() => expect(useImportQueue.getState().items.map((u) => u.aspect)).toEqual([16 / 9, 9 / 16]));
     expect(useImportQueue.getState().items.every((u) => u.status === "waiting" || u.status === "checking")).toBe(true);
   });
+
+  it("marks photos with macImage when macImages is set while videos and audio still send", () => {
+    addImports(
+      [new File(["x"], "clip.mp4"), new File(["x"], "photo.JPG"), new File(["x"], "shot.CR3"), new File(["x"], "voice.wav")],
+      { libraryId: "lib_1", mac: false, macImages: true, cost: false },
+    );
+    expect(useImportQueue.getState().items.map((u) => [u.file.name, u.mac, !!u.macImage])).toEqual([
+      ["clip.mp4", false, false],
+      ["photo.JPG", false, true],
+      ["shot.CR3", false, true],
+      ["voice.wav", false, false],
+    ]);
+  });
 });

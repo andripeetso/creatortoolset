@@ -95,7 +95,7 @@ export function sortRoll(db: DatabaseSync, versionId: string): Roll | null {
 }
 
 /** The jobs after which a clip is sorted again: what they add is what the rule reads. */
-const SORTED_AFTER = new Set(["probe", "transcribe", "describe"]);
+const SORTED_AFTER = new Set(["probe", "transcribe", "describe", "send"]);
 
 /** The library worker's hook, after each job: sorts the clip again when the job added what the rule reads. Never throws. */
 export function sortAfter(job: { kind: string; version_id: string | null }): void {

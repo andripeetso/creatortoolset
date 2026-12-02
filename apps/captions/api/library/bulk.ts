@@ -110,3 +110,36 @@ bulkApp.post("/:id/jobs", async (c) => {
   }
   return c.json({ clips });
 });
+
+// POST /api/library/:id/retry { assetIds } → { clips, ids }: re-queues failed preparation or upload steps on the selected broken clips
+bulkApp.post("/:id/retry", async (c) => {
+  const user = c.get("user");
+  const libraryId = c.req.param("id");
+  if (!libraryRole(user.username, libraryId)) return notFound(c);
+  const b = (await c.req.json().catch(() => null)) as { assetIds?: unknown } | null;
+  const asked = Array.isArray(b?.assetIds) ? [...new Set(b.assetIds.filter((x): x is string => typeof x === "string"))].slice(0, MAX_IDS) : [];
+  if (!asked.length) return c.json({ clips: 0, ids: [] });
+  const ids: string[] = [];
+  for (const id of asked) {
+    const a = db()
+      .prepare(
+        `SELECT a.current_version_id AS v, v.state, v.source_key, v.created_by
+         FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+         WHERE a.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+      )
+      .get(id, libraryId) as { v: string; state: string; source_key: string; created_by: string | null } | undefined;
+    if (!a || !(await mayWrite(user.username, libraryId, id, a.v))) continue;
+    const failed = db().prepare("SELECT kind, actor FROM jobs WHERE version_id = ? AND state = 'failed'").all(a.v) as { kind: string; actor: string | null }[];
+    if (!failed.length && a.state !== "failed") continue;
+    for (const j of failed) enqueueJob(db(), libraryId, a.v, j.kind, j.actor ?? a.created_by ?? user.username);
+    let open = !!db().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(a.v);
+    if (!open && a.state === "failed") {
+      enqueueJob(db(), libraryId, a.v, a.source_key.startsWith("mac:") ? "send" : "probe", a.created_by ?? user.username, true);
+      open = !!db().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(a.v);
+    }
+    if (!open) continue;
+    if (a.state === "failed") db().prepare("UPDATE asset_versions SET state = 'processing' WHERE id = ? AND state = 'failed'").run(a.v);
+    ids.push(id);
+  }
+  return c.json({ clips: ids.length, ids });
+});

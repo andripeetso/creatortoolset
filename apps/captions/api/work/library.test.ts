@@ -113,7 +113,7 @@ async function send(lib: string, file: string) {
     quick: await quickPrint(file),
     send: true,
   });
-  return (await r.json()) as { sent?: true; versionId: string; id?: string };
+  return (await r.json()) as { sent?: true; versionId: string; id?: string; assetId?: string };
 }
 
 beforeAll(async () => {
@@ -179,20 +179,104 @@ describe("library work on the computer that has the file", () => {
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId); // what its send queued next is not the next tests' to claim
   }, 60_000);
 
-  it("an original the server refuses (a proxy in front over its size): the clip is filed ready with its pictures, and the upload is tried again", async () => {
+  it("an original the server refuses (a proxy in front over its size): the clip is filed ready with its pictures, retry sends only the original (recovering from mid-chunk 400), and final failure is retryable", async () => {
     puts = [];
-    const r = await send("lib_all", camera("tiny-refused.mp4", "1366x768"));
+    const r = await send("lib_all", camera("tiny-refused.mp4", "1440x1152"));
     const { lib } = await claim();
     const refusing = { ...o(), fetch: (u: string, i?: RequestInit) => (i?.method === "PUT" && new URL(u).searchParams.get("name") === "original" ? Promise.resolve(new Response("Payload Too Large", { status: 413 })) : o().fetch(u, i)) };
     expect(await runLibraryJob(lib!, refusing)).toBe("done");
     const v = version(r.versionId);
     expect(v.state).toBe("ready");
-    expect(v.source_key).not.toMatch(/\/source$/); // the original stays on its Mac until its upload lands
+    expect(v.source_key).toBe(`mac:${r.versionId}`); // stays mac: even though proxy landed, so the retry still records the original
     expect(v.mac_path).not.toBeNull();
-    expect(Object.keys(derived(r.versionId))).toContain("thumb");
-    const job = d.prepare("SELECT state, error FROM jobs WHERE version_id = ? AND kind = 'send'").get(r.versionId) as { state: string; error: string };
-    expect(job).toEqual({ state: "queued", error: "The server refused the original (413)" });
+    expect(Object.keys(derived(r.versionId))).toEqual(expect.arrayContaining(["thumb", "wave", "proxy", "sprite", "fingerprint"]));
+    const job = d.prepare("SELECT id, state, error FROM jobs WHERE version_id = ? AND kind = 'send'").get(r.versionId) as { id: number; state: string; error: string };
+    expect(job).toMatchObject({ state: "queued", error: "The server refused the original (413)" });
+
+    // simulate 3rd failure -> job fails while clip stays ready; card surfaces failed send and upload/retry re-queues it
+    d.prepare("UPDATE jobs SET state = 'failed', attempts = 3 WHERE id = ?").run(job.id);
+    const listRes = await app.request("/api/library/lib_all/assets", { headers: { cookie: "" } });
+    const list = (await listRes.json()) as { items: { id: string; state: string; failed?: { step: string; error: string } }[] };
+    const card = list.items.find((x) => x.id === r.assetId);
+    expect(card).toMatchObject({ state: "ready", failed: { step: "send", error: "The server refused the original (413)" } });
+    // a non-owner/member cannot trigger a re-upload on the owner's Mac
+    const otherApp = new Hono<{ Variables: AuthVars }>();
+    otherApp.use("/api/library/*", async (c, next) => (c.set("user", { username: "other", role: "user" } as never), next()));
+    otherApp.route("/api/library", libraryApp);
+    const deniedRetry = await otherApp.request(`/api/library/lib_all/assets/${r.assetId}/upload/retry`, { method: "POST" });
+    expect(deniedRetry.status).toBe(404);
+    const retryRes = await post(`/api/library/lib_all/assets/${r.assetId}/upload/retry`, {});
+    expect(retryRes.status).toBe(200);
+    expect(d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'send'").get(r.versionId)).toEqual({ state: "queued" });
+
+    // attempt 2: server tells computer what it already has; only original is PUT, and a simulated mid-chunk 400 recovers from byte 0
+    puts = [];
+    d.prepare("UPDATE jobs SET run_after = 0 WHERE version_id = ? AND kind = 'send'").run(r.versionId);
+    const { lib: retryLib } = await claim();
+    expect(retryLib?.job).toMatchObject({ kind: "send", versionId: r.versionId });
+    expect(retryLib?.have).toEqual(expect.arrayContaining(["thumb", "wave", "proxy", "sprite", "fingerprint", "sha256"]));
+    expect(retryLib?.probe).toBeTruthy();
+    let droppedOnce = false;
+    const midDrop = {
+      ...o(),
+      fetch: (u: string, i?: RequestInit) => {
+        const at = Number(new URL(u).searchParams.get("at") ?? "0");
+        if (!droppedOnce && i?.method === "PUT" && new URL(u).searchParams.get("name") === "original" && at > 0) {
+          droppedOnce = true;
+          return Promise.resolve(new Response("Not a file this job may send", { status: 400 }));
+        }
+        return o().fetch(u, i);
+      },
+    };
+    expect(await runLibraryJob(retryLib!, midDrop)).toBe("done");
+    expect(droppedOnce).toBe(true);
+    expect([...new Set(puts.map((p) => p.name))]).toEqual(["original"]);
+    const v2 = version(r.versionId);
+    expect(v2.source_key).toBe(`libraries/lib_all/v/${r.versionId}/source`);
+    expect(v2.mac_path).toBeNull();
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId);
+  }, 60_000);
+
+  it("ignores Mac-indexed audio placeholder probes on send, and does not enqueue a duplicate proxy job when send fails on proxy", async () => {
+    // Mac-indexed audio placeholder probe (vcodec:"", acodec:"", format:"") must not be handed out as a real probe
+    const audioPath = path.join(dir, "Movies", "voice.m4a");
+    mkdirSync(path.dirname(audioPath), { recursive: true });
+    writeFileSync(audioPath, Buffer.from("fake-audio-placeholder-test"));
+    const ar = await send("lib_all", audioPath);
+    d.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(
+      JSON.stringify({ duration: 0, width: 0, height: 0, fps: 0, rotation: 0, format: "", vcodec: "", pixFmt: "", acodec: "" }),
+      ar.versionId,
+    );
+    const { lib: audioLib } = await claim();
+    expect(audioLib?.job).toMatchObject({ kind: "send", versionId: ar.versionId });
+    expect(audioLib?.probe).toBeUndefined();
+    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(ar.versionId);
+
+    // proxy PUT refused during send: send stays queued for retry, and no separate proxy job is enqueued
+    puts = [];
+    const pr = await send("lib_p", camera("tiny-refused-proxy.mp4", "1344x1008"));
+    const { lib: proxyLib } = await claim();
+    expect(proxyLib?.job).toMatchObject({ kind: "send", versionId: pr.versionId });
+    const refuseProxy = {
+      ...o(),
+      fetch: (u: string, i?: RequestInit) =>
+        i?.method === "PUT" && new URL(u).searchParams.get("name") === "proxy" ? Promise.resolve(new Response("Payload Too Large", { status: 413 })) : o().fetch(u, i),
+    };
+    expect(await runLibraryJob(proxyLib!, refuseProxy)).toBe("done");
+    expect(jobs(pr.versionId)).toContain("send:queued");
+    expect(jobs(pr.versionId).filter((j) => j.startsWith("proxy:"))).toEqual([]);
+    // a final /fail on a send retry must leave an already-ready clip ready (never overwrite with failed)
+    d.prepare("UPDATE jobs SET run_after = 0, attempts = 2 WHERE version_id = ? AND kind = 'send'").run(pr.versionId);
+    const { lib: retryFailLib } = await claim();
+    expect(retryFailLib?.job).toMatchObject({ kind: "send", versionId: pr.versionId });
+    await post(
+      `/api/devices/relay/work/lib/${retryFailLib!.job.id}/fail`,
+      { error: "Drive disconnected" },
+      { authorization: `Bearer ${mac.token}`, ...(retryFailLib!.job.claim ? { "x-ct-claim": retryFailLib!.job.claim } : {}) },
+    );
+    expect(jobs(pr.versionId)).toContain("send:failed");
+    expect(version(pr.versionId).state).toBe("ready");
+    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(pr.versionId);
   }, 60_000);
 
   it("Upload switched off while a send waits: the computer sends its pictures and no original, and the file stays on its Mac", async () => {
@@ -256,6 +340,7 @@ describe("library work on the computer that has the file", () => {
 
     const first = await claim();
     expect(first.lib?.job.kind).toBe("proxy");
+    expect(first.lib?.partBytes).toBeGreaterThan(0);
     expect(first.lib?.original).toEqual({ bytes: size });
     expect(first.lib?.file.path).toBeUndefined();
     const work = path.join(dir, "library-work", `${first.lib!.job.id}-${first.lib!.job.claim}`);

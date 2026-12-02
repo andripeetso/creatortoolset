@@ -304,8 +304,9 @@ export function AllowedRows({ list, busy, onAsk, onRemove }: {
   list: ReadList; busy: boolean; onAsk: (start: string) => () => Promise<void>; onRemove: (folder: string) => Promise<void>;
 }) {
   const [all, setAll] = useState(false);
+  // only folders explicitly allowed in Folder access (list.reads), not transient dropped folders (list.folders)
   // newest first: a folder just added is the top row, never behind Show more
-  const newest = [...list.folders].reverse();
+  const newest = [...list.reads].reverse();
   const shown = all ? newest : newest.slice(0, FOLDERS_SHOWN);
   return (
     <>
@@ -321,7 +322,6 @@ export function AllowedRows({ list, busy, onAsk, onRemove }: {
       />
       {shown.map((f) => {
         const name = f.split("/").filter(Boolean).pop() ?? f;
-        // a dropped folder is read like an allowed one; whether its files are copied is asked on each import (owner, 2026-12-01)
         return (
           <ListRow
             key={f}
@@ -337,10 +337,10 @@ export function AllowedRows({ list, busy, onAsk, onRemove }: {
           />
         );
       })}
-      {list.folders.length > FOLDERS_SHOWN && (
+      {list.reads.length > FOLDERS_SHOWN && (
         <div className="px-4 py-2 pl-8 sm:pl-10">
           <Button type="button" variant="ghost" size="xs" className="-ml-2" aria-expanded={all} onClick={() => setAll(!all)}>
-            {all ? "Show less" : `Show ${list.folders.length - FOLDERS_SHOWN} more`}
+            {all ? "Show less" : `Show ${list.reads.length - FOLDERS_SHOWN} more`}
             <ChevronDown className={cn("transition-transform", all && "rotate-180")} />
           </Button>
         </div>

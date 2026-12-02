@@ -1,3 +1,4 @@
+import { kindOf, RAW_FILE } from "@contracts/library";
 import type { NleDrop, NleFile } from "@/components/nle/NleEditor";
 import { macMediaUrl, thisMacBridge } from "@/lib/thisMac";
 import type { NleSource, NleTimeline } from "./model";
@@ -6,11 +7,8 @@ export type LocalMediaKind = "video" | "audio" | "image";
 
 export const LOCAL_PREFIX = "local_";
 
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp|tiff?)$/i;
-const AUDIO_EXT = /\.(wav|aif|aiff|m4a|mp3|flac|caf|aac|ogg|opus)$/i;
-const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|mxf|avi|mts|m2ts|ts|mpe?g|wmv|flv|3gp)$/i;
-/** Exact extensions served by the Mac app's `ctlocal://media/` handler (MediaFiles.types). Other formats fall back to blob:. */
-const CTLOCAL_EXT = /\.(mov|mp4|m4v|mxf|wav|aif|aiff|m4a|mp3|flac|caf|jpe?g|png|heic|webp|gif|tiff?|heif)$/i;
+const EXTRA_IMAGE_EXT = /\.(avif|bmp)$/i;
+const EXTRA_VIDEO_EXT = /\.(mts|m2ts|ts|mpe?g|wmv|flv|3gp)$/i;
 
 export const isLocalKey = (key: string, source?: NleSource | Record<string, unknown> | null): boolean =>
   !!source?.local || key.startsWith(LOCAL_PREFIX);
@@ -23,18 +21,20 @@ export const stripExtension = (name: string): string => {
 export function isSupportedMediaFile(file: Pick<File, "name" | "type">): boolean {
   const t = (file.type || "").toLowerCase();
   if (t.startsWith("video/") || t.startsWith("audio/") || t.startsWith("image/")) return true;
-  return VIDEO_EXT.test(file.name) || AUDIO_EXT.test(file.name) || IMAGE_EXT.test(file.name);
+  return (kindOf(file.name) !== "doc" && !RAW_FILE.test(file.name)) || EXTRA_VIDEO_EXT.test(file.name) || EXTRA_IMAGE_EXT.test(file.name);
 }
 
 export function classifyLocalFile(file: Pick<File, "name" | "type">): LocalMediaKind {
   const t = (file.type || "").toLowerCase();
-  if (t.startsWith("image/") || IMAGE_EXT.test(file.name)) return "image";
-  if (t.startsWith("audio/") || AUDIO_EXT.test(file.name)) return "audio";
+  const k = kindOf(file.name);
+  if (t.startsWith("image/") || k === "image" || EXTRA_IMAGE_EXT.test(file.name)) return "image";
+  if (t.startsWith("audio/") || k === "audio") return "audio";
   return "video";
 }
 
+/** Exact extensions served by the Mac app's `ctlocal://media/` handler (MediaFiles.types / contracts/library.ts kindOf). Other formats fall back to blob:. */
 export function canUseCtLocal(localPath?: string): boolean {
-  return !!localPath && CTLOCAL_EXT.test(localPath);
+  return !!localPath && kindOf(localPath) !== "doc";
 }
 
 export interface LocalProbe {

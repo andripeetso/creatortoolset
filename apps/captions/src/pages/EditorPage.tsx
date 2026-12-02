@@ -24,7 +24,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { showAssistantNotice, useAssistant } from "@/lib/assistant";
 import { createEdit, createEmpty, deleteEdit, footageTarget, listAnimationStyles, listEdits, listStyles, makeVoice, openOf, patchEdit, restoreEdit, runEdit, timelineOf } from "@/lib/editor";
 import { changeFolderItems, getAsset, listAssets, listCollections, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
-import { importPlace } from "@/pages/library/Import";
+import { ImportCancelledError, importPlace } from "@/pages/library/Import";
 import { useCachedLoad } from "@/lib/local-cache";
 import { cn } from "@/lib/utils";
 import { confirmHeavy, openToolSetup } from "@/lib/setup";
@@ -701,7 +701,7 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           setFiled((n) => n + 1);
         }
       } catch (e) {
-        setError(message(e));
+        if (!(e instanceof ImportCancelledError)) setError(message(e));
       } finally {
         setAdding(null);
         setBusy(false);

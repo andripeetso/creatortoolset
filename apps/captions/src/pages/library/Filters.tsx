@@ -19,7 +19,7 @@ export const withSaved = (f: LibraryFilters, saved?: SearchQuery): LibraryFilter
   filmedTo: f.filmedTo ?? saved?.filmedTo,
   place: f.place ?? saved?.place,
   orientation: f.orientation ?? saved?.orientation,
-  ...(f.location ? { location: f.location } : {}),
+  ...((f.location ?? saved?.location) ? { location: f.location ?? saved?.location } : {}),
   ...(f.missing ? { missing: true as const } : {}),
 });
 

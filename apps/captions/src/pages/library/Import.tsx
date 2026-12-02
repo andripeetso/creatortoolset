@@ -5,11 +5,23 @@ import { EVERY_WORKSPACE, importTarget, leftOutBy, underFolder, type AddFolderBo
 import { PLACES_MAX } from "@contracts/places";
 import { Button } from "@/components/ui/button";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
-import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre } from "@/lib/local-files";
+import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
 import { addFromMac, indexOnMac, quickPrint } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
-import { chooseFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseCopyFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { WORDS } from "@/lib/wording";
+
+/** The user cancelled choosing a Media folder to copy imported files into. */
+export class ImportCancelledError extends Error {
+  constructor() {
+    super("Cancelled");
+    this.name = "ImportCancelledError";
+  }
+}
+
+const CAMERA_CARD_PATH = /^\/Volumes\/[^/]+\/(?:DCIM|MP_ROOT|XDROOT|PRIVATE\/(?:AVCHD|M4ROOT|CLIP))(?:\/|$)/i;
+/** Whether a path lives on a mounted volume under a standard camera card layout (SD/CFexpress card). */
+export const isCameraCardPath = (path: string): boolean => CAMERA_CARD_PATH.test(path);
 
 /**
  * How files come into the Media Library: the one import rule (contracts/storage.ts importTarget). A file this computer
@@ -97,7 +109,7 @@ export async function chatAddInPlace(file: File, at: string, workspace?: string)
   try {
     where = await importPlace(lib.id, file, undefined, at, workspace);
   } catch (e) {
-    return { error: e instanceof Error ? e.message : "Could not copy the file" };
+    return { error: e instanceof ImportCancelledError ? "Cancelled" : e instanceof Error ? e.message : "Could not copy the file" };
   }
   // a file dropped in a chat is kept as filmed (api/assistant-files.ts useFile); the server decides who may
   try {
@@ -118,31 +130,93 @@ async function sourceFoldersHere(workspace?: string): Promise<StorageFolder[]> {
   return [...here].sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE));
 }
 
+export const SAME_FOLDER_ERROR = "Choose a different folder: that folder holds the files being imported.";
+
+/** A copy destination chosen in the Mac folder panel, plus whether the Mac app already held a read grant for it. */
+export type PickedCopyFolder = { path: string; existed: boolean };
+
+/** Undoes a picked copy folder: removes read+write grants if newly granted, or only the write grant if already granted. */
+export function releaseCopyFolder(picked: PickedCopyFolder): void {
+  if (picked.existed) unchooseCopyFolder(picked.path);
+  else void macReadFolders(picked.path).catch(() => undefined);
+}
+
+/**
+ * Opens the Mac copy-folder picker and rejects a folder that holds any of `sourcePaths`, rolling back only the grants
+ * added by this pick (never wiping pre-existing Folder access or drop grants).
+ */
+export async function pickCopyFolder(sourcePaths?: string[]): Promise<PickedCopyFolder | { error: string } | null | undefined> {
+  const before = new Set((await macReadFolders().catch(() => null))?.folders ?? []);
+  const path = await chooseCopyFolderOnMac();
+  if (!path) return path === undefined ? undefined : null;
+  const picked: PickedCopyFolder = { path, existed: before.has(path) };
+  if (sourcePaths?.some((p) => underFolder(p, path))) {
+    releaseCopyFolder(picked);
+    return { error: SAME_FOLDER_ERROR };
+  }
+  return picked;
+}
+
 /**
  * Where a copy goes: under the first Media folder here, or, with none, a folder chosen now in the Mac app's open panel
- * and added as this Mac's Media folder (owner, 2026-12-01: no red line pointing at Settings mid-import). null: the panel
- * was cancelled; undefined: nothing to choose with (a browser, no computer id), the caller says where to add one.
+ * and added as this Mac's Media folder (owner, 2026-12-01: no red line pointing at Settings mid-import). Pairs this Mac
+ * first if unpaired, rejects picking a folder that holds the source files, and rolls back only grants newly added by the
+ * pick if registering fails. null: the panel was cancelled; undefined: nothing to choose with (a browser, no computer id).
  */
-async function copyTarget(rows: string[], name?: string, workspace?: string): Promise<string | null | undefined> {
+async function copyTarget(
+  rows: string[],
+  name?: string,
+  workspace?: string,
+  sourcePaths?: string[],
+  chosenFolder?: string | PickedCopyFolder,
+): Promise<string | null | undefined> {
   const dir = importTarget(rows, name);
   if (dir) return dir;
-  const host = thisMacDevice();
+  let host = thisMacDevice();
+  if (!host && thisMacBridge()) {
+    const paired = await pairThisMac();
+    host = paired?.device ?? thisMacDevice();
+  }
   if (!host) return undefined;
-  const path = await chooseFolderOnMac();
-  if (!path) return path;
-  const body: AddFolderBody = { role: "footage", host, path };
-  const r = await fetch("/api/devices/storage/folders", { method: "POST", headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) }, body: JSON.stringify(body) });
-  if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Could not add the folder");
+  let picked: PickedCopyFolder;
+  if (chosenFolder) {
+    picked = typeof chosenFolder === "string" ? { path: chosenFolder, existed: false } : chosenFolder;
+    if (typeof chosenFolder === "string" && sourcePaths?.some((p) => underFolder(p, picked.path))) {
+      releaseCopyFolder(picked);
+      throw new Error(SAME_FOLDER_ERROR);
+    }
+  } else {
+    const res = await pickCopyFolder(sourcePaths);
+    if (!res) return res;
+    if ("error" in res) throw new Error(res.error);
+    picked = res;
+  }
+  const body: AddFolderBody = { role: "footage", host, path: picked.path };
+  let r: Response;
+  try {
+    r = await fetch("/api/devices/storage/folders", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    releaseCopyFolder(picked);
+    throw e;
+  }
+  if (!r.ok) {
+    releaseCopyFolder(picked);
+    throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Could not add the folder");
+  }
   foldersChanged();
-  return importTarget([path], name);
+  return importTarget([picked.path], name);
 }
 const NO_MEDIA_FOLDER = "Add a Media folder in Settings → Folders";
 
 /**
  * Where one file added from this Mac is read from, by the import rule (an edit's footage, EditorPage): its own place when
  * this Mac reads it already (readFoldersHere), else a copy made once in the first Media folder's Imports/<name>/. Undefined: no copy
- * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws when a
- * file from outside has no Media folder to go to, or the copy fails (its drive isn't connected).
+ * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws ImportCancelledError
+ * when the folder panel is cancelled, or an Error when there is no Media folder to go to or the copy fails.
  */
 export async function importPlace(libraryId: string, file: File, name?: string, knownAt?: string, workspace?: string): Promise<string | undefined> {
   const at = knownAt ?? (macImports() ? await pathOnMac(file) : undefined);
@@ -150,7 +224,8 @@ export async function importPlace(libraryId: string, file: File, name?: string, 
   const { rows, inPlace } = await readFoldersHere(workspace);
   if (inPlace.some((r) => underFolder(at, r))) return at;
   if ((await checkUpload(libraryId, file.size, `mac:${await quickPrint(file)}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
-  const dir = await copyTarget(rows, name, workspace);
+  const dir = await copyTarget(rows, name, workspace, [at]);
+  if (dir === null) throw new ImportCancelledError();
   if (!dir) throw new Error(NO_MEDIA_FOLDER);
   const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }]);
   // shortcut: a Mac app that doesn't copy into Imports/ yet uses the file where it is, as an older app does; gone once every Mac has the release
@@ -399,15 +474,28 @@ export function useImportQuestion({ serverHere, onError }: { serverHere: boolean
   /** The files from outside, read once for the sheet and its answer; `count`: how many the sheet asks Location for (0 asks nothing). */
   const outside = async (look: ImportLook, files: File[]) => {
     const o = await outsideOf(look, files);
-    return { ...o, count: o.readGiven ? o.files.length : 0 };
+    const outsidePaths = o.files.map((f) => look.paths!.get(f)!);
+    return {
+      ...o,
+      count: o.readGiven ? o.files.length : 0,
+      copyFolder: o.rows[0],
+      cameraCard: outsidePaths.some(isCameraCardPath),
+      outsidePaths,
+    };
   };
 
-  const answer = async (look: ImportLook, o: Awaited<ReturnType<typeof outside>>, copy = true): Promise<Map<File, string> | null> => {
+  const answer = async (
+    look: ImportLook,
+    o: Pick<Awaited<ReturnType<typeof outside>>, "files" | "rows" | "readGiven">,
+    copy = true,
+    chosenFolder?: string | PickedCopyFolder,
+  ): Promise<Map<File, string> | null> => {
     if (!o.files.length) return new Map();
     const left = await keepWhereTheyAre(o.files.map((f) => look.paths!.get(f)!), o.readGiven, copy);
     const want = o.files.filter((f) => left.includes(look.paths!.get(f)!));
     if (!want.length) return new Map();
-    const dir = await copyTarget(o.rows).catch((e: unknown) => (onError(e instanceof Error ? e.message : String(e)), null));
+    const wantPaths = want.map((f) => look.paths!.get(f)!);
+    const dir = await copyTarget(o.rows, undefined, undefined, wantPaths, chosenFolder).catch((e: unknown) => (onError(e instanceof Error ? e.message : String(e)), null));
     if (!dir) {
       if (dir === undefined) onError(NO_MEDIA_FOLDER);
       return null;

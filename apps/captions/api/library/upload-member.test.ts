@@ -72,7 +72,7 @@ describe("a member's add (UNIFIED-PRD §4.3)", () => {
     expect((await start()).status).toBe(201);
   });
 
-  it("is never indexed from a member's folder", async () => {
+  it("is never indexed from a member's folder, and RAW files return RAW_FROM_COMPUTER instead of telling the member to upload", async () => {
     const r = await member.request("/api/library/lib_mem/on-mac", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -80,6 +80,13 @@ describe("a member's add (UNIFIED-PRD §4.3)", () => {
     });
     expect(r.status).toBe(403);
     expect(await r.json()).toMatchObject({ code: "forbidden" });
+    const raw = await member.request("/api/library/lib_mem/on-mac", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "shot.CR3", path: "/Users/sam/Photos/shot.CR3", size: 4 }),
+    });
+    expect(raw.status).toBe(400);
+    expect(await raw.json()).toMatchObject({ code: "invalid", error: expect.stringContaining("RAW photos") });
   });
 
   it("a file into Final exports follows Final exports' setting, not the master upload", async () => {

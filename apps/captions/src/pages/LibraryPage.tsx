@@ -1,7 +1,7 @@
 import { startTransition, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { Activity, Clapperboard, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload } from "lucide-react";
+import { Activity, Clapperboard, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
 import { hostsOriginals, hostsProxies, LIBRARY_WORDS, uploadSent } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
@@ -42,6 +42,7 @@ import {
   libraryZipUrl,
   listTags,
   redoMany,
+  retryClips,
   updateAsset,
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -245,8 +246,10 @@ export default function LibraryPage() {
       : !(picked || view === "gallery")
         ? { unfiled: true }
         : {};
-  // Available offline (M14): the person's own list of clips, as `versions`: This computer also takes them
+  // Available offline (M14): the person's own list of clips, as `versions`: location filters that check this computer take them
   const offline = useOffline();
+  const activeLocation = filters.location ?? smart?.query?.location;
+  const locationUsesOffline = activeLocation === "here" || activeLocation === "here-only" || activeLocation === "server-only";
   const query = {
     q: term || undefined,
     kind: kind === "all" ? undefined : [kind],
@@ -256,7 +259,7 @@ export default function LibraryPage() {
     roll: roll ?? undefined,
     sort,
     ...filters,
-    ...(filters.location === "here" ? { versions: offline.versions } : {}),
+    ...(locationUsesOffline && offline.versions.length ? { versions: offline.versions } : {}),
   };
   const pageKey = libId ? `/api/library/${libId}/assets?view=${encodeURIComponent(JSON.stringify(query))}` : null;
   const first = useCachedLoad<AssetPage>(pageKey, () => listAssets(libId!, query), { own: true });
@@ -329,7 +332,7 @@ export default function LibraryPage() {
         collectionId: smart ? undefined : (open ?? undefined),
         roll: roll ?? saved?.roll,
         ...withSaved(filters, saved),
-        ...(filters.location === "here" ? { versions: offline.versions } : {}),
+        ...(locationUsesOffline && offline.versions.length ? { versions: offline.versions } : {}),
       })
         .then((r) => {
           if (!live) return;
@@ -430,7 +433,12 @@ export default function LibraryPage() {
   const macRemote = !!thisMacBridge() && !watch?.allowed;
   const onMac = macRemote && !hostsOriginals(upload.current) && !hostsProxies(upload.current);
   // the add of files: the sheet, then the import queue (./library/AddFiles.tsx), the same in the AI Editor's Media Pool
-  const { add: addFiles, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
+  const { add: addFilesRaw, dialog: importDialog } = useAddFiles({ library, watch, folder: into, folderBlur: openFolder?.blur, faceBlur, onError: setError });
+  const addFiles = (files: FileList | File[] | null, paths?: Map<File, string>) => {
+    setError(null);
+    return addFilesRaw(files, paths);
+  };
+  useEffect(() => setError(null), [libId, open, trash]);
   // a file of this library went in: its clips (and the folder's count) read again
   useEffect(
     () =>
@@ -954,6 +962,22 @@ export default function LibraryPage() {
     );
     picks.clear();
   };
+  const isBroken = (a: AssetCard) => a.state === "failed" || !!a.failed;
+  const reprocessMany = (cards: AssetCard[]) => {
+    const broken = cards.filter(isBroken);
+    if (!libId || !broken.length) return;
+    retryClips(libId, broken.map((a) => a.id)).then(
+      (r) => {
+        if (r.ids.length) {
+          const set = new Set(r.ids);
+          changeCards((all) => all.map((x) => (set.has(x.id) ? { ...x, state: x.state === "failed" ? "processing" : x.state, failed: undefined } : x)));
+        }
+        toast(r.clips ? `Reprocessing ${plural(r.clips)}` : "Nothing to reprocess");
+      },
+      (e) => setError(message(e)),
+    );
+    picks.clear();
+  };
   // the whole library (the owner's ⋯ menu): how many clips first, then asked once, as Redo all
   const redoLibrary = (kind: string, label: string) => {
     if (!libId) return;
@@ -1004,6 +1028,7 @@ export default function LibraryPage() {
         count={carried(a).length}
         on={{
           open: () => openClip(a),
+          reprocess: carried(a).some(isBroken) ? () => reprocessMany(carried(a)) : undefined,
           share: () => setSharing(a),
           download: () => download(carried(a)),
           copyLink: () => void copyLink(a),
@@ -1084,7 +1109,7 @@ export default function LibraryPage() {
     facetValue: facets,
     onFacets: setFacets,
   };
-  const sidebar = library && <LibrarySidebar libraryId={library.id} {...narrowing} />;
+  const sidebar = library && <LibrarySidebar libraryId={library.id} remote={serverKind !== "mac"} {...narrowing} />;
   // the trail back up, where the tabs don't already say it: the Trash, a folder inside another, a saved search
   const trail = trailOf(collections, open, trash);
   // the tabs are the Gallery's way into top-level folders; the folders inside one show as cards
@@ -1148,6 +1173,16 @@ export default function LibraryPage() {
         )}
 
         <main className="flex min-w-0 flex-1 flex-col gap-3 px-4 py-4 sm:px-6">
+          {(error ?? ((!libraries && libs.error) || (!first.data && first.error) || null)) && (
+            <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
+              <span>{error ?? (libs.error || first.error)}</span>
+              {error && (
+                <button type="button" aria-label="Dismiss" onClick={() => setError(null)} className="shrink-0 rounded p-0.5 text-red-400/80 hover:text-red-300">
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          )}
           {libraries === null && !error && <TileFrame />}
 
           {libraries?.length === 0 && (
@@ -1454,10 +1489,6 @@ export default function LibraryPage() {
               </SpaceMenu>
             </>
           )}
-
-          {(error ?? ((!libraries && libs.error) || (!first.data && first.error) || null)) && (
-            <p className="text-sm text-red-400">{error ?? (libs.error || first.error)}</p>
-          )}
         </main>
       </div>
 
@@ -1474,6 +1505,7 @@ export default function LibraryPage() {
             download: () => download(pickedCards),
             move: (to) => void move(pickedCards.map((a) => a.id), to),
             tag: (t) => void tagMany(pickedCards, t),
+            reprocess: pickedCards.some(isBroken) ? () => reprocessMany(pickedCards) : undefined,
             trash: () => void trashMany(pickedCards),
             restore: () => void trashMany(pickedCards, false),
             redo: (k) => redo(pickedCards, k),

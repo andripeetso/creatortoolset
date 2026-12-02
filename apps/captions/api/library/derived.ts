@@ -31,6 +31,10 @@ export interface Derived {
   fingerprint?: string;
   /** files on this server's disk, moved into the library's store */
   files: Partial<Record<DerivedFile, string>>;
+  /** the original is still to come on a retry: keep source_key as mac: so the retry still records it */
+  keepSource?: boolean;
+  /** the proxy failed to upload on a send job that will retry it: do not enqueue a separate proxy job */
+  skipProxy?: boolean;
 }
 
 const NAMES: Record<Exclude<DerivedFile, "original">, string> = { proxy: "proxy.mp4", thumb: "thumb.jpg", wave: "wave.json", sprite: "sprite.jpg" };
@@ -56,7 +60,7 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
   for (const [name, file] of Object.entries(x.files) as [DerivedFile, string][]) {
     if (name === "proxy" && noProxy) continue;
     if (name === "original") {
-      if (!v.source_key.startsWith("mac:")) continue; // the server has its original already
+      if (!v.source_key.startsWith("mac:") && v.source_key !== `${base}/${NAMES.proxy}`) continue; // the server has its original already
       const key = `${base}/source`;
       await blobs.put(key, file);
       db.prepare("UPDATE asset_versions SET source_key = ?, mac_path = NULL, mac_device = NULL WHERE id = ?").run(key, v.id);
@@ -69,18 +73,20 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
     db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, name, key, bytes);
     if (strip) noteStrip(db, v.id, strip);
   }
-  // only the proxy came: it is all this server keeps of the file (as once dropOriginal let an uploaded original go)
-  if (v.source_key.startsWith("mac:") && x.files.proxy && !noProxy) {
+  // only the proxy came: it is all this server keeps of the file (as once dropOriginal let an uploaded original go),
+  // unless the original is still being retried (keepSource)
+  if (!x.keepSource && v.source_key.startsWith("mac:") && x.files.proxy && !noProxy) {
     db.prepare("UPDATE asset_versions SET source_key = ? WHERE id = ?").run(`${base}/${NAMES.proxy}`, v.id);
   }
   if (x.fingerprint) db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, x.fingerprint, Buffer.byteLength(x.fingerprint));
   if (x.sha256) db.prepare("UPDATE asset_versions SET sha256 = ? WHERE id = ?").run(x.sha256, v.id);
   if (x.quick) db.prepare("UPDATE asset_versions SET quick = ? WHERE id = ?").run(x.quick, v.id);
   let p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
+  const hadRealProbe = !!p && p.vcodec !== "mac" && Boolean(p.format || p.vcodec || p.acodec);
   if (x.probe) {
     p = { ...x.probe, ...(p?.turn ? { turn: p.turn } : {}) };
     db.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(p), v.id);
-    await afterProbe(db, v, p, actor);
+    if (!hadRealProbe) await afterProbe(db, v, p, actor, undefined, x.skipProxy);
   }
   if (p) markReady(db, v.id, p);
   await dropOriginal(v.id).catch((e: unknown) => console.error("[library] dropping an original:", e));

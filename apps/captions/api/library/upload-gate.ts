@@ -72,6 +72,16 @@ export type ReceiveInto = { id: string; collectionId?: string | null; versionId?
 /** The setting a file sent into `library` follows: a final the Finals one, anything else the library's Upload. */
 export function uploadFor(library: ReceiveInto): LibraryUpload {
   if (library.versionId) return versionUpload(library.versionId);
+  if (library.blurredOf) {
+    const row = libraryDb()
+      .prepare(
+        `SELECT a.upload FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND (v.full_sha256 = ? OR v.sha256 = ?)
+         ORDER BY v.created_at DESC LIMIT 1`,
+      )
+      .get(library.id, library.blurredOf, library.blurredOf) as { upload: string | null } | undefined;
+    if (row?.upload === "no") return "none";
+  }
   const final = !!library.collectionId && isFinalsCollection(library.collectionId);
   // under Blur faces a blurred render and a file kept as filmed follow the stored setting, a final the Finals one (db.ts versionUpload)
   if ((library.blurredOf || library.blur === "no") && blursFaces(library.id)) return final ? finalsUploadStored(library.id) : libraryUploadStored(library.id);

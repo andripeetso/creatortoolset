@@ -66,6 +66,6 @@ describe("failedWords", () => {
     expect(failedWords("send", "The server refused the proxy (413)")).toBe("Proxy too large for the server");
     expect(failedWords("send", "The server refused the wave (500)")).toBe("Could not send the wave");
     expect(failedWords("probe", "moov atom not found")).toBe("Could not read the file as video or sound");
-    expect(failedWords("send", "")).toBe("Could not prepare the file");
+    expect(failedWords("send", "")).toBe("Could not upload the file");
   });
 });

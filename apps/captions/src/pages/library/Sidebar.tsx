@@ -23,15 +23,17 @@ const ORIENTATIONS = [
   { value: "horizontal", label: "Horizontal" },
 ] as const;
 
-/** Location: All narrows nothing; This computer and Server are the two copies a clip can have (api/library/query.ts). */
-const LOCATIONS = [
-  { value: undefined, label: "All" },
-  { value: "here", label: "This computer" },
-  { value: "server", label: "Server" },
-] as const;
+const LOCATION_LABEL: Record<NonNullable<LibraryFilters["location"]>, string> = {
+  here: "This computer",
+  "here-only": "Only on this computer",
+  server: "Server",
+  "server-only": "Only on server",
+};
 
 export interface SidebarProps {
   libraryId: string;
+  /** false on This Mac (no separate server): hides the Location filter */
+  remote?: boolean;
   filters: LibraryFilters;
   onFilters: (f: LibraryFilters) => void;
   /** the plug-in sources this library offers, and the one shown ("": the library itself) */
@@ -127,15 +129,35 @@ export function LibrarySidebar(p: SidebarProps) {
         </div>
       </Section>
 
-      {thisMacDevice() && (
+      {p.remote !== false && (
         <Section title="Location">
           <div className="flex flex-wrap gap-1.5">
-            {LOCATIONS.map((l) => (
-              <Pill key={l.label} on={f.location === l.value} onClick={() => set({ location: l.value })}>
-                {l.label}
+            <Pill on={!f.location} onClick={() => set({ location: undefined })}>
+              All
+            </Pill>
+            {thisMacDevice() && (
+              <Pill on={f.location === "here" || f.location === "here-only"} onClick={() => set({ location: "here" })}>
+                This computer
               </Pill>
-            ))}
+            )}
+            <Pill on={f.location === "server" || f.location === "server-only"} onClick={() => set({ location: "server" })}>
+              Server
+            </Pill>
           </div>
+          {thisMacDevice() && (f.location === "here" || f.location === "here-only") && (
+            <div className="flex flex-wrap gap-1.5">
+              <Pill on={f.location === "here-only"} onClick={() => set({ location: f.location === "here-only" ? "here" : "here-only" })}>
+                Only on this computer
+              </Pill>
+            </div>
+          )}
+          {thisMacDevice() && (f.location === "server" || f.location === "server-only") && (
+            <div className="flex flex-wrap gap-1.5">
+              <Pill on={f.location === "server-only"} onClick={() => set({ location: f.location === "server-only" ? "server" : "server-only" })}>
+                Only on server
+              </Pill>
+            </div>
+          )}
         </Section>
       )}
 
@@ -238,7 +260,7 @@ export function ActiveFilters(p: Picks) {
       : []),
     ...(f.place ? [{ key: "place", label: countryName(f.place), off: () => set({ place: undefined }) }] : []),
     ...(f.orientation ? [{ key: "orientation", label: ORIENTATIONS.find((o) => o.value === f.orientation)!.label, off: () => set({ orientation: undefined }) }] : []),
-    ...(f.location ? [{ key: "location", label: f.location === "here" ? "This computer" : "Server", off: () => set({ location: undefined }) }] : []),
+    ...(f.location ? [{ key: "location", label: LOCATION_LABEL[f.location], off: () => set({ location: undefined }) }] : []),
     ...(f.missing ? [{ key: "missing", label: "Missing on this computer", off: () => set({ missing: undefined }) }] : []),
     ...(f.tags ?? []).map((t) => ({ key: `tag:${t}`, label: t, off: () => set({ tags: f.tags!.filter((x) => x !== t) }) })),
     ...Object.entries(p.facetValue).flatMap(([k, vs]) =>

@@ -313,7 +313,7 @@ export async function saveToLibrary(
   // Upload none: the file goes to the asker's computer and is indexed there, never kept here (under Blur faces Upload
   // reads none for anything not blurred, so it goes there too); a file kept as filmed, and a blurred render, follow the
   // Upload the owner chose (upload-gate.ts uploadFor)
-  const upload = opts.finals ? finalsUpload(lib) : opts.blur === "no" || blurredOf ? libraryUploadStored(lib) : libraryUpload(lib);
+  const upload = opts.finals ? finalsUpload(lib) : uploadFor({ id: lib, blurredOf, ...(opts.blur ? { blur: opts.blur } : {}) });
   if (serverKind() !== "mac" && hostsNone(upload)) {
     // a member's computer is not where the owner keeps this library's files: refused, as a member's upload is (startUpload)
     if (as === "member") return { error: REFUSED_COMPUTER_OFF, code: "failed" };
@@ -939,6 +939,9 @@ libraryApp.post("/:id/on-mac", async (c) => {
   // a member's rows only locate (UNIFIED-PRD §4.3): what a member adds from a folder is uploaded, never indexed from it
   if (!libraryRole(user.username, libraryId)) {
     if (hostsNone(uploadFor({ id: libraryId }))) return c.json({ error: REFUSED_COMPUTER_OFF, code: "upload_refused", message: REFUSED_COMPUTER_OFF }, 409);
+    const raw = (await c.req.json().catch(() => null)) as { name?: unknown; path?: unknown } | null;
+    const name = typeof raw?.name === "string" ? raw.name : typeof raw?.path === "string" ? raw.path : "";
+    if (RAW_FILE.test(name)) return c.json({ error: RAW_FROM_COMPUTER, code: "invalid" }, 400);
     // the app sends a member's file by upload where Hosted media takes it; this path is never a member's folder
     return c.json({ error: MEMBER_NOT_INDEXED, code: "forbidden" }, 403);
   }
@@ -1301,7 +1304,7 @@ libraryApp.post("/:id/retry/:kind", (c) => {
   // a timeline's job is its look's (made.ts): the look runs again and the watch follows it; a clip's first look is not this Retry's
   return c.json({ files: kind === "timeline" ? retryFailed(libraryId, "look", true) : retryFailed(libraryId, kind) });
 });
-const RETRY_KINDS = new Set(["thumb", "sprite", "wave", "proxy", "fingerprint", "transcribe", "describe", "look", "embed", "timeline"]);
+const RETRY_KINDS = new Set(["thumb", "sprite", "wave", "proxy", "fingerprint", "transcribe", "describe", "look", "embed", "timeline", "send"]);
 
 // GET /api/library/:id/status → LibraryStatus: the whole library, step by step
 libraryApp.get("/:id/status", (c) => {
@@ -1502,6 +1505,20 @@ libraryApp.post("/:id/assets/:assetId/intake/retry", async (c) => {
   const viewer = a && (await mayAdd(user, libraryId)) ? await readerOf(user.username, libraryId) : null;
   if (!a || !viewer || !(await canSee(viewer, assetRef(libraryId, c.req.param("assetId"), a.v)))) return c.json({ error: "Not found", code: "not_found" }, 404);
   await retryHeld(c.req.param("assetId"));
+  return c.json({ ok: true });
+});
+
+// POST /api/library/:id/assets/:assetId/upload/retry → { ok }: a clip whose server upload failed is queued to send again
+libraryApp.post("/:id/assets/:assetId/upload/retry", async (c) => {
+  const user = c.get("user");
+  const libraryId = c.req.param("id");
+  const assetId = c.req.param("assetId");
+  const a = db().prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL").get(assetId, libraryId) as { v: string } | undefined;
+  if (!a || !(await mayWrite(user.username, libraryId, assetId, a.v))) return c.json({ error: "Not found", code: "not_found" }, 404);
+  const failed = db().prepare("SELECT actor FROM jobs WHERE version_id = ? AND kind = 'send' AND state = 'failed'").get(a.v) as { actor: string | null } | undefined;
+  if (!failed) return c.json({ error: "No failed upload to retry", code: "not_found" }, 404);
+  enqueueJob(db(), libraryId, a.v, "send", failed.actor ?? user.username);
+  libraryChanged(libraryId);
   return c.json({ ok: true });
 });
 

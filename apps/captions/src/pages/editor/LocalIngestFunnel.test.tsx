@@ -8,7 +8,7 @@ import type { NleControl } from "@/components/nle/NleEditor";
 import { resetImportQueue, useImportQueue } from "@/lib/import-queue";
 import type { LocalEntry } from "@/lib/nle/local-media";
 import { withKeys, type NleTimeline } from "@/lib/nle/model";
-import type { PreparedIngest } from "./DraftFiles";
+import { ingestProcessing, type PreparedIngest } from "./DraftFiles";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   confirmCalls: [] as Array<{ title: string }>,
   assets: new Map<string, { id: string; versionId: string; state: string }>(),
   clipSources: new Map<string, { source: Record<string, unknown>; sound: boolean }>(),
+  pickCopyFolder: vi.fn(async () => null as { path: string; existed: boolean } | { error: string } | null),
+  releaseCopyFolder: vi.fn(),
 }));
 
 vi.mock("@/lib/dialogs", () => ({
@@ -38,6 +40,12 @@ vi.mock("@/lib/editor", async (orig) => ({
     if (!found) throw new Error(`Missing clip ${clip}`);
     return found;
   },
+}));
+
+vi.mock("@/pages/library/Import", async (orig) => ({
+  ...(await orig<typeof import("@/pages/library/Import")>()),
+  pickCopyFolder: mocks.pickCopyFolder,
+  releaseCopyFolder: mocks.releaseCopyFolder,
 }));
 
 const { LocalIngestFunnel } = await import("./LocalIngestFunnel");
@@ -139,6 +147,7 @@ describe("LocalIngestFunnel", () => {
       start: { blur: true, proxy: true },
       libraryStart: { blur: true, proxy: false },
       blurOffered: true,
+      proxyOffered: true,
       refusedReason: null,
     }));
     const queueIngest = vi.fn(async (chosen: LocalEntry[]) => {
@@ -233,7 +242,7 @@ describe("LocalIngestFunnel", () => {
     const saveCb = document.getElementById("funnel-save-after") as HTMLButtonElement;
     expect(saveCb.disabled).toBe(true);
 
-    // Untick Blur faces -> triggers confirmDialog on Start processing
+    // Untick Blur faces -> starts processing directly without a second confirmation
     const blurCb = document.getElementById("funnel-blur")!;
     await act(async () => blurCb.click());
     await flush();
@@ -242,7 +251,7 @@ describe("LocalIngestFunnel", () => {
     try {
       await act(async () => buttonByText("Start processing")!.click());
       await flush();
-      expect(mocks.confirmCalls).toEqual([{ title: "Turn off Blur faces?" }]);
+      expect(mocks.confirmCalls).toEqual([]);
       expect(queueIngest).toHaveBeenCalledWith(
         expect.arrayContaining([expect.objectContaining({ key: "local_v1" }), expect.objectContaining({ key: "local_img1" })]),
         expect.anything(),
@@ -325,6 +334,7 @@ describe("LocalIngestFunnel", () => {
               start: { blur: false, proxy: false },
               libraryStart: { blur: false, proxy: false },
               blurOffered: false,
+              proxyOffered: true,
               refusedReason: null,
             })}
             queueIngest={async () => {
@@ -402,6 +412,7 @@ describe("LocalIngestFunnel", () => {
               start: { blur: false, proxy: false },
               libraryStart: { blur: false, proxy: false },
               blurOffered: false,
+              proxyOffered: true,
               refusedReason: null,
             })}
             queueIngest={async () => {
@@ -475,6 +486,7 @@ describe("LocalIngestFunnel", () => {
               start: { blur: false, proxy: false },
               libraryStart: { blur: false, proxy: false },
               blurOffered: false,
+              proxyOffered: true,
               refusedReason: null,
             })}
             queueIngest={async () => {
@@ -605,6 +617,7 @@ describe("LocalIngestFunnel", () => {
               start: { blur: false, proxy: false },
               libraryStart: { blur: false, proxy: false },
               blurOffered: false,
+              proxyOffered: true,
               refusedReason: "Needs a Media Library before processing files.",
             })}
             queueIngest={async () => null}
@@ -667,6 +680,7 @@ describe("LocalIngestFunnel", () => {
               start: { blur: false, proxy: false },
               libraryStart: { blur: false, proxy: false },
               blurOffered: false,
+              proxyOffered: true,
               refusedReason: null,
             })}
             queueIngest={async () => {
@@ -722,5 +736,245 @@ describe("LocalIngestFunnel", () => {
     }
 
     act(() => root.unmount());
+  });
+
+  it("hides inapplicable Processing options in Step 2 (no Processing for audio, no Generate proxies for photos)", async () => {
+    const tl = withKeys({
+      timeline: { name: "Kinds v1", fps: 30, width: 1920, height: 1080 },
+      sources: {
+        local_a1: { versionId: "local_a1", name: "Voice", path: "voice.wav", fps: 30, tc: 0, dur: 150, w: 0, h: 0, local: true, localSize: 1000, mediaKind: "audio" },
+      },
+      tracks: { V1: { items: [] }, A1: { items: [{ src: "local_a1", in: 0, len: 90, rec: 0 }] } },
+      markers: [],
+    } as unknown as NleTimeline);
+    const { control } = makeControl(tl);
+    const fAudio = new File(["wav"], "voice.wav", { type: "audio/wav" });
+    const entry: LocalEntry = { key: "local_a1", fingerprint: "fp1", file: fAudio, name: "Voice", fileName: "voice.wav", size: 1000, mediaKind: "audio", playable: true, seconds: 5, fps: 30, w: 0, h: 0, sound: true };
+
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const render = (blurOffered: boolean, proxyOffered: boolean) =>
+      act(async () => {
+        root.render(
+          <MemoryRouter>
+            <LocalIngestFunnel
+              open
+              reason="manual"
+              editId="e1"
+              timeline={tl}
+              library={library}
+              control={control}
+              getLocalEntry={() => entry}
+              reattachFile={async () => entry}
+              prepareIngest={async () => ({
+                look: { from: "browser" },
+                outside: { files: [], rows: [], readGiven: false, count: 0 },
+                start: { blur: false, proxy: true },
+                libraryStart: { blur: false, proxy: true },
+                blurOffered,
+                proxyOffered,
+                refusedReason: null,
+              })}
+              queueIngest={async () => null}
+              retryIngestKey={() => {}}
+              onRelinkedVersions={() => {}}
+              onClose={() => {}}
+            />
+          </MemoryRouter>,
+        );
+      });
+
+    // Audio-only: neither Blur faces nor Generate proxies -> whole Processing group hidden
+    await render(false, false);
+    await flush();
+    await act(async () => buttonByText("Continue")!.click());
+    await flush();
+    expect(document.querySelector('[role="group"][aria-label="Processing"]')).toBeNull();
+    expect(document.getElementById("funnel-blur")).toBeNull();
+    expect(document.getElementById("funnel-proxy")).toBeNull();
+
+    // Photo-only: Blur faces shown, Generate proxies hidden
+    await act(async () => buttonByText("Back")!.click());
+    await flush();
+    await render(true, false);
+    await flush();
+    await act(async () => buttonByText("Continue")!.click());
+    await flush();
+    expect(document.getElementById("funnel-blur")).not.toBeNull();
+    expect(document.getElementById("funnel-proxy")).toBeNull();
+
+    act(() => root.unmount());
+  });
+
+  it("ingestProcessing offers blur/proxy and forces needsProxy only for matching media kinds", () => {
+    const audioOnly = ingestProcessing([{ fileName: "voice.aiff", playable: false }], library, true);
+    expect(audioOnly.blurOffered).toBe(false);
+    expect(audioOnly.proxyOffered).toBe(false);
+    expect(audioOnly.start.proxy).toBe(false);
+
+    const photoOnly = ingestProcessing([{ fileName: "scan.tiff", playable: false }], library, true);
+    expect(photoOnly.blurOffered).toBe(true);
+    expect(photoOnly.proxyOffered).toBe(false);
+    expect(photoOnly.start.proxy).toBe(false);
+
+    const unplayableVideo = ingestProcessing([{ fileName: "Interview.mkv", playable: false }], library, true);
+    expect(unplayableVideo.blurOffered).toBe(true);
+    expect(unplayableVideo.proxyOffered).toBe(true);
+    expect(unplayableVideo.start.proxy).toBe(true);
+  });
+
+  it("shows copy destination folder, camera-card warning, and supports inline Choose folder in Step 2", async () => {
+    const tl = withKeys({
+      timeline: { name: "Card v1", fps: 30, width: 1920, height: 1080 },
+      sources: {
+        local_v1: { versionId: "local_v1", name: "CardClip", path: "C0001.MP4", fps: 30, tc: 0, dur: 150, w: 1920, h: 1080, local: true, localSize: 1000, mediaKind: "video" },
+      },
+      tracks: { V1: { items: [{ src: "local_v1", in: 0, len: 90, rec: 0 }] }, A1: { items: [] } },
+      markers: [],
+    } as unknown as NleTimeline);
+    const { control } = makeControl(tl);
+    const fVideo = new File(["video"], "C0001.MP4", { type: "video/mp4" });
+    const entry: LocalEntry = { key: "local_v1", fingerprint: "fp1", file: fVideo, name: "CardClip", fileName: "C0001.MP4", size: 1000, mediaKind: "video", playable: true, seconds: 5, fps: 30, w: 1920, h: 1080, sound: true };
+
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn() } } };
+    const queueIngest = vi.fn(async () => null);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <LocalIngestFunnel
+              open
+              reason="manual"
+              editId="e1"
+              timeline={tl}
+              library={{ ...library, settings: { ...library.settings, blurFaces: false, proxy: false } }}
+              control={control}
+              getLocalEntry={() => entry}
+              reattachFile={async () => entry}
+              prepareIngest={async () => ({
+                look: { from: "mac", paths: new Map([[fVideo, "/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"]]) },
+                outside: {
+                  files: [fVideo],
+                  rows: ["/Volumes/SSD/Media"],
+                  readGiven: true,
+                  count: 1,
+                  copyFolder: "/Volumes/SSD/Media",
+                  cameraCard: true,
+                  outsidePaths: ["/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"],
+                },
+                start: { blur: false, proxy: false },
+                libraryStart: { blur: false, proxy: false },
+                blurOffered: false,
+                proxyOffered: true,
+                refusedReason: null,
+              })}
+              queueIngest={queueIngest}
+              retryIngestKey={() => {}}
+              onRelinkedVersions={() => {}}
+              onClose={() => {}}
+            />
+          </MemoryRouter>,
+        );
+      });
+      await flush();
+
+      await act(async () => buttonByText("Continue")!.click());
+      await flush();
+      expect(document.body.textContent).toContain("Copied once into Media/Imports.");
+      expect(document.body.textContent).toContain("Files on a camera card go offline when the card is ejected.");
+      expect(buttonByText("Choose folder")).toBeUndefined();
+
+      act(() => root.unmount());
+    } finally {
+      delete (window as { webkit?: unknown }).webkit;
+    }
+  });
+
+  it("picks a copy folder inline in Step 2 when none is set and releases it on Cancel", async () => {
+    mocks.pickCopyFolder.mockReset();
+    mocks.releaseCopyFolder.mockReset();
+    mocks.pickCopyFolder
+      .mockResolvedValueOnce({ error: "Choose a different folder: that folder holds the files being imported." })
+      .mockResolvedValueOnce({ path: "/Volumes/SSD/Chosen", existed: false });
+
+    const tl = withKeys({
+      timeline: { name: "Pick v1", fps: 30, width: 1920, height: 1080 },
+      sources: {
+        local_v1: { versionId: "local_v1", name: "CardClip", path: "C0001.MP4", fps: 30, tc: 0, dur: 150, w: 1920, h: 1080, local: true, localSize: 1000, mediaKind: "video" },
+      },
+      tracks: { V1: { items: [{ src: "local_v1", in: 0, len: 90, rec: 0 }] }, A1: { items: [] } },
+      markers: [],
+    } as unknown as NleTimeline);
+    const { control } = makeControl(tl);
+    const fVideo = new File(["video"], "C0001.MP4", { type: "video/mp4" });
+    const entry: LocalEntry = { key: "local_v1", fingerprint: "fp1", file: fVideo, name: "CardClip", fileName: "C0001.MP4", size: 1000, mediaKind: "video", playable: true, seconds: 5, fps: 30, w: 1920, h: 1080, sound: true };
+    const onClose = vi.fn();
+
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn() } } };
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <LocalIngestFunnel
+              open
+              reason="manual"
+              editId="e1"
+              timeline={tl}
+              library={{ ...library, settings: { ...library.settings, blurFaces: false, proxy: false } }}
+              control={control}
+              getLocalEntry={() => entry}
+              reattachFile={async () => entry}
+              prepareIngest={async () => ({
+                look: { from: "mac", paths: new Map([[fVideo, "/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"]]) },
+                outside: {
+                  files: [fVideo],
+                  rows: [],
+                  readGiven: true,
+                  count: 1,
+                  cameraCard: true,
+                  outsidePaths: ["/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"],
+                },
+                start: { blur: false, proxy: false },
+                libraryStart: { blur: false, proxy: false },
+                blurOffered: false,
+                proxyOffered: true,
+                refusedReason: null,
+              })}
+              queueIngest={async () => null}
+              retryIngestKey={() => {}}
+              onRelinkedVersions={() => {}}
+              onClose={onClose}
+            />
+          </MemoryRouter>,
+        );
+      });
+      await flush();
+
+      await act(async () => buttonByText("Continue")!.click());
+      await flush();
+      expect(document.body.textContent).toContain("Choose a Media folder to copy into.");
+      await act(async () => buttonByText("Choose folder")!.click());
+      await flush();
+      expect(mocks.pickCopyFolder).toHaveBeenCalledWith(["/Volumes/SD_CARD/DCIM/100MEDIA/C0001.MP4"]);
+      expect(document.body.textContent).toContain("Choose a different folder");
+
+      await act(async () => buttonByText("Choose folder")!.click());
+      await flush();
+      expect(document.body.textContent).toContain("Copied once into Chosen/Imports.");
+      expect(buttonByText("Change folder")).toBeTruthy();
+
+      await act(async () => buttonByText("Cancel")!.click());
+      await flush();
+      expect(mocks.releaseCopyFolder).toHaveBeenCalledWith({ path: "/Volumes/SSD/Chosen", existed: false });
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      act(() => root.unmount());
+    } finally {
+      delete (window as { webkit?: unknown }).webkit;
+    }
   });
 });

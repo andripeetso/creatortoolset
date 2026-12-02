@@ -48,6 +48,9 @@ export async function macReadFolders(remove?: string): Promise<{ folders: string
   return folders ? { folders, reads: strings(a?.reads) ?? [], readGiven: a?.readGiven === true } : null;
 }
 
+/** Revokes a copy-folder pick's write grant without removing existing read or Folder access grants. */
+export const unchooseCopyFolder = (path: string) => void askMac({ unchooseCopy: path });
+
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((f): f is string => typeof f === "string") : null);
 
 /**

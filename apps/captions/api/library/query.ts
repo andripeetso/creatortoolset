@@ -110,7 +110,11 @@ export function parseSearch(p: Record<string, string | undefined>, username?: st
     ...(num(p.filmedTo) !== undefined ? { filmedTo: num(p.filmedTo) } : {}),
     ...(p.place && /^[A-Z]{2}$/.test(p.place) ? { place: p.place } : {}),
     ...(p.orientation === "vertical" || p.orientation === "horizontal" ? { orientation: p.orientation } : {}),
-    ...(p.location === "server" || p.location === "here" || p.here === "1" ? { location: p.location === "server" ? ("server" as const) : ("here" as const) } : {}),
+    ...(p.location === "server" || p.location === "server-only" || p.location === "here" || p.location === "here-only"
+      ? { location: p.location }
+      : p.here === "1"
+        ? { location: "here" as const }
+        : {}),
     ...(device ? { device, ...(p.missing === "1" ? { missing: true as const } : {}) } : {}),
     ...(num(p.from) !== undefined ? { from: num(p.from) } : {}),
     ...(num(p.to) !== undefined ? { to: num(p.to) } : {}),
@@ -139,8 +143,8 @@ export const CARD = `a.id AS id, a.library_id AS library_id, a.kind AS kind, a.t
   ${SHOWN("v.id")} AS description, CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll, ${FINISHED} AS finished, COALESCE(v.source_path, v.mac_path, v.from_path) IS NOT NULL AS in_place, v.mac_path AS mac_path, v.mac_device AS mac_device,
   (SELECT j.kind || char(31) || j.state FROM jobs j WHERE j.version_id = v.id AND j.state IN ('queued', 'running')
     ORDER BY j.state = 'running' DESC, instr('probe thumb wave proxy sprite fingerprint transcribe describe look embed', j.kind) LIMIT 1) AS preparing,
-  CASE WHEN v.state = 'failed' THEN (SELECT j.kind || char(31) || IFNULL(j.error, '') FROM jobs j WHERE j.version_id = v.id AND j.state = 'failed'
-    AND j.kind IN ('probe', 'thumb', 'wave', 'proxy', 'send') ORDER BY j.id DESC LIMIT 1) END AS failed`;
+  (SELECT j.kind || char(31) || IFNULL(j.error, '') FROM jobs j WHERE j.version_id = v.id AND j.state = 'failed'
+    AND (j.kind = 'send' OR (v.state = 'failed' AND j.kind IN ('probe', 'thumb', 'wave', 'proxy'))) ORDER BY j.id DESC LIMIT 1) AS failed`;
 
 export interface CardRow {
   id: string;
@@ -201,6 +205,9 @@ const atCurrent = (sql: string) => sql.replaceAll("= v.id", "= a.current_version
 const HERE = `(EXISTS (SELECT 1 FROM version_places xp WHERE xp.version_id = a.current_version_id AND xp.device = ? AND xp.kind = 'proxy' AND xp.state IN ('verified','found'))
   OR ${atCurrent(ON_COMPUTER_SQL)})`;
 
+/** On the server: the current version's source is held by the server (through `a` only, since semantic/picture search has no `v`). */
+const ON_SERVER = "EXISTS (SELECT 1 FROM asset_versions sv WHERE sv.id = a.current_version_id AND sv.source_key NOT LIKE 'mac:%')";
+
 /** Missing there: that computer listed the file's folder whole and the file was not in it. A row not checked yet (a drive
  *  away, a folder not found, a row from before) or no row at all is "Not checked yet", never missing. */
 const MISSING = atCurrent(GONE_ON_COMPUTER_SQL);
@@ -208,11 +215,14 @@ const MISSING = atCurrent(GONE_ON_COMPUTER_SQL);
 /** The library's own filters as SQL on `a`, for the list and for search (search.ts): every tag picked, when it was filmed. */
 export function filterClauses(query: SearchQuery): { sql: string; params: (string | number)[] }[] {
   const kept = query.versions ?? [];
+  const keptIn = kept.length ? `a.current_version_id IN (${kept.map(() => "?").join(",")})` : "";
+  const hereSql = query.device ? `(${HERE}${keptIn ? ` OR ${keptIn}` : ""})` : keptIn || "0";
+  const hereParams = query.device ? [query.device, query.device, ...kept] : [...kept];
   return [
-    ...(query.location === "here" && query.device
-      ? [{ sql: `(${HERE}${kept.length ? ` OR v.id IN (${kept.map(() => "?").join(",")})` : ""})`, params: [query.device, query.device, ...kept] }]
-      : []),
-    ...(query.location === "server" ? [{ sql: "v.source_key NOT LIKE 'mac:%'", params: [] }] : []),
+    ...(query.location === "here" && query.device ? [{ sql: hereSql, params: hereParams }] : []),
+    ...(query.location === "here-only" ? [{ sql: `(${hereSql} AND NOT ${ON_SERVER})`, params: hereParams }] : []),
+    ...(query.location === "server" ? [{ sql: ON_SERVER, params: [] }] : []),
+    ...(query.location === "server-only" ? [{ sql: `(${ON_SERVER} AND NOT (${hereSql}))`, params: hereParams }] : []),
     ...(query.missing && query.device ? [{ sql: MISSING, params: [query.device, query.device] }] : []),
     ...(query.tags ?? []).map((t) => ({ sql: "a.id IN (SELECT asset_id FROM asset_tags WHERE tag = ?)", params: [t] })),
     ...(query.filmedFrom !== undefined ? [{ sql: `${FILMED} >= ?`, params: [query.filmedFrom] }] : []),
@@ -254,8 +264,9 @@ export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { s
   // footage only (owner, 2026-11-15: "the conversions and finals I don't want to appear in the media library"),
   // except a read of named versions (Review, Finals, the AI Editor)
   if (!query.versions?.length || query.location) where.push(`NOT ${FINISHED}`);
-  // a This computer pick takes the versions into its own union (filterClauses)
-  if (query.versions?.length && query.location !== "here") {
+  // a location filter that checks this computer takes the offline versions into its own SQL (filterClauses)
+  const usesOffline = query.location === "here" || query.location === "here-only" || query.location === "server-only";
+  if (query.versions?.length && !usesOffline) {
     where.push(`v.id IN (${query.versions.map(() => "?").join(",")})`);
     params.push(...query.versions);
   }

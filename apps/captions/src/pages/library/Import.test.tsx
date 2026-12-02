@@ -5,12 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LibrarySummary } from "@contracts/library";
 import type { PlacesReport } from "@contracts/places";
 import { EmptyDrop } from "./EmptyDrop";
-import { CantRead, chatAddInPlace, chatWhereTheyAre, copyAvailable, copyInto, importPlace, lookedLine, keepWhereTheyAre, lookForNew, sourceRowsHere, useImportQuestion, useWaitingFolders, waitingFolders } from "./Import";
+import { CantRead, chatAddInPlace, chatWhereTheyAre, copyAvailable, copyInto, ImportCancelledError, importPlace, isCameraCardPath, lookedLine, keepWhereTheyAre, lookForNew, pickCopyFolder, releaseCopyFolder, SAME_FOLDER_ERROR, sourceRowsHere, useImportQuestion, useWaitingFolders, waitingFolders } from "./Import";
 
-const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), addFromMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), chooseDialog: vi.fn(), chooseFolderOnMac: vi.fn(async () => undefined as string | null | undefined), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
-vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), importScan: m.importScan, importPrint: m.importPrint, importCopy: m.importCopy, pathOnMac: m.pathOnMac, chooseFolderOnMac: m.chooseFolderOnMac }));
+const m = vi.hoisted(() => ({ importScan: vi.fn(), importPrint: vi.fn(), importCopy: vi.fn(), pathOnMac: vi.fn(), checkUpload: vi.fn(), versionPlaces: vi.fn(), reportPlaces: vi.fn(), indexOnMac: vi.fn(), addFromMac: vi.fn(), listMediaFolders: vi.fn(), folderGrant: vi.fn(), macReadFolders: vi.fn(async () => null as { folders: string[]; reads: string[]; readGiven?: boolean } | null), readWhereTheyAre: vi.fn(), unchooseCopyFolder: vi.fn(), chooseDialog: vi.fn(), chooseCopyFolderOnMac: vi.fn(async () => undefined as string | null | undefined), pairThisMac: vi.fn(async () => null as { aiOn: boolean; paired: boolean; device?: string | null } | null), listLibraries: vi.fn(), getWatch: vi.fn(), devices: [{ id: "mac_1", name: "Studio Mac" }] }));
+vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/thisMac")>()), importScan: m.importScan, importPrint: m.importPrint, importCopy: m.importCopy, pathOnMac: m.pathOnMac, chooseCopyFolderOnMac: m.chooseCopyFolderOnMac, pairThisMac: m.pairThisMac }));
 vi.mock("@/lib/library", async (orig) => ({ ...(await orig<typeof import("@/lib/library")>()), checkUpload: m.checkUpload, versionPlaces: m.versionPlaces, reportPlaces: m.reportPlaces, listLibraries: m.listLibraries, getWatch: m.getWatch }));
-vi.mock("@/lib/local-files", async (orig) => ({ ...(await orig<typeof import("@/lib/local-files")>()), listMediaFolders: m.listMediaFolders, folderGrant: m.folderGrant, macReadFolders: m.macReadFolders, readWhereTheyAre: m.readWhereTheyAre }));
+vi.mock("@/lib/local-files", async (orig) => ({ ...(await orig<typeof import("@/lib/local-files")>()), listMediaFolders: m.listMediaFolders, folderGrant: m.folderGrant, macReadFolders: m.macReadFolders, readWhereTheyAre: m.readWhereTheyAre, unchooseCopyFolder: m.unchooseCopyFolder }));
 vi.mock("@/lib/dialogs", () => ({ chooseDialog: m.chooseDialog }));
 vi.mock("@/lib/providers", async (orig) => ({ ...(await orig<typeof import("@/lib/providers")>()), useProviders: () => ({ data: { devices: m.devices } }) }));
 vi.mock("@/lib/onMac", async (orig) => ({ ...(await orig<typeof import("@/lib/onMac")>()), indexOnMac: m.indexOnMac, addFromMac: m.addFromMac }));
@@ -293,6 +293,9 @@ describe("videos dropped in the chat", () => {
     // no Media folder to copy into: returns error (never silently falls back to raw upload)
     storage([]);
     expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toEqual({ error: "Add a Media folder in Settings → Folders" });
+    // cancelling the folder panel in chat returns Cancelled instead of pointing to Settings
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce(null);
+    expect(await chatAddInPlace(f, "/Users/tiny/Downloads/b.mov")).toEqual({ error: "Cancelled" });
     // addFromMac failure: returns error, not fallback
     storage([{ path: "/Volumes/Tiny/Footage" }]);
     m.addFromMac.mockRejectedValueOnce(new Error("Drive disconnected"));
@@ -385,7 +388,7 @@ describe("the import rule, with no question", () => {
 
   it("with no Media folder here, the folder chosen in the Mac's panel is added as one and the copy goes there", async () => {
     storage([]);
-    m.chooseFolderOnMac.mockResolvedValueOnce("/Volumes/Tiny/Footage");
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Volumes/Tiny/Footage");
     const { result, onError } = await answerWith(mac, [file]);
     expect(result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
     expect(onError).not.toHaveBeenCalled();
@@ -396,10 +399,80 @@ describe("the import rule, with no question", () => {
 
   it("with no Media folder here, cancelling the panel adds nothing and says nothing", async () => {
     storage([]);
-    m.chooseFolderOnMac.mockResolvedValueOnce(null);
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce(null);
     const { result, onError } = await answerWith(mac, [file]);
     expect(result).toBeNull();
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("pairs an unpaired Mac before adding the chosen Media folder", async () => {
+    delete document.documentElement.dataset.macDevice;
+    (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn() } } };
+    storage([]);
+    m.pairThisMac.mockResolvedValueOnce({ aiOn: false, paired: true, device: "mac_paired" });
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Volumes/Tiny/Footage");
+    const { result, onError } = await answerWith(mac, [file]);
+    expect(result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
+    expect(onError).not.toHaveBeenCalled();
+    const post = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "POST")!;
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ role: "footage", host: "mac_paired", path: "/Volumes/Tiny/Footage" });
+  });
+
+  it("refuses choosing a folder that holds the source files and rolls back the Mac grant", async () => {
+    storage([]);
+    m.macReadFolders.mockClear();
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Users/tiny/Downloads");
+    const { result, onError } = await answerWith(mac, [file]);
+    expect(result).toBeNull();
+    expect(onError).toHaveBeenCalledWith(SAME_FOLDER_ERROR);
+    expect(m.macReadFolders).toHaveBeenCalledWith("/Users/tiny/Downloads");
+  });
+
+  it("rolls back the Mac grant when registering the chosen folder fails", async () => {
+    m.macReadFolders.mockClear();
+    m.unchooseCopyFolder.mockClear();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: unknown, init?: RequestInit) =>
+        init?.method === "POST"
+          ? new Response(JSON.stringify({ error: "Folder already added" }), { status: 400 })
+          : new Response(JSON.stringify({ folders: [] })),
+      ),
+    );
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Volumes/Tiny/Footage");
+    const { result, onError } = await answerWith(mac, [file]);
+    expect(result).toBeNull();
+    expect(onError).toHaveBeenCalledWith("Folder already added");
+    expect(m.macReadFolders).toHaveBeenCalledWith("/Volumes/Tiny/Footage");
+    expect(m.unchooseCopyFolder).not.toHaveBeenCalled();
+  });
+
+  it("preserves a pre-existing Mac read grant when rejecting or releasing a picked copy folder", async () => {
+    m.macReadFolders.mockClear();
+    m.unchooseCopyFolder.mockClear();
+    m.macReadFolders.mockResolvedValueOnce({ folders: ["/Users/tiny/Downloads"], reads: [] });
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce("/Users/tiny/Downloads");
+    expect(await pickCopyFolder(["/Users/tiny/Downloads/a.mp4"])).toEqual({ error: SAME_FOLDER_ERROR });
+    expect(m.unchooseCopyFolder).toHaveBeenCalledWith("/Users/tiny/Downloads");
+    expect(m.macReadFolders).not.toHaveBeenCalledWith("/Users/tiny/Downloads");
+
+    m.macReadFolders.mockClear();
+    m.unchooseCopyFolder.mockClear();
+    releaseCopyFolder({ path: "/Volumes/SSD/Existing", existed: true });
+    expect(m.unchooseCopyFolder).toHaveBeenCalledWith("/Volumes/SSD/Existing");
+    expect(m.macReadFolders).not.toHaveBeenCalled();
+
+    releaseCopyFolder({ path: "/Volumes/SSD/New", existed: false });
+    expect(m.macReadFolders).toHaveBeenCalledWith("/Volumes/SSD/New");
+    expect(m.unchooseCopyFolder).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects standard camera card paths", () => {
+    expect(isCameraCardPath("/Volumes/SD_CARD/DCIM/100MEDIA/DJI_0001.MP4")).toBe(true);
+    expect(isCameraCardPath("/Volumes/Untitled/PRIVATE/M4ROOT/CLIP/C0001.MP4")).toBe(true);
+    expect(isCameraCardPath("/Volumes/CAM/PRIVATE/AVCHD/BDMV/STREAM/00000.MTS")).toBe(true);
+    expect(isCameraCardPath("/Users/tiny/Downloads/DCIM/a.mp4")).toBe(false);
+    expect(isCameraCardPath("/Volumes/SSD/Footage/a.mp4")).toBe(false);
   });
 });
 
@@ -434,5 +507,11 @@ describe("an edit's footage from this Mac (importPlace)", () => {
   it("its drive away: the copy fails and says so", async () => {
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: "/Users/tiny/Downloads/a.mp4", error: "Footage isn't connected." }] });
     await expect(importPlace("lib", file, "Summer reel")).rejects.toThrow("Footage isn't connected.");
+  });
+
+  it("cancelling the folder panel throws ImportCancelledError instead of asking for Settings", async () => {
+    storage([]);
+    m.chooseCopyFolderOnMac.mockResolvedValueOnce(null);
+    await expect(importPlace("lib", file, "Summer reel")).rejects.toBeInstanceOf(ImportCancelledError);
   });
 });

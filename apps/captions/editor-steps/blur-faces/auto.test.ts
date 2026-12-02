@@ -242,6 +242,21 @@ describe("the Mac that has the file", () => {
     expect(autoJobs.claim(mac)).toBeTruthy();
   });
 
+  it("does not enqueue a send job for a blurred copy when the clip was kept on this computer (upload='no')", async () => {
+    await settings({});
+    const v = await added("mp4");
+    libraryDb().prepare("UPDATE assets SET upload = 'no' WHERE current_version_id = ?").run(v);
+    await queueVersion(event(v));
+    const job = autoJobs.claim(mac)!;
+    ai.answer = async () => '{"blur": ["F1"]}';
+    expect(await autoJobs.answer("mac-1", job.id, { ...FACES, sha256: "e".repeat(64) })).toEqual({ reply: { blur: ["F1"] } });
+    const made = { path: "/Volumes/Tiny/Footage/Blurred/private blurred.mp4", size: 2222, quick: "private-copy-quick", duration: 4, width: 1920, height: 1080 };
+    expect(await autoJobs.answer("mac-1", job.id, { made })).toEqual({ reply: { ok: true } });
+    const blurred = fileBlur(v)?.blurredVersionId;
+    expect(blurred).toBeTruthy();
+    expect(libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'send'").get(blurred!)).toBeUndefined();
+  });
+
   it("the library's Stop with no file of it waiting leaves new files covered", async () => {
     await settings({});
     plugin.start?.();

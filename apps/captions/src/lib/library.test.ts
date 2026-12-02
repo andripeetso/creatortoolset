@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LibrarySummary } from "@contracts/library";
 import { undoable } from "./undo";
-import { addPostingUndoable, addRefused, cardsOfVersions, changeFolderItems, clearPieceCover, getPiece, libraryNews, listAllAssets, macIndexOnly, patchPieceItem, reorderedPositions, setPieceCover, uploadFile, uploadFinal } from "./library";
+import { addPostingUndoable, addRefused, audioOf, cardsOfVersions, changeFolderItems, clearPieceCover, getPiece, libraryNews, listAllAssets, macIndexOnly, patchPieceItem, reorderedPositions, setPieceCover, uploadFile, uploadFinal } from "./library";
 
 describe("reorderedPositions", () => {
   const items = [
@@ -259,9 +259,47 @@ describe("uploadFile from the Mac app on its own server", () => {
     expect(urls).toEqual(["/api/library/lib_1/on-mac"]);
   });
 
+  it("routes camera RAW files with a Mac path straight to /on-mac even when onMac is false", async () => {
+    mac(picked);
+    const raw = new File([new Uint8Array(64)], "shot.CR3", { lastModified: 1_700_000_000_000 });
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL) => Response.json({ assetId: "raw1" }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await uploadFile("lib_1", raw, () => {}, undefined, "/Volumes/Card/shot.CR3")).toEqual({ assetId: "raw1" });
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(["/api/library/lib_1/on-mac"]);
+  });
+
+  it("under macImage indexes on Mac when the path is known, and falls back to /uploads when the path is unknown", async () => {
+    mac(picked);
+    const photo = new File([new Uint8Array(64)], "pic.jpg", { lastModified: 1_700_000_000_000 });
+    const knownUrls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      knownUrls.push(url);
+      if (url.endsWith("/in-place")) return new Response("{}", { status: 403 });
+      return Response.json({ assetId: "img_mac" });
+    });
+    expect(await uploadFile("lib_1", photo, () => {}, undefined, "/Volumes/Card/pic.jpg", { macImage: true })).toEqual({ assetId: "img_mac" });
+    expect(knownUrls).toEqual(["/api/library/lib_1/in-place", "/api/library/lib_1/on-mac"]);
+
+    // unknown path (e.g. Photos.app drag): uploads as origin "person" rather than throwing NotUploaded
+    const unknownUrls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      unknownUrls.push(url);
+      if (url.endsWith("/uploads")) return new Response(JSON.stringify({ id: "u9", offset: 0, chunkSize: 1 << 20 }), { status: 201 });
+      if (url.endsWith("/finish")) return Response.json({ assetId: "img_web" });
+      return new Response(null, { status: 204, headers: { "upload-offset": "64" } });
+    });
+    expect(await uploadFile("lib_1", photo, () => {}, undefined, undefined, { macImage: true })).toEqual({ assetId: "img_web" });
+    expect(unknownUrls).toEqual(["/api/library/lib_1/uploads", "/api/library/uploads/u9", "/api/library/uploads/u9/finish"]);
+  });
+
   it("keeps the server's code on a refusal, so the page shows no Retry for a file too large for this server", async () => {
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: "This file is 12 GB. This server takes files up to 8 GB.", code: "too_large" }), { status: 413 }));
     await expect(uploadFile("lib_1", clip(), () => {})).rejects.toMatchObject({ message: expect.stringContaining("12 GB"), code: "too_large" });
+  });
+
+  it("counts every supported audio extension (.aif, .aiff, .caf, .wav) in audioOf", () => {
+    const files = ["a.wav", "b.aif", "c.AIFF", "d.caf", "e.mp4", "f.jpg"].map((n) => new File(["xxxx"], n));
+    expect(audioOf(files)).toEqual({ audio: 4, audioBytes: 16 });
   });
 });
 

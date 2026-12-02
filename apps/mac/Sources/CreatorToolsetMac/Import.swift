@@ -108,6 +108,10 @@ final class Imports: @unchecked Sendable {
         let old = UserDefaults.standard.stringArray(forKey: chosenKey) ?? []
         if !old.contains(folder) { UserDefaults.standard.set(old + [folder], forKey: chosenKey) }
     }
+    static func unchoose(_ folder: String) {
+        let old = UserDefaults.standard.stringArray(forKey: chosenKey) ?? []
+        if old.contains(folder) { UserDefaults.standard.set(old.filter { $0 != folder }, forKey: chosenKey) }
+    }
 
     private struct Job {
         var bytes: Int64 = 0

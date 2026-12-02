@@ -726,7 +726,7 @@ struct PickedFile: Transferable {
     }
 }
 
-/// Blur faces for the uploads about to start, where it applies (`UploadEngine.BlurSwitch`). Turning it off asks first.
+/// Blur faces for the uploads about to start, where it applies (`UploadEngine.BlurSwitch`).
 /// `on` is false only while the switch is on screen: another server or workspace, or the switch hidden, turns it back on.
 struct BlurFacesToggle: View {
     @Binding var on: Bool
@@ -737,14 +737,13 @@ struct BlurFacesToggle: View {
     @EnvironmentObject private var engine: UploadEngine
     @ObservedObject private var access = ToolsetAccess.shared
     @State private var known = UploadEngine.BlurSwitch()
-    @State private var asking = false
 
     private var shown: Bool { known.shows(me: access.me) }
 
     var body: some View {
         VStack(spacing: 0) {
             if shown {
-                let toggle = Toggle("Blur faces", isOn: Binding(get: { on }, set: { if $0 { on = true } else { asking = true } }))
+                let toggle = Toggle("Blur faces", isOn: $on)
                 if pill {
                     toggle.font(.subheadline.weight(.semibold)).padding(.horizontal, 16).frame(height: 44).chatSurface(cornerRadius: 22)
                 } else {
@@ -760,11 +759,5 @@ struct BlurFacesToggle: View {
             if !Task.isCancelled { known = answer }   // another server or workspace picked meanwhile: its own task answers
         }
         .onChange(of: shown) { _, shown in if !shown { on = true } }
-        .alert("Turn off Blur faces?", isPresented: $asking) {
-            Button("Turn off", role: .destructive) { on = false }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("These won't be blurred. Faces will show in previews and to your team.")
-        }
     }
 }

@@ -616,6 +616,7 @@ export async function afterProbe(
   p: ProbeSummary,
   actor: string | null,
   file?: () => Promise<string>,
+  skipProxy = false,
 ): Promise<void> {
   const have = new Set((db.prepare("SELECT kind FROM derivatives WHERE version_id = ?").all(v.id) as { kind: string }[]).map((h) => h.kind));
   const want = (kind: string) => !have.has(kind) && enqueueJob(db, v.library_id, v.id, kind, actor);
@@ -647,7 +648,7 @@ export async function afterProbe(
   // the add's own answer (the add sheet): Skip processing makes none, Generate proxies one whatever the switch says
   const asked = fileProxy(v.id);
   const macUnplayable = serverKind() === "mac" && isUnplayable(p);
-  if (v.kind !== "image" && !isBlurred(v.id) && fileBlur(v.id)?.blur !== "yes" && asked !== "no" && (macUnplayable || wantsProxy(p, { cloud: (!originalsOnly && proxiesInCloud(v.library_id)) || onlyProxy, on: !originalsOnly && (asked === "yes" || makesProxyOf(v.library_id, v.id)) }))) want("proxy");
+  if (!skipProxy && v.kind !== "image" && !isBlurred(v.id) && fileBlur(v.id)?.blur !== "yes" && asked !== "no" && (macUnplayable || wantsProxy(p, { cloud: (!originalsOnly && proxiesInCloud(v.library_id)) || onlyProxy, on: !originalsOnly && (asked === "yes" || makesProxyOf(v.library_id, v.id)) }))) want("proxy");
   // Analysis effort (UNIFIED-PRD §4.4): Off makes no transcript on import, so no AI call
   if (p.acodec && !music && librarySetting(v.library_id, "transcribe")) enqueueJob(db, v.library_id, v.id, "transcribe", actor);
   // the duplicate check compares videos only (similar.ts): a photo's fingerprint would never be read

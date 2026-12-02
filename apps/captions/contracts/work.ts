@@ -179,6 +179,8 @@ export interface LibraryPackage {
   proxy?: { cloud: boolean; on: boolean; quality?: ProxyQuality };
   /** send under Upload off with Generate proxies on: make the proxy and keep it in this computer's cache (kept.json); nothing is sent */
   keepProxy?: boolean;
+  /** send: derivatives (and sha256) the server already stored on an earlier try, so a retry does not remake or resend them */
+  have?: ("proxy" | "thumb" | "wave" | "sprite" | "fingerprint" | "sha256")[];
   /** send: the person said it is a song or a sound effect: no strip, no fingerprint */
   music?: boolean;
   /** transcribe: the sound to cut from the file (library/transcribe.ts soundArgs), sent to the server's /hear for the words */

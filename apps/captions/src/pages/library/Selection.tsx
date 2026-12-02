@@ -156,6 +156,8 @@ export interface ClipMoves {
   tag: (tag: string) => void;
   /** queues Blur faces for the clips kept as filmed: only when one of them is */
   blur?: () => void;
+  /** re-queues failed preparation/upload steps: only offered when at least one clip is broken */
+  reprocess?: () => void;
   trash: () => void;
   restore: () => void;
 }
@@ -207,6 +209,11 @@ export function ClipMenu({
   return (
     <>
       <ContextMenuItem onSelect={on.open}>Open</ContextMenuItem>
+      {on.reprocess && (
+        <ContextMenuItem onSelect={on.reprocess}>
+          <RefreshCw /> Reprocess
+        </ContextMenuItem>
+      )}
       <ContextMenuItem onSelect={on.share}>Share…</ContextMenuItem>
       <ContextMenuItem onSelect={on.download}>Download</ContextMenuItem>
       {keep}
@@ -313,6 +320,11 @@ export function PickBar({
         </Button>
         {!inTrash && !readOnly && (
           <>
+            {on.reprocess && (
+              <Button size="sm" variant="ghost" className={barButton} title="Reprocess" onClick={on.reprocess}>
+                <RefreshCw /> <span className="hidden sm:inline">Reprocess</span>
+              </Button>
+            )}
             {redo.length > 0 && (
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>

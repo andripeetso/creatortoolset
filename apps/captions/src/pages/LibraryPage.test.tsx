@@ -61,6 +61,7 @@ const server = vi.hoisted(() => ({
   uploading: undefined as Promise<void> | undefined,
   /** redo asks: the kind, the clips ("all" = the library) and whether it was only a count */
   redone: [] as { kinds: string[]; ids: string[] | "all"; count: boolean }[],
+  retriedClips: [] as string[][],
   /** clips per page of the listing (0: all on one page); the cursor is the index the next page starts at */
   pageSize: 0,
   /** Select all's read of the remaining pages waits for this while set */
@@ -162,6 +163,10 @@ vi.mock("@/lib/library", async (importOriginal) => ({
     server.retried.push(kind);
     return { files: 1 };
   },
+  retryClips: async (_: string, ids: string[]) => {
+    server.retriedClips.push(ids);
+    return { clips: ids.length, ids };
+  },
 }));
 
 vi.mock("./library/face-blur", async (importOriginal) => ({
@@ -209,6 +214,7 @@ beforeEach(() => {
   server.gate = undefined;
   server.uploading = undefined;
   server.redone = [];
+  server.retriedClips = [];
   server.pageSize = 0;
   server.holdAll = undefined;
   server.scans = 0;
@@ -415,6 +421,21 @@ describe("Media Library page", () => {
     await pressAdd();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(server.uploaded).toEqual(["tiny-0.mp4"]);
+  });
+
+  it("dropping an audio file skips the add sheet and sends it right away", async () => {
+    server.items = [];
+    const host = await mount();
+    const files = [new File(["x"], "voice.wav", { type: "audio/wav" })];
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", { value: { files, items: [], types: ["Files"] } });
+    await act(async () => {
+      host.firstElementChild!.dispatchEvent(drop);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await settle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(server.uploaded).toEqual(["voice.wav"]);
   });
 
   it("a library whose organize is chosen is not asked again", async () => {
@@ -1119,26 +1140,20 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
     expect(server.changed).toContainEqual(["rule", "col_m", "Acoustic songs"]);
   });
 
-  it("Folder settings turns Blur faces off for a folder only once the person agrees", async () => {
+  it("Folder settings turns Blur faces off for a folder directly without a second confirmation", async () => {
     localStorage.setItem("library:view", "gallery");
     server.folders = folders;
     server.faceBlur = true;
-    let answer = false;
-    window.confirm = () => answer;
+    const confirmSpy = vi.fn(() => false);
+    window.confirm = confirmSpy;
     const host = await mount();
-    const save = async () => {
-      await act(async () => void rightClick(tab(host, "col_m")!));
-      await act(async () => menuItem("Folder settings")!.click());
-      const blur = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Blur faces"))!;
-      await act(async () => blur.querySelector<HTMLElement>('[role="checkbox"]')!.click());
-      await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
-      await settle();
-    };
-    await save(); // asked, and said no: nothing sent, the window stays
-    expect(server.changed.some((c) => (c as unknown[])[0] === "blur")).toBe(false);
-    answer = true;
+    await act(async () => void rightClick(tab(host, "col_m")!));
+    await act(async () => menuItem("Folder settings")!.click());
+    const blur = [...document.querySelectorAll<HTMLLabelElement>('[role="dialog"] label')].find((l) => l.textContent?.includes("Blur faces"))!;
+    await act(async () => blur.querySelector<HTMLElement>('[role="checkbox"]')!.click());
     await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Save")!.click());
     await settle();
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(server.changed).toContainEqual(["blur", "col_m", "no"]);
     (window as { confirm?: unknown }).confirm = undefined;
   });
@@ -1326,5 +1341,86 @@ describe("Media Library redo: the ⋯ menu and the selection bar", () => {
       act(() => void useAuth.setState({ me: prev }));
       vi.stubGlobal("fetch", origFetch);
     }
+  });
+
+  it("hides Location in the sidebar on This Mac, offers Server + exclusive Only toggles on remote servers, and preserves saved smart folder location", async () => {
+    const { useAuth } = await import("@/lib/auth");
+    const { withSaved } = await import("./library/Filters");
+    expect(withSaved({}, { location: "server-only" })).toMatchObject({ location: "server-only" });
+    expect(withSaved({ location: "here" }, { location: "server-only" })).toMatchObject({ location: "here" });
+
+    const prevKind = useAuth.getState().kind;
+    const prevDev = document.documentElement.dataset.macDevice;
+    try {
+      // On This Mac (no separate server): Location section is hidden even when macDevice is set
+      document.documentElement.dataset.macDevice = "dev_local";
+      useAuth.setState({ kind: "mac" });
+      await mount();
+      expect(document.querySelector('section[aria-label="Location"]')).toBeNull();
+
+      // On remote server with Mac device: All / This computer / Server + exclusive Only toggles appear
+      act(() => root?.unmount());
+      useAuth.setState({ kind: "server" });
+      await mount();
+      const loc = () => document.querySelector('section[aria-label="Location"]');
+      expect(loc()).not.toBeNull();
+      const pill = (name: string) => [...loc()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+      expect(pill("This computer")).toBeDefined();
+      expect(pill("Server")).toBeDefined();
+      await act(async () => pill("This computer")!.click());
+      expect(pill("Only on this computer")).toBeDefined();
+      await act(async () => pill("Only on this computer")!.click());
+      expect(pill("Only on this computer")!.getAttribute("aria-pressed")).toBe("true");
+      await act(async () => pill("This computer")!.click());
+      expect(pill("Only on this computer")!.getAttribute("aria-pressed")).toBe("false");
+      await act(async () => pill("Server")!.click());
+      expect(pill("Only on server")).toBeDefined();
+      await act(async () => pill("Only on server")!.click());
+      expect(pill("Only on server")!.getAttribute("aria-pressed")).toBe("true");
+      await act(async () => pill("Server")!.click());
+      expect(pill("Only on server")!.getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      act(() => void useAuth.setState({ kind: prevKind }));
+      if (prevDev === undefined) delete document.documentElement.dataset.macDevice;
+      else document.documentElement.dataset.macDevice = prevDev;
+    }
+  });
+
+  it("offers Reprocess in the right-click menu and selection bar only for broken clips, and sends only broken IDs", async () => {
+    server.items = [
+      clip("good"),
+      { ...clip("bad"), state: "failed" },
+      { ...clip("ups"), state: "ready", failed: { step: "send", error: "The server refused the original (500)" } },
+    ];
+    const host = await mount();
+    const cards = () => [...host.querySelector("main")!.querySelectorAll<HTMLElement>("[data-keep-picked]")];
+    const openMenu = async (i: number) => {
+      await act(async () => void cards()[i]!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+      return [...document.querySelectorAll('[role="menuitem"]')].find((x) => x.textContent?.trim() === "Reprocess") as HTMLElement | undefined;
+    };
+
+    // Healthy clip: no Reprocess in right-click menu
+    expect(await openMenu(0)).toBeUndefined();
+    await act(async () => void document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+
+    // Broken clip ("Could not read the file"): Reprocess appears and triggers retryClips
+    const item = await openMenu(1);
+    expect(item).toBeDefined();
+    await act(async () => item!.click());
+    await settle();
+    expect(server.retriedClips).toEqual([["bad"]]);
+
+    // Selecting only the healthy clip: no Reprocess on the selection bar
+    await act(async () => void cards()[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true })));
+    const bar = () => document.querySelector('[role="toolbar"][aria-label="Selected clips"]')!;
+    expect(bar().querySelector('button[title="Reprocess"]')).toBeNull();
+
+    // Adding the failed-upload clip to the selection: Reprocess appears and sends only the broken ID
+    await act(async () => void cards()[2]!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true })));
+    const btn = bar().querySelector('button[title="Reprocess"]') as HTMLButtonElement | null;
+    expect(btn).not.toBeNull();
+    await act(async () => btn!.click());
+    await settle();
+    expect(server.retriedClips).toEqual([["bad"], ["ups"]]);
   });
 });

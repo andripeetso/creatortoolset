@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
+import { hostsNone, hostsOriginals, hostsProxies, levelOf, makesProxies, uploadSent, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { addRefused } from "@/lib/library";
 import { addImports, useImportQueue } from "@/lib/import-queue";
 import { thisMacBridge } from "@/lib/thisMac";
-import { useImportQuestion } from "./Import";
+import { pickCopyFolder, releaseCopyFolder, useImportQuestion } from "./Import";
 import { fileLooks, ImportChoices, importOptions, type ImportAsk, type ImportChoice, type Processing } from "./ImportChoices";
 
 /**
@@ -49,7 +49,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
     const outside = await importQ.outside(look, all);
     const c = await chooseImport(all, outside);
     if (!c) return [];
-    const copies = await importQ.answer(look, outside, c.copy);
+    const copies = await importQ.answer(look, outside, c.copy, c.copyFolder);
     return copies ? queue(all, here, look.paths, copies, c) : [];
   };
 
@@ -57,20 +57,43 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   // is a choice where this Mac can blur (an owner or admin may untick it where the library blurs; a member's file is
   // always blurred there); Generate proxies always is
   // only what applies to these files is asked: audio has no faces and no proxy, and with nothing to ask there is no sheet
-  const chooseImport = (files: File[], outside: { count: number }): Promise<(ImportChoice & { start: Processing }) | null> => {
+  const chooseImport = (
+    files: File[],
+    outside: Awaited<ReturnType<typeof importQ.outside>>,
+  ): Promise<(ImportChoice & { start: Processing }) | null> => {
     const libraryBlurs = !!library?.settings.blurFaces;
     const start: Processing = { blur: libraryBlurs && folderBlur !== "no", proxy: !!library && makesProxies(library.settings) };
     const looks = files.map(fileLooks);
     const blurOffered = faceBlur && !!thisMacBridge() && (!libraryBlurs || !!library?.mayKeepAsFilmed) && looks.some((l) => l.visual);
     const proxyOffered = looks.some((l) => l.video);
-    if (!blurOffered && !proxyOffered && !outside.count) return Promise.resolve({ ...start, copy: true, start });
-    return new Promise((done) => setImportAsk({ id: Date.now(), count: files.length, start, blurOffered, proxyOffered, outside: outside.count, done: (c) => (setImportAsk(null), done(c && { ...c, start })) }));
+    // offer Upload to server whenever the library's own Upload setting sends anything (including blurred copies under Blur faces)
+    const uploadOffered = macRemote && !!library?.settings && !hostsNone(library.settings.upload) && !library.readOnly;
+    if (!blurOffered && !proxyOffered && !uploadOffered && !outside.count) return Promise.resolve({ ...start, copy: true, start });
+    const canPickFolder = !outside.copyFolder && !!thisMacBridge();
+    const onPickCopyFolder = canPickFolder ? () => pickCopyFolder(outside.outsidePaths) : undefined;
+    const onReleaseCopyFolder = canPickFolder ? releaseCopyFolder : undefined;
+    return new Promise((done) =>
+      setImportAsk({
+        id: Date.now(),
+        count: files.length,
+        start,
+        blurOffered,
+        proxyOffered,
+        uploadOffered,
+        outside: outside.count,
+        copyFolder: outside.copyFolder,
+        cameraCard: outside.cameraCard,
+        onPickCopyFolder,
+        onReleaseCopyFolder,
+        done: (c) => (setImportAsk(null), done(c && { ...c, start })),
+      }),
+    );
   };
 
   // every file starts at once and waits only where its stage is full (lib/import-queue.ts); each has its card at once
-  const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { start: Processing }): number[] => {
+  const queue = (files: File[], here: boolean, paths: Map<File, string> | undefined, copies: Map<File, string> | undefined, c: Processing & { upload?: boolean; start: Processing }): number[] => {
     if (!libId) return [];
-    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac: onMacNow(), hostsOriginals: hostsOriginals(sent()) });
+    const o = importOptions(c, { start: c.start, libraryBlurs: !!library?.settings.blurFaces, macRemote, onMac: onMacNow(), hostsOriginals: hostsOriginals(sent()), readOnly: library?.readOnly });
     addImports(files, { libraryId: libId, folderId: folder ?? undefined, here, paths, copies, ...o, cost: levelOf(library?.settings ?? {}) !== "off" });
     const items = useImportQueue.getState().items;
     return files.flatMap((f) => items.filter((u) => u.file === f).slice(-1).map((u) => u.key));

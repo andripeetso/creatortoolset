@@ -179,3 +179,39 @@ describe("Already in the library, before an upload", () => {
     expect((await check({ size: 0 })).status).toBe(400);
   });
 });
+
+describe("Reprocess selected broken clips (POST /:id/retry)", () => {
+  it("re-queues failed jobs and resets failed state to processing, skips healthy clips, and refuses other accounts", async () => {
+    const d = libraryDb();
+    seed("ok1", "Healthy", "healthy clip bytes");
+    seed("brk", "Broken", "broken clip bytes");
+    seed("ups", "FailedUpload", "upload clip bytes");
+    seed("stp", "StoppedFailed", "stopped clip bytes");
+    d.prepare("UPDATE asset_versions SET state = 'failed' WHERE id IN ('brk-v1', 'stp-v1')").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, error, actor) VALUES ('lib_z', 'brk-v1', 'probe', 'failed', 'Could not read', 'owner-z')").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, error, actor) VALUES ('lib_z', 'ups-v1', 'send', 'failed', 'The server refused the original (500)', 'owner-z')").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_z', 'stp-v1', 'probe', 'stopped', 'owner-z')").run();
+
+    try {
+      expect((await call("someone-else", "POST", "/api/library/lib_z/retry", { assetIds: ["brk"] })).status).toBe(404);
+
+      const res = await call("owner-z", "POST", "/api/library/lib_z/retry", { assetIds: ["ok1", "brk", "ups", "stp"] });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ clips: 3, ids: ["brk", "ups", "stp"] });
+
+      expect((d.prepare("SELECT state FROM asset_versions WHERE id = 'brk-v1'").get() as { state: string }).state).toBe("processing");
+      expect((d.prepare("SELECT state FROM jobs WHERE version_id = 'brk-v1' AND kind = 'probe'").get() as { state: string }).state).toBe("queued");
+      expect((d.prepare("SELECT state FROM asset_versions WHERE id = 'ups-v1'").get() as { state: string }).state).toBe("ready");
+      expect((d.prepare("SELECT state FROM jobs WHERE version_id = 'ups-v1' AND kind = 'send'").get() as { state: string }).state).toBe("queued");
+      expect((d.prepare("SELECT state FROM asset_versions WHERE id = 'stp-v1'").get() as { state: string }).state).toBe("processing");
+      expect((d.prepare("SELECT state FROM jobs WHERE version_id = 'stp-v1' AND kind = 'probe'").get() as { state: string }).state).toBe("queued");
+      expect(d.prepare("SELECT 1 FROM jobs WHERE version_id = 'ok1-v1'").get()).toBeUndefined();
+    } finally {
+      for (const id of ["ok1", "brk", "ups", "stp"]) {
+        d.prepare("DELETE FROM jobs WHERE version_id = ?").run(`${id}-v1`);
+        d.prepare("DELETE FROM asset_versions WHERE asset_id = ?").run(id);
+        d.prepare("DELETE FROM assets WHERE id = ?").run(id);
+      }
+    }
+  });
+});

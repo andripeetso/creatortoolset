@@ -585,6 +585,7 @@ extension AppWebView {
             return replyHandler(["granted": [String]()], nil)
         }
         if let folder = body["remove"] as? String { MediaFiles.remove(folder, server: MediaFiles.serverKey(site())) }
+        if let folder = body["unchooseCopy"] as? String { Imports.unchoose(folder) }
         let server = MediaFiles.serverKey(site())
         // Settings → Folders' "Allow on this Mac" (a press on the page): a folder this server lists for this Mac
         if let ask = body["folderGrant"] as? [String: Any], let path = ask["path"] as? String {

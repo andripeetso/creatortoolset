@@ -36,6 +36,13 @@ final class MediaFilesTests: XCTestCase {
         }
     }
 
+    func testContainerAndAudioExtensionsAreMedia() {
+        for name in ["a.mkv", "b.WEBM", "c.avi", "d.mxf", "e.aac", "f.ogg", "g.opus", "h.aif", "i.aiff", "j.caf"] {
+            XCTAssertTrue(MediaFiles.isMedia(name), name)
+        }
+        XCTAssertFalse(MediaFiles.isMedia("notes.txt"))
+    }
+
     func testURLRoundTrip() {
         let path = "/Volumes/Footage/Põhja rannik/A001 õhtu.MOV"
         let url = MediaFiles.url(path: path)
@@ -149,5 +156,27 @@ final class MediaFilesTests: XCTestCase {
     func testNearestExisting() {
         XCTAssertEqual(MediaFiles.nearestExisting(granted.path + "/No such/deeper"), granted.path)
         XCTAssertEqual(MediaFiles.nearestExisting("/no/such/place"), "/")
+    }
+
+    func testRemoveUnchoosesCopyDestinationWhenNoServerHoldsIt() {
+        let suite = "media-files-remove-tests-\(UUID().uuidString)"
+        let was = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        let folder = "/Volumes/TestRollback-\(UUID().uuidString)/Media"
+        defer {
+            Imports.unchoose(folder)
+            MediaFiles.defaults.removePersistentDomain(forName: suite)
+            MediaFiles.defaults = was
+        }
+        MediaFiles.add(folder, server: "s1")
+        MediaFiles.add(folder, server: "s2")
+        Imports.chose(folder)
+        XCTAssertTrue(Imports.destinations.contains(folder))
+        // still held by s2: copy destination stays
+        MediaFiles.remove(folder, server: "s1")
+        XCTAssertTrue(Imports.destinations.contains(folder))
+        // last server drops it: copy destination goes too
+        MediaFiles.remove(folder, server: "s2")
+        XCTAssertFalse(Imports.destinations.contains(folder))
     }
 }

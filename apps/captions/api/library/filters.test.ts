@@ -78,7 +78,7 @@ describe("library filters", () => {
     expect(savedQuery({ place: "Estonia" })).toEqual({});
   });
 
-  it("location: This computer is its own file or proxy here, or a clip kept offline; Server is a copy the server holds", () => {
+  it("location: This computer, Only on this computer, Server, Only on server — and safe when asset_versions v is not in scope", () => {
     const db = seed();
     const list = (q: SearchQuery) => {
       const { sql, params, limit } = buildAssetQuery("lib_a", q);
@@ -88,15 +88,52 @@ describe("library filters", () => {
     expect(list({ location: "here", device: "dev_mac" })).toEqual([]);
     expect(list({ location: "here", device: "dev_mac", versions: ["v_c2"] })).toEqual(["c2"]);
     expect(ids(db, { location: "here" })).toEqual(["c3", "c1", "c2"]); // no computer asked: no narrowing
-    // a clip whose source is a computer's ("mac:") has no copy on the server
+
+    // c1: server only; c2: local only (mac: + verified place); c3: both (server + verified place)
     db.prepare("UPDATE asset_versions SET source_key = 'mac:v_c2' WHERE id = 'v_c2'").run();
-    expect(ids(db, { location: "server" })).toEqual(["c3", "c1"]);
+    db.prepare(
+      `INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source, confirmed_at, checked_at) VALUES
+        ('v_c2', 'dev_mac', 'original', 'f1', '/a/c2.mp4', 'verified', 'index', 1, 1),
+        ('v_c3', 'dev_mac', 'original', 'f1', '/a/c3.mp4', 'verified', 'index', 1, 1)`,
+    ).run();
+
+    expect(list({ location: "here", device: "dev_mac" })).toEqual(["c3", "c2"]);
+    expect(list({ location: "here-only", device: "dev_mac" })).toEqual(["c2"]);
+    expect(list({ location: "server" })).toEqual(["c3", "c1"]);
+    expect(list({ location: "server-only", device: "dev_mac" })).toEqual(["c1"]);
+    // an offline copy of server-only c1 moves it into here and out of server-only (and never into here-only)
+    expect(list({ location: "here", device: "dev_mac", versions: ["v_c1"] })).toEqual(["c3", "c1", "c2"]);
+    expect(list({ location: "here-only", device: "dev_mac", versions: ["v_c1"] })).toEqual(["c2"]);
+    expect(list({ location: "server-only", device: "dev_mac", versions: ["v_c1"] })).toEqual([]);
+    // without a Mac device (plain browser opening a saved smart folder): server-only still excludes mac-only clips, here-only excludes server clips
+    expect(list({ location: "server-only" })).toEqual(["c3", "c1"]);
+    expect(list({ location: "server-only", versions: ["v_c1"] })).toEqual(["c3"]);
+    expect(list({ location: "here-only" })).toEqual([]);
+    expect(list({ location: "here-only", versions: ["v_c2"] })).toEqual(["c2"]);
     expect(ids(db, {})).toEqual(["c3", "c1", "c2"]);
+
+    // semanticHits (embed.ts) and pictureHits (pictures.ts) run filterClauses against `assets a` with NO `asset_versions v`
+    for (const q of [
+      { location: "here" as const, device: "dev_mac", versions: ["v_c1"] },
+      { location: "here-only" as const, device: "dev_mac", versions: ["v_c1"] },
+      { location: "server" as const },
+      { location: "server-only" as const, device: "dev_mac", versions: ["v_c1"] },
+    ]) {
+      const clauses = filterClauses(q);
+      const where = ["a.library_id = ?", ...clauses.map((c) => c.sql)].join(" AND ");
+      const params = ["lib_a", ...clauses.flatMap((c) => c.params)];
+      expect(() => db.prepare(`SELECT a.id FROM assets a WHERE ${where}`).all(...params)).not.toThrow();
+    }
+
     expect(parseSearch({ location: "server" }).location).toBe("server");
+    expect(parseSearch({ location: "here-only" }).location).toBe("here-only");
+    expect(parseSearch({ location: "server-only" }).location).toBe("server-only");
   });
 
-  it("an old saved search's here: true reads as This computer", () => {
+  it("an old saved search's here: true reads as This computer, and all four location modes round-trip", () => {
     expect(savedQuery({ here: true, tags: ["beach"] })).toEqual({ location: "here", tags: ["beach"] });
     expect(savedQuery({ location: "server" })).toEqual({ location: "server" });
+    expect(savedQuery({ location: "here-only" })).toEqual({ location: "here-only" });
+    expect(savedQuery({ location: "server-only" })).toEqual({ location: "server-only" });
   });
 });

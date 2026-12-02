@@ -1,4 +1,4 @@
-import { hostsOriginals, hostsProxies, uploadSent } from "@contracts/library";
+import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
 import type { PieceKind } from "@contracts/library";
 import { undoable } from "./undo";
 import type {
@@ -89,9 +89,9 @@ export interface Drop {
   music?: boolean;
 }
 
-/** Sound-only files among `files`, and their bytes (the server's own kinds, api/library/routes.ts kindOf). */
+/** Sound-only files among `files`, and their bytes (the server's own kinds, contracts/library.ts kindOf). */
 export const audioOf = (files: File[]) => {
-  const audio = files.filter((f) => /\.(mp3|m4a|wav|aac|ogg|opus|flac)$/i.test(f.name));
+  const audio = files.filter((f) => kindOf(f.name) === "audio");
   return { audio: audio.length, audioBytes: audio.reduce((n, f) => n + f.size, 0) };
 };
 
@@ -122,6 +122,10 @@ export const stopMade = (libraryId: string, kind: MadeKind) => send<{ files: num
 export const stopLibrary = (libraryId: string) => send<{ files: number }>(`/api/library/${libraryId}/stop`, "POST");
 /** A step's failed jobs queued again. */
 export const retryFailed = (libraryId: string, kind: string) => send<{ files: number }>(`/api/library/${libraryId}/retry/${kind}`, "POST");
+/** A single clip's failed server upload queued again. */
+export const retryUpload = (libraryId: string, assetId: string) => send<{ ok: true }>(`/api/library/${libraryId}/assets/${assetId}/upload/retry`, "POST");
+/** Reprocess selected broken clips: re-queues their failed preparation or upload steps. */
+export const retryClips = (libraryId: string, assetIds: string[]) => send<{ clips: number; ids: string[] }>(`/api/library/${libraryId}/retry`, "POST", { assetIds });
 
 /** The owner's switches for a library: AI descriptions, shot descriptions, search by meaning. */
 export const updateLibrary = (libraryId: string, patch: { name?: string; settings?: Partial<LibrarySettings> & { blurExisting?: boolean; proxyBack?: boolean } }) =>
@@ -281,7 +285,7 @@ export type LibraryFilters = Pick<SearchQuery, "tags" | "filmedFrom" | "filmedTo
 function setFilters(p: URLSearchParams, f: LibraryFilters) {
   const device = thisMacDevice();
   if (device) p.set("device", device);
-  if (f.location === "server" || (device && f.location === "here")) p.set("location", f.location);
+  if (f.location === "server" || (device && (f.location === "here" || f.location === "here-only" || f.location === "server-only"))) p.set("location", f.location);
   if (device && f.missing) p.set("missing", "1");
   if (f.tags?.length) p.set("tag", f.tags.join(","));
   if (f.filmedFrom !== undefined) p.set("filmedFrom", String(f.filmedFrom));
@@ -460,15 +464,17 @@ export async function uploadFile(
    * no byte of it is sent; with no known path it is refused, never uploaded. `blur`: the library has Blur faces on;
    * `asFilmed`: the person unticked Blur faces for this import, the file's blur answer is no (contracts Blur).
    */
-  opts: { signal?: AbortSignal; onMac?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no" } = {},
+  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no" } = {},
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
   const where = knownPath ?? (await pathOnMac(file));
   if (where) {
     onProgress(0, true);
+    // camera RAW is always indexed on the Mac (server's /in-place and /uploads refuse it with RAW_FROM_COMPUTER)
+    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload);
     const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy);
     if (kept) return kept;
-    if (onMac) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy);
+    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload);
     onProgress(0, false);
   }
   if (onMac) throw new NotUploaded("Not added: where it is on this Mac is unknown. Drop it from Finder");

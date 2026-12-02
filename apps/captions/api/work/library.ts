@@ -76,23 +76,30 @@ async function derive(lib: LibraryPackage, src: string, dir: string, hear?: (sou
   const out = (name: string) => path.join(dir, name);
   const kind = lib.job.kind;
   if (kind === "send") {
-    const p = await probe(src);
+    const have = new Set(lib.have ?? []);
+    const p = (lib.probe as unknown as ProbeSummary | undefined) ?? (await probe(src));
     const files: Made["files"] = {};
-    if (p.vcodec) await makeThumb(src, (files.thumb = out("thumb.jpg")), p.duration, !!p.cover, p.turn);
-    await makeWave(src, (files.wave = out("wave.json")), !!p.acodec);
+    if (p.vcodec && !have.has("thumb")) await makeThumb(src, (files.thumb = out("thumb.jpg")), p.duration, !!p.cover, p.turn);
+    if (!have.has("wave")) await makeWave(src, (files.wave = out("wave.json")), !!p.acodec);
     const still = PICTURE_FILE.test(src) || (!!p.vcodec && !p.cover && (!(p.duration > 0) || p.format === "image2" || /_pipe$/.test(p.format)));
-    if (!still && wantsProxy(p, lib.proxy ?? { cloud: false, on: false }) && (await makeProxy(src, out("proxy.mp4"), !!p.cover || !p.vcodec, lib.proxy?.quality, p.duration, isUnplayable(p)))) files.proxy = out("proxy.mp4");
+    if (!still && !have.has("proxy") && wantsProxy(p, lib.proxy ?? { cloud: false, on: false }) && (await makeProxy(src, out("proxy.mp4"), !!p.cover || !p.vcodec, lib.proxy?.quality, p.duration, isUnplayable(p)))) files.proxy = out("proxy.mp4");
     let print: string | undefined;
     if (p.vcodec && !p.cover && !still && !lib.music && !looksLikeSong(lib.file.title, p)) {
       // from the lighter copy, as the server's steps read it (library/worker.ts lighter)
       const light = files.proxy ?? src;
-      await makeSprite(light, (files.sprite = out("sprite.jpg")), p.duration, p.turn);
-      print = JSON.stringify(await fingerprint(light));
+      if (!have.has("sprite")) await makeSprite(light, (files.sprite = out("sprite.jpg")), p.duration, p.turn);
+      if (!have.has("fingerprint")) print = JSON.stringify(await fingerprint(light));
     }
     // the original goes only to a library that keeps originals: in a proxies-only library it never leaves this computer
     if (hostsOriginals(lib.upload)) files.original = src;
-    const quick = await quickPrint(src);
-    return { files, probe: p as unknown as Record<string, unknown>, sha256: await sha256File(src), ...(quick ? { quick } : {}), ...(print ? { fingerprint: print } : {}) };
+    const quick = lib.file.quick ?? (await quickPrint(src));
+    return {
+      files,
+      probe: p as unknown as Record<string, unknown>,
+      ...(have.has("sha256") ? {} : { sha256: await sha256File(src) }),
+      ...(quick ? { quick } : {}),
+      ...(print ? { fingerprint: print } : {}),
+    };
   }
   if (kind === "probe") {
     const quick = await quickPrint(src);
@@ -316,7 +323,9 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
       const declared = name === "proxy" ? `&sha256=${await sha256File(file)}` : "";
       // a file over the server's part size goes in parts, each under what a proxy in front of the server takes
       const part = lib.partBytes && size > lib.partBytes ? lib.partBytes : size;
-      for (let from = 0; from < size || from === 0; from += part) {
+      let restarts = 0;
+      let from = 0;
+      while (from < size || from === 0) {
         const n = Math.min(part, size - from);
         const parted = part < size ? `&at=${from}&size=${size}` : "";
         const res = await call(() =>
@@ -331,14 +340,21 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
           } as RequestInit),
         );
         if (!res.ok) {
+          // a dropped connection after the server already wrote or wiped part k > 0 returns 400 on offset mismatch: restart cleanly from byte 0
+          if (res.status === 400 && part < size && from > 0 && restarts < 2) {
+            restarts++;
+            from = 0;
+            continue;
+          }
           const error = `The server refused the ${name} (${res.status})`;
           // a server that takes a result without its upload (one that sends partBytes) files what was made and tries the
           // upload again; an older one would file it as sent, so the whole try fails there and the job is made again
-          if (!lib.partBytes || !BIG.includes(name)) throw new Error(error);
+          if (lib.job.kind !== "send" || !lib.partBytes || !BIG.includes(name)) throw new Error(error);
           unsent = { file: name as "original" | "proxy", error };
           break;
         }
         if (!n) break;
+        from += part;
       }
       if (unsent) break;
       before += size;
