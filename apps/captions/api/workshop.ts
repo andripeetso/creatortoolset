@@ -3619,7 +3619,7 @@ async function finalFromVersion(meta: SessionMeta, who: string, video: string, d
   if (!row || !(await addRole(who, row.lib))) return { code: 404, body: { error: "No such video of yours" } };
   if (row.state === "failed" || row.state === "missing") return { code: 409, body: { error: "The library could not read this video" } };
   if (!row.w || !row.h) return { code: 202, body: { waiting: true } };
-  const docs = (await listDocs(meta.id)).filter((d) => d.kind !== "notes");
+  const docs = (await listDocs(meta.id)).filter((d): d is Document & { kind: Exclude<DocKind, "notes"> } => d.kind !== "notes");
   const main = docs.find((d) => d.blocks.some((b) => b.text.trim())) ?? docs[0] ?? null;
   const target = (docId ? docs.find((d) => d.id === docId) : null) ?? main;
   const targetId = target?.id;
