@@ -418,7 +418,8 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   const cover = noPicture(own);
   if (!edit.brollCollectionId && !cover) return;
   const lib = cover && !edit.brollCollectionId ? (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined) : undefined;
-  const all = edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : [];
+  // never the edit's own takes: a take read off a phone can be sorted B-roll, and would show the same words over themselves
+  const all = (edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : []).filter((r) => !edit.sources.includes(r.id));
   // only clips the one who asked for this step may see (store.ts seesClip): a teammate's cut never shows them more than the library does
   const seen = await Promise.all(all.map((r) => seesClip(job.actor ?? "", r.id)));
   const rows = all.filter((_, i) => seen[i]);
