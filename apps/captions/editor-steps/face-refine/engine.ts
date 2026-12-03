@@ -195,7 +195,8 @@ def track(video, info, ranges, work, threads=4):
                     s = TRACK_SCALE   # the 256 px segmenter needs the face big: run it on a crop around the face
                     skins.append(pool.submit(segment, crop_pad(img, int(x0 * s), int(y0 * s), max(2, int(side * s)))))
                     if sum(not isinstance(x, np.ndarray) and not x.done() for x in skins[-4 * threads:]) >= 3 * threads:
-                        skins[-3 * threads].result()   # backpressure: don't queue the whole range's crops in memory
+                        if not isinstance(x := skins[-3 * threads], np.ndarray):   # a frame with no face is already its zeros
+                            x.result()   # backpressure: don't queue the whole range's crops in memory
                 lm.close()
                 skins = [x if isinstance(x, np.ndarray) else x.result() for x in skins]
                 assert len(pts) == b - a, f"decoded {len(pts)} of {b - a} frames"
