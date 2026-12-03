@@ -143,13 +143,13 @@ function StageBadge({ stage }: { stage: Stage }) {
   return <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />;
 }
 
-/** Active-card border & inset accent bar when this card is open on the right stage. */
+/** Active-card border and wash when this card is open on the right stage. */
 function stageCardClass(stage: Stage, fallback = "border-border bg-background/60"): string {
   if (stage === "review") {
-    return "border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_5%,hsl(var(--background)))] shadow-[inset_3px_0_0_var(--workspace-tint)]";
+    return "border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_5%,hsl(var(--background)))]";
   }
   if (stage === "editor") {
-    return "border-sky-500/70 bg-sky-500/[0.04] shadow-[inset_3px_0_0_rgb(14_165_233)]";
+    return "border-sky-500/70 bg-sky-500/[0.04]";
   }
   return fallback;
 }

@@ -78,6 +78,10 @@ describe("FeedbackBar multi-video feedback strip", () => {
 
     const el = renderBar(withReplaced);
     expect(el.textContent).toContain("3 open across 2 videos");
+    // one plain line until it is unrolled
+    expect(el.textContent).toContain("Video feedback");
+    expect(el.querySelectorAll('[role="listitem"]').length).toBe(0);
+    act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     const pills = [...el.querySelectorAll('[role="listitem"]')].map((b) => b.textContent);
     expect(pills).toEqual(["Version A2", "Version B1", "Version C"]);
   });
@@ -160,11 +164,14 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(el.querySelector("li.ct-feedback-land")).not.toBeNull();
     expect(el.querySelector(".ct-feedback-pop")?.textContent).toBe("2");
 
-    // Switching back to chat folds the drawer while keeping the video pills strip
+    // Switching back to chat folds the drawer and the video pills away, behind the one line
     act(() => {
       useFeedback.setState({ on: false, added: null });
     });
     expect(el.textContent).not.toContain("Fresh feedback");
+    expect(el.textContent).toContain("Video feedback");
+    expect(el.querySelectorAll('[role="listitem"]').length).toBe(0);
+    act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     expect(el.querySelectorAll('[role="listitem"]').length).toBe(3);
   });
 
@@ -198,6 +205,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     useChatMode.setState({ on: true, page: false, bare: false });
 
     const el = renderBar(msgWithCuts);
+    act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     const pills = el.querySelectorAll<HTMLButtonElement>('[role="listitem"]');
 
     // Open Video A and verify its comment loads

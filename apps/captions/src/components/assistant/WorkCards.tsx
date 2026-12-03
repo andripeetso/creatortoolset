@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { Check, CircleStop, Link2, Loader2, X } from "lucide-react";
-import type { AssistantWork } from "@contracts/assistant";
+import type { AssistantMessage, AssistantWork } from "@contracts/assistant";
 import { cn } from "@/lib/utils";
 import { WORK_ICONS } from "./work-icons";
 
@@ -100,8 +100,29 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
   );
 }
 
-/** What the reply started or opened (a Workshop session, an edit, a link): a card each, the whole card opens it. */
-export function WorkCards({ work, className }: { work?: AssistantWork[]; className?: string }) {
+/**
+ * The finished edit cards whose draft shows in the same reply or a later one: the draft card took their place (it
+ * opens Review and the Editor), so the chat shows one card for it, not two.
+ */
+export function servedWork(messages: AssistantMessage[]): Set<AssistantWork> {
+  const hidden = new Set<AssistantWork>();
+  const served = new Set<string>();
+  for (const m of [...messages].reverse()) {
+    for (const v of m.media ?? []) {
+      const id = /^\/editor\/([^/?#]+)/.exec(v.cut?.editor ?? "")?.[1];
+      if (id) served.add(id);
+    }
+    for (const w of m.work ?? []) {
+      const id = w.kind === "edit" && w.status === "done" ? /^edit:([^:]+)/.exec(w.id)?.[1] : undefined;
+      if (id && served.has(id)) hidden.add(w);
+    }
+  }
+  return hidden;
+}
+
+/** What the reply started or opened (a Workshop session, an edit, a link): a card each, the whole card opens it. `hidden`: servedWork. */
+export function WorkCards({ work: all, hidden, className }: { work?: AssistantWork[]; hidden?: Set<AssistantWork>; className?: string }) {
+  const work = all?.filter((w) => !hidden?.has(w));
   if (!work?.length) return null;
   return (
     <ul className={cn("my-1.5 space-y-1.5", className)}>

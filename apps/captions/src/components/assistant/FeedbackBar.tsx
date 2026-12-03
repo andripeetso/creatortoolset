@@ -94,9 +94,9 @@ function statusText(v: FeedbackVideoItem): string | undefined {
 }
 
 /**
- * Over the message box while a Review video stands beside the chats OR any cut in this chat has feedback:
- * shows all feedbacked/active videos with live statuses, expands inline timecoded comments to jump/resolve/delete,
- * and switches the box into workspace-tinted feedback mode and back.
+ * Over the message box while a Review video stands beside the chats OR any cut in this chat has feedback: one plain
+ * line until it is unrolled or feedback mode is on, then all feedbacked/active videos with live statuses, inline
+ * timecoded comments to jump/resolve/delete. Switches the box into workspace-tinted feedback mode and back.
  *
  * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
  * classes grey (tailwind.config.js), and this mode has to stand out.
@@ -108,6 +108,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const added = useFeedback((s) => s.added);
   const [pickedKey, setPickedKey] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
+  const [unrolled, setUnrolled] = useState(false);
 
   const videos = chatFeedbackVideos(messages, current);
   const withFeedback = videos.filter((v) => v.comments > 0);
@@ -121,6 +122,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   // Posting a comment reveals the drawer even if collapsed so the user watches it land.
   useEffect(() => {
     if (!added) return;
+    setUnrolled(true);
     setDismissed(false);
     setPickedKey(`${added.asset}:${added.n}`);
   }, [added]);
@@ -129,6 +131,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const prevActive = useRef(active);
   useEffect(() => {
     if (prevActive.current && !active) {
+      setUnrolled(false);
       setPickedKey(null);
       setDismissed(false);
     }
@@ -150,13 +153,20 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const expandedKey =
     (pickedKey && videos.some((v) => v.key === pickedKey) ? pickedKey : null) ??
     (active && !dismissed && currentItem && currentItem.comments > 0 ? currentItem.key : null);
-  const expanded = expandedKey ? videos.find((v) => v.key === expandedKey) ?? null : null;
-  const showStrip = videos.length > 1 || totalComments > 0;
+  const hasStrip = videos.length > 1 || totalComments > 0;
+  // out of feedback mode the videos and their comments stay folded away until the line is unrolled
+  const showStrip = hasStrip && (active || unrolled);
+  const expanded = showStrip && expandedKey ? videos.find((v) => v.key === expandedKey) ?? null : null;
   const currentCount = currentItem?.comments ?? count ?? 0;
 
   const collapse = () => {
     setPickedKey(null);
     if (active) setDismissed(true);
+  };
+
+  const unroll = () => {
+    if (unrolled) setPickedKey(null);
+    setUnrolled(!unrolled);
   };
 
   const toggleVideo = (key: string) => {
@@ -176,27 +186,40 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
       ? `${totalOpen > 0 ? `${totalOpen} open` : `${totalComments} resolved`} across ${withFeedback.length === 1 ? "1 video" : `${withFeedback.length} videos`} · the chat reads them`
       : "Timecoded comments on this video";
 
+  const head = (
+    <>
+      <MessageSquareText className={active ? "size-3.5 shrink-0" : "size-3.5 shrink-0 text-muted-foreground"} aria-hidden />
+      <span className={active ? "shrink-0 font-medium [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "shrink-0 font-medium"}>
+        {active ? "Feedback mode" : "Video feedback"}
+      </span>
+      <span className={active ? "min-w-0 flex-1 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "min-w-0 flex-1 truncate text-muted-foreground"}>
+        {subtitle}
+      </span>
+    </>
+  );
+
   return (
     <div
       className={
         active
           ? "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-[var(--workspace-tint)] bg-[var(--workspace-tint)] px-3 pt-1.5 pb-5 text-xs text-white motion-safe:animate-in motion-safe:fade-in"
-          : totalOpen > 0
-            ? "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-[color-mix(in_srgb,var(--workspace-tint)_45%,transparent)] bg-[color-mix(in_srgb,var(--workspace-tint)_6%,hsl(var(--background)))] px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in"
-            : "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-violet-400/50 bg-violet-50 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in dark:border-violet-400/25 dark:bg-violet-400/10"
+          : "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in"
       }
     >
       <div className="flex min-h-6 items-center gap-2">
-        <MessageSquareText
-          className={active ? "size-3.5 shrink-0" : totalOpen > 0 ? "size-3.5 shrink-0 text-[var(--workspace-tint)] dark:text-white" : "size-3.5 shrink-0 text-violet-600 dark:text-violet-300"}
-          aria-hidden
-        />
-        <span className={active ? "shrink-0 font-medium [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "shrink-0 font-medium"}>
-          {count !== null ? "Feedback mode" : "Video feedback"}
-        </span>
-        <span className={active ? "min-w-0 flex-1 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "min-w-0 flex-1 truncate text-muted-foreground"}>
-          {subtitle}
-        </span>
+        {hasStrip && !active ? (
+          <button
+            type="button"
+            aria-expanded={unrolled}
+            onClick={unroll}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+          >
+            {unrolled ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
+            {head}
+          </button>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2">{head}</div>
+        )}
         {count !== null && (
           <button
             type="button"

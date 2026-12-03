@@ -7,7 +7,7 @@ import type { AssistantWork } from "@contracts/assistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-import { WorkCards } from "./WorkCards";
+import { WorkCards, servedWork } from "./WorkCards";
 
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
@@ -62,5 +62,32 @@ describe("WorkCards stop control", () => {
     expect(btn.textContent).toBe("Stop");
     expect(btn.disabled).toBe(false);
     expect(el.textContent).toContain("Already finished");
+  });
+});
+
+describe("servedWork", () => {
+  it("hides a finished edit card once its draft card shows at or after it, and nothing else", () => {
+    const card = (id: string, status: AssistantWork["status"]): AssistantWork => ({ id, kind: "edit", title: "Tiny tumbles", href: "/editor/e1", status });
+    const cut = (edit: string) => ({ id: `review:${edit}`, kind: "video" as const, title: "Draft", src: "/p", href: "/review/a1?v=1", cut: { asset: "a1", n: 1, editor: `/editor/${edit}/A` } });
+    const started = card("edit:e1:new", "done");
+    const said = card("edit:e1:new", "done");
+    const after = card("edit:e1:broll", "done");
+    const running = card("edit:e1:cards", "running");
+    const other = card("edit:e2:new", "done");
+    const hidden = servedWork([
+      { id: "m1", role: "assistant", text: "", at: 1, work: [started, other] },
+      { id: "m2", role: "assistant", text: "", at: 2, work: [said], media: [cut("e1")] },
+      { id: "m3", role: "assistant", text: "", at: 3, work: [after, running] },
+    ]);
+    expect([...hidden]).toEqual(expect.arrayContaining([started, said]));
+    expect(hidden.size).toBe(2);
+    expect(show([said, other]).textContent).toContain("Tiny tumbles");
+    act(() => root!.unmount());
+    root = undefined;
+    host!.remove();
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(<MemoryRouter><WorkCards work={[said]} hidden={hidden} /></MemoryRouter>));
+    expect(host.textContent).toBe("");
   });
 });

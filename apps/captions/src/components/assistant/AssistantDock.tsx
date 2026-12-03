@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
-import type { AssistantImage, AssistantMessage, AssistantView } from "@contracts/assistant";
+import type { AssistantImage, AssistantMessage, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
@@ -45,7 +45,7 @@ import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTUR
 import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useThrow } from "./useThrow";
-import { WorkCards, WorkingFor } from "./WorkCards";
+import { WorkCards, WorkingFor, servedWork } from "./WorkCards";
 import { chatTitle, useChats } from "./ChatList";
 import { ChatEdge, ChatHeader, ChatsAside } from "./ChatModeChrome";
 import { StartSuggestions, WorkPicker } from "./WorkPicker";
@@ -325,6 +325,8 @@ export function AssistantDock() {
   const { follow, away, toEnd } = useFollowEnd(() => bottom.current?.parentElement, collapsed && !chatMode ? null : `${chatMode} ${currentKey}`, [view?.messages.length, last?.text, last?.steps?.length, view?.pending]);
   // the list folded away opens over the chat from its button, until a chat is picked
   const [listOpen, setListOpen] = useState(false);
+  // a finished edit whose draft card is in the chat shows as that one card
+  const served = servedWork(view?.messages ?? []);
   // the page beside the chats is the open chat's own (useChatPage): its newest card or video is what it works on
   const newest = view?.messages
     .flatMap((m) => [...(m.work ?? []), ...(m.media ?? [])])
@@ -1433,7 +1435,7 @@ export function AssistantDock() {
                 m.role === "user" && next?.wait
                   ? { text: next.wait.text, onSteer: next.wait.for === "reply" && all.find((x) => x.wait?.for === "reply") === next ? stop : undefined }
                   : undefined;
-              return <Message key={m.id} m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} />;
+              return <Message key={m.id} m={m} onRetry={retry} onChoose={choose} onFolder={folder} onView={setView} sending={sendState[m.id]} onCancelSend={() => cancelSend(m.id)} onBranch={branch} waiting={waiting} quiet={quiet} served={served} />;
             })}
             {notice && <NoticeLine notice={notice} onChip={chipSend} />}
           </div>
@@ -1609,8 +1611,11 @@ export function Message({
   onBranch,
   waiting,
   quiet,
+  served,
 }: {
   m: AssistantMessage;
+  /** Finished edit cards a draft card took the place of (servedWork): not drawn. */
+  served?: Set<AssistantWork>;
   onRetry?: () => void;
   onChoose?: (text: string) => void;
   onFolder?: () => void;
@@ -1716,7 +1721,7 @@ export function Message({
           </p>
         )}
         <Steps steps={steps.map((label) => ({ label }))} working={!m.wait && !(m.send && sending)} />
-        <WorkCards work={m.work} />
+        <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
         <ApprovalCards approvals={answered(m.approvals)} />
         <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
@@ -1748,7 +1753,7 @@ export function Message({
   if (m.status === "error" && !m.text)
     return (
       <div>
-        <WorkCards work={m.work} />
+        <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
         <ApprovalCards approvals={answered(m.approvals)} />
         <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
@@ -1764,7 +1769,7 @@ export function Message({
         </p>
       )}
       <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
-      <WorkCards work={m.work} />
+      <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
       {/* a used-up plan is a wait, said in grey (the first one only in the bar over the message box: quiet); a real failure in red */}
       {m.status === "error" ? (
