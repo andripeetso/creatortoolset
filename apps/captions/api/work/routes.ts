@@ -245,12 +245,13 @@ workApp.post("/claim", async (c) => {
         continue;
       }
     }
+    // tasks (library-save for Face Blur intake, exports, frames) run before background library/picture indexing so a large backlog never starves them
+    const task = hold || libraryOnly ? null : claimTask(deviceOf(d.id)!);
+    if (task) return answer({ pkg: null, task });
     const lib = !hold && library ? await claimLibraryForComputer(deviceOf(d.id)!) : null;
     if (lib) return answer({ pkg: null, lib });
     const pics = hold || libraryOnly ? null : await claimPictures(deviceOf(d.id)!);
     if (pics) return answer({ pkg: null, pics });
-    const task = hold || libraryOnly ? null : claimTask(deviceOf(d.id)!);
-    if (task) return answer({ pkg: null, task });
     if (Date.now() >= end || gone || c.req.raw.signal.aborted || (deviceOf(d.id)?.work?.empty && !deviceOf(d.id)?.work?.cache?.away)) return answer({ pkg: null });
     let off = () => {};
     await new Promise<void>((r) => {
