@@ -35,7 +35,7 @@ const HOW_TO_CUT = [
 ].join(" ");
 
 /** What the tool calls a field → the route's name for it. */
-const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", intro: "intro", flags: "flags", add_sources: "addSources" } as const;
+const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", intro: "intro", flags: "flags", steps: "steps", add_sources: "addSources" } as const;
 
 export const editorTools: ToolModule = {
   defs: [
@@ -48,10 +48,22 @@ export const editorTools: ToolModule = {
     {
       name: "editor_update",
       description:
-        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has) and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
+        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts) and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
       inputSchema: {
         type: "object",
-        properties: { edit, name: str, brief: str, script: str, versions: { type: "integer" }, target_s: { type: "integer" }, broll_folder: str, intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] }, flags: { type: "object", additionalProperties: { type: "boolean" } }, add_sources: { type: "array", items: str } },
+        properties: {
+          edit,
+          name: str,
+          brief: str,
+          script: str,
+          versions: { type: "integer" },
+          target_s: { type: "integer" },
+          broll_folder: str,
+          intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] },
+          flags: { type: "object", additionalProperties: { type: "boolean" } },
+          steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
+          add_sources: { type: "array", items: str },
+        },
         required: ["edit"],
       },
     },
@@ -112,13 +124,54 @@ export const editorTools: ToolModule = {
       const body: Args = Object.fromEntries(sent.map((k) => [FIELDS[k], a[k]]));
       if (a.broll_folder != null && /^(none)?$/i.test(String(a.broll_folder).trim())) body.brollCollectionId = null;
       if (typeof a.intro === "string") body.intro = /^(none)?$/i.test(a.intro.trim()) ? null : { source: a.intro.trim() };
+      const stepDefs = (before.stepDefs as Args[] | undefined) ?? [];
       if (a.flags != null) {
         // the route drops a flag it does not know and says nothing: refused here, with the ones there are
         const defs = (before.flagDefs as Args[] | undefined) ?? [];
         const given = a.flags && typeof a.flags === "object" && !Array.isArray(a.flags) ? (a.flags as Args) : {};
         const wrong = Object.keys(given).filter((id) => !defs.some((d) => d.id === id) || typeof given[id] !== "boolean");
-        if (!defs.length) throw new ToolError("This edit has no flags.");
+        if (!defs.length) {
+          throw new ToolError(
+            stepDefs.length
+              ? `This edit has no flags. Post-processing steps use steps: ${stepDefs.map((s) => `${String(s.id)} (${String(s.title)})`).join(", ")}.`
+              : "This edit has no flags.",
+          );
+        }
         if (wrong.length || !Object.keys(given).length) throw new ToolError(`flags is {id: true or false}. This edit's flags: ${defs.map((d) => `${String(d.id)} (${String(d.label)})`).join(", ")}.`);
+      }
+      if (a.steps != null) {
+        if (!Array.isArray(a.steps)) throw new ToolError('steps is a list of step ids or {id, values?} objects (use [] to clear).');
+        const currentIds = new Set(((before.steps as Args[] | undefined) ?? []).map((s) => String(s.id)));
+        const findStep = (raw: string) => {
+          const q = raw.trim().toLowerCase();
+          return stepDefs.find((s) => String(s.id).toLowerCase() === q || String(s.title).toLowerCase() === q);
+        };
+        const normalized: { id: string; values: Record<string, string> }[] = [];
+        const unknown: string[] = [];
+        const seen = new Set<string>();
+        for (const item of a.steps as unknown[]) {
+          const rawId = typeof item === "string" ? item.trim() : item && typeof item === "object" && !Array.isArray(item) && typeof (item as Args).id === "string" ? String((item as Args).id).trim() : "";
+          if (!rawId) throw new ToolError('Each step must be a step id string or {id, values?}.');
+          const def = findStep(rawId);
+          const id = def ? String(def.id) : rawId;
+          if (!def && !currentIds.has(id)) {
+            unknown.push(rawId);
+            continue;
+          }
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const rawVals = item && typeof item === "object" && !Array.isArray(item) && (item as Args).values && typeof (item as Args).values === "object" && !Array.isArray((item as Args).values) ? ((item as Args).values as Record<string, unknown>) : {};
+          const values = Object.fromEntries(Object.entries(rawVals).filter(([, v]) => typeof v === "string")) as Record<string, string>;
+          normalized.push({ id, values });
+        }
+        if (unknown.length) {
+          throw new ToolError(
+            stepDefs.length
+              ? `Unknown step: ${unknown.join(", ")}. Available steps: ${stepDefs.map((s) => `${String(s.id)} (${String(s.title)})`).join(", ")}.`
+              : "No post-processing steps are turned on yet (on this server or on a paired computer): turn the step on in Settings → AI Editor on the Mac first.",
+          );
+        }
+        body.steps = normalized;
       }
       const e = await ctx.json(path, "PATCH", body);
       // what the route kept, not what was sent: it clamps versions and leaves out an empty name or a wrong type
@@ -128,6 +181,7 @@ export const editorTools: ToolModule = {
       // new footage is read by analyze: in a run that already read the edit's footage it is not, so that run is followed by one from analyze
       const from = changed.includes("add_sources") ? "analyze" : changed.some((k) => ["brief", "script", "versions", "target_s"].includes(k)) ? "script" : changed.some((k) => k === "broll_folder" || k === "intro") ? "draft" : "";
       const readWithout = !cut && from === "analyze" && jobsOf(e).some((j) => j.kind === "analyze" && j.state !== "queued");
+      const postQueued = cut && changed.includes("steps") && !from;
       return {
         ...pick(e, ["id", "name"]),
         changed,
@@ -135,13 +189,16 @@ export const editorTools: ToolModule = {
         ...(sent.includes("target_s") ? { target_s: e.targetS } : {}),
         ...(sent.includes("broll_folder") ? { broll_folder: e.brollCollectionId ?? "none" } : {}),
         ...(sent.includes("flags") ? { flags: e.flags } : {}),
+        ...(sent.includes("steps") ? { steps: e.steps } : {}),
         ...(!changed.length
           ? { note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." }
           : cut && from
             ? { note: `The drafts are as they were: editor_run from ${from} cuts them again with this.` }
-            : readWithout
-              ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
-              : {}),
+            : postQueued
+              ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
+              : readWithout
+                ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
+                : {}),
         link: linkOf(ctx, e),
       };
     },

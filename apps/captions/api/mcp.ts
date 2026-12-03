@@ -994,6 +994,17 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
           return { name, ...pick(plan ?? {}, ["title"]), ...pick({ said: saidIn(plan) }, ["said"]), preview, ...(p ? { review: `/review/${p.assetId}?v=${p.n}` } : {}) };
         }),
         ...(Object.keys((e.flags as Args | undefined) ?? {}).length ? { flags: e.flags } : {}),
+        ...(((e.steps as unknown[] | undefined)?.length) ? { steps: e.steps } : {}),
+        ...(((e.stepDefs as Args[] | undefined)?.length)
+          ? {
+              available_steps: (e.stepDefs as Args[]).map((s) => ({
+                id: s.id,
+                title: s.title,
+                ...(Array.isArray(s.options) && s.options.length ? { options: s.options } : {}),
+                ...(s.onComputer ? { on_computer: true } : {}),
+              })),
+            }
+          : {}),
         // footage the cut was not made from, and why: said only when there is some
         ...(((e.coverage as Args | undefined)?.left as unknown[] | undefined)?.length ? { left_out: (e.coverage as Args).left } : {}),
         link: `${origin}/editor/${e.id}`,

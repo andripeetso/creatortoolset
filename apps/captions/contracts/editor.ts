@@ -49,6 +49,7 @@
  * whole picture comes from the B-roll folder, or from every clip sorted B-roll when the edit names none (api/editor/broll.ts).
  */
 
+import type { EditStepChoice, EditStepDef } from "./editor-steps";
 import type { EditStyleCopy, WorkingSize } from "./editor-styles";
 import type { Coverage, Focus, PlanEffect, PlanFrame, PlanText } from "./edit-plan";
 import type { TimelineView } from "./edit-timeline";
@@ -110,6 +111,8 @@ export interface EditBrief {
   voice?: EditVoice;
   /** someone else's video that opens each version, a different part of it each (api/editor/intro.ts); absent or null = none */
   intro?: EditIntro | null;
+  /** post-processing steps (contracts/editor-steps.ts) this edit runs on each draft */
+  steps?: EditStepChoice[];
 }
 
 export const PIP_CORNERS = ["bottom-left", "bottom-right", "top-left", "top-right"] as const;
@@ -324,6 +327,8 @@ export interface Edit extends EditSummary, EditBrief {
   previews: Record<string, ReviewPreview>;
   /** the flags the loaded plug-ins declare, shown as chips; `flags` above holds this edit's state for each */
   flagDefs: EditFlag[];
+  /** the post-processing steps available for this edit (loaded here or on a paired computer of its owner) */
+  stepDefs?: EditStepDef[];
   /** each version's cards, for an edit whose style names an animation style and whose card step has run; else absent */
   cards?: Record<string, EditCards>;
   /** an edit in passes: the next pass Carry on queues (POST /api/editor/:id/pass), and whether it waits for it (nothing queued or running) */

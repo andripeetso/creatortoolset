@@ -610,12 +610,24 @@ editorApp.patch("/:id", async (c) => {
         enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, "analyze", r.user, true, "edit_jobs");
       }
     }
+    const liveDrafts = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
+    // another set of post-processing steps: re-run post (which chains sound, preview and Review), keeping the cut as it is
+    if (patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? [])) await recutPost(e, liveDrafts, r.user);
     // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
-    if (patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null)) await recutSound(e, draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt), r.user);
+    else if (patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null)) await recutSound(e, liveDrafts, r.user);
     return e;
   });
   return e ? c.json(viewFor(r, readEdit(e.id)!)) : notFound(c);
 });
+
+/** Each named version's post-processing run again (post → sound/preview → Review), its cut as it is. */
+async function recutPost(e: EditMeta, names: string[], user: string) {
+  await forgetFailed(e.id);
+  for (const n of names) {
+    if (hasLocalSources(readDraft(e.id, n)?.timeline)) continue;
+    enqueueJob(libraryDb(), e.workspaceId, `${e.id}:${n}`, "post", user, true, "edit_jobs");
+  }
+}
 
 /** Each named version's sound made again (the sound step, then its preview and Review), its cut as it is; a voice that failed is tried anew. */
 async function recutSound(e: EditMeta, names: string[], user: string) {

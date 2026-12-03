@@ -13,7 +13,7 @@ import type { Coverage, Critique, EditPlan } from "../../contracts/edit-plan";
 import { cardsView, readCards } from "./cards/state";
 import { downloadsAsk, waitLine } from "./reach";
 import { passesView } from "./passes";
-import { chosenSteps } from "./steps";
+import { availableSteps, chosenSteps, cleanSteps } from "./steps";
 import { lineOf } from "./progress";
 import { progressOf } from "../work/place";
 import { deviceName } from "../lib/devices";
@@ -656,6 +656,10 @@ export async function cleanBrief(body: Record<string, unknown>, username: string
     const given = body.flags as Record<string, unknown>;
     out.flags = Object.fromEntries(pluginEditFlags().flatMap((f) => (typeof given[f.id] === "boolean" ? [[f.id, given[f.id] as boolean]] : [])));
   }
+  if (body.steps !== undefined) {
+    const steps = cleanSteps(body.steps);
+    if (typeof steps !== "string") out.steps = steps;
+  }
   return out;
 }
 
@@ -906,6 +910,7 @@ export function viewOf(e: EditMeta): Edit {
   const cards = cardsView(e.id, drafts);
   const jobs = jobsOf(e.id);
   const passes = passesView(e, drafts, jobs.some((j) => j.state === "queued" || j.state === "running"));
+  const stepDefs = availableSteps(ownerOf(e));
   return {
     ...meta,
     ...summaryOf(e, drafts),
@@ -921,6 +926,7 @@ export function viewOf(e: EditMeta): Edit {
     previews: readStep(e.id, "review") ?? {},
     ...askedBy(e),
     flagDefs: pluginEditFlags(),
+    ...(stepDefs.length ? { stepDefs } : {}),
     ...(cards ? { cards } : {}),
     ...(passes ? { passes } : {}),
   };

@@ -2,8 +2,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { cp, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
-import type { EditStepChoice, StepInfo, StepRow, StepsView } from "../../contracts/editor-steps";
+import type { EditStepChoice, EditStepDef, StepInfo, StepRow, StepsView } from "../../contracts/editor-steps";
 import type { AuthVars } from "../auth";
+import { listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderPluginRows, folderPluginsEnabled, pluginsFolder } from "../lib/folder-plugins";
 import { loadedPluginInfo, pluginEditorSteps } from "../lib/plugin";
@@ -101,6 +102,56 @@ export function chosenSteps(user: string, off: ReadonlyArray<string> = []): Edit
   return pluginEditorSteps()
     .filter((s) => (saved[s.id]?.use ?? true) && !off.includes(s.pluginId))
     .map((s) => ({ id: s.id, values: valuesOf(s, saved[s.id]?.values) }));
+}
+
+const MAX_STEPS = 20;
+const short = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
+
+/**
+ * Checks a list of step choices into the shape an edit and an editing style keep. A step loaded here gets a value for
+ * each of its options (the one sent when valid, else its default); one only on a computer is kept as sanitized strings.
+ */
+export function cleanSteps(given: unknown): EditStepChoice[] | string {
+  if (!Array.isArray(given) || given.length > MAX_STEPS) return `steps is a list of at most ${MAX_STEPS}`;
+  const loaded = pluginEditorSteps();
+  const out: EditStepChoice[] = [];
+  for (const g of given as { id?: unknown; values?: unknown }[]) {
+    if (!g || !short(g.id, 100) || !g.id || out.some((x) => x.id === g.id)) return "Each step has its own id";
+    const sent = g.values && typeof g.values === "object" && !Array.isArray(g.values) ? (g.values as Record<string, unknown>) : {};
+    const st = loaded.find((s) => s.id === g.id);
+    const values = st
+      ? Object.fromEntries(
+          (st.options ?? []).map((o) => {
+            const v = sent[o.id];
+            const ok = short(v, 2000) && (o.kind !== "choice" || !!o.choices?.some((c) => c.value === v));
+            return [o.id, ok ? (v as string) : o.default];
+          }),
+        )
+      : (Object.fromEntries(Object.entries(sent).filter(([k, v]) => k.length <= 100 && short(v, 2000)).slice(0, MAX_STEPS)) as Record<string, string>);
+    out.push({ id: g.id, values });
+  }
+  return out;
+}
+
+/**
+ * Every post-processing step available to `owner`: those loaded on this server, plus any step id reported by one of
+ * `owner`'s paired computers (e.g. a hosted server where a step like face refinement runs on the person's Mac).
+ */
+export function availableSteps(owner: string): EditStepDef[] {
+  const out: EditStepDef[] = pluginEditorSteps().map((s) => ({
+    id: s.id,
+    title: s.title,
+    ...(s.options?.length ? { options: s.options } : {}),
+  }));
+  const seen = new Set(out.map((s) => s.id));
+  for (const d of listDevices((x) => x.owner === owner)) {
+    for (const id of d.work?.steps ?? []) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, title: id, onComputer: true });
+    }
+  }
+  return out;
 }
 
 /** A change to one loaded step's use or values, or what is wrong with it. */

@@ -22,7 +22,7 @@ const { readDraft, readStep, saveDraft, saveFiled, saveStep } = await import("..
 const { draftView } = await import("../editor/edits");
 const { emptyTracks } = await import("../editor/timeline");
 const { addVersion, fileTimelineView } = await import("../review");
-const { pairDevice } = await import("../lib/devices");
+const { pairDevice, setDeviceWork } = await import("../lib/devices");
 const { saveSettings } = await import("../lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
 
@@ -316,7 +316,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     expect((await editOf(id)).brollCollectionId).toBeNull();
     // a folder that is someone else's, and a call that changes nothing
     expect(await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_n" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
-    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, intro, flags or add_sources." });
+    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, intro, flags, steps or add_sources." });
 
     // once drafts are cut, a new brief says how it gets used
     standIn();
@@ -338,6 +338,57 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     expect((await editOf(id)).sources).toEqual(["ver_a", "ver_b"]);
     expect(await tool(anaKey, "editor_update", { edit: id, add_sources: ["ver_n"] })).toMatchObject({ error: true, text: "A clip isn't in this edit's workspace's Media Library" });
     expect((await editOf(id)).sources).toEqual(["ver_a", "ver_b"]);
+  });
+
+  it("editor_update sets post-processing steps (including computer-only steps like face-refine) and queues post on existing drafts", async () => {
+    const id = await edit("Tiny polish");
+    // before any server or computer reports a step, requesting one explains where to switch it on
+    expect(await tool(anaKey, "editor_update", { edit: id, steps: ["face-refine"] })).toMatchObject({
+      error: true,
+      text: expect.stringContaining("Settings → AI Editor"),
+    });
+
+    // simulate a hosted server where Ana's paired Mac reports face-refine in work.steps
+    setDeviceWork(mac.device.id, { v: 1, steps: ["face-refine"], at: Date.now() });
+    try {
+      expect((await tool(anaKey, "editor_get", { edit: id })).value.available_steps).toEqual([
+        { id: "face-refine", title: "face-refine", on_computer: true },
+      ]);
+      // trying flags points to steps when no flags exist
+      expect(await tool(anaKey, "editor_update", { edit: id, flags: { "face-refine": true } })).toMatchObject({
+        error: true,
+        text: "This edit has no flags. Post-processing steps use steps: face-refine (face-refine).",
+      });
+      // unknown step is refused with the available list
+      expect(await tool(anaKey, "editor_update", { edit: id, steps: ["nope"] })).toMatchObject({
+        error: true,
+        text: "Unknown step: nope. Available steps: face-refine (face-refine).",
+      });
+
+      // cut a draft first, then add face-refine via editor_update: saves edit.steps and queues post for v1
+      standIn();
+      await site(`/api/editor/${id}/run`, "POST", {});
+      await drain();
+      const updated = await tool(anaKey, "editor_update", { edit: id, steps: [{ id: "face-refine", values: { smoothing: "strong" } }] });
+      expect(updated.error).toBe(false);
+      expect(updated.value).toMatchObject({
+        changed: ["steps"],
+        steps: [{ id: "face-refine", values: { smoothing: "strong" } }],
+        note: expect.stringContaining("Post-processing is queued"),
+      });
+      const after = await editOf(id);
+      expect(after.steps).toEqual([{ id: "face-refine", values: { smoothing: "strong" } }]);
+      expect(after.jobs.some((j) => j.kind === "post" && j.variant === "v1" && j.state === "queued")).toBe(true);
+      expect((await tool(anaKey, "editor_get", { edit: id })).value.steps).toEqual([{ id: "face-refine", values: { smoothing: "strong" } }]);
+
+      // clearing steps with [] saves empty steps and re-queues post
+      const cleared = await tool(anaKey, "editor_update", { edit: id, steps: [] });
+      expect(cleared.error).toBe(false);
+      expect(cleared.value).toMatchObject({ changed: ["steps"], steps: [] });
+      expect((await editOf(id)).steps).toEqual([]);
+    } finally {
+      setDeviceWork(mac.device.id, { v: 1, steps: [], at: Date.now() });
+    }
   });
 
   it("editor_update sets the flags an install's plug-ins declare, and refuses one it does not have with the list", async () => {

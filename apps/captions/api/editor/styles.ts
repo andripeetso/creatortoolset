@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MAX_VERSIONS } from "../../contracts/editor";
-import type { EditStepChoice } from "../../contracts/editor-steps";
 import {
   LEARNED_MAX,
   LEARNED_PROMPT_MAX,
@@ -25,9 +24,9 @@ import {
   WORKING_SIZES,
 } from "../../contracts/editor-styles";
 import { env } from "../lib/env";
-import { pluginEditorSteps } from "../lib/plugin";
 import { libraryRole } from "../library/access";
 import { libraryDb } from "../library/db";
+import { cleanSteps } from "./steps";
 import { ownerOf, type EditMeta } from "./store";
 import { ask, onComputer } from "../work/on-computer";
 
@@ -143,35 +142,7 @@ function folderOk(username: string, id: string): boolean {
   return !!row && !!libraryRole(username, row.library_id);
 }
 
-const MAX_STEPS = 20;
 const short = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
-
-/**
- * A style's steps, in the shape an edit keeps them. A step this app has gets a value for each of its options (the one
- * sent when it is one the option takes, else the option's default); one it does not have is kept as sent, and an edit
- * made with the style skips it with a note, as an edit does.
- */
-function cleanSteps(given: unknown): EditStepChoice[] | string {
-  if (!Array.isArray(given) || given.length > MAX_STEPS) return `steps is a list of at most ${MAX_STEPS}`;
-  const loaded = pluginEditorSteps();
-  const out: EditStepChoice[] = [];
-  for (const g of given as { id?: unknown; values?: unknown }[]) {
-    if (!g || !short(g.id, 100) || !g.id || out.some((x) => x.id === g.id)) return "Each step has its own id";
-    const sent = g.values && typeof g.values === "object" && !Array.isArray(g.values) ? (g.values as Record<string, unknown>) : {};
-    const st = loaded.find((s) => s.id === g.id);
-    const values = st
-      ? Object.fromEntries(
-          (st.options ?? []).map((o) => {
-            const v = sent[o.id];
-            const ok = short(v, 2000) && (o.kind !== "choice" || !!o.choices?.some((c) => c.value === v));
-            return [o.id, ok ? (v as string) : o.default];
-          }),
-        )
-      : Object.fromEntries(Object.entries(sent).filter(([k, v]) => k.length <= 100 && short(v, 2000)).slice(0, MAX_STEPS)) as Record<string, string>;
-    out.push({ id: g.id, values });
-  }
-  return out;
-}
 
 /** The style fields a body carries, checked. A string is what is wrong with it. */
 function clean(username: string, body: Record<string, unknown>): EditingStyleInput | string {

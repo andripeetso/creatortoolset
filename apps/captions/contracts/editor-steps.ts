@@ -62,3 +62,12 @@ export interface EditStepChoice {
   id: string;
   values: Record<string, string>;
 }
+
+/** A post-processing step available for an edit: loaded on this server, or on one of the owner's paired computers. */
+export interface EditStepDef {
+  id: string;
+  title: string;
+  options?: StepOption[];
+  /** true when the step runs on a paired computer rather than on this server */
+  onComputer?: true;
+}
