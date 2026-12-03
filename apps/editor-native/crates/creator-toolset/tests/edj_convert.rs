@@ -12,7 +12,8 @@ use filmcraft_creator_toolset::{
     DraftMarker, DraftTimeline, EdjCrop, EdjGrade, EdjItem, EdjKey, EdjLink, EdjSource,
     EdjTimeline, EdjTrack, EdjTransition, KeyEase, KeyProp, LOCAL_PREFIX, MediaBinding, TransAlign,
     TransType, draft_to_edj, edj_color_to_label, edj_to_project_with_seq, fps_to_frame_rate,
-    frame_to_tick, label_to_edj_color, project_to_edj, sequence_id, tick_to_frame,
+    fractional_frame_to_tick, frame_to_tick, label_to_edj_color, project_to_edj, sequence_id,
+    tick_to_frame,
 };
 
 const EDJ_FIXTURE: &str = include_str!("../../../../captions/contracts/edj.fixture.json");
@@ -829,4 +830,67 @@ fn local_media_synthesis_source_pruning_and_path_stripping() {
     assert_eq!(local_src.local_path.as_deref(), Some("/tmp/dropped.mov"));
     assert_eq!(local_src.w, Some(0));
     assert_eq!(local_src.h, Some(0));
+}
+
+#[test]
+fn mixed_fps_clip_exports_whole_source_in_frame() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "clip25".to_string(),
+        EdjSource {
+            path: Some("/m/clip25.mp4".to_string()),
+            fps: Some(25.0),
+            dur: Some(150),
+            w: Some(1080),
+            h: Some(1920),
+            ..EdjSource::default()
+        },
+    );
+    let mut tracks = BTreeMap::new();
+    tracks.insert(
+        "V1".to_string(),
+        EdjTrack {
+            items: vec![EdjItem::new("clip25", 0, 161, 0.0)],
+            ..EdjTrack::default()
+        },
+    );
+    let edj = draft_to_edj(&DraftTimeline {
+        name: "Mixed".to_string(),
+        fps: 30.0,
+        width: 1080,
+        height: 1920,
+        sources,
+        tracks,
+        markers: Vec::new(),
+        processing: None,
+        extra: BTreeMap::new(),
+    });
+    let (mut proj, seq_id) = edj_to_project_with_seq(&edj, &BTreeMap::new(), "Mixed").expect("convert");
+    let second_id = filmcraft_project::ClipId(proj.alloc_id());
+    let third_id = filmcraft_project::ClipId(proj.alloc_id());
+    {
+        let seq = proj.sequence_mut(seq_id).expect("seq");
+        // 15.6 source frames at 25 fps with 161 timeline frames at 30 fps (134.167 source frames): fits 150, rounding up to 16 would exceed dur
+        seq.video_tracks[0].items[0].source_in = fractional_frame_to_tick(15.6, 25.0);
+        // Newly added clip with fractional source_in (1/30 s = 0.833 frames at 25 fps)
+        let mut second = seq.video_tracks[0].items[0].clone();
+        second.id = second_id;
+        second.start = frame_to_tick(161, 30.0);
+        second.duration = frame_to_tick(30, 30.0);
+        second.source_in = frame_to_tick(1, 30.0);
+        seq.video_tracks[0].items.push(second);
+        // Repeating fraction 14/30 s = 11.6666... frames at 25 fps (round3 -> 11.667) with len 166: must floor to 11.0, not round up to 12.0
+        let mut third = seq.video_tracks[0].items[0].clone();
+        third.id = third_id;
+        third.start = frame_to_tick(191, 30.0);
+        third.duration = frame_to_tick(166, 30.0);
+        third.source_in = frame_to_tick(14, 30.0);
+        seq.video_tracks[0].items.push(third);
+    }
+    let exported = project_to_edj(&proj, seq_id, Some(&edj)).expect("export");
+    let v1 = &exported.tracks["V1"].items;
+    assert_eq!(v1[0].in_frame, 15.0);
+    assert_eq!(v1[1].in_frame.fract(), 0.0);
+    assert_eq!(v1[1].in_frame, 1.0);
+    assert_eq!(v1[2].in_frame, 11.0);
 }

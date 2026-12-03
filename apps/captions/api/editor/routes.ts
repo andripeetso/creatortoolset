@@ -1020,12 +1020,25 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   }
   // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
   // The start and end snap on their own, so clips that touched still touch.
+  const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
   for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) {
     if (!it || ![it.rec, it.in, it.len].every(Number.isFinite) || [it.rec, it.in, it.len].every(Number.isInteger)) continue;
-    const end = Math.round(it.rec + it.len);
+    if (it.rec < 0 || it.in < 0 || it.len < 1) continue;
+    const origIn = it.in;
+    const origLen = it.len;
+    const end = Math.round(it.rec + origLen);
     it.rec = Math.round(it.rec);
-    it.len = Math.max(1, end - it.rec);
-    it.in = Math.round(it.in);
+    it.len = end - it.rec;
+    it.in = Math.round(origIn);
+    const src = sources[it.src];
+    if (tlFps && src && Number.isFinite(src.dur) && src.dur > 0 && src.mediaKind !== "image" && !it.freeze) {
+      const rate = ((Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps) / tlFps) * (Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1);
+      if (origIn + origLen * rate <= src.dur + 1e-3) {
+        const need = (l: number) => Math.ceil(l * rate - 1e-6);
+        if (it.in + need(it.len) > src.dur) it.in = Math.floor(origIn);
+        if (it.in + need(it.len) > src.dur && it.len > Math.floor(origLen)) it.len--;
+      }
+    }
   }
   // what the draft already had that the renders don't draw (a planned edit's speeds) stays; nothing new is added
   const problems = handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));

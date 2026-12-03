@@ -1180,12 +1180,15 @@ fn export_track_group(
         let mut edj_items = Vec::with_capacity(sorted_items.len());
         for clip in &sorted_items {
             let src_key = resolve_clip_source_key(project, clip, item_to_src_key, sources, seq_fps);
-            let src_fps = sources
-                .get(&src_key)
+            let src_entry = sources.get(&src_key);
+            let src_fps = src_entry
                 .and_then(|s| s.fps)
                 .filter(|f| f.is_finite() && *f > 0.0)
                 .unwrap_or(seq_fps);
-            let mut item = clip_to_edj_item(clip, &tid, &src_key, seq, src_fps, sidecar);
+            let src_dur = src_entry
+                .filter(|s| s.media_kind.as_deref() != Some("image"))
+                .and_then(|s| s.dur);
+            let mut item = clip_to_edj_item(clip, &tid, &src_key, seq, src_fps, src_dur, sidecar);
             item.trans = trans_by_to.get(&clip.id).and_then(|t| transition_to_edj(t, seq_fps, kind));
             edj_items.push(item);
         }
@@ -1261,25 +1264,47 @@ fn resolve_clip_source_key(
     key
 }
 
+/// Whole source frame for `EdjItem::in_frame`, flooring instead of rounding up if rounding would push a valid clip past `src_dur`.
+fn whole_source_in(tick: Tick, src_fps: f64, len: i64, speed: f64, seq_fps: f64, src_dur: Option<i64>, freeze: bool) -> f64 {
+    let mut f = tick_to_frame(tick, src_fps).max(0);
+    if !freeze
+        && let Some(dur) = src_dur.filter(|&d| d > 0)
+        && seq_fps > 0.0
+        && src_fps > 0.0
+    {
+        let rate = (src_fps / seq_fps) * if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        let need = ((len as f64) * rate - 1e-6).ceil() as i64;
+        let src_rate = fps_to_frame_rate(src_fps);
+        let fd = src_rate.frame_duration().0 as f64;
+        let exact_in = if fd > 0.0 { tick.0 as f64 / fd } else { f as f64 };
+        if f + need > dur && exact_in + (len as f64) * rate <= dur as f64 + 1e-3 {
+            f = src_rate.frame_at(tick).max(0);
+        }
+    }
+    f as f64
+}
+
 fn clip_to_edj_item(
     clip: &TrackItem,
     tid: &str,
     src_key: &str,
     seq: &Sequence,
     src_fps: f64,
+    src_dur: Option<i64>,
     sidecar: Option<&EdjSidecar>,
 ) -> EdjItem {
     let seq_fps = seq.settings.frame_rate.as_f64();
     let rec = tick_to_frame(clip.start, seq_fps);
     let len = tick_to_frame(clip.duration, seq_fps).max(1);
+    let snapped_in = whole_source_in(clip.source_in, src_fps, len, clip.speed, seq_fps, src_dur, clip.frame_hold.is_some());
 
     if let Some(clip_sc) = sidecar.and_then(|s| s.clips.get(&clip.id.0)) {
         let mut item = clip_sc.item.clone();
         item.src = src_key.to_string();
         item.rec = rec;
         item.len = len;
-        if clip.source_in.0 != clip_sc.orig_in_tick {
-            item.in_frame = tick_to_fractional_frame(clip.source_in, src_fps);
+        if clip.source_in.0 != clip_sc.orig_in_tick || item.in_frame.fract() != 0.0 {
+            item.in_frame = snapped_in;
         }
         if (clip.speed - clip_sc.orig_speed).abs() > 1e-6 {
             item.speed = if (clip.speed - 1.0).abs() < 1e-6 { None } else { Some(clip.speed) };
@@ -1307,7 +1332,7 @@ fn clip_to_edj_item(
     }
 
     let fb = sidecar.and_then(|s| s.clip_fallbacks.get(&clip_fallback_key(tid, src_key)));
-    let mut item = EdjItem::new(src_key, rec, len, tick_to_fractional_frame(clip.source_in, src_fps));
+    let mut item = EdjItem::new(src_key, rec, len, snapped_in);
     if let Some(fb_sc) = fb {
         item.grade = fb_sc.item.grade.clone();
         item.crop = fb_sc.item.crop.clone();

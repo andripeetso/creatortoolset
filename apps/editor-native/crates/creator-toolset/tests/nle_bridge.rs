@@ -237,3 +237,58 @@ fn duplicate_frame_keyframes_never_produce_nan() {
     }
 }
 
+#[test]
+fn mixed_fps_cut_and_head_trim_stay_whole_and_within_source_dur() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "clip25".to_string(),
+        filmcraft_creator_toolset::EdjSource {
+            path: Some("/m/clip25.mp4".to_string()),
+            fps: Some(25.0),
+            dur: Some(150),
+            w: Some(1080),
+            h: Some(1920),
+            ..Default::default()
+        },
+    );
+    let mut tracks = BTreeMap::new();
+    tracks.insert(
+        "V1".to_string(),
+        filmcraft_creator_toolset::EdjTrack {
+            items: vec![filmcraft_creator_toolset::EdjItem::new("clip25", 30, 180, 0.0)],
+            ..Default::default()
+        },
+    );
+    let mut tl = EdjTimeline {
+        edj_version: None,
+        timeline: filmcraft_creator_toolset::EdjTimelineHeader {
+            fps: 30.0,
+            width: Some(1080),
+            height: Some(1920),
+            duration: None,
+            name: Some("Mixed".to_string()),
+            processing: None,
+            extra: BTreeMap::new(),
+        },
+        sources,
+        tracks,
+        markers: Vec::new(),
+        captions: None,
+        extra: BTreeMap::new(),
+    };
+    tl.ensure_keys();
+
+    // Blade 19 frames into the clip (19 * 25/30 = 15.833): right half has len 161 (needs 135 source frames), so in_frame must floor to 15.0 (not 16.0)
+    let cut_out = run_commands(&tl, 49, &[], &[cmd("split", json!({}), None)]).expect("split");
+    let right = &cut_out.edj.tracks["V1"].items[1];
+    assert_eq!(right.len, 161);
+    assert_eq!(right.in_frame, 15.0);
+
+    // Head-trim inward by 19 frames via rippleStart: same tail-clamping applies
+    let trim_out = run_commands(&tl, 49, &[], &[cmd("rippleStart", json!({}), None)]).expect("rippleStart");
+    let trimmed = &trim_out.edj.tracks["V1"].items[0];
+    assert_eq!(trimmed.len, 161);
+    assert_eq!(trimmed.in_frame, 15.0);
+}
+
+

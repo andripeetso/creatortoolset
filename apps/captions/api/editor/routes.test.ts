@@ -513,7 +513,11 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect((await put({ ...nle, sources: { ...nle.sources, ver_a2: { name: "Take 2" } } })).status).toBe(409);
 
     nle.tracks.V1.items[0]!.fade_in = 5; // drawn by the renders
-    // an older editor's fraction of a frame is snapped, never refused
+    // invalid negative/sub-frame values are still refused, never coerced to 1 frame
+    const badLen = structuredClone(nle);
+    Object.assign(badLen.tracks.V1.items[1]!, { rec: badLen.tracks.V1.items[1]!.rec + 0.4, len: 0 });
+    expect((await put(badLen)).status).toBe(400);
+    // an older editor's fraction of a frame is snapped, never refused — including near the source's end
     const fraction = structuredClone(nle);
     Object.assign(fraction.tracks.V1.items[1]!, { rec: fraction.tracks.V1.items[1]!.rec + 0.4, len: 19.4, in: fraction.tracks.V1.items[1]!.in + 0.3 });
     const e = await json<Edit>(put(fraction));
@@ -536,6 +540,17 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect((await put(added)).status).toBe(200);
     expect(readDraft(id, "v1")!.timeline.sources.ver_a2).toMatchObject({ versionId: "ver_a2", name: "Take 2", fps: 25, dur: 100, w: 1920, h: 1080 });
     expect((await json<Edit>(call("maker", "GET", `/api/editor/${id}`))).sources).toEqual(["ver_a1", "ver_a2"]);
+    await stopAll(id);
+    // 25 fps clip on 30 fps timeline trimmed to source tail: rounding in up would exceed dur (150), including 3-decimal round3 values (11.667)
+    const tail = structuredClone(nle);
+    tail.sources.ver_a1 = { ...tail.sources.ver_a1!, fps: 25, dur: 150 };
+    tail.tracks.V1.items = [
+      { src: "ver_a1", rec: 0, in: 15.6, len: 161 },
+      { src: "ver_a1", rec: 161, in: 11.667, len: 166 },
+    ];
+    expect((await put(tail)).status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]).toMatchObject({ rec: 0, in: 15, len: 161 });
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[1]).toMatchObject({ rec: 161, in: 11, len: 166 });
     await stopAll(id);
   });
 

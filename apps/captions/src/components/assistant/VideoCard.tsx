@@ -325,8 +325,8 @@ function CutCard({
     }
   };
 
-  // the trash takes the whole edit and Review video with every draft in it: only a first draft with none after it
-  const trashable = cut.n === 1 && (cut.latest ?? 1) === 1;
+  // the trash takes the whole edit and Review video with every draft in it: only a first draft (replaced cards already hide buttons)
+  const trashable = cut.n === 1;
   const remove = async () => {
     const prev = state === "rejected" ? "rejected" : "active";
     setBusy(true);

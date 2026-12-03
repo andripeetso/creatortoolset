@@ -308,8 +308,23 @@ editorCleanupApp.post("/:id/discard", async (c) => {
   const siblingRunning = variant
     ? jobsOf(e.id).some((j) => (j.state === "queued" || j.state === "running") && j.variant && j.variant !== variant)
     : false;
+  const hideOnlyVariant = Boolean(variant && ((active.includes(variant) && active.length > 1) || siblingRunning));
 
-  if (variant && ((active.includes(variant) && active.length > 1) || siblingRunning)) {
+  // Protect later and approved drafts on the server too, not only in the chat card UI.
+  const filed = readStep(e.id, "review") ?? {};
+  const assetIds = hideOnlyVariant
+    ? [filed[variant]?.assetId].filter((id): id is string => Boolean(id))
+    : [...new Set(Object.values(filed).map((p) => p.assetId))];
+  for (const aid of assetIds) {
+    const meta = readMetaSync(aid);
+    if (!meta || meta.deletedAt) continue;
+    const live = meta.versions.filter((v) => !v.removed);
+    if (live.length > 1 || live.some((v) => v.n > 1) || meta.approval?.status === "approved") {
+      return c.json({ error: "This edit already has later or approved drafts — reject a draft instead of moving it to trash", code: "conflict" }, 409);
+    }
+  }
+
+  if (hideOnlyVariant) {
     const m: VersionMark = { ...e.marks?.[variant], trashedAt: Date.now() };
     await saveEdit({ ...e, marks: { ...e.marks, [variant]: m } });
     emitEvent("editor.changed", { edit: e.id });

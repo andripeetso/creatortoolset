@@ -566,6 +566,22 @@ fn locked_any(tl: &EdjTimeline, keys: &[String]) -> bool {
         .any(|k| tl.find_by_key(k).is_some_and(|(tid, _)| tl.tracks.get(tid).is_some_and(EdjTrack::is_locked)))
 }
 
+fn snap_in(tl: &EdjTimeline, item: &EdjItem, raw_in: f64, len: i64) -> f64 {
+    let mut f = raw_in.round().max(0.0);
+    if item.freeze != Some(true)
+        && let Some(src) = tl.sources.get(&item.src)
+        && src.media_kind.as_deref() != Some("image")
+        && let Some(dur) = src.dur.filter(|&d| d > 0)
+    {
+        let rate = tl.rate_of(item);
+        let need = ((len as f64) * rate - 1e-6).ceil();
+        if f + need > dur as f64 && raw_in + (len as f64) * rate <= dur as f64 + 1e-3 {
+            f = raw_in.floor().max(0.0);
+        }
+    }
+    f
+}
+
 fn cut_item_at(tl: &EdjTimeline, item: &EdjItem, f: i64, new_handle: String) -> (EdjItem, EdjItem) {
     let d = f - item.rec;
     let mut left = item.clone();
@@ -577,7 +593,7 @@ fn cut_item_at(tl: &EdjTimeline, item: &EdjItem, f: i64, new_handle: String) -> 
     right.handle = Some(new_handle);
     right.rec = f;
     right.len = item.len - d;
-    right.in_frame = round3(item.in_frame + d as f64 * tl.rate_of(item));
+    right.in_frame = snap_in(tl, item, item.in_frame + d as f64 * tl.rate_of(item), right.len);
     right.fade_in = None;
     (left, right)
 }
@@ -869,13 +885,15 @@ fn trim_clip(tl: &EdjTimeline, key: &str, head: bool, mut d: i64, ripple: bool) 
         d = if head { -shift } else { shift };
     }
     for k in &group {
-        let rate = out.find_by_key(k).map(|(_, i)| out.rate_of(i)).unwrap_or(1.0);
+        let snapped = out.find_by_key(k).map(|(_, i)| snap_in(&out, i, i.in_frame + d as f64 * out.rate_of(i), i.len - d));
         for tr in out.tracks.values_mut() {
             if let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(k.as_str())) {
                 if !head {
                     it.len += d;
                 } else {
-                    it.in_frame = round3(it.in_frame + d as f64 * rate);
+                    if let Some(new_in) = snapped {
+                        it.in_frame = new_in;
+                    }
                     it.len -= d;
                     if !ripple {
                         it.rec += d;

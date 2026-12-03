@@ -220,6 +220,25 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
 
     // Another user cannot discard someone else's edit
     expect((await req(`/api/editor/${two.id}/discard`, "POST", { variant: "v2" }, "stranger")).status).toBe(404);
+
+    // Edit with an approved Draft 1 cannot be discarded via /discard
+    const approved = await seedEdit({ name: "Tiny Acrobatics — Approved", drafts: ["v1"], review: { approval: "approved" } });
+    expect((await req(`/api/editor/${approved.id}/discard`, "POST", { variant: "v1" })).status).toBe(409);
+    expect(readEdit(approved.id)?.trashedAt).toBeUndefined();
+
+    // Edit with multiple drafts in Review (e.g. rejected Draft 2 after Draft 1) cannot be discarded via /discard
+    const multiDraft = await seedEdit({ name: "Tiny Acrobatics — Multi Draft", drafts: ["v1"], review: { approval: "rejected" } });
+    const metaPath = path.join(dir, "review", multiDraft.reviewId!, "meta.json");
+    const meta = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(metaPath, "utf8")));
+    meta.versions.push({ n: 2, filename: "v2.mp4", size: 1500, status: "ready", uploadedAt: 2000, draft: { edit: multiDraft.id, name: "v1" } });
+    writeFileSync(metaPath, JSON.stringify(meta));
+    expect((await req(`/api/editor/${multiDraft.id}/discard`, "POST", { variant: "v1" })).status).toBe(409);
+    expect(readEdit(multiDraft.id)?.trashedAt).toBeUndefined();
+
+    // Single rejected Draft 1 is still discardable
+    const singleRejected = await seedEdit({ name: "Tiny Acrobatics — Single Rejected", drafts: ["v1"], review: { approval: "rejected" } });
+    expect((await req(`/api/editor/${singleRejected.id}/discard`, "POST", { variant: "v1" })).status).toBe(200);
+    expect(readEdit(singleRejected.id)?.trashedAt).toBeTruthy();
   });
 
   it("scopes DELETE /api/editor/trash strictly to the requested workspace and ignores unknown projectId", async () => {

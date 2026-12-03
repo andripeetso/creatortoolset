@@ -118,6 +118,12 @@ describe("a ready cut in the chat", () => {
     expect(buttons()).toEqual(["Reject", "Move to trash"]);
   });
 
+  it("a rejected Draft 2+ card shows Restore without Delete so it cannot trash earlier drafts", () => {
+    const el = show([{ ...cut, cut: { asset: "a1", n: 2, editor: "/editor/e1/v1", state: "rejected" } }]);
+    expect(el.textContent).toContain("Rejected");
+    expect(buttons()).toEqual(["Restore"]);
+  });
+
   it("Delete moves the Editor edit and Review draft to trash and collapses to In trash", async () => {
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
