@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
 import { placeCards } from "./cards/place";
+import { fillZoom } from "./framing";
+import { shotFilter } from "./preview";
 import { emptyTracks, noPicture } from "./timeline";
 import { BROLL_NOTE, COVER_SHOT_FRAMES, coverWindows, freeStart, placeBroll, placeCover, rulesAt, saidUnder, windowsOf } from "./broll";
 
@@ -96,6 +98,32 @@ describe("B-roll placement (code rules, no model)", () => {
   it("a shot longer than the maximum keeps its cut and starts later", () => {
     const tl = fixture([{ src: "talk", in: 0, len: 200, rec: 0 }], [0, 150]);
     expect(windowsOf(tl)).toEqual([{ rec: 150 - rulesAt(30).max, len: rulesAt(30).max }]);
+  });
+
+  it("keeps horizontal and mismatched-aspect clips usable and crops them to fill the frame with no black bars", () => {
+    const wide = { ...src("wide", 2000), w: 1920, h: 1080 };
+    const tall = src("tall", 2000);
+    const tl = fixture(shots, [0, 300]);
+    const minFill = fillZoom(wide, tl.width, tl.height);
+
+    // placeBroll: horizontal clip that matches best is kept and zoomed to fill; same-aspect clip needs no zoom
+    const { timeline } = placeBroll(tl, [wide, tall], [], () => ["wide"]);
+    const wideItem = timeline.tracks.V2.items.find((i) => i.src === "wide");
+    const tallItem = timeline.tracks.V2.items.find((i) => i.src === "tall");
+    expect(wideItem?.zoom).toBeGreaterThanOrEqual(minFill);
+    expect(shotFilter(timeline, wideItem!)).toContain("crop=1080:1920:");
+    expect(shotFilter(timeline, wideItem!)).toContain("pad=1080:1920:0:0:black");
+    expect(tallItem?.zoom).toBeUndefined();
+
+    // coverAways: look-away cover using a horizontal clip is also zoomed to fill
+    const away = placeBroll(tl, [wide], [[95, 125]]).timeline;
+    expect(away.tracks.V2.items.length).toBeGreaterThan(0);
+    expect(away.tracks.V2.items.every((i) => (i.zoom ?? 1) >= minFill)).toBe(true);
+
+    // placeCover: horizontal clip stays usable and fills the frame
+    const cover = placeCover(tl, [wide, tall], () => ["wide"]).timeline;
+    const coverWide = cover.tracks.V2.items.find((i) => i.src === "wide");
+    expect(coverWide?.zoom).toBeGreaterThanOrEqual(minFill);
   });
 
   it("freeStart finds the first clear stretch of a clip", () => {

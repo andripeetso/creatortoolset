@@ -19,6 +19,7 @@ import { allBroll } from "./plan";
 import { brollMinFrames } from "./qa";
 import { AI_NOTE, allEdits, ownerOf, plainWhy, readDraft, readStep, saveDraft, type EditMeta } from "./store";
 import { afterIntro, introAgain } from "./intro";
+import { fillZoom } from "./framing";
 import { noPicture, sourceOf } from "./timeline";
 import type { StepContext } from "./worker";
 
@@ -125,6 +126,13 @@ function freeMoment(used: [number, number][], frames: number, src: TimelineSourc
     if (fwd !== null) return fwd;
   }
   return freeStart(used, frames, src.dur, 0);
+}
+
+/** Zoom that crops a B-roll clip to fill the timeline frame without black bars (omitted when the aspect already matches). */
+function coverZoom(src: TimelineSource, tl: Pick<Timeline, "width" | "height">): { zoom?: number } {
+  if (!src.w || !src.h || !tl.width || !tl.height) return {};
+  const z = fillZoom(src, tl.width, tl.height);
+  return z > 1.001 ? { zoom: Math.ceil(z * 1e4) / 1e4 } : {};
 }
 
 /** Deduplicates clips with picture into O(1) lookup tables so large B-roll pools stay linear. */
@@ -264,7 +272,7 @@ export function placeBroll(
     }
     taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + pick.frames]]);
     out.sources[pick.src.versionId] = pick.src;
-    placed.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec });
+    placed.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec, ...coverZoom(pick.src, tl) });
     turn = ((indexById.get(pick.src.versionId) ?? 0) + 1) % clips.length;
   }
   out.tracks.V2.items = placed;
@@ -343,7 +351,7 @@ export function coverAways(
       }
       taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + pick.frames]]);
       out.sources[pick.src.versionId] = pick.src;
-      v2.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec });
+      v2.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec, ...coverZoom(pick.src, out) });
       turn = ((indexById.get(pick.src.versionId) ?? 0) + 1) % clips.length;
     }
     v2.sort((x, y) => x.rec - y.rec);
@@ -421,7 +429,7 @@ export function placeCover(
   const take = (src: TimelineSource, start: number, w: Window) => {
     taken.set(src.versionId, [...(taken.get(src.versionId) ?? []), [start, start + Math.round((w.len * src.fps) / tl.fps)]]);
     out.sources[src.versionId] = src;
-    placed.push({ src: src.versionId, in: start, len: w.len, rec: w.rec });
+    placed.push({ src: src.versionId, in: start, len: w.len, rec: w.rec, ...coverZoom(src, tl) });
     turn = ((indexById.get(src.versionId) ?? 0) + 1) % clips.length;
   };
   const cachedRank = memoRank(rank);
