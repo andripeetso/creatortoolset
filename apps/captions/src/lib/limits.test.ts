@@ -104,4 +104,9 @@ describe("the bar's plan line", () => {
     expect(planAlert(view([], { "me:claude_hub": { ok: true, ms: 0, at: NOW - H, note } }), NOW)).toEqual({ text: "Claude weekly limit reached · resets 5pm", full: note });
     expect(planAlert(view([id([weekly(30)])], { "me:claude_hub": { ok: true, ms: 0, at: NOW - H, note } }), NOW)).toBeNull();
   });
+
+  it("stays quiet when the only provider behind a low limit or limit note is switched off", () => {
+    const offOwn = { instances: [{ id: "claude_hub", driver: "claude", name: "Claude", enabled: false }], default: { instance: "claude_hub", model: "", effort: "high" }, jobs: {} };
+    expect(planAlert({ limits: [id([weekly(95)])], checks: { "me:claude_hub": { ok: true, ms: 0, at: NOW - H, note } }, own: offOwn } as unknown as ProvidersView, NOW)).toBeNull();
+  });
 });

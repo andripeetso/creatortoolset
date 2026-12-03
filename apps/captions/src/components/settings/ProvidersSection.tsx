@@ -263,7 +263,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const readOnly = !isAdmin && !view.own;
   // The page edits the set that answers this account: its own when it has one (an admin's own answers it first, so the
   // team's set would look empty); otherwise an admin edits the team's. A member's own set is the only one they edit.
-  const toOwn = !isAdmin || !!view.own;
+  const toOwn = !isAdmin || (view.own?.instances.length ?? 0) > 0;
   const editing: ProviderSettings | null = toOwn ? view.own : (view.workspace?.settings ?? null);
   const shown: ProviderSettings | null = editing ?? (readOnly ? (view.workspace?.settings ?? null) : null);
   const scope: Scope = toOwn ? me.username : "workspace";

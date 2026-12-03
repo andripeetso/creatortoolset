@@ -52,7 +52,6 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   const using: ProvidersView["using"] = !route ? "none" : route.scope === "workspace" ? "workspace" : "own";
 
   const seesWorkspace = !!workspace;
-  const visible = (scope: Scope) => scope === u.username || (seesWorkspace && scope === "workspace");
 
   const modelEntries: Array<[string, ProviderInstance]> = [
     ...(own?.instances ?? []).map((i): [string, ProviderInstance] => [`${u.username}:${i.id}`, i]),
@@ -62,9 +61,9 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
     await Promise.all(modelEntries.map(async ([k, i]) => [k, await liveModelsFor(i)] as const)),
   );
 
+  // only existing instances (never removed ones); disabled instances drop any plan-limit note so the top bar stays quiet
+  const mem = providerChecks();
   const checks: Record<string, ProviderCheck> = {};
-  for (const [k, v] of Object.entries(providerChecks())) if (visible(splitKey(k).scope)) checks[k] = v;
-  // the last result saved on each AI counts when this process has none (a restart or deploy keeps it)
   const sets: Array<[Scope, ProviderSettings | null]> = [
     [u.username, own],
     ["workspace", seesWorkspace ? ws : null],
@@ -72,7 +71,14 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
   for (const [scope, set] of sets)
     for (const i of set?.instances ?? []) {
       const k = `${scope}:${i.id}`;
-      if (!checks[k] && i.lastCheck) checks[k] = { ok: i.lastCheck.ok, at: i.lastCheck.at, ms: i.lastCheck.ms, ...(i.lastCheck.note ? { note: i.lastCheck.note } : {}) };
+      const c = mem[k] ?? (i.lastCheck ? { ok: i.lastCheck.ok, at: i.lastCheck.at, ms: i.lastCheck.ms, ...(i.lastCheck.note ? { note: i.lastCheck.note } : {}) } : undefined);
+      if (!c) continue;
+      if (!i.enabled && c.note) {
+        const { note: _, ...rest } = c;
+        checks[k] = rest;
+      } else {
+        checks[k] = c;
+      }
     }
 
   // admins also see the workspace's usage; everyone sees their own scope's. Each line names the workspace its calls ran in
@@ -88,10 +94,10 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
 
   const devices = visibleDevices(u).map((d) => ({ ...d, online: isOnline(d.id) }));
 
-  // plan limits: the identities behind this account's enabled providers; the workspace's for admins only
+  // plan limits: the identities behind this account's own providers; the workspace's for admins only
   const refs: LimitRef[] = [
-    ...(own?.instances ?? []).filter((i) => i.enabled).map((i) => ({ scope: u.username, i })),
-    ...(admin ? ws.instances.filter((i) => i.enabled).map((i) => ({ scope: "workspace", i })) : []),
+    ...(own?.instances ?? []).map((i) => ({ scope: u.username, i })),
+    ...(admin ? ws.instances.map((i) => ({ scope: "workspace", i })) : []),
   ]
     .map(({ scope, i }) => ({ key: `${scope}:${i.id}`, driver: i.driver, device: deviceIdOf(i), home: i.home }));
   const limits = limitsFor(refs, isOnline);

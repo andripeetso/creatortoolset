@@ -114,7 +114,6 @@ struct ActivityPanel: View {
     @ObservedObject private var recorder: Recorder
     @ObservedObject private var quick = RecordShortcut.shared
     @ObservedObject private var dictation = Dictation.shared
-    @Environment(\.openWindow) private var openWindow
     let checkForUpdates: () -> Void
 
     init(shell: Shell, checkForUpdates: @escaping () -> Void) {
@@ -153,7 +152,6 @@ struct ActivityPanel: View {
             PanelMenuRow(title: "Quit Creator Toolset") { NSApp.terminate(nil) }
         }
         .onAppear {
-            shell.openWindowID = { openWindow(id: $0) }
             dictation.refreshSecureInput()
             Task { await shell.refresh() }
         }

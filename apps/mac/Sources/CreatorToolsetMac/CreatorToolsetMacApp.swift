@@ -15,8 +15,8 @@ enum CreatorToolsetMacEntry {
     }
 }
 
-/// Shared launch state for both the macOS 15+ App (which suppresses the main window natively on quiet relaunches)
-/// and the macOS 14 fallback App.
+/// Shared launch state for both the macOS 15+ App (which suppresses auto-opening the main window until
+/// AppDelegate decides it is a normal interactive launch) and the macOS 14 fallback App.
 @MainActor
 private final class LaunchBootstrap {
     let shell: Shell
@@ -25,15 +25,12 @@ private final class LaunchBootstrap {
     let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
                              userDriver: UpdateDriver(hostBundle: .main, delegate: nil),
                              delegate: UpdateWhenIdle.shared)
-    let quietLaunch: Bool
 
     init() {
         let defaults = UserDefaults.standard
         let quietAt = defaults.object(forKey: UpdateWhenIdle.quietRelaunchKey) as? Date
         defaults.removeObject(forKey: UpdateWhenIdle.quietRelaunchKey)
-        let quiet = isQuietRelaunch(at: quietAt, now: Date())
-        quietLaunch = quiet
-        AppDelegate.quietLaunch = quiet
+        AppDelegate.quietLaunch = isQuietRelaunch(at: quietAt, now: Date())
         let shell = Shell()
         self.shell = shell
         AppDelegate.shell = shell   // links arrive at the delegate, also while the window is closed
@@ -41,26 +38,31 @@ private final class LaunchBootstrap {
     }
 }
 
+@MainActor
+private func bindOpenWindow(_ shell: Shell, _ openWindow: OpenWindowAction) {
+    shell.openWindowID = { openWindow(id: $0) }
+}
+
 @available(macOS 15.0, *)
 struct CreatorToolsetMacApp15: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var shell: Shell
     private let updater: SPUUpdater
-    private let quietLaunch: Bool
 
     init() {
         let boot = LaunchBootstrap()
         _shell = StateObject(wrappedValue: boot.shell)
         updater = boot.updater
-        quietLaunch = boot.quietLaunch
     }
 
     var body: some Scene {
+        let _ = bindOpenWindow(shell, openWindow)
         Window("Creator Toolset", id: "main") {
             WebWindow(shell: shell)
         }
         .mainWindowChrome(shell: shell, updater: updater)
-        .defaultLaunchBehavior(quietLaunch ? .suppressed : .presented)
+        .defaultLaunchBehavior(.suppressed)
 
         SecondaryScenes(shell: shell, updater: updater)
     }
@@ -68,6 +70,7 @@ struct CreatorToolsetMacApp15: App {
 
 struct CreatorToolsetMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var shell: Shell
     private let updater: SPUUpdater
 
@@ -78,6 +81,7 @@ struct CreatorToolsetMacApp: App {
     }
 
     var body: some Scene {
+        let _ = bindOpenWindow(shell, openWindow)
         Window("Creator Toolset", id: "main") {
             WebWindow(shell: shell)
         }
@@ -382,7 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// closed it and took the app out of the Dock, when the system's own reopen did nothing.
     @MainActor func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         Self.windowRequested = true
-        if let shell = Self.shell, shell.openWindowID != nil {
+        if let shell = Self.shell {
             shell.showWindow()
             return false
         }
@@ -413,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuitGuard.shared.install()
         let stayQuiet = Self.quietLaunch || launchedAsLoginItem()
         if stayQuiet {
-            // macOS 14 (no defaultLaunchBehavior) or Open at login: stay in the menu bar without popping a window up
+            // macOS 14 (no defaultLaunchBehavior): close any auto-opened window and stay quietly in the menu bar
             let closeTitled = {
                 guard !Self.windowRequested else { return }
                 for w in NSApp.windows where w.styleMask.contains(.titled) {
@@ -430,9 +434,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
-            // Info.plist sets LSUIElement = true so quiet relaunches never steal focus; a normal launch joins the Dock and comes forward
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
+            // Info.plist sets LSUIElement = true and macOS 15+ suppresses auto-open so quiet launches never steal focus;
+            // a normal launch opens the main window, joins the Dock and comes forward.
+            Self.shell?.showWindow()
         }
         // the last window closed: out of the Dock and the app switcher, still in the menu bar (Shell.showWindow brings it back)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
@@ -487,7 +491,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// The main window: the server's page, or, with no server picked, a screen to pick or add one.
 struct WebWindow: View {
     @ObservedObject var shell: Shell
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         ZStack {
@@ -501,7 +504,6 @@ struct WebWindow: View {
         }
         .frame(minWidth: 960, minHeight: 640)
         .onAppear {
-            shell.openWindowID = { openWindow(id: $0) }
             // the first window shown: the login item is on for a copy in /Applications, and that is said once
             if LoginItem.setOnce() { Task { @MainActor in LoginItem.explainOnce() } }
         }
@@ -620,11 +622,9 @@ struct ServersMenu: View {
 
 struct MenuBarLabel: View {
     @ObservedObject var shell: Shell
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(nsImage: menuBarImage(shell.status, waiting: shell.rows.forYou.count))
             .accessibilityLabel(menuStatusLabel(shell.status, waiting: shell.rows.forYou.count))
-            .onAppear { shell.openWindowID = { openWindow(id: $0) } }
     }
 }

@@ -121,6 +121,8 @@ export async function saveSettings(s: ProviderSettings, scope: Scope = "workspac
   };
   await writeAtomic(FILE(scope), stored);
   saved.set(scope, stored);
+  const keptIds = new Set(stored.instances.map((i) => i.id));
+  for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`) && !keptIds.has(k.slice(scope.length + 1))) delete checks[k];
 }
 
 /** Setup's "Connected": an enabled instance of this account's own whose last check passed. Survives a restart. */
@@ -348,8 +350,11 @@ function parseExtras(i: Record<string, unknown>, driver: Driver, name: string): 
  */
 export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { trustedFolder?: boolean } = {}): ProviderSettings {
   if (!validScope(scope)) throw new Error("Not a provider scope");
-  const b = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const list = Array.isArray(b.instances) ? b.instances : [];
+  if (!raw || typeof raw !== "object" || !Array.isArray((raw as Record<string, unknown>).instances)) {
+    throw new Error("Send the providers list");
+  }
+  const b = raw as Record<string, unknown>;
+  const list = b.instances as unknown[];
   const instances: ProviderInstance[] = [];
   for (const x of list) {
     const i = x && typeof x === "object" ? (x as Record<string, unknown>) : {};

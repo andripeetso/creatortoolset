@@ -100,9 +100,18 @@ export function noticeOf(i: LimitsIdentity, customEndpoint = false): string | nu
  */
 export function planAlert(view: ProvidersView, now: number): { text: string; full: string } | null {
   const name = (d: string) => DRIVERS.find((x) => x.id === d)?.label ?? d;
+  const isDisabled = (key: string) => {
+    const at = key.indexOf(":");
+    const scope = at < 0 ? "workspace" : key.slice(0, at);
+    const id = at < 0 ? key : key.slice(at + 1);
+    const set = scope === "workspace" ? view.workspace?.settings : view.own;
+    const inst = set?.instances.find((x) => x.id === id);
+    return !!inst && !inst.enabled;
+  };
   let low: { text: string; full: string; left: number } | null = null;
   for (const i of view.limits) {
     if (i.state !== "ok") continue;
+    if (i.instances.length && i.instances.every(isDisabled)) continue;
     for (const raw of i.windows) {
       const w = countedWindow(i, raw, now);
       const left = leftOf(w.usedPercent);
@@ -114,7 +123,7 @@ export function planAlert(view: ProvidersView, now: number): { text: string; ful
   }
   if (low?.left === 0) return low;
   for (const [key, c] of Object.entries(view.checks ?? {})) {
-    if (!c.note || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
+    if (!c.note || isDisabled(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
     // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"
     const m = /^Your (.+?) plan's (.+?) is reached(?:; it resets (.+?))?\.$/.exec(c.note);
     return { text: m ? `${m[1]} ${m[2]} reached${m[3] ? ` · resets ${m[3]}` : ""}` : c.note, full: c.note };

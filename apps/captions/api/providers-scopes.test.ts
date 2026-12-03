@@ -244,8 +244,9 @@ describe("saving settings: the device must exist and belong to the scope", () =>
     expect(ownSettings("jordan")).toBeNull();
   });
 
-  it("allows turning off the only provider and removing all providers", async () => {
+  it("allows turning off the only provider and removing all providers, clearing limit alerts and stale checks", async () => {
     const { saveLimits } = await import("./lib/limits");
+    const { recordCheck } = await import("./lib/providers");
     saveLimits(jordan.device.id, {
       identities: [
         { driver: "claude", home: "/Users/jordan/.claude", isDefault: true, label: "default", state: "ok", windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 84 }] },
@@ -260,26 +261,47 @@ describe("saving settings: the device must exist and belong to the scope", () =>
     const rOn = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(onBody) });
     expect(rOn.status).toBe(200);
     expect(((await rOn.json()) as { limits: unknown[] }).limits).toHaveLength(1);
+    await recordCheck("jordan:claude_jordan", { ok: true, ms: 0, at: Date.now(), note: "Your Claude plan's weekly limit is reached; it resets 5pm." });
 
-    // Turning off the only provider succeeds, stops routing to it, and hides its plan limits
+    // Turning off the only provider succeeds, stops routing to it, and drops its limit note (Usage keeps reading its login)
     const offBody = { ...onBody, instances: [{ ...onBody.instances[0]!, enabled: false }] };
     const rOff = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(offBody) });
     expect(rOff.status).toBe(200);
-    const vOff = (await rOff.json()) as { own: ProviderSettings; using: string; limits: unknown[] };
+    const vOff = (await rOff.json()) as { own: ProviderSettings; using: string; limits: unknown[]; checks: Record<string, { note?: string }> };
     expect(vOff.own.instances[0]?.enabled).toBe(false);
     expect(vOff.using).toBe("none");
-    expect(vOff.limits).toHaveLength(0);
+    expect(vOff.limits).toHaveLength(1);
+    expect(vOff.checks["jordan:claude_jordan"]?.note).toBeUndefined();
     expect(aiFor({ username: "jordan", role: "team" }, "analyzer", "Content Analyzer").off).toMatch(/No AI for your account/);
 
-    // Removing the last provider succeeds and clears Default/jobs
+    // Removing the last provider succeeds, clears Default/jobs, and prunes stale in-memory checks
     const emptyBody = { instances: [], default: { instance: "", model: "", effort: "xhigh" }, jobs: {} };
     const rEmpty = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(emptyBody) });
     expect(rEmpty.status).toBe(200);
-    const vEmpty = (await rEmpty.json()) as { own: ProviderSettings; using: string; limits: unknown[] };
+    const vEmpty = (await rEmpty.json()) as { own: ProviderSettings; using: string; limits: unknown[]; checks: Record<string, unknown> };
     expect(vEmpty.own.instances).toEqual([]);
     expect(vEmpty.own.default.instance).toBe("");
     expect(vEmpty.using).toBe("none");
     expect(vEmpty.limits).toHaveLength(0);
+    expect(vEmpty.checks["jordan:claude_jordan"]).toBeUndefined();
+  });
+
+  it("rejects malformed or missing-instances save bodies instead of wiping saved providers", async () => {
+    as({ username: "alex", role: "admin" });
+    const beforeWs = providerSettings().instances.map((i) => i.id);
+    expect(beforeWs.length).toBeGreaterThan(0);
+
+    const badJson = await app.request("/api/providers/workspace", { method: "PUT", headers: { "content-type": "application/json" }, body: "{not json" });
+    expect(badJson.status).toBe(400);
+    expect(providerSettings().instances.map((i) => i.id)).toEqual(beforeWs);
+
+    const missingInstances = await app.request("/api/providers/workspace", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+    expect(missingInstances.status).toBe(400);
+    expect(providerSettings().instances.map((i) => i.id)).toEqual(beforeWs);
+
+    as({ username: "jordan", role: "team" });
+    const ownBad = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+    expect(ownBad.status).toBe(400);
   });
 });
 

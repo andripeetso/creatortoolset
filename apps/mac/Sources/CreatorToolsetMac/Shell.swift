@@ -31,8 +31,15 @@ final class Shell: NSObject, ObservableObject {
     /// server's runner reports. Every server this Mac is switched on for has its runner (Runners.swift).
     @Published private(set) var aiOn = false
     var ai: AIStatus { runners.windowStatus }
-    /// Opens a window by its scene id ("main", "this-mac", "guide"); the main window sets it when it appears.
-    var openWindowID: ((String) -> Void)?
+    /// Opens a window by its scene id ("main", "this-mac", "guide"); the App binds it when its scenes build.
+    var openWindowID: ((String) -> Void)? {
+        didSet {
+            guard let id = pendingWindowID, let open = openWindowID else { return }
+            pendingWindowID = nil
+            RunLoop.main.perform { MainActor.assumeIsolated { open(id) } }
+        }
+    }
+    private var pendingWindowID: String?
     /// Screen recording (Recorder.swift): started from the page, the menu bar or the Record menu.
     let recorder = Recorder()
     /// The editor inside the window (NativeEditorBridge.swift).
@@ -909,25 +916,20 @@ final class Shell: NSObject, ObservableObject {
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-recorder', {detail: \(recorder.pageState(phase))}))")
     }
 
-    func showWindow(href: String? = nil) {
-        if let href { open(href) }
+    private func openScene(_ id: String) {
         AppDelegate.windowRequested = true
         NSApp.setActivationPolicy(.regular)   // back in the Dock (closing the last window takes it out)
-        if let openWindowID {
-            openWindowID("main")
-        } else if let existing = NSApp.windows.first(where: { $0.styleMask.contains(.titled) && $0.title == "Creator Toolset" }) {
-            existing.makeKeyAndOrderFront(nil)
-        } else if let item = NSApp.windowsMenu?.items.first(where: { $0.title == "Creator Toolset" }), let action = item.action {
-            NSApp.sendAction(action, to: item.target, from: item)
-        }
+        if let openWindowID { openWindowID(id) } else { pendingWindowID = id }
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func showWindow(href: String? = nil) {
+        if let href { open(href) }
+        openScene("main")
+    }
+
     func openThisMac() {
-        AppDelegate.windowRequested = true
-        NSApp.setActivationPolicy(.regular)
-        openWindowID?("this-mac")
-        NSApp.activate(ignoringOtherApps: true)
+        openScene("this-mac")
     }
 
     /// Whether a LaunchAgent button may run: only for This Mac's own server, with an allowed verb and label.
@@ -957,7 +959,7 @@ final class Shell: NSObject, ObservableObject {
 
     /// "Settings…": the server's Settings in the window; with no server picked, This Mac (Servers is there).
     func openSettings() {
-        if hasServer { showWindow(href: "/settings") } else { openWindowID?("this-mac"); NSApp.activate(ignoringOtherApps: true) }
+        if hasServer { showWindow(href: "/settings") } else { openThisMac() }
     }
 
     /// The notes, the switch and the menu's error follow the window's address. The runners do not: every server this Mac

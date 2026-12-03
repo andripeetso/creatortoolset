@@ -171,4 +171,38 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
     expect(puts).toHaveLength(2);
     expect(puts[1]!.map((i) => i.driver)).toEqual(["codex", "antigravity"]);
   });
+
+  it("falls back to workspace Server providers for an admin whose own provider list is empty", async () => {
+    const view = {
+      workspace: {
+        settings: {
+          instances: [{ id: "ws_claude", driver: "claude", name: "Server Claude", enabled: true, device: mac.id }],
+          default: { instance: "ws_claude", model: "claude-opus-5-5", effort: "xhigh" },
+          jobs: {},
+        },
+        editable: true,
+      },
+      own: { instances: [], default: { instance: "", model: "", effort: "xhigh" }, jobs: {} },
+      using: "workspace",
+      devices: [mac],
+      checks: {},
+      models: {},
+      usage: [],
+      limits: [],
+    } as unknown as ProvidersView;
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    putCached("sam", "/api/providers", view);
+    putCached("sam", "/api/setup/ai", { local: false, rows: [] });
+    vi.stubGlobal("fetch", async (url: string) => {
+      const setup = { tools: null, plan: null, detected: null, done: true, have: [], mcpTo: [] };
+      const body = String(url) === "/api/providers" ? view : String(url) === "/api/setup/ai" ? { local: false, rows: [] } : String(url) === "/api/setup" ? setup : { drivers: [] };
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () => {
+      root!.render(createElement(MemoryRouter, { initialEntries: ["/settings/providers"] }, createElement(ProvidersSection, {})));
+      await new Promise((done) => setTimeout(done, 0));
+    });
+    expect(document.body.textContent).toContain("Server Claude");
+  });
 });
