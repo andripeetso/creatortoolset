@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -92,8 +92,14 @@ async function fetchModel(m: (typeof MODELS)[number], dir: string): Promise<void
   if (!res?.ok) throw new Error(`Face refinement could not download its face model (${m.name}): check the internet connection`);
   const bytes = Buffer.from(await res.arrayBuffer());
   if (createHash("sha256").update(bytes).digest("hex") !== m.sha256) throw new Error(`Face refinement's face model (${m.name}) was damaged in the download: run the edit again`);
-  await writeFile(`${dest}.part`, bytes);
-  await rename(`${dest}.part`, dest);
+  const tmp = `${dest}.${randomUUID()}.part`;
+  try {
+    await writeFile(tmp, bytes);
+    await rename(tmp, dest);
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
 }
 
 /**
@@ -106,8 +112,14 @@ async function setUp(onInstall: () => void): Promise<{ python: string; engine: s
   const models = path.join(dir, "models");
   await mkdir(models, { recursive: true });
   if (!existsSync(engine)) {
-    await writeFile(`${engine}.part`, ENGINE);
-    await rename(`${engine}.part`, engine);
+    const tmp = `${engine}.${randomUUID()}.part`;
+    try {
+      await writeFile(tmp, ENGINE);
+      await rename(tmp, engine);
+    } catch (e) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
   }
   for (const m of MODELS) await fetchModel(m, models);
   const python = await ensureMediapipe("Face refinement", (py) => engineRun(py, [engine, "--selftest"], new AbortController().signal, { FACE_REFINE_MODELS: models }), onInstall);
@@ -132,7 +144,7 @@ export async function refineFaces({ files, timeline, values, workDir, signal, sa
     const none = `${dest}.noface`; // no face in any frame: the file plays as it is
     if (existsSync(none)) continue;
     if (!existsSync(dest)) {
-      const tmp = `${dest}.part.mov`;
+      const tmp = `${dest}.${randomUUID()}.part.mov`;
       const track = `${dest}.track`;
       try {
         await ffmpegSlot(() =>

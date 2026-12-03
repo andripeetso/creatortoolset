@@ -239,10 +239,12 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
     try {
       return { job, gate: await gate({ edit, job, variant, signal: new AbortController().signal }) };
     } catch (e) {
-      db.prepare(`UPDATE ${T} SET device = NULL WHERE id = ?`).run(job.id);
+      // Only mutate if this device still owns the running claim (another worker may have reclaimed after lease expiry)
+      const owned = db.prepare(`UPDATE ${T} SET device = NULL WHERE id = ? AND state = 'running' AND device = ?`).run(job.id, d.id).changes;
+      if (!owned) continue;
       const hold = e instanceof Waiting ? { seconds: e.seconds, line: e.line } : limitWait(e, now);
       if (hold) {
-        if (hold.line) db.prepare(`UPDATE ${T} SET error = ? WHERE id = ?`).run(hold.line, job.id);
+        if (hold.line) db.prepare(`UPDATE ${T} SET error = ? WHERE id = ? AND state = 'running' AND device IS NULL`).run(hold.line, job.id);
         defer(db, job.id, hold.seconds, now, T);
       } else if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
       else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T);

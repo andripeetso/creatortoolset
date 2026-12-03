@@ -195,6 +195,12 @@ const progress = new Map<number, WorkProgress & { deviceId: string }>();
 /** Keeps a beat's line and download progress for the edit page. */
 export function noteProgress(jobId: number, d: Pick<Device, "id" | "name">, beat: WorkBeat, now = Date.now()): void {
   progress.set(jobId, { ...beat, device: d.name, deviceId: d.id, at: now });
+  if (progress.size > 32) {
+    const running = libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE id = ? AND device = ? AND state = 'running'");
+    for (const [id, p] of progress) {
+      if (id !== jobId && !running.get(id, p.deviceId)) progress.delete(id);
+    }
+  }
 }
 
 /** A beat's body, as far as it is one: a line and non-negative numbers. */

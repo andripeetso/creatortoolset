@@ -389,11 +389,17 @@ export const macLookJob: DeviceJobSlot = {
     if (!h) return { error: "Not found", status: 404 };
     if (!h.watch) return { error: "Send the sheets as JSON.", status: 400 };
     if ((await stat(file)).size > WATCH_COPY_MAX) return { error: "The copy for the timeline is too big.", status: 413 };
+    if (holding(device, id) !== h) return { error: "Not found", status: 404 };
     extendLease(libraryDb(), id, LEASE_S, undefined, "jobs", h.claim);
     const dir = copiesDir();
-    const dest = path.join(dir, `watch-${h.versionId}-${id}.mp4`);
+    const dest = path.join(dir, `watch-${h.versionId}-${id}-${randomUUID()}.mp4`);
     await mkdir(dir, { recursive: true });
+    if (holding(device, id) !== h) return { error: "Not found", status: 404 };
     await rename(file, dest);
+    if (holding(device, id) !== h) {
+      dropCopy(dest);
+      return { error: "Not found", status: 404 };
+    }
     dropCopy(h.copy);
     h.copy = dest;
     return { reply: {} };

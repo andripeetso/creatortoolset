@@ -354,8 +354,11 @@ export async function exportRendered(id: string, file: string): Promise<void> {
   const job = jobs.get(id);
   if (!job || (job.status !== "queued" && job.status !== "running")) return; // removed or ended meanwhile
   await keep(file, outPath(job));
+  if (!jobs.has(job.id)) {
+    await rm(jobDir(job.id), { recursive: true, force: true }).catch(() => {});
+    return; // removed while the file was kept
+  }
   const st = await stat(outPath(job));
-  if (!jobs.has(job.id)) return; // removed while the file was kept
   if (job.status === "queued") job.status = move(EXPORT_MOVES, job.status, "running", "export job");
   job.status = move(EXPORT_MOVES, job.status, "done", "export job");
   job.progress = 1;

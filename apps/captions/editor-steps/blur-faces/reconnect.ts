@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AuthVars } from "../../api/auth";
 import { env } from "../../api/lib/env";
@@ -37,6 +38,12 @@ type Logged = {
 };
 
 const logFile = () => path.join(env.dataDir, "plugins", "blur-faces", "reconnect-log.jsonl");
+let logOp: Promise<unknown> = Promise.resolve();
+function withLogLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = logOp.then(fn, fn);
+  logOp = next.catch(() => {});
+  return next;
+}
 
 type Found = { id: string; asset_id: string; bytes: number | null; full_sha256: string | null; blurred_of: string | null; mac_device: string | null; blur: string | null; current: string };
 /** The library's original by its id or its path on a Mac (not trashed), with the Mac that has it. */
@@ -78,10 +85,11 @@ async function one(libraryId: string, owner: string, r: Row, i: number, dry: boo
   const sha = r.originalSha256 ?? ""; // checkRows: set for link and self
   if (sha && v.full_sha256 && v.full_sha256 !== sha) return { ...out, result: "error", error: "The file's SHA-256 differs" };
   const prev = { blur: v.blur, full_sha256: v.full_sha256, current: v.current };
-  const log = async (entry: Omit<Logged, "libraryId" | "versionId" | "assetId" | "prev">) => {
-    await mkdir(path.dirname(logFile()), { recursive: true, mode: 0o700 });
-    await appendFile(logFile(), JSON.stringify({ libraryId, versionId: v.id, assetId: v.asset_id, prev, ...entry } satisfies Logged) + "\n");
-  };
+  const log = (entry: Omit<Logged, "libraryId" | "versionId" | "assetId" | "prev">) =>
+    withLogLock(async () => {
+      await mkdir(path.dirname(logFile()), { recursive: true, mode: 0o700 });
+      await appendFile(logFile(), JSON.stringify({ libraryId, versionId: v.id, assetId: v.asset_id, prev, ...entry } satisfies Logged) + "\n");
+    });
 
   if (r.action === "filmed") {
     if (!dry) {
@@ -132,24 +140,32 @@ async function one(libraryId: string, owner: string, r: Row, i: number, dry: boo
 }
 
 /** Puts back every applied row of `libraryId`, newest first; the log keeps other libraries' rows. Returns how many. */
-export async function undoReconnect(libraryId: string): Promise<number> {
-  const lines = (await readFile(logFile(), "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Logged);
-  const mine = lines.filter((l) => l.libraryId === libraryId);
-  const d = libraryDb();
-  for (const l of [...mine].reverse()) {
-    if (l.added) {
-      d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ? AND EXISTS (SELECT 1 FROM asset_versions WHERE id = ?)").run(l.prev.current, l.assetId, l.prev.current);
-      await deleteVersions([l.added]);
+export function undoReconnect(libraryId: string): Promise<number> {
+  return withLogLock(async () => {
+    const lines = (await readFile(logFile(), "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Logged);
+    const mine = lines.filter((l) => l.libraryId === libraryId);
+    const d = libraryDb();
+    for (const l of [...mine].reverse()) {
+      if (l.added) {
+        d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ? AND EXISTS (SELECT 1 FROM asset_versions WHERE id = ?)").run(l.prev.current, l.assetId, l.prev.current);
+        await deleteVersions([l.added]);
+      }
+      d.prepare("UPDATE assets SET blur = ? WHERE id = ?").run(l.prev.blur, l.assetId);
+      d.prepare(`UPDATE asset_versions SET full_sha256 = ?${l.action === "self" ? ", blurred_of = NULL" : ""} WHERE id = ?`).run(l.prev.full_sha256, l.versionId);
     }
-    d.prepare("UPDATE assets SET blur = ? WHERE id = ?").run(l.prev.blur, l.assetId);
-    d.prepare(`UPDATE asset_versions SET full_sha256 = ?${l.action === "self" ? ", blurred_of = NULL" : ""} WHERE id = ?`).run(l.prev.full_sha256, l.versionId);
-  }
-  const rest = lines.filter((l) => l.libraryId !== libraryId).map((l) => JSON.stringify(l) + "\n").join("");
-  await mkdir(path.dirname(logFile()), { recursive: true, mode: 0o700 });
-  await writeFile(`${logFile()}.tmp`, rest);
-  await rename(`${logFile()}.tmp`, logFile());
-  if (mine.length) emitEvent("library.changed", {});
-  return mine.length;
+    const rest = lines.filter((l) => l.libraryId !== libraryId).map((l) => JSON.stringify(l) + "\n").join("");
+    await mkdir(path.dirname(logFile()), { recursive: true, mode: 0o700 });
+    const tmp = `${logFile()}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, rest);
+      await rename(tmp, logFile());
+    } catch (e) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
+    if (mine.length) emitEvent("library.changed", {});
+    return mine.length;
+  });
 }
 
 export const reconnectRoutes = new Hono<{ Variables: AuthVars }>();

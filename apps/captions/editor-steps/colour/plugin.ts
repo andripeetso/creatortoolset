@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { open, rename, writeFile } from "node:fs/promises";
+import { open, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { convert, cube, metaBoxes, PROFILES, readTag, type Profile, type Tag } from "../../contracts/camera";
 import { ffmpegCommand, ffprobeCommand } from "../../api/ffmpeg-runtime";
@@ -71,11 +71,12 @@ export function flatStats(rgb: Buffer): { black: number; range: number; colour: 
 }
 export const isFlat = (s: ReturnType<typeof flatStats>) => s.black >= FLAT.black && s.range <= FLAT.range && s.colour <= FLAT.colour;
 
-async function looksFlat(file: string, seconds: number): Promise<boolean> {
+async function looksFlat(file: string, seconds: number, signal?: AbortSignal): Promise<boolean> {
   const frames: Buffer[] = [];
   for (let i = 0; i < 5; i++) {
+    if (signal?.aborted) return false;
     const t = (seconds * (i + 0.5)) / 5;
-    frames.push(await capture(ffmpegCommand(), ["-hide_banner", "-v", "error", "-nostdin", "-ss", t.toFixed(3), "-i", file, "-frames:v", "1", "-vf", "scale=64:36:flags=area,format=rgb24", "-f", "rawvideo", "-"]));
+    frames.push(await capture(ffmpegCommand(), ["-hide_banner", "-v", "error", "-nostdin", "-ss", t.toFixed(3), "-i", file, "-frames:v", "1", "-vf", "scale=64:36:flags=area,format=rgb24", "-f", "rawvideo", "-"], signal));
   }
   return isFlat(flatStats(Buffer.concat(frames)));
 }
@@ -110,7 +111,7 @@ export async function convertColour({ files, timeline, values, workDir, signal, 
     const src = timeline.sources[id];
     if (!file || !src || !(src.w > 0) || IMAGE.test(file) || signal.aborted) continue;
     const name = src.name || id;
-    const json = JSON.parse((await capture(ffprobeCommand(), ["-v", "error", "-show_format", "-show_streams", "-of", "json", file])).toString());
+    const json = JSON.parse((await capture(ffprobeCommand(), ["-v", "error", "-show_format", "-show_streams", "-of", "json", file], signal)).toString());
     const p = parseProbe(json);
     const v = (json.streams ?? []).find((s: { codec_type?: string }) => s.codec_type === "video") ?? {};
     // an HDR file (HLG or PQ) is not log: left alone
@@ -122,7 +123,7 @@ export async function convertColour({ files, timeline, values, workDir, signal, 
     let profile: Profile | undefined;
     let how = "from the file";
     if (tag && "log" in tag) profile = tag.log;
-    else if (!tag && (await looksFlat(file, p.duration || 1))) {
+    else if (!tag && (await looksFlat(file, p.duration || 1, signal))) {
       if (choice === "auto") {
         note(`${name} looks flat (log?) but its camera profile isn't in the file: pick it under Colour in Settings → Editor`);
         continue;
@@ -140,8 +141,14 @@ export async function convertColour({ files, timeline, values, workDir, signal, 
     if (!existsSync(dest)) {
       const lutFile = path.join(workDir, `${profile}-${sha1(lut).slice(0, 8)}.cube`);
       if (!existsSync(lutFile)) {
-        await writeFile(`${lutFile}.part`, lut);
-        await rename(`${lutFile}.part`, lutFile);
+        const tmpLut = `${lutFile}.${randomUUID()}.part`;
+        try {
+          await writeFile(tmpLut, lut);
+          await rename(tmpLut, lutFile);
+        } catch (e) {
+          await rm(tmpLut, { force: true }).catch(() => {});
+          throw e;
+        }
       }
       const enc = await prores();
       const quoted = `'${lutFile.replace(/\\/g, "\\\\").replace(/'/g, "'\\''").replace(/:/g, "\\:")}'`;

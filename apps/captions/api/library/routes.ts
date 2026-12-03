@@ -599,44 +599,48 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     db().prepare("UPDATE uploads SET state = 'failed', made = NULL WHERE id = ?").run(row.id);
     return c.json(proof.body, proof.status);
   }
-  const dup = duplicateOf(row, sha256);
-  if (dup) {
+  const d = db();
+  d.exec("BEGIN IMMEDIATE");
+  let assetId = "";
+  let dup: ReturnType<typeof duplicateOf>;
+  try {
+    dup = duplicateOf(row, sha256);
+    if (dup) {
+      d.prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(dup.current, row.id);
+    } else {
+      assetId = recordVersion(d, {
+        libraryId: row.library_id,
+        assetId: row.replaces_asset_id,
+        versionId: row.id,
+        sourceKey: key,
+        filename: row.filename,
+        size: madeOf(row)?.proxy?.size ?? row.size, // a 720p copy: the version is the original's size, as one kept on a computer
+        sha256,
+        by: row.created_by,
+        collectionId: row.collection_id,
+        fromPath: row.from_path,
+        fromDevice: row.from_device,
+        origin: row.origin,
+        blurredOf: row.blurred_of,
+        blur: row.blur,
+        proxy: proxyAsked(row.proxy),
+        modifiedAt: row.modified_at,
+      });
+      if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(row.id); // fileMade queues what it needs
+      d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = id WHERE id = ?").run(row.id);
+    }
+    d.exec("COMMIT");
+  } catch (e) {
+    d.exec("ROLLBACK");
     await store.delete(key); // not metered yet, so no usage to take back
-    db().prepare("UPDATE uploads SET state = 'done', made = NULL, version_id = ? WHERE id = ?").run(dup.current, row.id);
+    throw e;
+  }
+  if (dup) {
+    await store.delete(key); // not metered, so no usage to take back
     uploadDone(row.id, dup.current);
     return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
   }
   meter(row.library_id, row.size); // the bytes went to the bucket around blobs.put, so the usage is counted here
-  const d = db();
-  d.exec("BEGIN");
-  let assetId: string;
-  try {
-    assetId = recordVersion(d, {
-      libraryId: row.library_id,
-      assetId: row.replaces_asset_id,
-      versionId: row.id,
-      sourceKey: key,
-      filename: row.filename,
-      size: madeOf(row)?.proxy?.size ?? row.size, // a 720p copy: the version is the original's size, as one kept on a computer
-      sha256,
-      by: row.created_by,
-      collectionId: row.collection_id,
-      fromPath: row.from_path,
-      fromDevice: row.from_device,
-      origin: row.origin,
-      blurredOf: row.blurred_of,
-      blur: row.blur,
-      proxy: proxyAsked(row.proxy),
-      modifiedAt: row.modified_at,
-    });
-    if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(row.id); // fileMade queues what it needs
-    d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = id WHERE id = ?").run(row.id);
-    d.exec("COMMIT");
-  } catch (e) {
-    d.exec("ROLLBACK");
-    await blobs.delete(key); // metered above, so the delete takes the usage back
-    throw e;
-  }
   await fileMade(row, row.id);
   uploadDone(row.id, row.id);
   return c.json({ assetId, versionId: row.id });

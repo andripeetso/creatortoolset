@@ -175,25 +175,28 @@ export async function indexOnMac(
   // the computer the file is on, when it is the caller's: the file's root from its disks, and its place
   const device = x.device ? deviceOf(x.device) : undefined;
   const mine = device?.owner === by ? device : undefined;
-  const dup = d
-    .prepare(
-      `SELECT a.id, v.id AS version, a.trashed_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       WHERE a.library_id = ? AND (v.sha256 = ? OR v.sha256 = ? OR v.full_sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.mac_path = ? AND v.bytes = ?))
-         ${opts?.reportTrashed ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
-       ORDER BY a.trashed_at IS NOT NULL LIMIT 1`,
-    )
-    .get(libraryId, `mac:${x.quick}`, x.sha256 ?? "-", x.sha256 ?? "-", x.quick, x.size, x.path, x.size) as { id: string; version: string; trashed_at: number | null } | undefined;
-  // in the trash (and usable): it stays there (Restore brings it back), never a new clip, and its id is not shown
-  if (dup?.trashed_at) return opts?.reportTrashed ? { duplicate: true, trashed: true } : { duplicate: true };
-  if (dup) {
+  const findDup = () =>
+    d
+      .prepare(
+        `SELECT a.id, v.id AS version, a.trashed_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+         WHERE a.library_id = ? AND (v.sha256 = ? OR v.sha256 = ? OR v.full_sha256 = ? OR (v.quick = ? AND v.bytes = ?) OR (v.mac_path = ? AND v.bytes = ?))
+           ${opts?.reportTrashed ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
+         ORDER BY a.trashed_at IS NOT NULL LIMIT 1`,
+      )
+      .get(libraryId, `mac:${x.quick}`, x.sha256 ?? "-", x.sha256 ?? "-", x.quick, x.size, x.path, x.size) as { id: string; version: string; trashed_at: number | null } | undefined;
+  const finishDup = async (dup: { id: string; version: string; trashed_at: number | null }) => {
+    // in the trash (and usable): it stays there (Restore brings it back), never a new clip, and its id is not shown
+    if (dup.trashed_at) return opts?.reportTrashed ? { duplicate: true as const, trashed: true as const } : { duplicate: true as const };
     // a clip the caller may not see is never named: no id, no place (the id alone would say it is there)
     const viewer = await readerOf(by, libraryId);
-    if (!viewer || !(await canSee(viewer, assetRef(libraryId, dup.id, dup.version)))) return { duplicate: true };
+    if (!viewer || !(await canSee(viewer, assetRef(libraryId, dup.id, dup.version)))) return { duplicate: true as const };
     if (mine) await confirmPlaces(libraryId, viewer, mine, [{ versionId: dup.version, path: x.path, quick: x.quick }]);
     // a file outside the folders left out (route and indexForDevice refuse those): one hidden while it waited is here after all
     showHidden(dup.id);
     return fileDuplicate(libraryId, by, dup.id, dup.version, x.collectionId);
-  }
+  };
+  const preDup = findDup();
+  if (preDup) return finishDup(preDup);
   const at = mine && rootAt(x.path, mine.report?.machine?.disks);
   const versionId = randomUUID();
   const kind = kindOf(x.name);
@@ -206,44 +209,60 @@ export async function indexOnMac(
     ...(x.camera !== undefined ? { camera: x.camera } : {}),
   };
   let assetId = "";
-  // the original of a blurred render the library has (the same full SHA-256): an older version of that clip, which stays current
-  const blurred = x.sha256
-    ? (d.prepare("SELECT v.id, v.asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND v.blurred_of = ? AND a.trashed_at IS NULL LIMIT 1").get(libraryId, x.sha256) as
-        | { id: string; asset_id: string }
-        | undefined)
-    : undefined;
+  let raceDup: { id: string; version: string; trashed_at: number | null } | undefined;
   d.exec("BEGIN IMMEDIATE");
   try {
-    assetId = recordVersion(d, { libraryId, versionId, sourceKey: `mac:${versionId}`, filename: x.name, size: x.size, sha256: `mac:${x.quick}`, by, collectionId: x.collectionId, blur: x.blur ?? null, proxy: x.proxy ?? null, upload: x.upload ?? null, blurredOf: x.blurredOf ?? null, modifiedAt: x.modified ?? null, ...(blurred ? { assetId: blurred.asset_id } : {}) });
-    if (blurred) d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(blurred.id, assetId);
-    if (x.sha256) d.prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ?").run(x.sha256, versionId);
-    // the Mac probed it: no probe here (it would read a file this server does not have)
-    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(versionId);
-    d.prepare("UPDATE asset_versions SET mac_path = ?, mac_device = ?, probe = ?, quick = ?, root = ?, root_rel = ? WHERE id = ?")
-      .run(x.path, x.device ?? null, JSON.stringify(probe), x.quick, at?.key ?? null, at?.rel ?? null, versionId);
-    if (mine) {
-      // the Mac read this very file for its fingerprint: verified there (contracts/places.ts PlaceState)
-      const now = Date.now();
-      d.prepare("INSERT INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)")
-        .run(versionId, mine.id, x.folder ?? "", x.path, x.size, x.quick, now, now, now, x.folder ? "scan" : "drop");
+    // Re-check inside BEGIN IMMEDIATE because await countryOf() above yielded the event loop
+    raceDup = findDup();
+    if (raceDup) {
+      d.exec("ROLLBACK");
+    } else {
+      // the original of a blurred render the library has (the same full SHA-256): an older version of that clip, which stays current
+      const blurred = x.sha256
+        ? (d.prepare("SELECT v.id, v.asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND v.blurred_of = ? AND a.trashed_at IS NULL LIMIT 1").get(libraryId, x.sha256) as
+            | { id: string; asset_id: string }
+            | undefined)
+        : undefined;
+      assetId = recordVersion(d, { libraryId, versionId, sourceKey: `mac:${versionId}`, filename: x.name, size: x.size, sha256: `mac:${x.quick}`, by, collectionId: x.collectionId, blur: x.blur ?? null, proxy: x.proxy ?? null, upload: x.upload ?? null, blurredOf: x.blurredOf ?? null, modifiedAt: x.modified ?? null, ...(blurred ? { assetId: blurred.asset_id } : {}) });
+      if (blurred) d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(blurred.id, assetId);
+      if (x.sha256) d.prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ?").run(x.sha256, versionId);
+      // the Mac probed it: no probe here (it would read a file this server does not have)
+      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(versionId);
+      d.prepare("UPDATE asset_versions SET mac_path = ?, mac_device = ?, probe = ?, quick = ?, root = ?, root_rel = ? WHERE id = ?")
+        .run(x.path, x.device ?? null, JSON.stringify(probe), x.quick, at?.key ?? null, at?.rel ?? null, versionId);
+      if (mine) {
+        // the Mac read this very file for its fingerprint: verified there (contracts/places.ts PlaceState)
+        const now = Date.now();
+        d.prepare("INSERT INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)")
+          .run(versionId, mine.id, x.folder ?? "", x.path, x.size, x.quick, now, now, now, x.folder ? "scan" : "drop");
+      }
+      d.exec("COMMIT");
     }
-    d.exec("COMMIT");
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
   }
+  if (raceDup) return finishDup(raceDup);
   const base = `libraries/${libraryId}/v/${versionId}`;
   const scratch = path.join(env.dataDir, "library", "staging");
   await mkdir(scratch, { recursive: true });
-  for (const [k, b64] of [["thumb", x.thumb], ["sprite", x.sprite]] as const) {
-    if (!b64) continue;
-    const file = path.join(scratch, `${versionId}-${k}.jpg`);
-    await writeFile(file, Buffer.from(b64, "base64"));
-    const { bytes } = await blobs.put(`${base}/${k}.jpg`, file);
-    d.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(versionId, k, `${base}/${k}.jpg`, bytes);
-    if (k === "sprite") noteStrip(d, versionId, Buffer.from(b64, "base64"));
+  try {
+    for (const [k, b64] of [["thumb", x.thumb], ["sprite", x.sprite]] as const) {
+      if (!b64) continue;
+      const file = path.join(scratch, `${versionId}-${k}-${randomUUID()}.jpg`);
+      try {
+        await writeFile(file, Buffer.from(b64, "base64"));
+        const { bytes } = await blobs.put(`${base}/${k}.jpg`, file);
+        d.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(versionId, k, `${base}/${k}.jpg`, bytes);
+        if (k === "sprite") noteStrip(d, versionId, Buffer.from(b64, "base64"));
+      } finally {
+        await rm(file, { force: true }).catch(() => {});
+      }
+    }
+  } finally {
+    // Always transition out of 'processing' (no probe job exists for mac: versions; missing thumbs are repaired by strayStrips)
+    d.prepare("UPDATE asset_versions SET state = 'ready' WHERE id = ?").run(versionId);
   }
-  d.prepare("UPDATE asset_versions SET state = 'ready' WHERE id = ?").run(versionId);
   // a sound's kind from its name, folders and length (sound-kind.ts: no listen, the file is not here); a library the AI
   // organizes files a sound or a picture now
   const sound = await settleSoundKind(d, versionId, { song: kind === "audio" && looksLikeSong(x.name, probe as ProbeSummary), seconds: probe.duration });
@@ -315,12 +334,16 @@ async function keepJpeg(libraryId: string, versionId: string, kind: "thumb" | "s
   const base = `libraries/${libraryId}/v/${versionId}`;
   const scratch = path.join(env.dataDir, "library", "staging");
   await mkdir(scratch, { recursive: true });
-  const file = path.join(scratch, `${versionId}-${kind}.jpg`);
-  await writeFile(file, Buffer.from(b64, "base64"));
-  const { bytes } = await blobs.put(`${base}/${kind}.jpg`, file);
-  const d = libraryDb();
-  d.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(versionId, kind, `${base}/${kind}.jpg`, bytes);
-  if (kind === "sprite") noteStrip(d, versionId, Buffer.from(b64, "base64"));
+  const file = path.join(scratch, `${versionId}-${kind}-${randomUUID()}.jpg`);
+  try {
+    await writeFile(file, Buffer.from(b64, "base64"));
+    const { bytes } = await blobs.put(`${base}/${kind}.jpg`, file);
+    const d = libraryDb();
+    d.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(versionId, kind, `${base}/${kind}.jpg`, bytes);
+    if (kind === "sprite") noteStrip(d, versionId, Buffer.from(b64, "base64"));
+  } finally {
+    await rm(file, { force: true }).catch(() => {});
+  }
 }
 
 /**
