@@ -305,6 +305,16 @@ export async function readComments(id: string): Promise<Comment[]> {
   }
 }
 
+/** Synchronous read of an asset's comments, for live chat card comment counts. */
+export function readCommentsSync(id: string): Comment[] {
+  if (!UUID.test(id)) return [];
+  try {
+    return JSON.parse(readFileSync(commentsPath(id), "utf-8")) as Comment[];
+  } catch {
+    return [];
+  }
+}
+
 /** Mutate meta under the lock; `null` when the asset is gone. */
 function updateMeta(id: string, fn: (m: Meta) => void): Promise<Meta | null> {
   return withLock(id, async () => {
@@ -2385,14 +2395,14 @@ export async function projectNamed(owner: string, name: string, workspace?: stri
 }
 
 /** Adds the reply and resolve marks to a version's comments. Returns how many were resolved. */
-export function answerComments(
+export async function answerComments(
   assetId: string,
   version: number,
   author: string,
   answers: { id: string; reply: string; resolve: boolean }[],
 ): Promise<number> {
-  return updateComments(assetId, (list) => {
-    let done = 0;
+  const done = await updateComments(assetId, (list) => {
+    let resolved = 0;
     for (const a of answers) {
       const cm = list.find((x) => x.id === a.id && !x.parentId);
       if (!cm) continue;
@@ -2401,11 +2411,16 @@ export function answerComments(
       }
       if (a.resolve && !cm.resolved) {
         cm.resolved = true;
-        done++;
+        resolved++;
       }
     }
-    return done;
+    return resolved;
   });
+  if (answers.length) {
+    const meta = readMetaSync(assetId);
+    if (meta) emitEvent("review.comments", { asset: meta.id, owner: meta.owner });
+  }
+  return done;
 }
 
 /** The reference looks a comment names: the ones uploaded to this version, as base64 JPEGs. */
@@ -2726,6 +2741,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
       text: text || (drawing ? "Drew on the frame" : plugins ? "Sent changes to the edit" : "Added a reference"),
       query: `?v=${version.n}&c=${parentId ?? cm.id}`,
     });
+    emitEvent("review.comments", { asset: v.meta.id, owner: v.meta.owner });
     return c.json(publicComment(v, cm));
   });
 
@@ -2756,6 +2772,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     });
     if (result === 404) return c.json({ error: "Not found" }, 404);
     if (result === 403) return c.json({ error: "Only its author can change this comment" }, 403);
+    emitEvent("review.comments", { asset: v.meta.id, owner: v.meta.owner });
     return c.json(publicComment(v, result));
   });
 
@@ -2783,6 +2800,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
         for (const f of [r.id, `${r.id}.jpg`, `${r.id}.json`]) await rm(path.join(refsDir(v.meta.id, cm.version), f), { force: true });
       }
     }
+    emitEvent("review.comments", { asset: v.meta.id, owner: v.meta.owner });
     return c.json({ ok: true });
   });
 

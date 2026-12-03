@@ -468,6 +468,21 @@ html:not(.dark) [data-nle] ::-webkit-scrollbar-thumb { background: #3f3f46; }
   }
 }
 @keyframes ct-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+/* Feedback mode (components/assistant/FeedbackBar, FeedbackComments): a newly sent comment lands visibly in the list */
+@keyframes ct-feedback-land {
+  0% { opacity: 0; transform: translateY(6px); background-color: color-mix(in srgb, var(--workspace-tint) 26%, transparent); }
+  22% { opacity: 1; transform: translateY(0); background-color: color-mix(in srgb, var(--workspace-tint) 22%, transparent); }
+  100% { opacity: 1; transform: translateY(0); background-color: transparent; }
+}
+@keyframes ct-feedback-pop {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.28); }
+  100% { transform: scale(1); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ct-feedback-land { animation: ct-feedback-land 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+  .ct-feedback-pop { animation: ct-feedback-pop 380ms cubic-bezier(0.22, 1, 0.36, 1); }
+}
 
 /* the home hub (pages/ToolsetHome.tsx): the glow breathes, a light walks the arrows while scripts wait to be made, and a
    stage with work running in it pulses its edge. All off for reduced motion; the running

@@ -138,9 +138,9 @@ export interface AssistantMedia {
    * sent to the AI: Open in Review (`href`), Open in Editor (`editor`, that version's timeline; no button without it), Reject
    * (marks Rejected in Review) and, when `next` is set ("B-roll", "cards"), an "Add <next>" button that POSTs
    * /api/review/assets/<asset>/approval to queue that pass. Without `next`, final approval stays in Review.
-   * `state`, `latest` and `rejected` are computed live when the chat is read (absent = current version, awaiting review).
+   * `state`, `latest`, `rejected`, `comments` and `openComments` are computed live when the chat is read (absent = current version, awaiting review, no comments).
    */
-  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true };
+  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true; comments?: number; openComments?: number };
 }
 
 /**

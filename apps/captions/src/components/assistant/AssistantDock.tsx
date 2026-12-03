@@ -1508,7 +1508,7 @@ export function AssistantDock() {
             <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} />
           )}
           {/* a Review video beside the chats: the box can be its comment box instead (lib/review-feedback) */}
-          <FeedbackBar />
+          <FeedbackBar messages={activeDraft ? undefined : view?.messages} />
           <div className="relative">
           {feedbackOn ? <FeedbackSlot /> : <Composer
             draft={draft}

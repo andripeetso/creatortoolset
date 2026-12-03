@@ -1,20 +1,32 @@
 import { useEffect, useState, type MouseEvent } from "react";
-import { useNavigate } from "react-router";
-import { ArrowRight, ArrowUpRight, Loader2, RotateCcw, Trash2, X } from "lucide-react";
+import { useLocation, useNavigate } from "react-router";
+import { ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronRight, Loader2, MessageSquareText, Play, RotateCcw, Trash2, X } from "lucide-react";
 import type { AssistantMedia, CutState } from "@contracts/assistant";
 import type { DiscardCutResult } from "@contracts/editor";
-import { usePlayFrom, type Local } from "@/lib/play-here";
-import "@/lib/one-player";
+import { useChatMode, washTo } from "@/lib/chat-mode";
 import { undoable } from "@/lib/undo";
-import type { ReviewView } from "@/lib/review";
+import { useFeedback } from "@/lib/review-feedback";
+import { FeedbackComments } from "./FeedbackComments";
 
 type Cut = NonNullable<AssistantMedia["cut"]>;
+type Stage = "review" | "editor" | null;
 
 /** Parse `/editor/<editId>/<variant>` from a cut's editor link. */
 function editorRef(href?: string): { editId: string; variant?: string } | null {
   if (!href) return null;
   const m = /^\/editor\/([^/?#]+)(?:\/([^/?#]+))?/.exec(href);
   return m ? { editId: m[1]!, variant: m[2] } : null;
+}
+
+/** Whether the current router location points at `href` (every query param in `href` must match). */
+function matchesHref(pathname: string, search: string, href?: string): boolean {
+  if (!href?.startsWith("/")) return false;
+  const u = new URL(href, "http://local");
+  if (u.pathname !== pathname) return false;
+  if (!u.search) return true;
+  const cur = new URLSearchParams(search);
+  for (const [k, v] of u.searchParams) if (cur.get(k) !== v) return false;
+  return true;
 }
 
 /** Restore just the Editor side of a discarded cut. */
@@ -83,15 +95,71 @@ export async function setCutApproval(cut: Pick<Cut, "asset" | "n">, status: "app
 /** Approve on that Review video and version. The answer is why it did not go to Finals, when it did not (an owner's Approve sends it there). */
 export const approveCut = (cut: Pick<Cut, "asset" | "n">): Promise<string | undefined> => setCutApproval(cut, "approved");
 
-const btn = "rounded-full px-3 py-1.5 text-center text-xs font-medium transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60";
-const outline = "whitespace-nowrap border hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)]";
+const btn = "rounded-full px-2.5 py-1 text-center text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60";
+const outline = "whitespace-nowrap border border-border bg-background/80 text-foreground hover:bg-muted";
 const primary = "bg-[var(--tint)] text-white hover:opacity-90";
 
-/** A ready cut's own buttons: Open in Review, Open in Editor (that version's timeline), a next-pass button when another pass waits, Reject, and Trash. Final approval stays in Review. */
+const clock = (s: number) => `${Math.floor(Math.round(s) / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;
+
+/** Compact non-playable video poster thumbnail: clicking the card opens the video on the single stage on the right. */
+function CardThumb({ poster, duration, wide = false, muted = false }: { poster?: string; duration?: number; wide?: boolean; muted?: boolean }) {
+  return (
+    <span
+      className={`relative flex shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br from-zinc-800 to-zinc-950 ${
+        wide ? "h-10 w-14" : "h-12 w-10"
+      } ${muted ? "opacity-65" : ""}`}
+    >
+      {poster && <img src={poster} alt="" className="size-full object-cover" />}
+      <span className="absolute flex size-5 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-[2px]" aria-hidden>
+        <Play className="size-2.5 translate-x-[0.5px] fill-current" />
+      </span>
+      {duration ? (
+        <span className="absolute right-0.5 bottom-0.5 rounded bg-black/75 px-1 py-0.5 text-[9.5px] font-semibold leading-none text-white tabular-nums">
+          {clock(duration)}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** Live indicator showing this card is currently loaded on the right stage (Review or Editor). */
+function StageBadge({ stage }: { stage: Stage }) {
+  if (stage === "review") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--workspace-tint)_16%,transparent)] px-2 py-0.5 text-[11px] font-semibold text-[var(--workspace-tint)] dark:text-white">
+        <span className="size-1.5 rounded-full bg-[var(--workspace-tint)]" aria-hidden />
+        Viewing
+      </span>
+    );
+  }
+  if (stage === "editor") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+        <span className="size-1.5 rounded-full bg-sky-500" aria-hidden />
+        Editing
+      </span>
+    );
+  }
+  return <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />;
+}
+
+/** Active-card border & inset accent bar when this card is open on the right stage. */
+function stageCardClass(stage: Stage, fallback = "border-border bg-background/60"): string {
+  if (stage === "review") {
+    return "border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_5%,hsl(var(--background)))] shadow-[inset_3px_0_0_var(--workspace-tint)]";
+  }
+  if (stage === "editor") {
+    return "border-sky-500/70 bg-sky-500/[0.04] shadow-[inset_3px_0_0_rgb(14_165_233)]";
+  }
+  return fallback;
+}
+
+/** A ready cut's compact action bar: switch to Editor (or back to Review when editing), start the next pass, Reject, and Trash. */
 function CutButtons({
   media,
   cut,
   state,
+  stage,
   open,
   onReject,
   onDelete,
@@ -101,6 +169,7 @@ function CutButtons({
   media: AssistantMedia;
   cut: Cut;
   state?: CutState;
+  stage: Stage;
   open: (e: MouseEvent, href: string) => void;
   onReject?: () => void;
   onDelete?: () => void;
@@ -121,46 +190,57 @@ function CutButtons({
     }
   };
   const error = passError || rejectError;
+  const showReviewLink = stage === "editor";
+  const showEditorLink = stage !== "editor" && !!cut.editor;
+  const showReject = !!onReject && state !== "approved";
+  const showDelete = !!onDelete && state !== "approved";
+  if (!showReviewLink && !showEditorLink && !cut.next && !showReject && !showDelete && !error) return null;
   return (
-    <div className="space-y-1 px-3 pb-2.5">
-      <div className="flex flex-wrap gap-2">
-        <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${cut.next ? `shrink-0 ${outline}` : `flex-1 whitespace-nowrap ${primary}`}`}>
-          Open in Review
-        </a>
-        {cut.editor && (
-          <a href={cut.editor} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${cut.next ? "shrink-0" : "flex-1"} ${outline}`}>
+    <div className="space-y-1 border-t border-border/60 px-2.5 py-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {showReviewLink && (
+          <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${outline}`}>
+            Open in Review
+          </a>
+        )}
+        {showEditorLink && (
+          <a href={cut.editor!} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${outline}`}>
             Open in Editor
           </a>
         )}
         {cut.next && (
-          <button type="button" disabled={passState !== "idle" || rejecting} onClick={() => void startNext()} className={`${btn} ${primary} flex min-w-0 flex-1 basis-28 items-center justify-center gap-1`}>
+          <button type="button" disabled={passState !== "idle" || rejecting} onClick={() => void startNext()} className={`${btn} ${primary} inline-flex items-center gap-1`}>
             <span className="truncate">{passState === "done" ? `Adding ${cut.next}` : `Add ${cut.next}`}</span>
-            {passState !== "done" && <ArrowRight className="size-3.5 shrink-0" aria-hidden />}
+            {passState !== "done" && <ArrowRight className="size-3 shrink-0" aria-hidden />}
           </button>
         )}
-        {onReject && state !== "approved" && (
-          <button
-            type="button"
-            disabled={rejecting || passState === "busy"}
-            onClick={onReject}
-            title="Reject this draft"
-            className={`${btn} shrink-0 flex items-center justify-center gap-1 whitespace-nowrap border text-muted-foreground transition-colors hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400`}
-          >
-            <X className="size-3.5 shrink-0" aria-hidden />
-            <span>Reject</span>
-          </button>
-        )}
-        {onDelete && state !== "approved" && (
-          <button
-            type="button"
-            disabled={rejecting || passState === "busy"}
-            onClick={onDelete}
-            aria-label="Move to trash"
-            title="Move draft and edit to trash"
-            className={`${btn} shrink-0 flex items-center justify-center border px-2 text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive`}
-          >
-            <Trash2 className="size-3.5 shrink-0" aria-hidden />
-          </button>
+        {(showReject || showDelete) && (
+          <div className="ml-auto flex items-center gap-1">
+            {showReject && (
+              <button
+                type="button"
+                disabled={rejecting || passState === "busy"}
+                onClick={onReject}
+                aria-label="Reject"
+                title="Reject this draft"
+                className={`${btn} inline-flex items-center justify-center border border-border bg-background/80 px-2 text-muted-foreground hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400`}
+              >
+                <X className="size-3.5 shrink-0" aria-hidden />
+              </button>
+            )}
+            {showDelete && (
+              <button
+                type="button"
+                disabled={rejecting || passState === "busy"}
+                onClick={onDelete}
+                aria-label="Move to trash"
+                title="Move draft and edit to trash"
+                className={`${btn} inline-flex items-center justify-center border border-border bg-background/80 px-2 text-muted-foreground hover:border-destructive/50 hover:text-destructive`}
+              >
+                <Trash2 className="size-3.5 shrink-0" aria-hidden />
+              </button>
+            )}
+          </div>
         )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
@@ -168,40 +248,27 @@ function CutButtons({
   );
 }
 
-/** A ready cut's version as Review has it, for its file on this computer (`local`, managers only); ?quiet marks nothing seen. */
-async function cutLocal(cut: Cut): Promise<Local | undefined> {
-  const r = await fetch(`/api/review/assets/${cut.asset}?quiet`);
-  const view = r.ok ? ((await r.json()) as ReviewView) : null;
-  const v = view?.asset.versions.find((x) => x.n === cut.n);
-  return v?.local ? { path: v.local, bytes: v.bytes } : undefined;
-}
-
-/** One card's player: a ready cut plays from its file on this computer when it is here (lib/play-here.ts), else as sent. */
-function CardVideo({ media: v }: { media: AssistantMedia }) {
-  const play = usePlayFrom(v.src, v.cut && (() => cutLocal(v.cut!)));
-  return (
-    <video
-      src={play.src}
-      onError={play.onError}
-      poster={v.poster}
-      controls
-      playsInline
-      preload="metadata"
-      className="mx-auto block max-h-80 max-w-full bg-black"
-    />
-  );
-}
-
-const clock = (s: number) => `${Math.floor(Math.round(s) / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;
-
 const COLLAPSED = new Set<CutState>(["replaced", "updating", "rejected", "removed"]);
 
-function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEvent, href: string) => void }) {
+function CutCard({
+  media: v,
+  open,
+  pathname,
+  search,
+  pageHidden,
+}: {
+  media: AssistantMedia;
+  open: (e: MouseEvent, href: string) => void;
+  pathname: string;
+  search: string;
+  pageHidden: boolean;
+}) {
   const cut = v.cut!;
+  const current = useFeedback((s) => s.current);
   const [override, setOverride] = useState<"active" | "rejected" | "removed" | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [expanded, setExpanded] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
 
   useEffect(() => {
     setOverride(undefined);
@@ -209,6 +276,18 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
 
   const state: CutState | undefined = override === "active" ? undefined : (override ?? cut.state);
   const collapsed = !!state && COLLAPSED.has(state);
+  const isCurrentFeedback = !!current && current.asset === cut.asset && current.n === cut.n;
+  const stage: Stage = pageHidden
+    ? null
+    : cut.editor && matchesHref(pathname, search, cut.editor)
+      ? "editor"
+      : isCurrentFeedback || matchesHref(pathname, search, v.href)
+        ? "review"
+        : null;
+  const totalComments = isCurrentFeedback ? current.comments.length : (cut.comments ?? 0);
+  const openComments = isCurrentFeedback
+    ? current.comments.filter((c) => !c.resolved).length
+    : (cut.openComments ?? cut.comments ?? 0);
 
   const reject = async () => {
     setBusy(true);
@@ -216,7 +295,6 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
     try {
       await setCutApproval(cut, "rejected");
       setOverride("rejected");
-      setExpanded(false);
       undoable("rejected", () => setCutApproval(cut, "needs_review").then(() => setOverride("active")));
     } catch (e) {
       setError((e as Error).message);
@@ -231,7 +309,6 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
     try {
       await setCutApproval(cut, "needs_review");
       setOverride("active");
-      setExpanded(false);
       undoable("restored", () => setCutApproval(cut, "rejected").then(() => setOverride("rejected")));
     } catch (e) {
       setError((e as Error).message);
@@ -247,7 +324,6 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
     try {
       const discarded = await trashCut(cut);
       setOverride("removed");
-      setExpanded(false);
       undoable("moved to trash", () => untrashCut(cut, discarded).then(() => setOverride(prev)));
     } catch (e) {
       setError((e as Error).message);
@@ -260,20 +336,38 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
     const struck = state === "rejected" || state === "removed" || !!cut.rejected;
     const latestHref = cut.latest ? `/review/${cut.asset}?v=${cut.latest}` : v.href;
     const chipBtn = "rounded-full border border-border/80 bg-background/80 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] disabled:opacity-60";
+    const activeCollapsed = state !== "removed" ? stage : null;
     return (
-      <li data-cut-state={state} className="overflow-hidden rounded-xl border border-border/70 bg-muted/35 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200">
-        <div className="flex items-center gap-2.5 px-3 py-2">
-          {v.poster && (
-            <img src={v.poster} alt="" className="h-10 w-8 shrink-0 rounded-md bg-black/80 object-cover opacity-65" />
+      <li
+        data-cut-state={state}
+        data-stage={activeCollapsed ?? undefined}
+        className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200 ${stageCardClass(activeCollapsed, "border-border/70 bg-muted/35")}`}
+      >
+        <div className="flex items-center gap-2.5 px-2.5 py-2">
+          {state === "removed" ? (
+            v.poster && <img src={v.poster} alt="" className="h-10 w-8 shrink-0 rounded-md bg-black/80 object-cover opacity-55" />
+          ) : (
+            <a href={v.href} onClick={(e) => open(e, v.href)} className="shrink-0" title="Open in Review">
+              {v.poster ? (
+                <img src={v.poster} alt="" className="h-10 w-8 shrink-0 rounded-md bg-black/80 object-cover opacity-70 transition-opacity hover:opacity-100" />
+              ) : (
+                <span className="flex h-10 w-8 shrink-0 items-center justify-center rounded-md bg-zinc-800/80 text-white/75" aria-hidden>
+                  <Play className="size-3 fill-current" />
+                </span>
+              )}
+            </a>
           )}
           <div className="min-w-0 flex-1">
-            {state === "removed" ? (
-              <p className="truncate text-xs font-medium text-muted-foreground line-through" title={v.title}>{v.title}</p>
-            ) : (
-              <a href={v.href} onClick={(e) => open(e, v.href)} className={`block truncate text-xs font-medium text-muted-foreground hover:underline ${struck ? "line-through" : ""}`} title={v.title}>
-                {v.title}
-              </a>
-            )}
+            <div className="flex items-center gap-1.5">
+              {state === "removed" ? (
+                <p className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground line-through" title={v.title}>{v.title}</p>
+              ) : (
+                <a href={v.href} onClick={(e) => open(e, v.href)} className={`min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground hover:text-foreground hover:underline ${struck ? "line-through" : ""}`} title={v.title}>
+                  {v.title}
+                </a>
+              )}
+              {activeCollapsed && <StageBadge stage={activeCollapsed} />}
+            </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
               {state === "updating" && (
                 <>
@@ -307,60 +401,76 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
               {state === "removed" && <span className="text-muted-foreground">In trash</span>}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {state === "rejected" && (
-              <>
-                <button type="button" disabled={busy} onClick={() => void restore()} className={`${chipBtn} inline-flex items-center gap-1`}>
-                  <RotateCcw className="size-3 shrink-0" aria-hidden />
-                  <span>Restore</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void remove()}
-                  aria-label="Move to trash"
-                  title="Move draft and edit to trash"
-                  className={`${chipBtn} inline-flex items-center gap-1 hover:border-destructive/50 hover:text-destructive`}
-                >
-                  <Trash2 className="size-3 shrink-0" aria-hidden />
-                  <span>Delete</span>
-                </button>
-              </>
-            )}
-            {state !== "removed" && (
-              <button type="button" onClick={() => setExpanded((x) => !x)} className={chipBtn}>
-                {expanded ? "Hide" : "Show"}
+          {state === "rejected" && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button type="button" disabled={busy} onClick={() => void restore()} className={`${chipBtn} inline-flex items-center gap-1`}>
+                <RotateCcw className="size-3 shrink-0" aria-hidden />
+                <span>Restore</span>
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void remove()}
+                aria-label="Move to trash"
+                title="Move draft and edit to trash"
+                className={`${chipBtn} inline-flex items-center gap-1 hover:border-destructive/50 hover:text-destructive`}
+              >
+                <Trash2 className="size-3 shrink-0" aria-hidden />
+                <span>Delete</span>
+              </button>
+            </div>
+          )}
         </div>
         {error && <p className="px-3 pb-2 text-xs text-destructive">{error}</p>}
-        {expanded && state !== "removed" && (
-          <div className="border-t border-border/60 bg-background/60">
-            <CardVideo media={v} />
-            <div className="flex flex-wrap gap-2 px-3 py-2">
-              <a href={v.href} onClick={(e) => open(e, v.href)} className={`${btn} flex-1 whitespace-nowrap ${outline}`}>
-                Open in Review
-              </a>
-              {cut.editor && (
-                <a href={cut.editor} onClick={(e) => open(e, cut.editor!)} className={`${btn} flex-1 ${outline}`}>
-                  Open in Editor
-                </a>
-              )}
-            </div>
-          </div>
-        )}
       </li>
     );
   }
 
+  const subtitle = stage === "review" ? "Open in Review on the right" : stage === "editor" ? "Open in Editor on the right" : "Click to open in Review";
+
   return (
-    <li data-cut-state={state ?? "active"} className="overflow-hidden rounded-xl border border-border bg-background/60 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300">
-      <CardVideo media={v} />
-      <div className="flex items-center gap-2 px-3 py-2">
-        <a href={v.href} onClick={(e) => open(e, v.href)} className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline" title={v.title}>
-          {v.title}
-        </a>
+    <li
+      data-cut-state={state ?? "active"}
+      data-stage={stage ?? undefined}
+      className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 ${stageCardClass(stage)}`}
+    >
+      <a
+        href={v.href}
+        onClick={(e) => open(e, v.href)}
+        className="flex items-center gap-2.5 px-2.5 py-2 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--tint)]"
+      >
+        <CardThumb poster={v.poster} duration={v.duration} />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground" title={v.title}>
+              {v.title}
+            </span>
+            <StageBadge stage={stage} />
+          </span>
+          <span className="mt-0.5 block truncate text-xs text-muted-foreground">{subtitle}</span>
+        </span>
+      </a>
+      <div className="flex flex-wrap items-center gap-1.5 px-2.5 pb-2">
+        {totalComments > 0 && (
+          <button
+            type="button"
+            aria-expanded={feedbackOpen}
+            onClick={() => setFeedbackOpen((x) => !x)}
+            className={
+              openComments > 0
+                ? "inline-flex shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--workspace-tint)] transition-colors hover:bg-[color-mix(in_srgb,var(--workspace-tint)_22%,transparent)] dark:text-white"
+                : "inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
+            }
+          >
+            {openComments > 0 ? (
+              <MessageSquareText className="size-3 shrink-0" aria-hidden />
+            ) : (
+              <Check className="size-3 shrink-0" aria-hidden />
+            )}
+            <span>{openComments > 0 ? `${openComments} feedback` : `${totalComments} resolved`}</span>
+            {feedbackOpen ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
+          </button>
+        )}
         {state === "changes" && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 text-[11px] font-medium text-orange-600 dark:text-orange-400">
             <span className="size-1.5 rounded-full bg-orange-500" aria-hidden />
@@ -373,51 +483,77 @@ function CutCard({ media: v, open }: { media: AssistantMedia; open: (e: MouseEve
             Approved
           </span>
         )}
-        {v.duration ? <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{clock(v.duration)}</span> : null}
+        {!state && totalComments === 0 && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            <span className="size-1.5 rounded-full border border-muted-foreground/60" aria-hidden />
+            Needs review
+          </span>
+        )}
       </div>
-      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
+      {feedbackOpen && totalComments > 0 && (
+        <div className="mx-2.5 mb-2 overflow-hidden rounded-lg border border-border/80 bg-background">
+          <FeedbackComments asset={cut.asset} n={cut.n} href={v.href} countHint={totalComments} />
+        </div>
+      )}
+      <CutButtons media={v} cut={cut} state={state} stage={stage} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
     </li>
   );
 }
 
 /**
- * The videos a reply shows (show_video, a ready cut): a small player each; the title and Open go to its page, the dock
- * stays open. A ready cut has its buttons under it (CutButtons) instead of Open, and collapses when replaced, updating,
- * rejected or trashed.
+ * The videos a reply shows (show_video, a ready cut): compact stage-switcher cards (never a second player in the chat).
+ * Clicking any card opens it on the single stage on the right and highlights whichever video is currently open there.
  */
 export function VideoCards({ media }: { media?: AssistantMedia[] }) {
   const navigate = useNavigate();
+  const { pathname, search } = useLocation();
+  const pageHidden = useChatMode((s) => s.on && (s.bare || !s.page));
+  const current = useFeedback((s) => s.current);
   if (!media?.length) return null;
   const open = (e: MouseEvent, href: string) => {
     // a modified click still opens a tab
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
     e.preventDefault();
+    const cm = useChatMode.getState();
+    if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
     navigate(href);
   };
   return (
     <ul className="my-1.5 space-y-2">
-      {media.map((v) =>
-        v.cut ? (
-          <CutCard key={v.id} media={v} open={open} />
-        ) : (
-          <li key={v.id} className="overflow-hidden rounded-xl border border-border bg-background/60 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300">
-            <CardVideo media={v} />
-            <div className="flex items-center gap-2 px-3 py-2">
-              <a href={v.href} onClick={(e) => open(e, v.href)} className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline" title={v.title}>
-                {v.title}
-              </a>
-              {v.duration ? <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{clock(v.duration)}</span> : null}
-              <a
-                href={v.href}
-                onClick={(e) => open(e, v.href)}
-                className="flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors hover:border-[color-mix(in_srgb,var(--tint)_50%,transparent)] hover:text-[var(--tint)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
-              >
-                Open <ArrowUpRight className="size-3" aria-hidden />
-              </a>
-            </div>
+      {media.map((v) => {
+        if (v.cut) return <CutCard key={v.id} media={v} open={open} pathname={pathname} search={search} pageHidden={pageHidden} />;
+        const stage: Stage = pageHidden
+          ? null
+          : matchesHref(pathname, search, v.href) || (!!current && current.href === v.href)
+            ? "review"
+            : null;
+        return (
+          <li
+            key={v.id}
+            data-stage={stage ?? undefined}
+            className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 ${stageCardClass(stage)}`}
+          >
+            <a
+              href={v.href}
+              onClick={(e) => open(e, v.href)}
+              className="flex items-center gap-2.5 px-2.5 py-2 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--tint)]"
+            >
+              <CardThumb poster={v.poster} duration={v.duration} wide />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5">
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground" title={v.title}>
+                    {v.title}
+                  </span>
+                  <StageBadge stage={stage} />
+                </span>
+                <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                  {stage === "review" ? "Open on the right" : "Click to open"}
+                </span>
+              </span>
+            </a>
           </li>
-        ),
-      )}
+        );
+      })}
     </ul>
   );
 }

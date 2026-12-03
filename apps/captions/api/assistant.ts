@@ -45,7 +45,7 @@ import { readWorkPrefs, writeWorkPrefs } from "./work-prefs";
 import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
-import { readMetaSync } from "./review";
+import { readCommentsSync, readMetaSync } from "./review";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
@@ -1143,6 +1143,11 @@ export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[]
     if (!metas.has(asset)) metas.set(asset, readMetaSync(asset));
     return metas.get(asset) ?? null;
   };
+  const commentLists = new Map<string, ReturnType<typeof readCommentsSync>>();
+  const commentsOf = (asset: string) => {
+    if (!commentLists.has(asset)) commentLists.set(asset, readCommentsSync(asset));
+    return commentLists.get(asset)!;
+  };
   const busyMap = new Map<string, boolean>();
   const busyOf = (editId: string, variant?: string) => {
     const key = `${editId}:${variant ?? ""}`;
@@ -1168,7 +1173,8 @@ export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[]
       const latest = Math.max(metaLatest, chatLatest.get(cut.asset) ?? 0);
       const updating = !!ed && (busyOf(ed.editId, ed.variant) || after.some((x) => x.work?.some((w) => workForCut(w, ed.editId, ed.variant))));
       let patch: Partial<Pick<Cut, "state" | "latest" | "rejected">> | null = null;
-      if (meta?.deletedAt || (!meta && UUID.test(cut.asset))) {
+      const removed = Boolean(meta?.deletedAt || (!meta && UUID.test(cut.asset)));
+      if (removed) {
         patch = { state: "removed" };
       } else if (latest > cut.n) {
         patch = { state: "replaced", latest };
@@ -1177,13 +1183,18 @@ export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[]
       } else if (meta?.approval?.status === "rejected" || meta?.approval?.status === "changes" || meta?.approval?.status === "approved") {
         patch = { state: meta.approval.status as CutState };
       }
-      if (!patch) {
-        if (!cut.state && cut.latest === undefined && !cut.rejected) return v;
-        const { state: _s, latest: _l, rejected: _r, ...base } = cut;
+      const threads = removed ? [] : commentsOf(cut.asset).filter((c) => !c.parentId && c.version === cut.n);
+      const commentPatch: Partial<Pick<Cut, "comments" | "openComments">> = threads.length
+        ? { comments: threads.length, openComments: threads.filter((c) => !c.resolved).length }
+        : {};
+      const nextPatch = patch || threads.length ? { ...(patch ?? {}), ...commentPatch } : null;
+      if (!nextPatch) {
+        if (!cut.state && cut.latest === undefined && !cut.rejected && cut.comments === undefined && cut.openComments === undefined) return v;
+        const { state: _s, latest: _l, rejected: _r, comments: _c, openComments: _o, ...base } = cut;
         return { ...v, cut: base };
       }
-      const { state: _s, latest: _l, rejected: _r, ...base } = cut;
-      return { ...v, cut: { ...base, ...patch } };
+      const { state: _s, latest: _l, rejected: _r, comments: _c, openComments: _o, ...base } = cut;
+      return { ...v, cut: { ...base, ...nextPatch } };
     });
     return { ...m, media };
   });
@@ -1196,6 +1207,7 @@ function notifyCutChats(match: (cut: Cut) => boolean): void {
 }
 
 onEvent("review.approval", ({ asset }) => notifyCutChats((c) => c.asset === asset));
+onEvent("review.comments", ({ asset }) => notifyCutChats((c) => c.asset === asset));
 onEvent("review.version.added", ({ asset }) => notifyCutChats((c) => c.asset === asset));
 onEvent("editor.changed", ({ edit }) => notifyCutChats((c) => cutEdit(c, readMetaSync(c.asset))?.editId === edit));
 
@@ -1375,17 +1387,22 @@ const asked = (m: AssistantMessage) =>
 /** What a reply started or opened, with its page, so "show me" a few messages later has somewhere to go. */
 const cards = (m: AssistantMessage) => (m.work ?? []).map((w) => `[${w.status === "running" ? "started" : w.status === "failed" ? "failed" : w.status === "stopped" ? "stopped" : "made"}: ${w.title} → ${w.href}]`);
 
-/** A cut's live status in words for the AI prompt, so it sees what the user rejected, what is updating, and what is still active. */
+/** A cut's live status in words for the AI prompt, so it sees what the user rejected, what is updating, what has feedback, and what is still active. */
 const cutStatus = (cut: Cut): string => {
-  switch (cut.state) {
-    case "replaced": return `replaced by Draft ${cut.latest}`;
-    case "updating": return `${cut.rejected ? "rejected, " : ""}making Draft ${cut.n + 1}`;
-    case "rejected": return "rejected";
-    case "changes": return "changes requested";
-    case "approved": return "approved";
-    case "removed": return "in trash";
-    default: return "awaiting review";
-  }
+  const base =
+    cut.state === "replaced" ? `replaced by Draft ${cut.latest}`
+    : cut.state === "updating" ? `${cut.rejected ? "rejected, " : ""}making Draft ${cut.n + 1}`
+    : cut.state === "rejected" ? "rejected"
+    : cut.state === "changes" ? "changes requested"
+    : cut.state === "approved" ? "approved"
+    : cut.state === "removed" ? "in trash"
+    : "awaiting review";
+  if (!cut.comments) return base;
+  const open = cut.openComments ?? cut.comments;
+  const notes = open > 0
+    ? `${open} open comment${open === 1 ? "" : "s"}`
+    : `${cut.comments} resolved comment${cut.comments === 1 ? "" : "s"}`;
+  return `${base}, ${notes}`;
 };
 
 /** Ready cuts shown on an earlier message, with their live Review/Editor state. */

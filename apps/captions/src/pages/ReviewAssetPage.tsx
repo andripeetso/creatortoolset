@@ -523,14 +523,10 @@ function Review({
   // beside the chats the comments column goes, and the comment box moves into the chat's place in feedback mode
   // (owner, 2026-11-16; lib/review-feedback)
   const besideChat = useChatShown();
-  const feedback = useFeedback();
+  const feedbackOn = useFeedback((s) => s.on);
+  const feedbackSlot = useFeedback((s) => s.slot);
   const offered = besideChat && !locked;
-  useEffect(() => {
-    if (!offered) return;
-    useFeedback.setState({ count: threads.length });
-    return () => useFeedback.setState({ count: null });
-  }, [offered, threads.length]);
-  const place = (box: React.ReactNode) => (!besideChat ? box : feedback.on && feedback.slot ? createPortal(box, feedback.slot) : null);
+  const place = (box: React.ReactNode) => (!besideChat ? box : feedbackOn && feedbackSlot ? createPortal(box, feedbackSlot) : null);
   const replies = (id: string) => all.filter((c) => c.parentId === id).sort((a, b) => a.createdAt - b.createdAt);
   const sel = threads.find((c) => c.id === selected);
   const frameTol = fps ? 1 / fps : 0.05;
@@ -602,6 +598,30 @@ function Review({
   const patchComments = (fn: (list: ReviewComment[]) => ReviewComment[]) =>
     setView((v) => (v ? { ...v, comments: fn(v.comments) } : v));
 
+  const focusRef = useRef(focusComment);
+  focusRef.current = focusComment;
+  const patchRef = useRef(patchComments);
+  patchRef.current = patchComments;
+  useEffect(() => {
+    if (!offered) return;
+    const vThreads = view.comments
+      .filter((c) => c.version === n && !c.parentId)
+      .sort((a, b) => (a.t ?? Infinity) - (b.t ?? Infinity) || a.createdAt - b.createdAt);
+    useFeedback.setState({
+      count: vThreads.length,
+      current: {
+        asset: asset.id,
+        n,
+        title: asset.name,
+        href: `/review/${asset.id}?v=${n}`,
+        comments: vThreads,
+        focus: (c) => focusRef.current(c),
+        patch: (fn) => patchRef.current(fn),
+      },
+    });
+    return () => useFeedback.setState({ count: null, current: null });
+  }, [offered, asset.id, asset.name, n, view.comments]);
+
   const needName = () => {
     if (!guest || name.trim()) return false;
     setPostError("Add your name first");
@@ -650,6 +670,12 @@ function Review({
       setSelected(c.id);
       setFilter((f) => (f === "done" ? "all" : f));
       setFlash(c.id);
+      if (offered) {
+        useFeedback.setState({ added: { asset: asset.id, n, id: c.id, at: Date.now() } });
+        window.setTimeout(() => {
+          useFeedback.setState((s) => (s.added?.id === c.id ? { added: null } : s));
+        }, 1800);
+      }
       // the keys go back to the player: Space plays, not a space in the next comment
       (document.activeElement as HTMLElement | null)?.blur();
     } catch (e) {
@@ -1115,7 +1141,7 @@ function Review({
 
           {/* composer: drop (anywhere on the page) or paste images and videos in as references */}
           {/* in the window's bottom right corner: the assistant's bubble sits above this box, not over Send (dock-place.ts) */}
-          {!locked && place(<div ref={cornerTaken} className={cn(!besideChat && "border-t border-zinc-900 p-3", dropping && "bg-violet-950/40 ring-2 ring-inset ring-violet-500")}>
+          {!locked && place(<div ref={cornerTaken} className={cn(!besideChat && "border-t border-zinc-900 p-3", dropping && "bg-[color-mix(in_srgb,var(--workspace-tint)_12%,transparent)] ring-2 ring-inset ring-[var(--workspace-tint)]")}>
             {guest && (
               <input
                 id="review-name"
@@ -1126,7 +1152,7 @@ function Review({
                 }}
                 placeholder="Your name"
                 maxLength={60}
-                className="mb-2 w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-violet-500"
+                className="mb-2 w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-[var(--workspace-tint)]"
               />
             )}
             {attached.length > 0 && (
@@ -1160,11 +1186,11 @@ function Review({
             )}
             {refFailed && <p className="mb-2 text-xs text-red-400">{refFailed.name}: {refFailed.error}</p>}
             {anchor && (
-              <div className="mb-2 flex items-center gap-2 rounded-md border border-violet-700/60 bg-violet-950/30 px-2 py-1 text-xs text-violet-200">
+              <div className="mb-2 flex items-center gap-2 rounded-md border border-[color-mix(in_srgb,var(--workspace-tint)_60%,transparent)] bg-[color-mix(in_srgb,var(--workspace-tint)_12%,transparent)] px-2 py-1 text-xs text-[var(--workspace-tint)] dark:text-white">
                 <span className="min-w-0 flex-1 truncate">
                   {anchors.length > 1 ? `About ${anchors.length} clips: ${anchors.map((a) => a.label).join(", ")}` : `About ${anchor.label} (${anchor.track})`}
                 </span>
-                <button aria-label={anchors.length > 1 ? "Remove clips" : "Remove clip"} onClick={() => setAnchor(null)} className="rounded px-1 text-violet-300 hover:text-zinc-50">×</button>
+                <button aria-label={anchors.length > 1 ? "Remove clips" : "Remove clip"} onClick={() => setAnchor(null)} className="rounded px-1 opacity-75 hover:opacity-100">×</button>
               </div>
             )}
             <textarea
@@ -1189,7 +1215,7 @@ function Review({
               }}
               rows={3}
               placeholder={dropping ? "Drop to attach it to this comment" : drawMode ? "Draw on the frame, then say what to change" : "Write a comment"}
-              className="[field-sizing:content] min-h-20 max-h-[50vh] w-full resize-none rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-violet-500"
+              className="[field-sizing:content] min-h-20 max-h-[50vh] w-full resize-none rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-[var(--workspace-tint)]"
             />
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <Chip on={withTime || draft.length > 0} onClick={() => setWithTime((w) => !w)} title="Attach to this timecode">
@@ -1257,7 +1283,7 @@ function Review({
               )}
               <Button
                 size="sm"
-                className="ml-auto h-8 rounded-md px-3 text-sm font-medium bg-violet-600 text-white hover:bg-violet-500"
+                className="ml-auto h-8 rounded-md px-3 text-sm font-medium bg-[var(--workspace-tint)] text-white hover:opacity-90"
                 disabled={posting || uploadingRefs || (!text.trim() && !draft.length && !refIds.length && !plugged)}
                 onClick={() => void post()}
               >
@@ -1265,9 +1291,9 @@ function Review({
               </Button>
             </div>
             {bridge.pendingLabels().length > 0 && (
-              <ul className="mt-1.5 flex flex-wrap gap-1 text-[11px] text-violet-300">
+              <ul className="mt-1.5 flex flex-wrap gap-1 text-[11px] text-[var(--workspace-tint)] dark:text-white">
                 {bridge.pendingLabels().map((l, i) => (
-                  <li key={i} className="rounded bg-violet-950/60 px-1.5 py-0.5">{l}</li>
+                  <li key={i} className="rounded bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-1.5 py-0.5">{l}</li>
                 ))}
               </ul>
             )}
@@ -2177,7 +2203,7 @@ function Chip({
       onClick={onClick}
       className={cn(
         "flex h-7 items-center gap-1 rounded-md border px-2 text-xs",
-        on ? "border-violet-500/60 bg-violet-600/15 text-violet-200" : "border-zinc-800 text-zinc-500 hover:text-zinc-300",
+        on ? "border-[color-mix(in_srgb,var(--workspace-tint)_60%,transparent)] bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] text-[var(--workspace-tint)] dark:text-white" : "border-zinc-800 text-zinc-500 hover:text-zinc-300",
       )}
     >
       {children}

@@ -21,6 +21,8 @@ export interface CoreEvents {
   "review.approved": { asset: string; owner: string; by: string; n: number };
   /** A Review video's approval status changed, or it moved into or out of the trash: chats showing its cut cards refresh. */
   "review.approval": { asset: string; owner: string; status: string };
+  /** A Review video's comments were added, edited, resolved, or deleted: chats showing its cut cards refresh. */
+  "review.comments": { asset: string; owner: string };
   /** An Editor edit's jobs started, stopped, or ended: chats showing its cut cards refresh. */
   "editor.changed": { edit: string };
   "session.published": { id: string; owner: string; from: SessionStatus };

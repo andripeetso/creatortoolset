@@ -170,4 +170,35 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain(`[cut: Hook 1 · Draft 1 → /review/${a1}?v=1 (rejected)]`);
     expect(prompt).toContain(`[cut: Hook 2 · Draft 1 → /review/${a2}?v=1 (awaiting review)]`);
   });
+
+  it("attaches live top-level comment counts per version in enrichMessages and includes them in promptFor", () => {
+    const a1 = seedAsset({ name: "Video A", editId: "edit_c1", versions: [1, 2] });
+    const a2 = seedAsset({ name: "Video B", editId: "edit_c2", versions: [1] });
+    writeFileSync(
+      path.join(dir, "review", a1, "comments.json"),
+      JSON.stringify([
+        { id: "c1", version: 2, text: "Tighten cut", author: "ana", createdAt: 1000 },
+        { id: "c1r", version: 2, parentId: "c1", text: "Reply ignored in count", author: "ana", createdAt: 1001 },
+        { id: "c2", version: 2, text: "Already fixed", author: "ana", resolved: true, createdAt: 1002 },
+        { id: "c3", version: 1, text: "Old version note", author: "ana", createdAt: 900 },
+      ]),
+    );
+    writeFileSync(
+      path.join(dir, "review", a2, "comments.json"),
+      JSON.stringify([{ id: "c4", version: 1, text: "Resolved note", author: "ana", resolved: true, createdAt: 1000 }]),
+    );
+
+    const msgs = [
+      cutMsg("m1", a1, 2, { title: "Video A · Draft 2" }),
+      cutMsg("m2", a2, 1, { title: "Video B · Draft 1" }),
+      { id: "u1", role: "user" as const, text: "Apply all my feedback.", at: 2000 },
+    ];
+    const enriched = enrichMessages(msgs);
+    expect(enriched[0]!.media![0]!.cut).toMatchObject({ comments: 2, openComments: 1 });
+    expect(enriched[1]!.media![0]!.cut).toMatchObject({ comments: 1, openComments: 0 });
+
+    const prompt = promptFor("ana", msgs);
+    expect(prompt).toContain(`[cut: Video A · Draft 2 → /review/${a1}?v=2 (awaiting review, 1 open comment)]`);
+    expect(prompt).toContain(`[cut: Video B · Draft 1 → /review/${a2}?v=1 (awaiting review, 1 resolved comment)]`);
+  });
 });
