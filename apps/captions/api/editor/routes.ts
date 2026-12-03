@@ -1018,6 +1018,8 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       ...(kind ? { mediaKind: kind } : {}),
     };
   }
+  // older editors cut clips from another frame rate at a fraction of a source frame: snap it, never refuse the save
+  for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) if (Number.isFinite(it?.in) && !Number.isInteger(it.in)) it.in = Math.round(it.in);
   // what the draft already had that the renders don't draw (a planned edit's speeds) stays; nothing new is added
   const problems = handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
   if (problems.length) return bad(refusal(problems));

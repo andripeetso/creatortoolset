@@ -187,6 +187,16 @@ describe("nle model", () => {
     expect(spans(p.tl, "V2")).toEqual([[10, 40, 0], [90, 40, 0]]);
   });
 
+  it("keeps a source in a whole frame when the source's frame rate isn't the timeline's", () => {
+    // a 29.97 fps file on a 25 fps timeline: cutting, trimming or slipping lands between source frames
+    const tl = reel();
+    tl.sources.cam.fps = 29.97;
+    const k = key(tl, "V1", 0);
+    const ins = [blade(tl, 7), trim(tl, k, "head", 7), slip(tl, k, 7)].flatMap((t) => t.tracks.V1.items.map((i) => i.in));
+    expect(ins.every(Number.isInteger)).toBe(true);
+    expect(handCheck(toSaved(blade(tl, 7)), { edj_version: 2, tracks: { V1: [], A1: [], V2: [], A2: ["gain_db"] } })).toEqual([]);
+  });
+
   it("unlinks, so a shot moves without its voice", () => {
     const base = reel();
     const tl = unlink(base, [key(base, "V1", 0)]);

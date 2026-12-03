@@ -194,7 +194,7 @@ const lockedAny = (tl: NleTimeline, keys: string[]) => keys.some((k) => tl.track
 function cutAt(tl: NleTimeline, it: NleItem, f: number): [NleItem, NleItem] {
   const d = f - it.rec;
   const { trans: _, ...rest } = clone(it);
-  const right = { ...rest, _k: newKey(), rec: f, len: it.len - d, in: r3(it.in + d * rateOf(tl, it)), fade_in: undefined };
+  const right = { ...rest, _k: newKey(), rec: f, len: it.len - d, in: Math.round(it.in + d * rateOf(tl, it)), fade_in: undefined };
   // the fade in and the transition stay on the left part, the fade out on the right one
   return [{ ...it, len: d, fade_out: undefined }, right];
 }
@@ -313,7 +313,7 @@ export function trim(tl: NleTimeline, key: string, edge: Edge, d: number, ripple
     const i = find(out, k)!.item;
     if (edge === "tail") i.len += d;
     else {
-      i.in = r3(i.in + d * rateOf(out, i));
+      i.in = Math.round(i.in + d * rateOf(out, i));
       i.len -= d;
       if (!ripple_) i.rec += d;
     }
@@ -345,7 +345,7 @@ export function roll(tl: NleTimeline, key: string, d: number): NleTimeline {
     const b = find(out, p.next._k!)!.item;
     b.rec += d;
     b.len -= d;
-    b.in = r3(b.in + d * rateOf(out, b));
+    b.in = Math.round(b.in + d * rateOf(out, b));
   }
   return fixTrans(out);
 }
@@ -363,7 +363,7 @@ export function slip(tl: NleTimeline, key: string, d: number): NleTimeline {
   const out = clone(tl);
   for (const k of group) {
     const i = find(out, k)!.item;
-    i.in = r3(i.in + d * rateOf(out, i));
+    i.in = Math.round(i.in + d * rateOf(out, i));
   }
   return fixTrans(out);
 }
@@ -937,7 +937,7 @@ export function slide(tl: NleTimeline, key: string, d: number): NleTimeline {
     const n = find(out, next._k!)!.item;
     n.rec += d;
     n.len -= d;
-    n.in = r3(n.in + d * rateOf(out, n));
+    n.in = Math.round(n.in + d * rateOf(out, n));
   }
   return fixTrans(sortAll(out));
 }
