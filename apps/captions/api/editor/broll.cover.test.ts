@@ -404,5 +404,19 @@ describe("AI Editor: an edit of a voice with no picture", () => {
     expect(placed.map((i) => i.src)).not.toContain("ver_mat");
     const ramp = placed.find((i) => i.src === "ver_ramp");
     expect(ramp?.in).toBeGreaterThanOrEqual(180);
+
+    // Touching clean stretches (0..1.8, 1.8..3.6, 3.6..5.4) with a shaky tail (5.4..7.0) merge into [0, 5.4] so a 2.4 s cutaway fits
+    d.prepare("DELETE FROM stretches WHERE version_id = 'ver_ramp'").run();
+    put.run("ver_ramp", 0, 0, 1.8, 3, "clean part 1", 0.85, null);
+    put.run("ver_ramp", 1, 1.8, 3.6, 3, "clean part 2", 0.92, null);
+    put.run("ver_ramp", 2, 3.6, 5.4, 3, "clean part 3", 0.88, null);
+    put.run("ver_ramp", 3, 5.4, 7.0, 2, "shaky end", 0.3, JSON.stringify(["shaky"]));
+    const mergedQ = loadBrollQuality([{ id: "ver_ramp" }]);
+    expect(mergedQ.get("ver_ramp")).toMatchObject({ clean: true, score: 0.92, good: [[0, 5.4]], bad: [[5.4, 7.0]] });
+    const mergedPlaced = placeBroll(tl, [{ versionId: "ver_ramp", name: "ver_ramp", fps: 30, tc: 0, dur: 210, w: 1080, h: 1920 }], [], () => ["ver_ramp"], undefined, {
+      quality: mergedQ,
+    }).timeline.tracks.V2.items;
+    expect(mergedPlaced.length).toBeGreaterThan(0);
+    expect(mergedPlaced.every((i) => i.in + i.len <= Math.round(5.4 * 30))).toBe(true);
   });
 });

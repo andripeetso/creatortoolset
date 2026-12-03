@@ -219,7 +219,7 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
         (rawMic?.src ?? a.src) === last.audioSrc &&
         Math.abs(rawS - last.picEnd) <= Math.round(0.25 * src.fps);
       const segStart: number = segContinuous && last ? last.picEnd : rawS;
-      const pieces = i.punch > 1 && src.w > 0 ? splitLongSegment(segStart, rawE, takeWords, src.fps, fps) : ([[segStart, rawE]] as [number, number][]);
+      const pieces = i.punch > 1 && src.w > 0 ? splitLongSegment(segStart, rawE, takeWords.slice(a.w0, b.w1 + 1), src.fps, fps) : ([[segStart, rawE]] as [number, number][]);
       for (let pi = 0; pi < pieces.length; pi++) {
         const [s, e] = pieces[pi]!;
         const len = Math.round(((e - s) * fps) / src.fps);
@@ -338,6 +338,7 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
     }
   }
   const shape = edit.moments && edit.shape && Object.values(sources).some((x) => x.w > 0) ? MOMENT_SHAPES[edit.shape] : null;
+  const span = shape && reframeSpan(edit, version, analysis.sentences);
   const built = buildTimeline({
     name: `${edit.name} ${version.name}`,
     plan: version,
@@ -346,7 +347,7 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
     sources,
     words,
     energy,
-    punch: edit.framing.punch,
+    punch: span && sources[span.src]?.w ? 1 : edit.framing.punch,
     eyeline: { ...analysis.eyeline, ...edit.eyeline },
     rolls,
     cut: edit.style?.pace === "natural" ? NATURAL_CUT : undefined,
@@ -356,7 +357,6 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   });
   const { notes } = built;
   let timeline = built.timeline;
-  const span = shape && reframeSpan(edit, version, analysis.sentences);
   if (span && sources[span.src]?.w) {
     const src = sources[span.src]!;
     const win = windowOf(src, shape.w, shape.h, fillZoom(src, shape.w, shape.h));

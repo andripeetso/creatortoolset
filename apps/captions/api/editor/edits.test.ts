@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Timeline } from "../../contracts/editor";
-import { cleanEdits, playPlan, splitView, voicePieces, type ItemEdit } from "../../contracts/edit-timeline";
+import { cleanEdits, mergeEdit, playPlan, splitView, voicePieces, type ItemEdit } from "../../contracts/edit-timeline";
 import { applyEdits, draftView, EditRefused } from "./edits";
 import { pickKey } from "./framing";
 import { emptyTracks } from "./timeline";
@@ -323,6 +323,16 @@ describe("timeline edits made into a cut", () => {
     const reset = make(t, { key: "V1:15", zoom: 1 });
     expect(reset.tracks.V1.items[1]!.zoom).toBeUndefined();
     expect(reset.tracks.V1.items[1]!.tilt).toBeUndefined();
+    // explicit centered hand crop (pan: 0, tilt: 0) survives mergeEdit + cleanEdits and stays centered without eye-line shift
+    const hand = cleanEdits(mergeEdit([], "V1:0", "Shot 1", { zoom: 1.25, pan: 0, tilt: 0 }));
+    expect(hand[0]).toMatchObject({ zoom: 1.25, pan: 0, tilt: 0 });
+    const centered = applyEdits(three(), hand);
+    expect(centered.tracks.V1.items[0]!.zoom).toBe(1.25);
+    expect(centered.tracks.V1.items[0]!.pan).toBeUndefined();
+    expect(centered.tracks.V1.items[0]!.tilt).toBeUndefined();
+    // out-of-bounds pan/tilt are clamped to the frame edge (no black bars)
+    const clamped = make(three(), { key: "V1:0", zoom: 1.2, pan: 999, tilt: -400 });
+    expect(clamped.tracks.V1.items[0]).toMatchObject({ zoom: 1.2, pan: 108, tilt: -192 });
     // reframed shots (with moving crop window) still refuse zoom
     const reframed = three();
     reframed.sources.A = { ...reframed.sources.A!, w: 1920, h: 1080 };

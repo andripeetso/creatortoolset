@@ -129,7 +129,11 @@ export function cleanEdits(v: unknown): ItemEdit[] {
       const from = e.key.slice(0, 2);
       if (!talent && !voice && typeof e.track === "string" && layerFor(from, e.track)) x.track = e.track;
       const zoom = talent ? real(e.zoom, 1, 3, 1000) : undefined;
-      if (zoom !== undefined) Object.assign(x, { zoom }, { pan: real(e.pan, -5000, 5000) ?? 0, tilt: real(e.tilt, -5000, 5000) ?? 0 });
+      if (zoom !== undefined) {
+        const pan = real(e.pan, -5000, 5000);
+        const tilt = real(e.tilt, -5000, 5000);
+        Object.assign(x, { zoom }, pan !== undefined && { pan }, tilt !== undefined && { tilt });
+      }
       const grade = talent ? cleanGrade(e.grade) : undefined;
       if (grade) x.grade = grade;
       const c = talent && e.crop && typeof e.crop === "object" ? (e.crop as Record<string, unknown>) : null;
@@ -167,7 +171,7 @@ export function mergeEdit(list: ItemEdit[], key: string, label: string, patch: P
   const next: ItemEdit = { ...(list.find((e) => e.key === key) ?? { key, label }), ...patch };
   for (const k of Object.keys(next) as (keyof ItemEdit)[]) {
     const v = next[k];
-    if (v === undefined || v === 0 || v === false || (Array.isArray(v) && !v.length)) delete next[k];
+    if (v === undefined || (v === 0 && k !== "pan" && k !== "tilt") || v === false || (Array.isArray(v) && !v.length)) delete next[k];
   }
   if (next.zoom === undefined) {
     delete next.pan;

@@ -515,17 +515,25 @@ export function placeCover(
     const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank, opts.quality);
     // matched on the words said under this shot when they are known (finer than its whole line), else on its line
     const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, said?.(w.rec, w.len) || w.text, opts.topic, reserved, opts.quality);
-    const free = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt, opts.quality);
+    const isClean = (s: TimelineSource) => opts.quality?.get(s.versionId)?.clean ?? true;
+    const cleanOrder = opts.quality?.size ? order.filter(isClean) : order;
+    const usable = cleanOrder.length ? cleanOrder : order;
+    const free = firstFree(usable, taken, w.len, tl.fps, matchedText, opts.startAt, opts.quality);
     if (free) {
       take(free.src, free.start, w);
       continue;
     }
-    // nothing unused is long enough: the clip with the most room (the least shown first), a moment of it again
-    const src = [...order].sort((a, b) => Math.min(w.len, roomOf(b, tl.fps)) - Math.min(w.len, roomOf(a, tl.fps)))[0]!;
+    // nothing unused is long enough: the usable clip with the most room (the least shown first), reusing a clean stretch when available
+    const src = [...usable].sort((a, b) => Math.min(w.len, roomOf(b, tl.fps)) - Math.min(w.len, roomOf(a, tl.fps)))[0]!;
     const len = Math.max(1, Math.min(w.len, roomOf(src, tl.fps)));
     const frames = Math.round((len * src.fps) / tl.fps);
-    // a moment its earlier shots did not start on, where the clip is long enough to have one
-    const start = Math.max(0, Math.min(src.dur - frames, (shown(src) * frames) % Math.max(1, src.dur - frames + 1)));
+    const q = opts.quality?.get(src.versionId);
+    const cleanSpan = q?.good
+      .map(([a, b]): [number, number] => [Math.max(0, Math.round(a * src.fps)), Math.min(src.dur, Math.round(b * src.fps))])
+      .find(([ga, gb]) => gb - ga >= frames);
+    const [spanA, spanB] = cleanSpan ?? [0, src.dur];
+    // a moment its earlier shots did not start on, where the span is long enough to have one
+    const start = Math.max(spanA, Math.min(spanB - frames, spanA + ((shown(src) * frames) % Math.max(1, spanB - spanA - frames + 1))));
     take(src, start, { rec: w.rec, len });
     again++;
     if (len < w.len) queue.splice(n + 1, 0, { rec: w.rec + len, len: w.len - len, text: w.text });
@@ -961,10 +969,21 @@ export function loadBrollQuality(rows: { id: string }[]): Map<string, ClipQualit
     }
   }
   for (const [id, g] of grouped) {
-    g.good.sort((x, y) => y.q - x.q || x.a - y.a);
-    const clean = g.good.length > 0;
-    const score = clean ? g.good[0]!.q : Math.max(0, ...g.badScores);
-    out.set(id, { clean, score, good: g.good.map((s) => [s.a, s.b]), bad: g.bad });
+    g.good.sort((x, y) => x.a - y.a || x.b - y.b);
+    const merged: { a: number; b: number; q: number }[] = [];
+    for (const s of g.good) {
+      const prev = merged.at(-1);
+      if (prev && s.a <= prev.b + 0.05) {
+        prev.b = Math.max(prev.b, s.b);
+        prev.q = Math.max(prev.q, s.q);
+      } else {
+        merged.push({ ...s });
+      }
+    }
+    merged.sort((x, y) => y.q - x.q || x.a - y.a);
+    const clean = merged.length > 0;
+    const score = clean ? merged[0]!.q : Math.max(0, ...g.badScores);
+    out.set(id, { clean, score, good: merged.map((s) => [s.a, s.b]), bad: g.bad });
   }
   return out;
 }

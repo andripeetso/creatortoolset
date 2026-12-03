@@ -149,6 +149,34 @@ describe("revise from Review comments", () => {
     expect(plan.timeline!.tracks.V1.items[0]!.zoom).toBeUndefined();
     expect(plan.timeline!.tracks.V1.items[1]).toMatchObject({ rec: 15, len: 15, zoom: 1.25 });
     expect(reviseText(draftView(plan.timeline!), [])).toContain("[zoom 1.25x]");
+
+    // Long 12 s shot with comment at 4.0 s (zone 105..135): split starting at 100 (before the zone) + zoom on V1:100 succeeds,
+    // while an unrelated split-only edit outside the zone is still left alone
+    const longTl = cut();
+    longTl.tracks.V1.items = [{ src: "ver_a", in: 0, len: 360, rec: 0, link: "c0" }];
+    longTl.tracks.A1.items = [{ src: "ver_a", in: 0, len: 360, rec: 0, link: "c0" }];
+    longTl.tracks.V2.items = [];
+    const mid = planRevision(longTl, draftView(longTl), [{ ...base, id: "c1", t: 4.0, text: "punch in on this sentence" }], [
+      {
+        comment: "c1",
+        reply: "Punched in on that phrase.",
+        edits: [
+          { key: "V1:0", label: "Long shot", split: [100, 160] },
+          { key: "V1:100", label: "Long shot punch", zoom: 1.25 },
+        ],
+      },
+    ]);
+    expect(mid.replies).toEqual([{ id: "c1", reply: "Punched in on that phrase. In the next version.", resolve: true }]);
+    expect(mid.timeline!.tracks.V1.items.map((i) => [i.rec, i.len, i.zoom ?? 1])).toEqual([
+      [0, 100, 1],
+      [100, 60, 1.25],
+      [160, 200, 1],
+    ]);
+    const stray = planRevision(longTl, draftView(longTl), [{ ...base, id: "c1", t: 10.0, text: "end comment" }], [
+      { comment: "c1", reply: "Split early.", edits: [{ key: "V1:0", label: "Long shot", split: [60] }] },
+    ]);
+    expect(stray.timeline).toBeNull();
+    expect(stray.replies[0]!.resolve).toBe(false);
   });
 
   it("the step: the AI's answer cut in as the draft's next version, post queued, every comment answered", async () => {

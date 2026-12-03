@@ -2,7 +2,7 @@ import { DEFAULT_EYELINE, isStillSource, TRACKS, type Item, type Timeline, type 
 import { editedSpan, playPlan, splitView, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import type { PathKey } from "./framing";
-import { centreOn, fillZoom, pathIn, pickKey, tiltFor, windowOf } from "./framing";
+import { centreOn, fillZoom, fitted, pathIn, pickKey, tiltFor, tiltLimit, windowOf } from "./framing";
 
 /**
  * A draft on Review's timeline, and the hand edits made there cut into the draft's next version with no AI.
@@ -177,9 +177,16 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       delete shot.tilt;
       if (e.zoom > 1) {
         shot.zoom = e.zoom;
-        if (e.pan) shot.pan = e.pan;
-        if (e.tilt) shot.tilt = e.tilt;
-        else if (!e.pan && src?.w) {
+        const f = src?.w ? fitted(src, tl.width, tl.height) : null;
+        const clamp = (v: number, lim: number) => Math.round(Math.max(-lim, Math.min(lim, v)) * 100) / 100;
+        if (e.pan !== undefined) {
+          const pan = f ? clamp(e.pan, tiltLimit(f.w, tl.width, e.zoom)) : e.pan;
+          if (pan) shot.pan = pan;
+        }
+        if (e.tilt !== undefined) {
+          const tilt = f ? clamp(e.tilt, tiltLimit(f.h, tl.height, e.zoom)) : e.tilt;
+          if (tilt) shot.tilt = tilt;
+        } else if (e.pan === undefined && src?.w) {
           const autoTilt = tiltFor(src, tl.width, tl.height, e.zoom, DEFAULT_EYELINE);
           if (autoTilt) shot.tilt = autoTilt;
         }

@@ -380,4 +380,26 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     expect(single[1]!.in).toBeGreaterThanOrEqual(single[0]!.in + single[0]!.len);
     expect(single[2]!.in).toBeGreaterThanOrEqual(single[1]!.in + single[1]!.len);
   });
+
+  it("placeCover reuse fallback keeps clean clips ahead of longer flawed clips and reuses clean stretches", () => {
+    const tl = spoken(lines, 300);
+    const cleanShort = src("clean_short", 60); // 2 s clean
+    const flawedLong = src("flawed_long", 300); // 10 s dark/blurry
+    const quality = new Map([
+      ["clean_short", { clean: true, score: 0.9, good: [[0, 2]] as [number, number][], bad: [] as [number, number][] }],
+      ["flawed_long", { clean: false, score: 0.2, good: [] as [number, number][], bad: [[0, 10]] as [number, number][] }],
+    ]);
+    const reused = placeCover(tl, [flawedLong, cleanShort], () => [], undefined, { quality }).timeline.tracks.V2.items;
+    expect(reused.length).toBeGreaterThan(1);
+    expect(reused.every((i) => i.src === "clean_short")).toBe(true);
+
+    // When only one partially clean clip is available and must be reused, repeated shots stay inside its clean stretch
+    const partial = src("partial", 300); // 0..6 s shaky, 6..10 s clean
+    const partialQ = new Map([
+      ["partial", { clean: true, score: 0.9, good: [[6, 10]] as [number, number][], bad: [[0, 6]] as [number, number][] }],
+    ]);
+    const partialCover = placeCover(tl, [partial], () => [], undefined, { quality: partialQ }).timeline.tracks.V2.items;
+    expect(partialCover.length).toBeGreaterThan(2);
+    expect(partialCover.every((i) => i.in >= 180)).toBe(true);
+  });
 });

@@ -149,11 +149,23 @@ export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseC
     const taken = new Set(kept.map((e) => e.key));
     const asked = (a?.edits ?? []).filter((e) => !c.edits.some((h) => h.key === e.key));
     // each edit's clip as the cuts leave it (a split's first piece keeps the key and only its own frames), so a split
-    // can't carry a removal out of the zone
+    // can't carry a removal out of the zone; a split-only edit passes when any piece it creates overlaps the zone
     const pieces = new Map(splitView(view, stackEdits([kept, c.edits, asked])).tracks.flatMap((t) => t.items).map((i) => [i.key, i]));
+    const touches = (it: { rec: number; len: number } | undefined, zs: [number, number][]) =>
+      !!it && zs.some(([x, y]) => it.rec < y && x < it.rec + it.len);
+    const splitOnly = (e: ItemEdit) =>
+      !!e.split?.length &&
+      !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.copyOf && !e.slip &&
+      e.zoom === undefined && !e.grade && !e.crop && !e.gain && !e.off && !e.speed;
     const inside = (e: ItemEdit, zs: [number, number][] | null) => {
-      const it = pieces.get(e.key);
-      return !zs || (!!it && zs.some(([x, y]) => it.rec < y && x < it.rec + it.len));
+      if (!zs) return true;
+      if (touches(pieces.get(e.key), zs)) return true;
+      if (!splitOnly(e)) return false;
+      const track = e.key.slice(0, 2);
+      return e.split!.some((f) => {
+        const k = `${track}:${f}`;
+        return asked.some((o) => o.key === k) && touches(pieces.get(k), zs);
+      });
     };
     const out = asked.filter((e) => !inside(e, zs));
     const clash = asked.filter((e) => inside(e, zs) && taken.has(e.key));
