@@ -57,9 +57,21 @@ describe("one-time sign-in links", () => {
     expect(form.headers.get("set-cookie")).toBeNull();
   });
 
-  it("an app's own request (no Sec-Fetch-Mode, which every browser sends) still signs in on the link at once", async () => {
+  it("an app's own request (no browser headers) still signs in on the link at once, while plain-HTTP browser requests still confirm", async () => {
     const cookie = cookieOf(await login("127.0.0.1", "local-sign-in-test-secret"));
     const { path: link } = (await (await post("127.0.0.1", "/api/auth/link", {}, cookie)).json()) as { path: string };
+    // Plain HTTP LAN browser requests omit Sec-Fetch-Mode, but send Accept: text/html, Origin/Referer, or Mozilla/* UA
+    for (const headers of [
+      { accept: "text/html,application/xhtml+xml" },
+      { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+      { referer: "https://evil.example/" },
+      { origin: "https://evil.example" },
+    ]) {
+      const res = await from("127.0.0.1", link, { headers });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("set-cookie")).toBeNull();
+      expect(await res.text()).toContain("Sign in here?");
+    }
     const app = await from("127.0.0.1", link);
     expect(app.status).toBe(302);
     expect(cookieOf(app)).toMatch(/=./);

@@ -124,8 +124,9 @@ export function cardApp(call: Call) {
     const gone = () => c.json({ error: "Not found" }, 404);
     const [body, sig] = c.req.param("token").split(".");
     if (!env.appSecret || !body || !sig) return gone();
-    const want = mac(body);
-    if (sig.length !== want.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return gone();
+    const want = Buffer.from(mac(body));
+    const got = Buffer.from(sig);
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return gone();
     let t: Token;
     try {
       t = JSON.parse(Buffer.from(body, "base64url").toString()) as Token;

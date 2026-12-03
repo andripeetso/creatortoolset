@@ -197,6 +197,9 @@ describe("a card's media links", () => {
     const other = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, "base64url").toString()), i: "v_pic" })).toString("base64url");
     expect(await ok(`${ORIGIN}/api/card/media/${other}.${sig}`)).toBe(false);
     expect(await ok(`${ORIGIN}/api/card/media/${body}.${"A".repeat(sig!.length)}`)).toBe(false);
+    // multi-byte UTF-8 signature with the same JS length as sig must return 404, not throw RangeError (500)
+    const utf8 = await get(`${ORIGIN}/api/card/media/${body}.${"é".repeat(sig!.length)}`);
+    expect(utf8.status).toBe(404);
 
     expect(sign()("lt", "ext_12")).toBeUndefined();
     expect(mediaLinks(undefined, "cardowner", ORIGIN)("lt", "v_gate")).toBeUndefined();

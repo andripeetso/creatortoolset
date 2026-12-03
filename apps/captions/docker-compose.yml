@@ -20,6 +20,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       DATA_DIR: /data
+      TRUST_PROXY: "1"
       # the app refuses to start without this: it is the sign-in secret and the first admin's password
       APP_SECRET: ${APP_SECRET:?set APP_SECRET in .env (see .env.example)}
     volumes:

@@ -174,4 +174,27 @@ describe("a provider sign-in keeps its own proof", () => {
     expect(res.status).toBe(200);
     expect(await authed(cookieOf(res))).toBe(true);
   });
+
+  it("ignores X-Forwarded-For from a private LAN peer unless TRUST_PROXY=1", async () => {
+    createUser("nora", "nora-password-1");
+    const lanAttempt = (xff: string, pw: string) =>
+      Promise.resolve(
+        app.request(
+          "http://localhost/api/auth/login",
+          { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": xff }, body: JSON.stringify({ username: "nora", password: pw }) },
+          { incoming: { socket: { remoteAddress: "10.0.0.50", remotePort: 50000, remoteFamily: "IPv4" } } },
+        ),
+      );
+    delete process.env.TRUST_PROXY;
+    for (let i = 0; i < 5; i++) expect((await lanAttempt(`198.51.100.${i + 10}`, "wrong-guess")).status).toBe(401);
+    // Still locked even with a brand-new spoofed X-Forwarded-For
+    expect((await lanAttempt("198.51.100.99", "nora-password-1")).status).toBe(429);
+    // With TRUST_PROXY=1 (e.g. Docker Caddy bridge), a distinct X-Forwarded-For client is not locked
+    process.env.TRUST_PROXY = "1";
+    try {
+      expect((await lanAttempt("198.51.100.99", "nora-password-1")).status).toBe(200);
+    } finally {
+      delete process.env.TRUST_PROXY;
+    }
+  });
 });

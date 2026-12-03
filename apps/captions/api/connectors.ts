@@ -103,7 +103,8 @@ connectorsApp.get("/login/:kind", async (c) => {
   // the service's start page, or the platform's own login with this server's app
   const { url, verifier } = issuer === "service" ? serviceStart(kind, redirectFor(c, kind), state) : loginUrl(kind, redirectFor(c, kind), state);
   for (const [k, v] of states) if (Date.now() - v.at > STATE_MS) states.delete(k);
-  const back = c.req.query("back")?.startsWith("/") && !c.req.query("back")!.startsWith("//") ? c.req.query("back")! : "/settings/connectors";
+  const rawBack = c.req.query("back");
+  const back = rawBack && /^\/(?![/\\])/.test(rawBack) ? rawBack : "/settings/connectors";
   // a new account goes to the workspace the sign-in was started in, when that is one of this person's
   const asked = c.req.query("projectId");
   const projectId = asked && (await getWorkspace(user)).projects.some((p) => p.id === asked) ? asked : undefined;

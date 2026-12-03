@@ -194,12 +194,14 @@ const linkMac = (body: string) => createHmac("sha256", env.appSecret).update(`up
  * remembered, so it still works on the server process that answers after a restart or a swap.
  */
 export function uploadLink(user: string, id: string): string {
+  if (!env.appSecret) throw new Error("APP_SECRET is required to sign upload links");
   const body = Buffer.from(`${user}/${id}/${Date.now()}`).toString("base64url");
   return `ctu_${body}.${linkMac(body)}`;
 }
 
 /** The upload a link names, while it is good; null for a link this server didn't sign, or one past its hour. */
 async function linkTarget(token: string): Promise<{ user: string; id: string } | null> {
+  if (!env.appSecret) return null;
   const [body = "", mac = ""] = token.replace(/^ctu_/, "").split(".");
   const want = Buffer.from(linkMac(body));
   if (Buffer.byteLength(mac) !== want.length || !timingSafeEqual(Buffer.from(mac), want)) return null;

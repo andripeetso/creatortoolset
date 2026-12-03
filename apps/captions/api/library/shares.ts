@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import type { AuthVars } from "../auth";
+import { secureAttr, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import type { AssetCard, ShareCreated, ShareInput, ShareRow, SharedItem, SharedView } from "../../contracts/library";
 import { libraryRole } from "./access";
@@ -307,7 +307,7 @@ publicShareApp.post("/s/:token/unlock", async (c) => {
     sameSite: "Lax",
     path: `/api/library/s/${token}`,
     maxAge: Math.max(0, Math.floor((s.expires_at - Date.now()) / 1000)),
-    secure: env.isProduction,
+    secure: !!secureAttr(c),
   });
   return c.body(null, 204);
 });

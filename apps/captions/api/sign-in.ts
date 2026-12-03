@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { createHash, createPrivateKey, randomBytes, sign as cryptoSign } from "node:crypto";
-import { APP_CHALLENGE, getSessionUser, mintAppCode, passwordsOff, setLoginCookie, type AuthVars } from "./auth";
+import { APP_CHALLENGE, clientAddress, getSessionUser, mintAppCode, passwordsOff, setLoginCookie, type AuthVars } from "./auth";
 import { writeFileSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { env, hasTeam } from "./lib/env";
@@ -279,7 +279,7 @@ signInStartApp.get("/login/:kind", (c, next) => {
   const redirect = `${origin}/api/auth/${kind}/callback`;
   const via = signinVia(origin, kind);
   if (!via) return c.json({ error: NOT_SET }, 501);
-  const clientKey = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || "local";
+  const clientKey = clientAddress(c);
   if (rateLimitStart(clientKey)) return c.json({ error: "Too many sign-in attempts. Try again in a minute." }, 429);
   const state = randomBytes(24).toString("base64url");
   sweep(false);

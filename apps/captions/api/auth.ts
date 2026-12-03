@@ -442,7 +442,8 @@ export function clientAddress(c: Context): string {
   const tunnel = tunnelHostname();
   let a = peer;
   if (isLoopback(c) && tunnel && hostOf(c) === tunnel.toLowerCase()) a = c.req.header("cf-connecting-ip")?.trim() || "tunnel";
-  else if (isLoopback(c) || (serverKind() !== "mac" && PRIVATE.test(peer))) a = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim() || peer;
+  else if (isLoopback(c) || (process.env.TRUST_PROXY === "1" && serverKind() !== "mac" && PRIVATE.test(peer)))
+    a = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim() || peer;
   return per64(a.slice(0, 64));
 }
 /**
@@ -542,9 +543,16 @@ authApp.post("/link", async (c) => {
 const LINK_USED = "This sign-in link has expired or was used. Ask for a new one.";
 authApp.get("/link/:code", (c) => {
   const code = c.req.param("code");
-  // an app's own request (an iPhone app before it sent the POST) carries no Sec-Fetch-Mode, which every browser sends:
-  // no page on another site can make it, so it still signs in at once
-  if (!c.req.header("sec-fetch-mode")) return signInByLink(c, code);
+  // an app's own request (an iPhone app before it sent the POST) carries none of the browser headers: Sec-Fetch-Mode
+  // (absent on plain HTTP LAN origins), Origin, Referer, Accept: text/html, or a Mozilla/* User-Agent. Any browser
+  // navigation or cross-site subresource request hits the confirmation page instead of auto-signing in.
+  const browser =
+    !!c.req.header("sec-fetch-mode") ||
+    !!c.req.header("origin") ||
+    !!c.req.header("referer") ||
+    /\btext\/html\b/i.test(c.req.header("accept") ?? "") ||
+    /\bMozilla\//i.test(c.req.header("user-agent") ?? "");
+  if (!browser) return signInByLink(c, code);
   const link = links.get(code);
   c.header("Cache-Control", "no-store");
   c.header("Referrer-Policy", "no-referrer");

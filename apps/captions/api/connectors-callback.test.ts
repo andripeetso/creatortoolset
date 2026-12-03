@@ -38,3 +38,14 @@ it("saves the account for whoever started the sign-in and shows a page in a brow
   expect((await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`)).status).toBe(400);
   vi.unstubAllGlobals();
 });
+
+it("rejects backslash open-redirect paths in back query parameter", async () => {
+  const { createUser } = await import("./users");
+  const { sessionCookieFor } = await import("./auth");
+  createUser("ana", "ana-password-123");
+  const cookie = sessionCookieFor("ana", false)!;
+  const state = new URL((await app.request("/api/connectors/login/meta?back=/\\evil.example")).headers.get("location")!).searchParams.get("state")!;
+  const res = await app.request(`/api/connectors/callback/meta?state=${state}&error=access_denied`, { headers: { cookie } });
+  expect(res.status).toBe(302);
+  expect(res.headers.get("location")).toBe("/settings/connectors?error=access_denied");
+});
