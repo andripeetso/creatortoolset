@@ -115,9 +115,9 @@ describe("B-roll placement (code rules, no model)", () => {
     expect(shotFilter(timeline, wideItem!)).toContain("pad=1080:1920:0:0:black");
     expect(tallItem?.zoom).toBeUndefined();
 
-    // coverAways: look-away cover using a horizontal clip is also zoomed to fill
+    // coverAways: look-away cover using a horizontal clip is also zoomed to fill (3 regular + 1 look-away)
     const away = placeBroll(tl, [wide], [[95, 125]]).timeline;
-    expect(away.tracks.V2.items.length).toBeGreaterThan(0);
+    expect(away.tracks.V2.items).toHaveLength(4);
     expect(away.tracks.V2.items.every((i) => (i.zoom ?? 1) >= minFill)).toBe(true);
 
     // placeCover: horizontal clip stays usable and fills the frame

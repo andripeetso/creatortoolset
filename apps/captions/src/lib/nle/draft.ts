@@ -26,7 +26,8 @@ export function toNle(tl: Timeline): NleTimeline {
     out[id] = {
       ...t,
       items: t.items.map(({ gainDb, zoom: z, ...it }) => {
-        const zoom = ((z as number | undefined) ?? 1) * ratio(id, sources[it.src as string], width, height);
+        const raw = ((z as number | undefined) ?? 1) * ratio(id, sources[it.src as string], width, height);
+        const zoom = Math.abs(raw - 1) < 1e-4 ? 1 : raw;
         return { ...it, ...(gainDb !== undefined ? { gain_db: gainDb } : {}), ...(zoom !== 1 ? { zoom } : {}) } as NleItem;
       }),
     };

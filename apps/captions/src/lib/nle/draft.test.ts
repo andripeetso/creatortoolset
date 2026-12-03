@@ -43,9 +43,13 @@ describe("a draft in the editor and back", () => {
   });
 
   it("zoom: fitted inside the frame there, covering it here, so a wide take's zoom 2 is about 0.63 here", () => {
-    const nle = toNle(draft());
+    const tl = draft();
+    tl.tracks.V2.items = [{ src: "ver_w", in: 0, len: 60, rec: 0, zoom: 3.1605 }];
+    const nle = toNle(tl);
     // fitted: 1080 / 1920 wide; covering: 1920 / 1080 tall → the ratio (1080/1920)²
     expect(nle.tracks.V1.items[0]!.zoom).toBeCloseTo(2 * (1080 / 1920) ** 2, 5);
+    // a rounded coverZoom (3.1605 ≈ 256/81) opens as plain cover (zoom omitted), not 1.000002
+    expect(nle.tracks.V2.items[0]!.zoom).toBeUndefined();
     nle.tracks.V1.items[0]!.zoom = (1080 / 1920) ** 2; // covering the frame there is fitted × 1 here
     expect(fromNle(nle).tracks.V1.items[0]!.zoom).toBeUndefined();
   });
