@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Sentence } from "../../contracts/editor";
+import type { Sentence, Timeline } from "../../contracts/editor";
 
 vi.mock("../ai-complete", async (real) => {
   const m = await real<typeof import("../ai-complete")>();
@@ -21,7 +21,7 @@ const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { whoFor } = await import("../library/describe");
 const { createEdit, readEdit, saveEdit, saveStep, viewOf } = await import("./store");
-const { allocate, parseScript, scriptPrompt, takeMap } = await import("./script");
+const { allocate, heardOf, lastVersions, parseScript, scriptPrompt, takeMap } = await import("./script");
 const { tick } = await import("./worker");
 
 /** Sentences 1-3 in file A, 4-6 in file B: two takes of the same two lines. */
@@ -93,12 +93,42 @@ describe("AI Editor script: takes", () => {
     const m = takeMap(parseScript(JSON.stringify(answer)), sentences, 2);
     const text = (id: string) => m.lines.find((l) => l.id === id)!.text;
     // v1 had L1 on its second-best take and L2 with other words: L1 stays on 4-4, L2 is picked afresh
-    const last = [{ name: "v1", lines: [{ id: "L1", text: text("L1"), take: { first: 4, last: 4, score: 0.5 } }, { id: "L2", text: "Older words", take: { first: 5, last: 6, score: 0.5 } }] }];
+    const last = [{ name: "v1", title: "Short", lines: [{ id: "L1", text: text("L1"), take: { first: 4, last: 4, score: 0.5 } }, { id: "L2", text: "Older words", take: { first: 5, last: 6, score: 0.5 } }] }];
     const { plans } = allocate(m.lines, m.versions, last);
     const takes = (i: number) => plans[i]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`);
     expect(takes(0)).toEqual(["L1:4-4", "L2:2-3"]);
     // v2 doesn't take the voice v1 kept
     expect(takes(1)).toEqual(["L2:5-6", "L1:1-1"]);
+  });
+
+  it("a revise finds a version by its title: one dropped moves the others up a name, never onto its takes", () => {
+    const m = takeMap(parseScript(JSON.stringify({ ...answer, versions: [{ name: "Reversed", lines: ["L2", "L1"] }] })), sentences, 2);
+    const text = (id: string) => m.lines.find((l) => l.id === id)!.text;
+    const last = [
+      { name: "v1", title: "Short", lines: [{ id: "L1", text: text("L1"), take: { first: 1, last: 1, score: 0.9 } }] },
+      { name: "v2", title: "Reversed", lines: [{ id: "L1", text: text("L1"), take: { first: 4, last: 4, score: 0.8 } }] },
+    ];
+    const { plans } = allocate(m.lines, m.versions, last);
+    expect(plans[0]!.name).toBe("v1");
+    expect(plans[0]!.lines.find((l) => l.line === "L1")!.take).toMatchObject({ first: 4, last: 4 });
+  });
+
+  it("a revise keeps no take of sentences analyzed again, nor one the sentences don't hold; lines sit where the cut's markers put them", () => {
+    const plan = {
+      lines: [{ id: "L1", text: "We teach rolls", takes: [] }, { id: "L2", text: "Join the class", takes: [] }],
+      plans: [{ name: "v1", title: "Short", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }, { line: "L2", take: { first: 3, last: 4, score: 1 } }] }],
+      notes: [],
+      heard: heardOf(sentences),
+    };
+    const cut = { fps: 25, markers: [{ rec: 0, name: "Intro", color: "YELLOW", note: "" }, { rec: 650, name: "L2", color: "BLUE", note: "" }] } as unknown as Timeline;
+    const now = lastVersions(plan, sentences, () => cut);
+    // L1 has no marker: its takes end to end; L2 at its marker, 650 frames at 25 fps
+    expect(now.last[0]!.lines.map((l) => l.at)).toEqual([0, 26]);
+    // take 3-4 runs across two files: not kept
+    expect(now.kept[0]!.lines.map((l) => l.id)).toEqual(["L1"]);
+    const again = sentences.map((x) => ({ ...x, n: x.n + 1 }));
+    expect(lastVersions(plan, again, () => null).kept).toEqual([]);
+    expect(lastVersions(plan, again, () => null).last[0]!.lines).toHaveLength(2);
   });
 
   it("refuses an answer with no lines", () => {

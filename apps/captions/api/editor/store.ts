@@ -173,8 +173,9 @@ export interface StepFiles {
   /** `rolls`: per camera take, its separate mic and second cameras, found by their sound (sync.ts rollsOf) */
   /** `pairs`: each pair compared by sound, "a~b" → where a's 0 s is in b, or null for no match; `pairsV`: sync schema version; `sources`: source ids analyzed */
   analysis: { sentences: Sentence[]; notes: string[]; eyeline?: Record<string, number>; rolls?: Record<string, Roll>; pairs?: Record<string, PairMatch | null>; pairsV?: number; sources?: string[] };
-  /** `at`: when it was made; `coverage`: what footage a planned edit's cut was made from (plan.ts) */
-  plan: { lines: Line[]; plans: VersionPlan[]; notes: string[]; at?: number; coverage?: Coverage };
+  /** `at`: when it was made; `coverage`: what footage a planned edit's cut was made from (plan.ts); `heard`: the
+   *  sentences its takes are numbered by (script.ts heardOf), so a revise keeps no take of sentences analyzed again since */
+  plan: { lines: Line[]; plans: VersionPlan[]; notes: string[]; at?: number; coverage?: Coverage; heard?: string };
   /** each version's preview in Review (preview.ts) */
   review: Record<string, ReviewPreview>;
   /** each version's post-processing (post.ts): the copies its steps made, by source version id, and their notes */
