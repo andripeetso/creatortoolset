@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { createServer, type Server } from 'node:http';
 import { createCloudflare } from '../src/cloudflare.ts';
 import { openDb } from '../src/db.ts';
-import { UNREACHABLE } from '../src/gateway.ts';
+import { relayMedia, UNREACHABLE } from '../src/gateway.ts';
 import { keyId, loadSigningKey, publicKeyB64 } from '../src/keys.ts';
 import { freeLimit } from '../src/limits.ts';
 import { startServer, type Deps } from '../src/server.ts';
@@ -255,8 +255,20 @@ test("a card's pictures come through the broker, its video does not", async () =
   const picture = await fetch(`${base}/m/${c.id}/${THUMB}`);
   assert.equal(picture.status, 200);
   assert.equal(picture.headers.get('content-type'), 'image/jpeg');
+  assert.equal(picture.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(picture.headers.get('content-security-policy') ?? '', /sandbox/);
   assert.equal(await picture.text(), 'the picture');
   assert.equal(pc.state.seen.at(-1)!.path, `/api/card/media/${THUMB}`);
+  // an SVG payload is refused even though its MIME starts with image/
+  const svgRes = await relayMedia(
+    {
+      db: deps.db,
+      fetch: async () => new Response('<svg onload=alert(1)>', { status: 200, headers: { 'content-type': 'image/svg+xml' } }),
+    } as never,
+    c.id,
+    THUMB,
+  );
+  assert.equal(svgRes.status, 404);
   // a video link, a computer that isn't linked, a made-up token
   assert.equal((await fetch(`${base}/m/${c.id}/${PLAY}`)).status, 404);
   assert.equal((await fetch(`${base}/m/${'0'.repeat(32)}/${THUMB}`)).status, 404);

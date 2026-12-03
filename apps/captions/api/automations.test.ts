@@ -418,4 +418,14 @@ describe("runs land in assistant chats", () => {
     expect(view.past).toHaveLength(PAST_KEPT);
     expect(view.past.some((p: Json) => p.id === "mine")).toBe(true);
   });
+
+  it("rejects invalid ai.model names", async () => {
+    const r = await req("alice", "POST", "/automations", {
+      name: "Bad model",
+      schedule: everyHour,
+      prompt: "hi",
+      ai: { instance: "claude-1", model: "--flag bad model!", effort: "medium" },
+    });
+    expect(r.status).toBe(400);
+  });
 });

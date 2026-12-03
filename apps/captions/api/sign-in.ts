@@ -154,6 +154,23 @@ const APP_LINK = "creatortoolset://signin";
  * A map kept in the data folder, so a restart (every deploy) between a sign-in's start and its way back loses nothing.
  * Small and short-lived: each entry is single use and swept after 15 minutes.
  */
+const MAX_KEPT = 500;
+const LOGIN_START_MAX = 60;
+const LOGIN_START_WINDOW_MS = 60_000;
+const loginStarts = new Map<string, { n: number; resetAt: number }>();
+
+function rateLimitStart(key: string): boolean {
+  const now = Date.now();
+  if (loginStarts.size > 1000) {
+    for (const [k, v] of loginStarts) if (v.resetAt <= now) loginStarts.delete(k);
+  }
+  const cur = loginStarts.get(key);
+  const next = cur && cur.resetAt > now ? cur : { n: 0, resetAt: now + LOGIN_START_WINDOW_MS };
+  next.n += 1;
+  loginStarts.set(key, next);
+  return next.n > LOGIN_START_MAX;
+}
+
 class Kept<V extends { at: number }> extends Map<string, V> {
   private file: string;
   constructor(name: string) {
@@ -173,7 +190,24 @@ class Kept<V extends { at: number }> extends Map<string, V> {
       console.error("[sign-in] could not keep sign-ins in progress:", e instanceof Error ? e.message : e);
     }
   }
+  prune(now = Date.now(), write = true): boolean {
+    let changed = false;
+    for (const [k, v] of this) {
+      if (now - v.at > STATE_MS) {
+        super.delete(k);
+        changed = true;
+      }
+    }
+    if (changed && write) this.save();
+    return changed;
+  }
   override set(k: string, v: V) {
+    this.prune(Date.now(), false);
+    while (this.size >= MAX_KEPT) {
+      const oldest = this.keys().next().value;
+      if (oldest === undefined) break;
+      super.delete(oldest);
+    }
     super.set(k, v);
     this.save();
     return this;
@@ -191,9 +225,10 @@ const states = new Kept<{ kind: Kind; mode: Mode; at: number; verifier?: string 
 // a link whose way back reached a browser without that account's session: waits for the person's press (15 min)
 const pendingLinks = new Kept<{ username: string; who: Who; at: number }>("sign-in-links-waiting.json");
 
-const sweep = () => {
+const sweep = (writeStates = true) => {
   const now = Date.now();
-  for (const m of [states, pendingLinks]) for (const [k, v] of m) if (now - v.at > STATE_MS) m.delete(k);
+  states.prune(now, writeStates);
+  pendingLinks.prune(now, true);
 };
 
 /** Starts a sign-in for a site account (`for=site`) or links one to the signed-in account (`for=link`); others go on. */
@@ -244,8 +279,10 @@ signInStartApp.get("/login/:kind", (c, next) => {
   const redirect = `${origin}/api/auth/${kind}/callback`;
   const via = signinVia(origin, kind);
   if (!via) return c.json({ error: NOT_SET }, 501);
+  const clientKey = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || "local";
+  if (rateLimitStart(clientKey)) return c.json({ error: "Too many sign-in attempts. Try again in a minute." }, 429);
   const state = randomBytes(24).toString("base64url");
-  sweep();
+  sweep(false);
   if (via === "service") {
     // the person's browser goes to the service and comes back with a ticket; this server collects who it was
     const verifier = randomBytes(32).toString("base64url");

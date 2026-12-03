@@ -184,6 +184,9 @@ describe("Antigravity's model list on a Server", () => {
     try {
       const agy: ProviderInstance = { id: "agy", driver: "antigravity", name: "Antigravity", enabled: true };
       expect(modelsFor(agy)).toEqual(["gemini-a", "gemini-b"]);
+      // Non-admin scopes or custom binaryPath on a Server must never probe the server's own Antigravity install
+      expect(modelsFor(agy, { allowServerLocal: false })).toEqual([]);
+      expect(modelsFor({ ...agy, binaryPath: "/tmp/custom-agy" })).toEqual([]);
     } finally {
       delete process.env.CT_APP_FOLDER;
       rmSync(app, { recursive: true, force: true });

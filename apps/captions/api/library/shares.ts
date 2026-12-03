@@ -276,6 +276,7 @@ publicShareApp.get("/s/:token", async (c) => {
 // when there is more than one server process)
 const MAX_WRONG = 10;
 const WINDOW_MS = 15 * 60_000;
+const MAX_PASSWORD_LEN = 256;
 const wrong = new Map<string, { n: number; resetAt: number }>();
 
 publicShareApp.post("/s/:token/unlock", async (c) => {
@@ -283,16 +284,21 @@ publicShareApp.post("/s/:token/unlock", async (c) => {
   const s = liveShare(token);
   if (!s) return notFound(c);
   if (!s.password_hash) return c.body(null, 204);
+  const now = Date.now();
+  if (wrong.size > 1000) {
+    for (const [k, v] of wrong) if (v.resetAt <= now) wrong.delete(k);
+  }
   const tries = wrong.get(s.token_hash);
-  if (tries && tries.resetAt > Date.now() && tries.n >= MAX_WRONG) {
+  if (tries && tries.resetAt > now && tries.n >= MAX_WRONG) {
     return c.json({ error: "Too many wrong passwords. Try again later.", code: "rate_limited" }, 429);
   }
+  // Reserve the attempt before async scrypt so parallel guesses cannot bypass MAX_WRONG
+  const live = tries && tries.resetAt > now ? tries : { n: 0, resetAt: now + WINDOW_MS };
+  live.n += 1;
+  wrong.set(s.token_hash, live);
   const body = (await c.req.json().catch(() => null)) as { password?: unknown } | null;
   const pw = typeof body?.password === "string" ? body.password : "";
-  if (!pw || !(await checkPassword(pw, s.password_hash))) {
-    const live = tries && tries.resetAt > Date.now() ? tries : { n: 0, resetAt: Date.now() + WINDOW_MS };
-    live.n += 1;
-    wrong.set(s.token_hash, live);
+  if (!pw || pw.length > MAX_PASSWORD_LEN || !(await checkPassword(pw, s.password_hash))) {
     return c.json({ error: "Wrong password", code: "forbidden" }, 403);
   }
   wrong.delete(s.token_hash);

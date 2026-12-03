@@ -90,6 +90,45 @@ it("takes the same changes from the Mac app's window", async () => {
   }
 });
 
+it("refuses API key minting and pairing links from a plain browser, while the Mac app still calls them", async () => {
+  for (const [method, url] of [
+    ["POST", "/api/auth/api-key"],
+    ["DELETE", "/api/auth/api-key"],
+    ["POST", "/api/auth/pairing-links"],
+    ["POST", "/api/auth/link"],
+    ["POST", "/api/auth/clients/revoke"],
+  ] as const) {
+    const res = await call(CHROME, method, url);
+    expect([method, url, res.status]).toEqual([method, url, 403]);
+    expect(await res.json()).toMatchObject({ code: "READ_ONLY" });
+  }
+  const macKey = await call(MAC_APP, "POST", "/api/auth/api-key");
+  expect(macKey.status).toBe(200);
+  const { key } = (await macKey.json()) as { key: string };
+  expect(key).toBeTruthy();
+
+  // Full API keys cannot reach server-work or owner-profile
+  const fullKeyRes = await app.request("/api/auth/api-key", {
+    method: "POST",
+    headers: { cookie, "user-agent": MAC_APP, "content-type": "application/json" },
+    body: JSON.stringify({ level: "full" }),
+  });
+  const { key: fullKey } = (await fullKeyRes.json()) as { key: string };
+  for (const url of ["/api/work/server-work", "/api/owner-profile"]) {
+    const r = await app.request(url, { headers: { authorization: `Bearer ${fullKey}` } });
+    expect([url, r.status]).toEqual([url, 401]);
+  }
+});
+
+it("refuses read-only accounts on /api/uploads/relay and /api/sfx writes", async () => {
+  const { readOnlyFor } = await import("./boot");
+  const reader = { username: "reader", role: "user" as const, off: [], read: ["review" as const, "media" as const] };
+  expect(readOnlyFor(reader, "POST", "/api/uploads/relay")).toBe("review");
+  expect(readOnlyFor(reader, "POST", "/api/sfx/starter")).toBe("media");
+  expect(readOnlyFor(reader, "POST", "/api/sfx/find")).toBe("media");
+  expect(readOnlyFor(reader, "GET", "/api/sfx")).toBeNull();
+});
+
 it("signs out of a plain browser", async () => {
   expect((await call(CHROME, "POST", "/api/auth/logout")).status).toBe(200);
 });

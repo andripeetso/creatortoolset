@@ -255,7 +255,7 @@ export const UPLOAD_RELAY = new RegExp(`^/api/uploads/relay(?:/${PUBLIC_UUID}/(?
 // what an AI access key may call, route by route: Review reads, resolving a comment and uploading a
 // video or a new version (a final cut) for any account.
 const KEY_ROUTES: [string, RegExp][] = [["GET", REVIEW], ["PATCH", REVIEW_COMMENT], ["POST", REVIEW_UPLOAD], ["POST", UPLOAD_RELAY]];
-const FULL_KEY_NEVER = /^\/api\/(?:admin|workspace|providers|devices|service-keys|my-keys|connect|server-update|plugins\/folder)(?:\/|$)/;
+const FULL_KEY_NEVER = /^\/api\/(?:admin|workspace|providers|devices|service-keys|my-keys|connect|server-update|plugins\/folder|work\/server-work|owner-profile)(?:\/|$)/;
 // a phone's session reaches none of those either
 const CLIENT_NEVER = FULL_KEY_NEVER;
 // but a chat card's two folder routes (D14), exact method and path only: browse one of the account's own computers, and
@@ -270,6 +270,7 @@ const keyRoute = (routes: [string, RegExp][], method: string, p: string) =>
 export const TOOL_GATES: [string, Tool[]][] = [
   ["/api/enhance", ["enhance"]],
   ["/api/library", ["media"]],
+  ["/api/sfx", ["media"]],
   ["/api/editor", ["editor"]],
   ["/api/edit-steps", ["editor"]],
   ["/api/folders/editor", ["editor"]],
@@ -288,7 +289,9 @@ export const WRITE_GATES: [string, Tool][] = [
   ["/api/enhance", "enhance"],
   ["/api/projects", "captions"],
   ["/api/review", "review"],
+  ["/api/uploads/relay", "review"],
   ["/api/library", "media"],
+  ["/api/sfx", "media"],
   ["/api/editor", "editor"],
   ["/api/edit-steps", "editor"],
   ["/api/folders/editor", "editor"],
@@ -313,10 +316,12 @@ export function readOnlyFor(user: SessionUser, method: string, p: string): Tool 
 
 /**
  * What a view-only sign-in (a plain browser, users.ts viewOnlyIn) still changes: its own sign-in and account (signing
- * out, a password, joining a team by invite), and what a reviewer does on a cut, as a share link's guest does: comments
- * with their references, the approval, and its notifications read. Every other write is refused.
+ * out, a password, 2FA, joining a team by invite — never minting API keys or pairing links), and what a reviewer does
+ * on a cut, as a share link's guest does: comments with their references, the approval, and its notifications read.
+ * Every other write is refused.
  */
-export const VIEW_ONLY_WRITES = /^\/api\/(?:(?:auth|account)(?:\/|$)|review\/(?:assets\/[^/]+\/(?:comments(?:\/[^/]+)?|approval|v\/\d+\/refs)|notifications\/read)$)/;
+export const VIEW_ONLY_WRITES =
+  /^\/api\/(?:auth\/(?:login|logout|password|code(?:\/(?:new|on|off))?|account|invite\/[^/]+|link\/[^/]+|app|apple\/callback|link-confirm|identity\/[^/]+|clients\/sign-out|media-ticket\/[^/]+)$|account(?:\/|$)|review\/(?:assets\/[^/]+\/(?:comments(?:\/[^/]+)?|approval|v\/\d+\/refs)|notifications\/read)$)/;
 
 let environmentId = "";
 /** This data folder's id (DATA_DIR/environment.json), made once: the Mac app tells its own server from another program. */
@@ -394,7 +399,16 @@ app.route("/", cardApp((path, init) => Promise.resolve(app.request(path, init)))
 app.use("/api/*", noteFailures);
 // account gate (active only when APP_SECRET is set — see api/auth.ts)
 app.use("/api/*", async (c, next) => {
-  if (c.req.path.startsWith("/api/auth")) return next();
+  if (c.req.path.startsWith("/api/auth")) {
+    // a plain browser is view-only: still signs in/out and manages its own password/2FA, never mints API keys or pairing links
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && !VIEW_ONLY_WRITES.test(c.req.path)) {
+      const who = callerOf(c);
+      if (who.kind === "cookie" && who.user.viewOnly) {
+        return c.json({ error: "A browser is for viewing: changes are made in the Mac app", code: "READ_ONLY" }, 403);
+      }
+    }
+    return next();
+  }
   // an app Mac's relay (devices.ts): its ctd_ token only, never a cookie
   if (c.req.path.startsWith("/api/devices/relay/")) {
     if (!deviceForToken(c.req.header("authorization"))) return c.json({ error: "Unauthorized" }, 401);

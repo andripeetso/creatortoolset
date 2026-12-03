@@ -58,7 +58,7 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
     ...(seesWorkspace ? ws.instances.map((i): [string, ProviderInstance] => [`workspace:${i.id}`, i]) : []),
   ];
   const models: Record<string, string[]> = Object.fromEntries(
-    await Promise.all(modelEntries.map(async ([k, i]) => [k, await liveModelsFor(i)] as const)),
+    await Promise.all(modelEntries.map(async ([k, i]) => [k, await liveModelsFor(i, { allowServerLocal: admin })] as const)),
   );
 
   // only existing instances (never removed ones); disabled instances drop any plan-limit note so the top bar stays quiet
@@ -150,7 +150,7 @@ providersApp.put("/own", async (c) => {
 export async function checkInstance(scope: Scope, inst: ProviderInstance, s: ProviderSettings | null): Promise<ProviderCheck> {
   const device = inst.device ?? "";
   const pickedModel = s?.default.instance === inst.id && s.default.model ? s.default.model : undefined;
-  const model = pickedModel ?? (await liveModelsFor(inst, { force: true }))[0] ?? "";
+  const model = pickedModel ?? (await liveModelsFor(inst, { force: true, allowServerLocal: scope === "workspace" || findAdmin(scope) }))[0] ?? "";
   const started = Date.now();
   // note: the plan's limit is reached (the sentence with its reset time); the AI is signed in and reachable, so the check passes
   let check: ProviderCheck;

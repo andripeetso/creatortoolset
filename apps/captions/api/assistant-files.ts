@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
 import { env } from "./lib/env";
 import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, readUploadState, receivedParts, receivePart, shortOfReserve, startUpload } from "./lib/uploads";
-import { mayUse, type SessionUser } from "./users";
+import { mayChange, mayUse, type SessionUser } from "./users";
 import { notesFromFile } from "./clips";
 import { probe } from "./library/media/probe";
 import { addVersion, notifyNewVersion, readMeta as readReview } from "./review";
@@ -314,6 +314,7 @@ export async function useFile(
 ): Promise<{ to: AssistantFileUse; id: string; name: string; href: string; note?: string; version?: number; versionId?: string; libraryId?: string; captioning?: boolean; waiting?: true; store?: string }> {
   const meta = (await readFileMeta(user.username, id)) ?? (await arrival(user.username, id));
   if (!mayUse(user, TOOL_OF[to])) throw new Error(`${USE_NAMES[to]} isn't switched on for this account.`);
+  if (!mayChange(user, TOOL_OF[to])) throw new Error(`${USE_NAMES[to]} is read-only for this account.`);
   if (versionOf && to !== "review") throw new Error("Only a Review video takes a next version.");
   if (sound && to !== "library") throw new Error("A song or a sound effect goes to the Media Library.");
   const file = fileOf(user.username, id);

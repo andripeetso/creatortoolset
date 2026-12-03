@@ -7,7 +7,7 @@ import { aiOfTurn, chatBusy, chatOfTurn, hasTools, isAdminHere, routeOf, runInCh
 import { announceSoon } from "./lib/announce-soon";
 import { deviceName, isOnline } from "./lib/devices";
 import { env } from "./lib/env";
-import type { Route } from "./lib/providers";
+import { MODEL_RE, type Route } from "./lib/providers";
 import { notifyWorkshopOwner } from "./review";
 import { listUsers, USERNAME_RE } from "./users";
 import {
@@ -338,7 +338,9 @@ type Input = Record<string, unknown>;
 function readAi(v: unknown): Selection | null | "bad" {
   if (v === null) return null;
   const x = (v ?? {}) as Input;
-  return typeof x.instance === "string" && x.instance && typeof x.model === "string" && isEffort(x.effort) ? { instance: x.instance, model: x.model, effort: x.effort } : "bad";
+  return typeof x.instance === "string" && x.instance && typeof x.model === "string" && (x.model === "" || MODEL_RE.test(x.model)) && isEffort(x.effort)
+    ? { instance: x.instance, model: x.model, effort: x.effort }
+    : "bad";
 }
 
 /** The fields a request sets, each checked. `error` names the first one that is not valid. */

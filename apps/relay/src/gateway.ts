@@ -542,8 +542,9 @@ export async function relayMedia(gw: GatewayDeps, computer: string, token: strin
   } catch {
     return gone();
   }
+  const SAFE_IMAGE = /^image\/(?:jpeg|png|webp|gif|avif)\b/i;
   const type = res.headers.get('content-type') ?? '';
-  if (res.status !== 200 || !type.startsWith('image/') || Number(res.headers.get('content-length') ?? 0) > MEDIA_MAX || !res.body) return gone();
+  if (res.status !== 200 || !SAFE_IMAGE.test(type) || Number(res.headers.get('content-length') ?? 0) > MEDIA_MAX || !res.body) return gone();
   // read with a cap: a picture is small, and nothing larger is held here
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -552,7 +553,14 @@ export async function relayMedia(gw: GatewayDeps, computer: string, token: strin
     if (size > MEDIA_MAX) return gone();
     chunks.push(chunk);
   }
-  return new Response(Buffer.concat(chunks), { headers: { 'content-type': type, 'cache-control': 'private, max-age=3600' } });
+  return new Response(Buffer.concat(chunks), {
+    headers: {
+      'content-type': type,
+      'cache-control': 'private, max-age=3600',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; sandbox",
+    },
+  });
 }
 
 const OPEN_PATH = /^[A-Za-z0-9._~%/-]{0,500}$/;

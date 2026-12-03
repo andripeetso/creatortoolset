@@ -266,14 +266,16 @@ function localModelsCached(inst: ProviderInstance): string[] {
   return [];
 }
 
-// Antigravity is installed by the server itself (antigravity.ts), so a Server reads its own copy's models too
-const isLocalInstance = (inst: ProviderInstance): boolean =>
-  (serverKind() === "mac" || (serverKind() === "server" && inst.driver === "antigravity")) && (!inst.device || isThisMachine(inst.device));
+// Antigravity is installed by the server itself (antigravity.ts), so a Server reads its own copy's models too —
+// only when the caller may read the server's own install, and never for a user-supplied binaryPath on a Server.
+const isLocalInstance = (inst: ProviderInstance, allowServerLocal = true): boolean =>
+  (serverKind() === "mac" || (allowServerLocal && serverKind() === "server" && inst.driver === "antigravity" && !inst.binaryPath)) &&
+  (!inst.device || isThisMachine(inst.device));
 
 /** The models an instance offers (sync): live local cache on this Mac, else the Mac's last report, else the driver fallback. */
-export function modelsFor(inst: ProviderInstance): string[] {
+export function modelsFor(inst: ProviderInstance, opts: { allowServerLocal?: boolean } = {}): string[] {
   const reported = reportModelsFor(inst);
-  if (isLocalInstance(inst)) {
+  if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
     const own = localModelsCached(inst);
     if (own.length) return own;
   }
@@ -285,12 +287,12 @@ export function modelsFor(inst: ProviderInstance): string[] {
  * The live models an instance offers (async): for a remote paired Mac, what its report sent; on this Mac's server,
  * probes the CLI/ACP agent directly (5-min cached, zero tokens) so the picker always shows the account's real models.
  */
-export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean } = {}): Promise<string[]> {
+export async function liveModelsFor(inst: ProviderInstance, opts: { force?: boolean; allowServerLocal?: boolean } = {}): Promise<string[]> {
   const reported = reportModelsFor(inst);
-  if (isLocalInstance(inst)) {
+  if (isLocalInstance(inst, opts.allowServerLocal ?? true)) {
     let own: string[] = [];
     if (inst.driver === "codex") own = codexLoginModels(inst.home);
-    else if (inst.driver === "antigravity") own = await agyModels(undefined, inst.binaryPath, opts);
+    else if (inst.driver === "antigravity") own = await agyModels(undefined, serverKind() === "mac" ? inst.binaryPath : undefined, opts);
     else if (inst.driver === "claude") own = await claudeLoginModels(inst.home, opts);
     if (own.length) return own;
   }
