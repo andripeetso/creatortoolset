@@ -114,4 +114,29 @@ describe("library trash", () => {
     writeFileSync(path.join(dir, "review", "ast_rv_held", "meta.json"), "{}");
     expect(trashHeld("ast_rv_held", now)).toBe("in Review");
   });
+
+  it("deleteAssets clears asset_sources and tag_rejections, and deleteLibrary cleans copies, moves and tag notes", async () => {
+    const { deleteAssets, deleteLibrary } = await import("./trash");
+    const d = libraryDb();
+    d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_del', 'ws', 'Del', 'local', 0)").run();
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_src', 'lib_del', 'video', 'S', 'v_src', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_src', 'ast_src', 1, 'libraries/lib_del/v/v_src/source', 1, 'h', 'ready', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_sources (asset_id, url, license, author, at) VALUES ('ast_src', 'https://tinyacrobatics.example/1', 'CC0', 'tiny', 1)").run();
+    d.prepare("INSERT INTO tag_rejections (asset_id, tag) VALUES ('ast_src', 'bad')").run();
+    d.prepare("INSERT INTO library_copies (id, library_id, device, path, created_at) VALUES ('cp_1', 'lib_del', 'dev_1', '/Volumes/Disk', 1)").run();
+    d.prepare("INSERT INTO copy_files (copy_id, version_id, rel_path, size, copied_at) VALUES ('cp_1', 'v_src', 'a.mp4', 1, 1)").run();
+    d.prepare("INSERT INTO library_moves (library_id, kind, device, root_key, from_prefix, to_prefix, count, at) VALUES ('lib_del', 'moved', 'dev_1', 'r', 'a', 'b', 1, 1)").run();
+    d.prepare("INSERT INTO tag_notes (library_id, tag, note, clips, made_at) VALUES ('lib_del', 'beach', 'sunny', '[]', 1)").run();
+
+    await deleteAssets(["ast_src"]);
+    expect(d.prepare("SELECT COUNT(*) AS n FROM asset_sources WHERE asset_id = 'ast_src'").get()).toEqual({ n: 0 });
+    expect(d.prepare("SELECT COUNT(*) AS n FROM tag_rejections WHERE asset_id = 'ast_src'").get()).toEqual({ n: 0 });
+    expect(d.prepare("SELECT COUNT(*) AS n FROM copy_files WHERE version_id = 'v_src'").get()).toEqual({ n: 0 });
+
+    await deleteLibrary("lib_del");
+    expect(d.prepare("SELECT COUNT(*) AS n FROM library_copies WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
+    expect(d.prepare("SELECT COUNT(*) AS n FROM library_moves WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
+    expect(d.prepare("SELECT COUNT(*) AS n FROM tag_notes WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
+  });
 });
+

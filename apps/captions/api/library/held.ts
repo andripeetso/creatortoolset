@@ -8,7 +8,7 @@
  * on, and is deleted where it is off. Nothing here goes for its age: with the main computer away the file waits.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { hostsOriginals, type Intake } from "../../contracts/library";
 import { finalsDirName } from "../../contracts/storage";
@@ -34,12 +34,6 @@ const db = () => libraryDb();
 
 /** The original is on the server's store (not a computer's, not a proxy standing in for it — matches copies.ts STORED). */
 export const STORED_ORIGINAL_SQL = `(v.source_key NOT LIKE 'mac:%' AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'proxy' AND d.storage_key = v.source_key))`;
-
-/** A finished upload's bytes become version `versionId`'s held file (the same disk: a rename). */
-export async function holdFile(versionId: string, staged: string): Promise<void> {
-  await mkdir(dir(), { recursive: true });
-  await rename(staged, heldFile(versionId));
-}
 
 /**
  * Asks the main computer for held version `versionId`: a library save for the computers of the library's own account
@@ -183,24 +177,38 @@ export async function heldLanded(
  * on, and deleted where it is off. Still to blur, or not on the main computer yet: it waits (null). The write names the
  * hold it expects, so a late or a second answer never touches a clip settled meanwhile.
  */
+const settling = new Set<string>();
+
 export async function settleHeld(versionId: string): Promise<"deleted" | "kept" | null> {
   const f = fileBlur(versionId);
   if (!f || f.blur !== "yes" || f.blurredVersionId) dropPulls([versionId]);
+  if (settling.has(versionId)) return null;
   const d = db();
   const v = d
     .prepare("SELECT a.library_id AS lib, a.created_by AS by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND v.held = 1 AND v.mac_path IS NOT NULL")
     .get(versionId) as { lib: string; by: string } | undefined;
   if (!v || !f || (f.blur === "yes" && !f.blurredVersionId)) return null;
   const keep = f.blur === "no" && hostsOriginals(libraryUpload(v.lib)) && existsSync(heldFile(versionId));
-  // nothing is awaited between the read above and this write: the hold is ended by the one answer that finds it
-  if (!d.prepare("UPDATE asset_versions SET held = NULL WHERE id = ? AND held = 1 AND mac_path IS NOT NULL").run(versionId).changes) return null;
   if (keep) {
-    const key = `libraries/${v.lib}/v/${versionId}/source`;
-    await blobs.put(key, heldFile(versionId)); // the same disk: a rename, the file moves into the library
-    // from here an original a computer sent (derived.ts): the server's copy is its source, the master its place there
-    d.prepare("UPDATE asset_versions SET source_key = ?, from_path = mac_path, from_device = mac_device, mac_path = NULL, mac_device = NULL WHERE id = ?").run(key, versionId);
-    enqueueJob(d, v.lib, versionId, "probe", v.by);
-  } else await rm(heldFile(versionId), { force: true });
+    settling.add(versionId);
+    try {
+      const key = `libraries/${v.lib}/v/${versionId}/source`;
+      // Put the blob while held = 1 is still set: if remote upload fails or the process restarts, resumeHeld retries instead of deleting the file
+      await blobs.put(key, heldFile(versionId));
+      const changed = d
+        .prepare("UPDATE asset_versions SET held = NULL, source_key = ?, from_path = mac_path, from_device = mac_device, mac_path = NULL, mac_device = NULL WHERE id = ? AND held = 1 AND mac_path IS NOT NULL")
+        .run(key, versionId).changes;
+      if (!changed) return null;
+      await rm(heldFile(versionId), { force: true });
+      enqueueJob(d, v.lib, versionId, "probe", v.by);
+    } finally {
+      settling.delete(versionId);
+    }
+  } else {
+    // nothing is awaited between the read above and this write: the hold is ended by the one answer that finds it
+    if (!d.prepare("UPDATE asset_versions SET held = NULL WHERE id = ? AND held = 1 AND mac_path IS NOT NULL").run(versionId).changes) return null;
+    await rm(heldFile(versionId), { force: true });
+  }
   libraryChanged(v.lib);
   return keep ? "kept" : "deleted";
 }

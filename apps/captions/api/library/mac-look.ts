@@ -61,7 +61,12 @@ const held = new Map<number, { device: string; versionId: string; libraryId: str
  * restart loses them and the look waits for the Mac again (lookOnMac), which sends the sheets it kept, its video unread.
  * A restart costs a resend of the sheets, never a second read of the picture, so they are not written here.
  */
-const sent = new Map<string, LookSheet[]>();
+/** Pending Mac sheets and watch copies not picked up by the look lane within this window are dropped (the Mac still keeps its sheets). */
+const CACHE_STALE_MS = 30 * 60_000;
+/** Total RAM cap across all pending Mac sheets waiting for the look lane. */
+const SENT_BYTES_MAX = 500_000_000;
+const sent = new Map<string, { sheets: LookSheet[]; bytes: number; at: number }>();
+let sentTotalBytes = 0;
 /** Each computer's latest look claim (look jobs carry no held_by): the wait status reads it (work/waits.ts). */
 const lastTaken = new Map<string, { id: number; at: number }>();
 // shortcut: only the latest claim is kept, so an older look taken after a newer one hides it; keep a list if that misleads
@@ -70,15 +75,53 @@ export const tookLookAfter = (device: string, jobId: number, since: number): boo
   return !!t && t.at >= since && t.id > jobId;
 };
 /** The copies for the timeline a Mac sent with its sheets, by version, until the look lane takes them (a file each). */
-const copies = new Map<string, string>();
+const copies = new Map<string, { file: string; at: number }>();
+
+const dropCopy = (f?: string) => void (f && rm(f, { force: true }).catch(() => {}));
+
+function deleteSent(versionId: string): void {
+  const prev = sent.get(versionId);
+  if (!prev) return;
+  sentTotalBytes = Math.max(0, sentTotalBytes - prev.bytes);
+  sent.delete(versionId);
+}
+
+/** Evicts stale pending sheets/copies and keeps in-memory sheets under SENT_BYTES_MAX. */
+export function sweepMacLookCache(now = Date.now()): void {
+  for (const [vid, entry] of sent) {
+    if (now - entry.at > CACHE_STALE_MS) deleteSent(vid);
+  }
+  while (sentTotalBytes > SENT_BYTES_MAX && sent.size > 0) {
+    const oldest = sent.keys().next().value;
+    if (oldest === undefined) break;
+    deleteSent(oldest);
+  }
+  for (const [vid, entry] of copies) {
+    if (now - entry.at > CACHE_STALE_MS) {
+      dropCopy(entry.file);
+      copies.delete(vid);
+    }
+  }
+}
+
+/** Drops any pending Mac sheets and timeline scratch copies for trashed or deleted versions. */
+export function dropMacLook(versions: string[]): void {
+  for (const vid of versions) {
+    deleteSent(vid);
+    const c = copies.get(vid);
+    if (c) {
+      dropCopy(c.file);
+      copies.delete(vid);
+    }
+  }
+}
 
 /** The copy a Mac sent of `versionId` for its timeline, now the caller's to delete; null when none came. */
 export function takeWatchCopy(versionId: string): string | null {
-  const f = copies.get(versionId) ?? null;
+  const entry = copies.get(versionId);
   copies.delete(versionId);
-  return f;
+  return entry?.file ?? null;
 }
-const dropCopy = (f?: string) => void (f && rm(f, { force: true }).catch(() => {}));
 /** Where a Mac's copies for the timeline wait (watch-<version>-<job>.mp4). */
 const copiesDir = () => path.join(env.dataDir, "library", "scratch");
 
@@ -100,13 +143,17 @@ export async function dropLeftCopies(born = Date.now() - process.uptime() * 1000
 }
 
 /** Whether a Mac sent the sheets of `versionId` and the look lane has not taken them yet. */
-export const macSheetsWaiting = (versionId: string): boolean => sent.has(versionId);
+export const macSheetsWaiting = (versionId: string): boolean => {
+  sweepMacLookCache();
+  return sent.has(versionId);
+};
 
 /** The sheets a Mac sent for `versionId`, now the caller's (the look lane's); null when none came. */
 export function takeMacSheets(versionId: string): LookSheet[] | null {
-  const sheets = sent.get(versionId) ?? null;
-  sent.delete(versionId);
-  return sheets;
+  const entry = sent.get(versionId);
+  if (!entry) return null;
+  deleteSent(versionId);
+  return entry.sheets;
 }
 
 /** The look `id` while `device` holds it (running, its lease not out); a hold that ran out is let go. */
@@ -320,11 +367,15 @@ export const macLookJob: DeviceJobSlot = {
           putM.run(quality, flaws.length ? JSON.stringify(flaws) : null, camera, h.versionId, r.seg);
       }
     }
-    sent.set(h.versionId, h.sheets.map(({ segs, jpeg }) => ({ segs, jpeg })));
+    const now = Date.now();
+    deleteSent(h.versionId);
+    sent.set(h.versionId, { sheets: h.sheets.map(({ segs, jpeg }) => ({ segs, jpeg })), bytes: h.bytes, at: now });
+    sentTotalBytes += h.bytes;
     if (h.copy) {
-      dropCopy(copies.get(h.versionId));
-      copies.set(h.versionId, h.copy);
+      dropCopy(copies.get(h.versionId)?.file);
+      copies.set(h.versionId, { file: h.copy, at: now });
     }
+    sweepMacLookCache(now);
     held.delete(id);
     // back to the look lane, the try not counted again: it asks the AI from the sheets (worker.ts)
     defer(db, id, 0, undefined, "jobs", h.claim);

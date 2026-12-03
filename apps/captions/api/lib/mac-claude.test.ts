@@ -274,7 +274,21 @@ describe("Claude on the Mac", () => {
       vi.useRealTimers();
     }
   });
+
+  it("drops an aborted /wait immediately so the next request reaches a live waiter", async () => {
+    const ac = new AbortController();
+    const deadWait = macClaudeApp.request("/wait", { method: "POST", signal: ac.signal });
+    const liveWait = post("/wait");
+    ac.abort();
+    await deadWait;
+    const answer = streamMacClaude("sys", "alive", undefined, () => {});
+    const req = (await (await liveWait).json()) as { id: string; user: string };
+    expect(req.user).toBe("alive");
+    await post(`/${req.id}/done`, { text: "ok" });
+    expect(await answer).toBe("ok");
+  });
 });
+
 
 describe("usage per workspace", () => {
   const since = () => Date.now() - 3_600_000;

@@ -146,8 +146,12 @@ function parseWav(
   while (off + 8 <= buf.length) {
     const id = v.getUint32(off, false);
     const size = v.getUint32(off + 4, true);
-    if (id === 0x666d5420 && size >= 16)
-      sampleRate = v.getUint32(off + 12, true); // "fmt "
+    if (id === 0x666d7420 && size >= 16) {
+      if (off + 16 > buf.length) return null;
+      const sr = v.getUint32(off + 12, true); // "fmt "
+      if (sr < 4000 || sr > 192000) return null;
+      sampleRate = sr;
+    }
     if (id === 0x64617461) {
       // "data"
       const start = off + 8;
@@ -367,6 +371,7 @@ export async function transcribeWav(
     const stepS = CHUNK_S - OVERLAP_S;
     const stepBytes = Math.floor(stepS * bytesPerSec) & ~1;
     const chunkBytes = Math.ceil(CHUNK_S * bytesPerSec) & ~1;
+    if (stepBytes <= 0) return { error: "Invalid audio format", reason: "other" };
     const chunks: { offsetS: number; pcm: Uint8Array }[] = [];
     for (let off = 0; off < wav.pcm.length; off += stepBytes) {
       chunks.push({
@@ -408,6 +413,44 @@ export async function transcribeWav(
   return { words, language };
 }
 
+/** Max audio upload to /api/transcribe (~50 min of 16 kHz mono WAV). */
+const TRANSCRIBE_MAX_BYTES = 100 * 1024 * 1024;
+
+/** Reads a request body up to `max` bytes, aborting early on chunked bodies that exceed the cap. */
+async function readCapped(c: Context, max: number): Promise<Uint8Array | "too_large"> {
+  if (Number(c.req.header("content-length") ?? 0) > max) return "too_large";
+  const body = c.req.raw.body;
+  if (!body) {
+    const buf = new Uint8Array(await c.req.arrayBuffer());
+    return buf.byteLength > max ? "too_large" : buf;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => {});
+        return "too_large";
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out;
+}
+
 transcribeApp.post("/", async (c) => {
   const user = c.get("user");
   // the page says which project it transcribes for: one the server is captioning by itself (captions-job.ts, whose
@@ -420,8 +463,10 @@ transcribeApp.post("/", async (c) => {
   const pc = captionsComputer(user, languages);
   const accessError = pc ? null : cloudTranscribeBlock(user);
   if (accessError) return mayUseCloud(user) ? speechFail(c, "missing-key", "deepgram") : c.json({ error: accessError, code: "CLOUD_LOCKED" }, 403);
-  const audio = await c.req.arrayBuffer();
-  if (!audio.byteLength) return c.json({ error: "No audio" }, 400);
+  const audioBytes = await readCapped(c, TRANSCRIBE_MAX_BYTES);
+  if (audioBytes === "too_large") return c.json({ error: "That audio is too large" }, 413);
+  if (!audioBytes.byteLength) return c.json({ error: "No audio" }, 400);
+  const audio = audioBytes.buffer.slice(audioBytes.byteOffset, audioBytes.byteOffset + audioBytes.byteLength) as ArrayBuffer;
   // on their own computers; when those can't, their Deepgram key, else the page's own model (USE_BROWSER), said quietly
   let note: string | undefined;
   if (pc) {
@@ -455,10 +500,9 @@ const MIC_MAX_BYTES = 10 * 1024 * 1024;
 
 /** A short recording in the request body into a scratch file (the mic's and the live words'), or the answer refusing it. */
 export async function micUpload(c: Context, max: number): Promise<{ src: string; scratch: string } | Response> {
-  if (Number(c.req.header("content-length") ?? 0) > max) return c.json({ error: "That recording is too long" }, 413);
-  const audio = new Uint8Array(await c.req.arrayBuffer());
+  const audio = await readCapped(c, max);
+  if (audio === "too_large") return c.json({ error: "That recording is too long" }, 413);
   if (!audio.byteLength) return c.json({ error: "No audio" }, 400);
-  if (audio.byteLength > max) return c.json({ error: "That recording is too long" }, 413);
   const scratch = path.join(env.dataDir, "library", "scratch");
   await mkdir(scratch, { recursive: true });
   const src = path.join(scratch, `mic-${randomUUID()}`);

@@ -127,7 +127,47 @@ describe("a long run of tasks a computer can't take", () => {
     expect(await claim(["test-picky"])).toMatchObject({ task: { kind: "test-picky" }, input: { mine: true } });
     expect(taskFor("test-picky", "away-0")?.state).toBe("queued"); // the others wait on, untouched
   });
+
+  it("fences stale claims: an older worker's upload, done, and fail are rejected with 410 after lease re-claim", async () => {
+    writeServerWork({ on: false });
+    await startTask("test-upper", "fence", "tiny", null, { word: "v2" });
+    const first = await claim(["test-upper"]);
+    expect(first).toBeDefined();
+    // Simulate lease expiry so a second claim acquires the task with a fresh claim_id
+    const { libraryDb } = await import("../library/db");
+    libraryDb().prepare("UPDATE computer_tasks SET lease_until = 1 WHERE id = ?").run(first!.task.id);
+    await taskTick();
+    libraryDb().prepare("UPDATE computer_tasks SET run_after = 0 WHERE id = ?").run(first!.task.id);
+    const second = await claim(["test-upper"]);
+    expect(second).toBeDefined();
+    expect(second!.task.id).toBe(first!.task.id);
+    expect(second!.task.claim).not.toBe(first!.task.claim);
+
+    const staleHeaders = { authorization: `Bearer ${pc.token}`, "x-ct-claim": first!.task.claim };
+    const putStale = await app.request(`/api/devices/relay/work/task/${first!.task.id}/file?name=out.txt`, {
+      method: "PUT",
+      headers: staleHeaders,
+      body: "STALE",
+    });
+    expect(putStale.status).toBe(410);
+    const failStale = await app.request(`/api/devices/relay/work/task/${first!.task.id}/fail`, {
+      method: "POST",
+      headers: { ...staleHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ error: "stale crash", wait: true }),
+    });
+    expect(failStale.status).toBe(410);
+    const doneStale = await app.request(`/api/devices/relay/work/task/${first!.task.id}/done`, {
+      method: "POST",
+      headers: { ...staleHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ result: { where: "stale" } }),
+    });
+    expect(doneStale.status).toBe(410);
+    // The current holder still completes cleanly
+    expect(await runTaskJob(second!, c, o)).toBe("done");
+    expect(applied.at(-1)).toEqual({ ref: "fence", text: "v2 TINY ACROBATICS", where: "computer" });
+  });
 });
+
 
 describe("an input's file on this computer", () => {
   it("is used where the task names it, and with its size given only while the file there is still that size", () => {

@@ -629,18 +629,31 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (queued) return c.json(packFor(claim(queued), keeps));
     if (step) return c.json(step);
     const got = await new Promise<Req | DeviceHint | null>((resolve) => {
+      const signal = c.req.raw?.signal;
+      if (signal?.aborted) {
+        resolve(null);
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        waiters = waiters.filter((x) => x !== w);
+        resolve(null);
+      };
       const w = {
         device,
         ...(("editor" in b || "work" in b) && editorWaits ? { step: () => editorWaits(device, b.editor, b.work) } : {}),
         fn: (r: Req | DeviceHint | null) => {
           clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
           resolve(r);
         },
       };
       const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
         waiters = waiters.filter((x) => x !== w);
         resolve(null);
       }, 25_000);
+      signal?.addEventListener("abort", onAbort, { once: true });
       waiters.push(w);
     });
     return !got ? c.body(null, 204) : "id" in got ? c.json(packFor(got as Req, keeps)) : c.json(got);

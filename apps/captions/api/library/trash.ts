@@ -7,6 +7,7 @@ import { sweepPlayCopies } from "../lib/play-copies";
 import { dropMacFrames } from "./on-mac";
 import { assetsCopiesLack, copiesNotice } from "./copies";
 import { dropPulls } from "./held";
+import { dropMacLook } from "./mac-look";
 
 /**
  * The library's trash: an asset stays in it until the library's owner empties it (Empty trash), never for its age
@@ -19,6 +20,7 @@ const DAY = 86_400_000;
 const HOUR = 3_600_000;
 /** Finals pieces stay in the trash this long (owner default, 2026-11-08). */
 const PIECE_TRASH_DAYS = 5;
+const BATCH = 500;
 
 /**
  * A Review video (api/review.ts toLibrary: same id), live or in Review's trash. Review owns its versions and its trash
@@ -54,11 +56,12 @@ export const showHidden = (assetId: string) =>
 export function setTrashedAt(assetId: string, at: number | null): void {
   // into the trash or back out: no longer only hidden (report.ts, Folders left out)
   libraryDb().prepare("UPDATE assets SET trashed_at = ?, left_hidden_at = NULL, left_hidden_on = NULL, left_trashed_from = NULL WHERE id = ?").run(at, assetId);
-  // a trashed Final's playback copy and any pending stored-original blur pull go at once
+  // a trashed Final's playback copy, pending stored-original blur pull, and Mac look cache go at once
   if (at !== null) {
-    const versions = libraryDb().prepare("SELECT id FROM asset_versions WHERE asset_id = ?").all(assetId) as { id: string }[];
-    dropPulls(versions.map((v) => v.id));
-    void sweepPlayCopies(versions.map((v) => `library/${v.id}/`)).catch((e) => console.error("[library] playback copies:", e));
+    const versionIds = (libraryDb().prepare("SELECT id FROM asset_versions WHERE asset_id = ?").all(assetId) as { id: string }[]).map((v) => v.id);
+    dropPulls(versionIds);
+    dropMacLook(versionIds);
+    void sweepPlayCopies(versionIds.map((id) => `library/${id}/`)).catch((e) => console.error("[library] playback copies:", e));
   }
 }
 
@@ -81,8 +84,7 @@ export async function emptyTrash(libraryId: string): Promise<number> {
     .filter((id) => !inReview(id))
     // an original a copy still lacks stays until it has it (copies.ts); Stop copying lets it go
     .filter((id, _, all) => !(lacking ??= assetsCopiesLack(all)).has(id));
-  // ponytail: 500 at a time keeps the IN lists short
-  for (let i = 0; i < assets.length; i += 500) await deleteAssets(assets.slice(i, i + 500));
+  await deleteAssets(assets);
   return assets.length;
 }
 
@@ -102,7 +104,41 @@ export async function purgeTrashedPieces(now = Date.now()): Promise<number> {
 }
 
 /** The tables that hold a version's own rows, by version_id. */
-const VERSION_TABLES = ["derivatives", "descriptions", "transcripts", "embeddings", "pictures", "search_segments", "stretches", "search_stretches", "stretch_notes", "timelines", "search_timeline", "jobs", "version_places", "copy_sends"];
+const VERSION_TABLES = ["derivatives", "descriptions", "transcripts", "embeddings", "pictures", "search_segments", "stretches", "search_stretches", "stretch_notes", "timelines", "search_timeline", "jobs", "version_places", "copy_sends", "copy_files"];
+
+function collectVersionKeys(d: ReturnType<typeof libraryDb>, versions: string[]): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < versions.length; i += BATCH) {
+    const chunk = versions.slice(i, i + BATCH);
+    const V = inList(chunk.length);
+    for (const r of d.prepare(`SELECT source_key AS k FROM asset_versions WHERE id IN (${V})`).all(...chunk) as { k: string }[]) keys.push(r.k);
+    for (const r of d.prepare(`SELECT storage_key AS k FROM derivatives WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...chunk) as { k: string }[]) keys.push(r.k);
+    // an original a computer sent for the copies (copies.ts)
+    for (const r of d.prepare(`SELECT storage_key AS k FROM copy_sends WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...chunk) as { k: string }[]) keys.push(r.k);
+  }
+  return keys;
+}
+
+function deleteVersionDependents(d: ReturnType<typeof libraryDb>, versions: string[]): void {
+  for (let i = 0; i < versions.length; i += BATCH) {
+    const chunk = versions.slice(i, i + BATCH);
+    const V = inList(chunk.length);
+    for (const t of VERSION_TABLES) d.prepare(`DELETE FROM ${t} WHERE version_id IN (${V})`).run(...chunk);
+    d.prepare(`DELETE FROM derived_from WHERE version_id IN (${V}) OR source_version_id IN (${V})`).run(...chunk, ...chunk);
+    d.prepare(`DELETE FROM shares WHERE target_kind = 'version' AND target_id IN (${V})`).run(...chunk);
+  }
+}
+
+async function cleanupVersionFiles(versions: string[], keys: string[]): Promise<void> {
+  // ponytail: files outlive their rows if the process dies here (orphans, no harm), and empty v/<id>/ folders stay;
+  // a sweep of unreferenced keys if the disk ever needs it
+  // a file indexed on a Mac (on-mac.ts) has no blob here: "mac:<id>" names nothing to delete, and its stills go
+  for (const k of keys) if (!k.startsWith("mac:")) await blobs.delete(k).catch((e) => console.error("[library] purge:", k, e));
+  for (const k of keys) if (k.startsWith("mac:")) await dropMacFrames(k.slice(4));
+  dropMacLook(versions);
+  await (await import("./held")).dropHeld(versions); // a file held for its blur goes with its clip
+  await sweepPlayCopies(versions.map((v) => `library/${v}/`)).catch((e) => console.error("[library] playback copies:", e));
+}
 
 /**
  * Deletes versions for good, their clips kept: each version's rows and what the server keeps of it. A file on a Mac stays
@@ -111,69 +147,47 @@ const VERSION_TABLES = ["derivatives", "descriptions", "transcripts", "embedding
 export async function deleteVersions(versions: string[]): Promise<void> {
   if (!versions.length) return;
   const d = libraryDb();
-  const V = inList(versions.length);
-  const keys = [
-    ...(d.prepare(`SELECT source_key AS k FROM asset_versions WHERE id IN (${V})`).all(...versions) as { k: string }[]),
-    ...(d.prepare(`SELECT storage_key AS k FROM derivatives WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...versions) as { k: string }[]),
-    ...(d.prepare(`SELECT storage_key AS k FROM copy_sends WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...versions) as { k: string }[]),
-  ].map((r) => r.k);
+  const keys = collectVersionKeys(d, versions);
   d.exec("BEGIN");
   try {
-    for (const t of VERSION_TABLES) d.prepare(`DELETE FROM ${t} WHERE version_id IN (${V})`).run(...versions);
-    d.prepare(`DELETE FROM derived_from WHERE version_id IN (${V}) OR source_version_id IN (${V})`).run(...versions, ...versions);
-    d.prepare(`DELETE FROM shares WHERE target_kind = 'version' AND target_id IN (${V})`).run(...versions);
-    d.prepare(`DELETE FROM asset_versions WHERE id IN (${V})`).run(...versions);
+    deleteVersionDependents(d, versions);
+    for (let i = 0; i < versions.length; i += BATCH) {
+      const chunk = versions.slice(i, i + BATCH);
+      d.prepare(`DELETE FROM asset_versions WHERE id IN (${inList(chunk.length)})`).run(...chunk);
+    }
     d.exec("COMMIT");
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
   }
-  for (const k of keys) if (!k.startsWith("mac:")) await blobs.delete(k).catch((e) => console.error("[library] purge:", k, e));
-  for (const k of keys) if (k.startsWith("mac:")) await dropMacFrames(k.slice(4));
-  await (await import("./held")).dropHeld(versions); // a file held for its blur goes with its clip
-  await sweepPlayCopies(versions.map((v) => `library/${v}/`)).catch((e) => console.error("[library] playback copies:", e));
+  await cleanupVersionFiles(versions, keys);
 }
 
 /** Deletes assets for good: every version, derivative, share and file. Review uses it when one of its videos is gone. */
 export async function deleteAssets(assets: string[]): Promise<void> {
   if (!assets.length) return;
   const d = libraryDb();
-  const A = inList(assets.length);
-  const versions = (d.prepare(`SELECT id FROM asset_versions WHERE asset_id IN (${A})`).all(...assets) as { id: string }[]).map((v) => v.id);
-  const V = inList(versions.length);
-  const keys = versions.length
-    ? [
-        ...(d.prepare(`SELECT source_key AS k FROM asset_versions WHERE id IN (${V})`).all(...versions) as { k: string }[]),
-        ...(d.prepare(`SELECT storage_key AS k FROM derivatives WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...versions) as { k: string }[]),
-        // an original a computer sent for the copies (copies.ts)
-        ...(d.prepare(`SELECT storage_key AS k FROM copy_sends WHERE storage_key IS NOT NULL AND version_id IN (${V})`).all(...versions) as { k: string }[]),
-      ].map((r) => r.k)
-    : [];
-  d.exec("BEGIN");
-  try {
-    if (versions.length) {
-      for (const t of VERSION_TABLES) {
-        d.prepare(`DELETE FROM ${t} WHERE version_id IN (${V})`).run(...versions);
+  for (let i = 0; i < assets.length; i += BATCH) {
+    const chunk = assets.slice(i, i + BATCH);
+    const A = inList(chunk.length);
+    const versions = (d.prepare(`SELECT id FROM asset_versions WHERE asset_id IN (${A})`).all(...chunk) as { id: string }[]).map((v) => v.id);
+    const keys = versions.length ? collectVersionKeys(d, versions) : [];
+    d.exec("BEGIN");
+    try {
+      if (versions.length) deleteVersionDependents(d, versions);
+      for (const t of ["collection_items", "asset_tags", "asset_sources", "tag_rejections", "search_assets"]) {
+        d.prepare(`DELETE FROM ${t} WHERE asset_id IN (${A})`).run(...chunk);
       }
-      d.prepare(`DELETE FROM derived_from WHERE version_id IN (${V}) OR source_version_id IN (${V})`).run(...versions, ...versions);
-      d.prepare(`DELETE FROM shares WHERE target_kind = 'version' AND target_id IN (${V})`).run(...versions);
+      d.prepare(`DELETE FROM shares WHERE target_kind = 'asset' AND target_id IN (${A})`).run(...chunk);
+      d.prepare(`DELETE FROM asset_versions WHERE asset_id IN (${A})`).run(...chunk);
+      d.prepare(`DELETE FROM assets WHERE id IN (${A})`).run(...chunk);
+      d.exec("COMMIT");
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
     }
-    for (const t of ["collection_items", "asset_tags", "search_assets"]) d.prepare(`DELETE FROM ${t} WHERE asset_id IN (${A})`).run(...assets);
-    d.prepare(`DELETE FROM shares WHERE target_kind = 'asset' AND target_id IN (${A})`).run(...assets);
-    d.prepare(`DELETE FROM asset_versions WHERE asset_id IN (${A})`).run(...assets);
-    d.prepare(`DELETE FROM assets WHERE id IN (${A})`).run(...assets);
-    d.exec("COMMIT");
-  } catch (e) {
-    d.exec("ROLLBACK");
-    throw e;
+    await cleanupVersionFiles(versions, keys);
   }
-  // ponytail: files outlive their rows if the process dies here (orphans, no harm), and empty v/<id>/ folders stay;
-  // a sweep of unreferenced keys if the disk ever needs it
-  // a file indexed on a Mac (on-mac.ts) has no blob here: "mac:<id>" names nothing to delete, and its stills go
-  for (const k of keys) if (!k.startsWith("mac:")) await blobs.delete(k).catch((e) => console.error("[library] purge:", k, e));
-  for (const k of keys) if (k.startsWith("mac:")) await dropMacFrames(k.slice(4));
-  await (await import("./held")).dropHeld(versions); // a file held for its blur goes with its clip
-  await sweepPlayCopies(versions.map((v) => `library/${v}/`)).catch((e) => console.error("[library] playback copies:", e));
 }
 
 /**
@@ -185,20 +199,24 @@ export async function deleteLibrary(id: string): Promise<void> {
   const d = libraryDb();
   await deleteAssets((d.prepare("SELECT id FROM assets WHERE library_id = ?").all(id) as { id: string }[]).map((a) => a.id));
   const covers = (d.prepare("SELECT cover_key AS k FROM pieces WHERE library_id = ? AND cover_key IS NOT NULL").all(id) as { k: string }[]).map((r) => r.k);
+  // Delete remote cover blobs before removing the library row (remote storage backends resolve credentials/config from libraries)
+  for (const k of covers) await blobs.delete(k).catch((e) => console.error("[library] library delete:", k, e));
   const folders = "SELECT id FROM collections WHERE library_id = ?";
   d.exec("BEGIN");
   try {
     d.prepare("DELETE FROM pieces WHERE library_id = ?").run(id); // their items and postings cascade
     for (const t of ["folder_out", "collection_items", "library_grants"]) d.prepare(`DELETE FROM ${t} WHERE collection_id IN (${folders})`).run(id);
     d.prepare("UPDATE collections SET parent_id = NULL WHERE library_id = ?").run(id);
-    for (const t of ["collections", "shares", "uploads", "jobs", "watch_seen", "usage_daily"]) d.prepare(`DELETE FROM ${t} WHERE library_id = ?`).run(id);
+    d.prepare("DELETE FROM copy_files WHERE copy_id IN (SELECT id FROM library_copies WHERE library_id = ?)").run(id);
+    for (const t of ["collections", "shares", "uploads", "jobs", "watch_seen", "usage_daily", "library_copies", "library_moves", "tag_notes"]) {
+      d.prepare(`DELETE FROM ${t} WHERE library_id = ?`).run(id);
+    }
     d.prepare("DELETE FROM libraries WHERE id = ?").run(id);
     d.exec("COMMIT");
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
   }
-  for (const k of covers) await blobs.delete(k).catch((e) => console.error("[library] library delete:", k, e));
   // what is left of its files on this server (empty folders, stills); fs.rm unlinks a link, never what it points to
   await rm(path.join(env.dataDir, "library", "blobs", "libraries", id), { recursive: true, force: true });
 }

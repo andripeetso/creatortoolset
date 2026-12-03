@@ -108,7 +108,9 @@ const db = () => {
       id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ref TEXT NOT NULL, actor TEXT NOT NULL, workspace TEXT,
       input TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, run_after INTEGER NOT NULL DEFAULT 0,
       lease_until INTEGER, held_by TEXT, claim_id TEXT, error TEXT, line TEXT, created_at INTEGER NOT NULL, done_at INTEGER,
-      UNIQUE (kind, ref))`);
+      UNIQUE (kind, ref));
+      CREATE INDEX IF NOT EXISTS computer_tasks_state_kind ON computer_tasks(state, kind, run_after);
+      CREATE INDEX IF NOT EXISTS computer_tasks_state_lease ON computer_tasks(state, lease_until);`);
     made = true;
   }
   return d;
@@ -206,19 +208,19 @@ function claimHere(id: number, now: number): TaskRow | undefined {
   return rowOf(
     db()
       .prepare(
-        `UPDATE computer_tasks SET state = 'running', held_by = 'server', claim_id = NULL, lease_until = ?, attempts = attempts + 1, line = NULL
+        `UPDATE computer_tasks SET state = 'running', held_by = 'server', claim_id = ?, lease_until = ?, attempts = attempts + 1, line = NULL
          WHERE id = ? AND state = 'queued' RETURNING *`,
       )
-      .get(now + LEASE_MS, id) as Raw | undefined,
+      .get(randomUUID(), now + LEASE_MS, id) as Raw | undefined,
   );
 }
 
-const incoming = (id: number) => path.join(env.dataDir, "tasks", String(id));
+const incoming = (id: number, claimId: string | null) => path.join(env.dataDir, "tasks", `${id}-${claimId || "server"}`);
 
 /** The server runs task `t` itself (it holds it): the kind's run, then its apply. A throw fails the try and is thrown on. */
 async function runOnServer(t: TaskRow): Promise<unknown> {
   const def = kinds.get(t.kind)!;
-  const dir = incoming(t.id);
+  const dir = incoming(t.id, t.claim_id);
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
   const ac = new AbortController();
@@ -237,11 +239,14 @@ async function runOnServer(t: TaskRow): Promise<unknown> {
         if (!fn) throw new Error(`No call ${name}`);
         return fn(t, body);
       },
-      beat: () => void db().prepare("UPDATE computer_tasks SET lease_until = ? WHERE id = ? AND held_by = 'server'").run(Date.now() + LEASE_MS, t.id),
+      beat: () =>
+        void db()
+          .prepare("UPDATE computer_tasks SET lease_until = ? WHERE id = ? AND held_by = 'server' AND claim_id IS ? AND state = 'running'")
+          .run(Date.now() + LEASE_MS, t.id, t.claim_id),
     });
     const files = Object.fromEntries((out.files ?? []).map((n) => [n, path.join(dir, n)]));
     await def.apply(t, out.result, files);
-    finish(t.id, "server");
+    finish(t.id, "server", t.claim_id);
     return out.result;
   } catch (e) {
     fail(t, e instanceof Error ? e.message : String(e), true);
@@ -251,8 +256,10 @@ async function runOnServer(t: TaskRow): Promise<unknown> {
   }
 }
 
-const finish = (id: number, holder: string) =>
-  db().prepare("UPDATE computer_tasks SET state = 'done', lease_until = NULL, error = NULL, line = NULL, done_at = ? WHERE id = ? AND held_by = ? AND state = 'running'").run(Date.now(), id, holder);
+const finish = (id: number, holder: string, claimId: string | null) =>
+  db()
+    .prepare("UPDATE computer_tasks SET state = 'done', lease_until = NULL, error = NULL, line = NULL, done_at = ? WHERE id = ? AND held_by = ? AND claim_id IS ? AND state = 'running'")
+    .run(Date.now(), id, holder, claimId);
 
 /** Thrown by a run that can't go on yet and must not use up a try (the Media folder's drive isn't connected): the task
  *  waits WAIT_MS and is offered again, until its kind's ttlMs. */
@@ -265,9 +272,9 @@ function fail(t: TaskRow, error: string, final = false): void {
   const changed = db()
     .prepare(
       `UPDATE computer_tasks SET state = ?, error = ?, lease_until = NULL, held_by = NULL, claim_id = NULL, run_after = ?
-       WHERE id = ? AND state = 'running'`,
+       WHERE id = ? AND state = 'running' AND held_by IS ? AND claim_id IS ?`,
     )
-    .run(last ? "failed" : "queued", error.slice(0, 500), last ? 0 : Date.now() + BACKOFF_MS * t.attempts, t.id).changes;
+    .run(last ? "failed" : "queued", error.slice(0, 500), last ? 0 : Date.now() + BACKOFF_MS * t.attempts, t.id, t.held_by, t.claim_id).changes;
   if (changed && last) kinds.get(t.kind)?.failed?.(t, error.slice(0, 500));
 }
 
@@ -317,6 +324,8 @@ function expire(now: number): void {
   for (const r of gone) fail(rowOf(r)!, "The computer stopped while it ran this");
 }
 
+const MAX_DONE_HISTORY = 2000;
+
 /**
  * The server's own pass, every 20 s (boot.ts): holds that expired are tried again, and a queued task the server may now
  * run (its video work was switched on, and no computer can take it) is run here, one at a time.
@@ -327,6 +336,9 @@ export async function taskTick(now = Date.now()): Promise<void> {
   ticking = true;
   try {
     expire(now);
+    db()
+      .prepare("DELETE FROM computer_tasks WHERE state = 'done' AND id NOT IN (SELECT id FROM computer_tasks WHERE state = 'done' ORDER BY id DESC LIMIT ?)")
+      .run(MAX_DONE_HISTORY);
     for (const t of queuedTasks("run_after <= ?", [now])) {
       if (!kinds.has(t.kind)) continue;
       const waits = kinds.get(t.kind)!.ttlMs;
@@ -387,10 +399,10 @@ taskWorkApp.post("/:id/beat", async (c) => {
   const t = held(c, d);
   if (!t) return c.json({ ok: false });
   const b = (await c.req.json().catch(() => null)) as { line?: unknown } | null;
-  db()
-    .prepare("UPDATE computer_tasks SET lease_until = ?, line = ? WHERE id = ? AND state = 'running'")
-    .run(Date.now() + LEASE_MS, typeof b?.line === "string" ? b.line.slice(0, 200) : null, t.id);
-  return c.json({ ok: true });
+  const changed = db()
+    .prepare("UPDATE computer_tasks SET lease_until = ?, line = ? WHERE id = ? AND held_by = ? AND claim_id IS ? AND state = 'running'")
+    .run(Date.now() + LEASE_MS, typeof b?.line === "string" ? b.line.slice(0, 200) : null, t.id, d.id, t.claim_id).changes;
+  return c.json({ ok: changed > 0 });
 });
 
 /** An input file the task names, for a computer that lacks it: only what the kind's serve gives, only while held. */
@@ -428,8 +440,14 @@ taskWorkApp.put("/:id/file", async (c) => {
   const name = c.req.query("name") ?? "";
   const body = c.req.raw.body;
   if (!NAME.test(name) || !body) return c.json({ error: "A file name and its bytes" }, 400);
-  await mkdir(incoming(t.id), { recursive: true });
-  await pipeline(Readable.fromWeb(body as never), capped(FILE_MAX), createWriteStream(path.join(incoming(t.id), `out-${name}`)));
+  const dir = incoming(t.id, t.claim_id);
+  const dest = path.join(dir, `out-${name}`);
+  await mkdir(dir, { recursive: true });
+  await pipeline(Readable.fromWeb(body as never), capped(FILE_MAX), createWriteStream(dest));
+  if (!held(c, d)) {
+    await rm(dir, { recursive: true, force: true });
+    return GONE(c);
+  }
   return c.json({ ok: true });
 });
 
@@ -440,7 +458,7 @@ taskWorkApp.post("/:id/done", async (c) => {
   if (!t) return GONE(c);
   const b = (await c.req.json().catch(() => null)) as { result?: unknown; files?: unknown } | null;
   const names = Array.isArray(b?.files) ? b.files.filter((n): n is string => typeof n === "string" && NAME.test(n)) : [];
-  const dir = incoming(t.id);
+  const dir = incoming(t.id, t.claim_id);
   const files: Record<string, string> = {};
   for (const n of names) {
     const p = path.join(dir, `out-${n}`);
@@ -452,8 +470,10 @@ taskWorkApp.post("/:id/done", async (c) => {
     files[n] = p;
   }
   try {
+    if (!held(c, d)) return GONE(c);
     await kinds.get(t.kind)!.apply(t, b?.result ?? null, files);
-    finish(t.id, d.id);
+    const done = finish(t.id, d.id, t.claim_id);
+    if (!done.changes) return GONE(c);
     return c.json({ ok: true });
   } catch (e) {
     fail(t, e instanceof Error ? e.message : String(e));
@@ -469,14 +489,19 @@ taskWorkApp.post("/:id/fail", async (c) => {
   const t = held(c, d);
   if (!t) return GONE(c);
   const b = (await c.req.json().catch(() => null)) as { error?: unknown; final?: unknown; wait?: unknown } | null;
+  const dir = incoming(t.id, t.claim_id);
   if (b?.wait === true && typeof b.error === "string") {
     // not a try: queued again with the line saying why it waits
-    db().prepare("UPDATE computer_tasks SET state = 'queued', attempts = MAX(attempts - 1, 0), run_after = ?, line = ?, lease_until = NULL, held_by = NULL, claim_id = NULL WHERE id = ? AND state = 'running'").run(Date.now() + WAIT_MS, b.error.slice(0, 500), t.id);
-    await rm(incoming(t.id), { recursive: true, force: true });
+    db()
+      .prepare(
+        "UPDATE computer_tasks SET state = 'queued', attempts = MAX(attempts - 1, 0), run_after = ?, line = ?, lease_until = NULL, held_by = NULL, claim_id = NULL WHERE id = ? AND held_by = ? AND claim_id IS ? AND state = 'running'",
+      )
+      .run(Date.now() + WAIT_MS, b.error.slice(0, 500), t.id, d.id, t.claim_id);
+    await rm(dir, { recursive: true, force: true });
     return c.json({ ok: true });
   }
   fail(t, typeof b?.error === "string" && b.error ? b.error : "Your computer could not run this", b?.final === true);
-  await rm(incoming(t.id), { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true });
   return c.json({ ok: true });
 });
 

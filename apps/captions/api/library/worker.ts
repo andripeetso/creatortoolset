@@ -155,12 +155,12 @@ export function nextJob(db: ReturnType<typeof libraryDb>, now: number, kinds: re
   // pictures) before the other slow steps: never before another clip's picture
   const row = db
     .prepare(
-      `SELECT id FROM jobs j WHERE state = 'queued' AND run_after <= ? AND kind IN (${marks(kinds)}) AND id NOT IN (${marks(skip)}) AND ${NOT_TRASHED}
+      `SELECT id FROM jobs j WHERE state = 'queued' AND run_after <= ? AND kind IN (${marks(kinds)}) ${skip.length ? "AND id NOT IN (SELECT value FROM json_each(?))" : ""} AND ${NOT_TRASHED}
          AND (kind IN (${marks(PICTURES)}) OR library_id NOT IN (${marks(held)}))
          AND NOT (kind = 'describe' AND EXISTS (SELECT 1 FROM jobs t WHERE t.version_id = j.version_id AND t.kind = 'transcribe' AND t.state IN ('queued', 'running')))
        ORDER BY kind IN (${marks(PICTURES)}) DESC, version_id IN (${marks(first)}) DESC, CASE kind ${kinds.map((_, i) => `WHEN ? THEN ${i}`).join(" ")} END, id LIMIT 1`,
     )
-    .get(now, ...kinds, ...skip, ...PICTURES, ...held, ...PICTURES, ...first, ...kinds) as { id: number } | undefined;
+    .get(now, ...kinds, ...(skip.length ? [JSON.stringify(skip)] : []), ...PICTURES, ...held, ...PICTURES, ...first, ...kinds) as { id: number } | undefined;
   return row?.id ?? null;
 }
 
@@ -287,42 +287,45 @@ function leftToComputers(db: ReturnType<typeof libraryDb>, now: number, kinds: r
   const decodes = kinds.filter((k) => DECODES.includes(k));
   const all = [...new Set([...on, ...decodes])];
   if (!all.length) return [];
-  // ponytail: each waiting job placed again per tick; fine to hundreds queued, cache per tick past that
-  const queued = db
-    .prepare(
-      `SELECT j.*, v.source_key FROM jobs j LEFT JOIN asset_versions v ON v.id = j.version_id
-       WHERE j.state = 'queued' AND j.run_after <= ? AND j.kind IN (${marks(all)}) ORDER BY j.id LIMIT 500`,
-    )
-    .all(now, ...all) as unknown as (JobRow & { source_key: string | null })[];
   const out: number[] = [];
   const world = placesHangOn();
   if (world !== placedFor) {
     placed.clear();
     placedFor = world;
   }
-  for (const j of queued) {
-    // by id, kind and clip: an id SQLite gives again after a delete is another job
-    const key = `${j.id}:${j.kind}:${j.version_id}`;
-    const known = placed.get(key);
-    if (known && now - known.at < PLACE_MS) {
-      if (known.how) out.push(j.id);
-      continue;
+  const stmt = db.prepare(
+    `SELECT j.*, v.source_key FROM jobs j LEFT JOIN asset_versions v ON v.id = j.version_id
+     WHERE j.state = 'queued' AND j.run_after <= ? AND j.kind IN (${marks(all)}) AND j.id > ? ORDER BY j.id LIMIT 500`,
+  );
+  for (let after = 0; ; ) {
+    const queued = stmt.all(now, ...all, after) as unknown as (JobRow & { source_key: string | null })[];
+    if (!queued.length) break;
+    for (const j of queued) {
+      // by id, kind and clip: an id SQLite gives again after a delete is another job
+      const key = `${j.id}:${j.kind}:${j.version_id}`;
+      const known = placed.get(key);
+      if (known && now - known.at < PLACE_MS) {
+        if (known.how) out.push(j.id);
+        continue;
+      }
+      const how = (on.includes(j.kind) || decodes.includes(j.kind)) && leftHere(j);
+      placed.set(key, { how, at: now });
+      if (how === "computer") {
+        // a computer can take it now: its old "waits for" line goes, or the Activity counts it as away until a claim
+        if (isAwayLine(j.error))
+          db.prepare("UPDATE jobs SET error = NULL WHERE id = ?").run(j.id);
+        out.push(j.id);
+      }
+      // a team proxy of a file only a computer has waits for that computer whatever the switch: this server has no bytes to read
+      else if (how === "wait") {
+        out.push(j.id);
+        // which computers can read its folder, when that says more than "one of your computers" (library-package.ts libraryWaitLine)
+        const line = leaveToComputers.kinds.includes(j.kind) ? (leaveToComputers.line?.(j) ?? WAITS_FOR_COMPUTER) : WAITS_FOR_SERVER;
+        if (j.error !== line) db.prepare("UPDATE jobs SET error = ? WHERE id = ?").run(line, j.id);
+      }
     }
-    const how = (on.includes(j.kind) || decodes.includes(j.kind)) && leftHere(j);
-    placed.set(key, { how, at: now });
-    if (how === "computer") {
-      // a computer can take it now: its old "waits for" line goes, or the Activity counts it as away until a claim
-      if (isAwayLine(j.error))
-        db.prepare("UPDATE jobs SET error = NULL WHERE id = ?").run(j.id);
-      out.push(j.id);
-    }
-    // a team proxy of a file only a computer has waits for that computer whatever the switch: this server has no bytes to read
-    else if (how === "wait") {
-      out.push(j.id);
-      // which computers can read its folder, when that says more than "one of your computers" (library-package.ts libraryWaitLine)
-      const line = leaveToComputers.kinds.includes(j.kind) ? (leaveToComputers.line?.(j) ?? WAITS_FOR_COMPUTER) : WAITS_FOR_SERVER;
-      if (j.error !== line) db.prepare("UPDATE jobs SET error = ? WHERE id = ?").run(line, j.id);
-    }
+    if (queued.length < 500) break;
+    after = queued.at(-1)!.id;
   }
   // jobs that ran or left the queue: their places go once they are old
   if (placed.size > 5000) for (const [key, p] of placed) if (now - p.at >= PLACE_MS) placed.delete(key);
@@ -830,9 +833,14 @@ async function lookOnMac(db: ReturnType<typeof libraryDb>, v: VersionRow, job: J
   }
   // search by picture reads the same sheets now: they are not kept here (a model that fails leaves them without)
   if (picturesHere(v.library_id, job.actor) && librarySetting(v.library_id, "pictures")) await sheetPictures(db, v.id, sheets).catch((e: unknown) => console.warn("[library] search by picture:", e));
-  await lookFromSheets(db, v.id, job.actor, sheets);
-  // the copy that Mac made for the timeline (timeline.ts), when it was asked for one; dropped once watched
   const copy = takeWatchCopy(v.id);
+  try {
+    await lookFromSheets(db, v.id, job.actor, sheets);
+  } catch (e) {
+    if (copy) await rm(copy, { force: true }).catch(() => {});
+    throw e;
+  }
+  // the copy that Mac made for the timeline (timeline.ts), when it was asked for one; dropped once watched
   // the watch runs beside the look lane (timeline.ts watchAfter): the copy goes when it ends
   if (copy) void watchAfter(db, v.id, async () => copy, job.actor, true).finally(() => rm(copy, { force: true }));
   // asked for and not sent: a Mac app from before timelines (tried again later, timeline.ts RETRY_MS)

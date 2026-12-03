@@ -4,7 +4,7 @@ import { Hono } from "hono";
 import type { AuthVars } from "../auth";
 import { COPY_KIND, type DeviceJob } from "../../contracts/devices";
 import type { CopyItem, LibraryCopy } from "../../contracts/library";
-import { deviceOf, isOnline } from "../lib/devices";
+import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { walkOnMac } from "../lib/folder-list";
 import { wakeEditorPolls } from "../lib/mac-claude";
 import { emitEvent } from "../lib/events";
@@ -106,15 +106,20 @@ const holdersOf = (v: { id: string; mac_device: string | null }, but: string) =>
  * here, a path on it, or (`from`) another of the owner's computers that is online, holds it and is free to send it.
  */
 function nextCopy(c: CopyRow, owner: string, now: number) {
+  const onlineSenders = listDevices((d) => d.owner === owner && d.id !== c.device && isOnline(d.id) && !busy(d.id, now)).map((d) => d.id);
+  const senderMarks = onlineSenders.map(() => "?").join(", ");
+  const remoteReach = onlineSenders.length
+    ? `OR v.mac_device IN (${senderMarks}) OR EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'original' AND p.state <> 'gone' AND p.device IN (${senderMarks}))`
+    : "";
   return firstOf<VersionRow, { v: VersionRow; paths: string[]; from?: string }>(
     `SELECT ${VERSION}, ${HERE} AS here ${WANTED}
        AND NOT EXISTS (SELECT 1 FROM copy_files f WHERE f.copy_id = ? AND f.version_id = v.id AND (f.copied_at IS NOT NULL OR f.tried_at > ?))
-       AND (${HERE} OR ${MAY_REACH} OR v.mac_device IS NOT NULL OR EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'original' AND p.state <> 'gone'))`,
-    [c.library_id, c.id, now - RETRY_MS, c.device, c.device],
+       AND (${HERE} OR ${MAY_REACH} ${remoteReach})`,
+    [c.library_id, c.id, now - RETRY_MS, c.device, c.device, ...onlineSenders, ...onlineSenders],
     (v) => {
       const paths = triesOn(v, c.device, []);
       if (v.here || paths.length) return { v, paths };
-      const from = holdersOf(v, c.device).find((h) => deviceOf(h)?.owner === owner && isOnline(h) && !busy(h, now) && triesOn(v, h, []).length);
+      const from = holdersOf(v, c.device).find((h) => onlineSenders.includes(h) && triesOn(v, h, []).length);
       return from ? { v, paths, from } : null;
     },
   );

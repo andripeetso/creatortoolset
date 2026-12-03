@@ -573,4 +573,20 @@ describe("the lanes' pick", () => {
     expect(plans.length).toBeGreaterThan(0);
     for (const p of plans) expect(p).not.toMatch(/SCAN j(?! USING)/);
   });
+
+  it("paginates leftToComputers beyond 500 queued jobs so job #501+ never runs on the server", async () => {
+    const { leaveToComputers } = await import("./worker");
+    const before = { kinds: leaveToComputers.kinds, test: leaveToComputers.test };
+    leaveToComputers.kinds = ["proxy"];
+    leaveToComputers.test = () => true;
+    try {
+      for (let i = 0; i < 510; i++) enqueueJob(d, "lib_a", `ver_bulk_${i}`, "proxy", null);
+      expect(await tick(Date.now(), ["proxy"])).toBe(false);
+      expect((d.prepare("SELECT COUNT(*) AS n FROM jobs WHERE version_id LIKE 'ver_bulk_%' AND state = 'queued'").get() as { n: number }).n).toBe(510);
+    } finally {
+      Object.assign(leaveToComputers, before);
+      d.prepare("DELETE FROM jobs WHERE version_id LIKE 'ver_bulk_%'").run();
+    }
+  });
 });
+

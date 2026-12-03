@@ -798,4 +798,6 @@ export const MIGRATIONS: string[] = [
   // a file the person kept on their computer at its add (the add sheet's Upload to server unticked, owner 2026-12-01):
   // 'no' sends nothing of it to the server, whatever the library's Upload says (db.ts versionUpload); null follows Upload
   `ALTER TABLE assets ADD COLUMN upload TEXT;`,
+  // copy_files lookups by version_id (trash.ts, copies.ts) scan copy_files without this index
+  `CREATE INDEX IF NOT EXISTS copy_files_version ON copy_files(version_id);`,
 ];

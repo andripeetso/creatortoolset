@@ -97,4 +97,26 @@ describe("POST /api/transcribe/mic: talking to the assistant", () => {
     expect(body).toEqual({ error: "Deepgram rejected the key. Check it in Settings → API keys.", code: "SPEECH", reason: "rejected-key", engine: "deepgram" });
     expect(JSON.stringify(body)).not.toMatch(/INVALID_AUTH|401/);
   });
+
+  it("handles a crafted WAV with sampleRate=0 without hanging, and caps oversized uploads with 413", async () => {
+    vi.stubEnv("DEEPGRAM_API_KEY", "dg-test");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    writeVoicePrefs(LOCAL_USER.username, { languages: ["en"], stt: { per: { mic: null } } });
+    const asked = engines();
+    // Construct a RIFF/WAVE with a valid "fmt " chunk whose sampleRate is 0 and large enough data chunk
+    const { wavWrap, transcribeWav } = await import("./transcribe");
+    const bad = wavWrap(new Uint8Array(4000), 16000);
+    new DataView(bad.buffer, bad.byteOffset, bad.byteLength).setUint32(24, 0, true); // sampleRate = 0
+    const res = await transcribeWav(bad, LOCAL_USER);
+    expect("words" in res).toBe(true);
+    expect(asked.length).toBeGreaterThanOrEqual(1);
+
+    const big = await app.request("/", {
+      method: "POST",
+      headers: { "content-type": "audio/wav", "content-length": String(101 * 1024 * 1024) },
+      body: new Uint8Array(16),
+    });
+    expect(big.status).toBe(413);
+  });
 });
+
