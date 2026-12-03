@@ -357,7 +357,9 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
     if (signal.aborted) return;
     if (!under.has(row.id)) sentences.push(...sentencesOf(words, row.id, sentences.length + 1));
     if (planned) continue; // the cut's loudness and eye line are for cutting around speech
-    await energyOf(row.id, () => measurable(row.id, row.source_key), signal);
+    await energyOf(row.id, () => measurable(row.id, row.source_key), signal).catch((err) => {
+      if (mayHaveAudio(probe) || signal.aborted) throw err;
+    });
     const turned = probe.rotation === 90 || probe.rotation === 270;
     const dims = { w: turned ? probe.height : probe.width, h: turned ? probe.width : probe.height, duration: probe.duration };
     const y = probe.vcodec ? await eyelineOf(row.id, () => measurable(row.id, row.source_key), dims, signal) : null;

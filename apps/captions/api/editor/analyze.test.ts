@@ -353,5 +353,21 @@ describe("AI Editor analyze", () => {
     expect(a.sources).toEqual(["ver_badprobe", "ver_macaudio"]);
     expect(a.pairsV).toBe(2);
     d.prepare("DELETE FROM edit_jobs").run();
+
+    // truly audio-less video file that still has saved transcript words: analyze finishes without crashing in energyOf
+    const silentMp4 = path.join(dir, "silent-only.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1:r=25", "-c:v", "mpeg4", "-an", "-y", silentMp4]);
+    const key = "libraries/lib_a/v/ver_noaudio/source";
+    await blobs.put(key, silentMp4);
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a-ver_noaudio', 'lib_a', 'video', 'Muted video', 'mem-a', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_noaudio', 'a-ver_noaudio', 1, ?, 1, 'sha-noaudio', ?, 'ready', 'mem-a', 0)").run(
+      key,
+      JSON.stringify({ duration: 1, width: 64, height: 64, fps: 25, rotation: 0, format: "mp4", vcodec: "mpeg4", pixFmt: "yuv420p", acodec: "" }),
+    );
+    saveTranscript(d, "ver_noaudio", "deepgram", "en", [], [word("saved", 0, 0.4), word("words.", 0.5, 0.9)]);
+    const muted = await analyze(["ver_noaudio"], Date.now());
+    expect(muted.job()).toMatchObject({ state: "done" });
+    expect(readStep(muted.id, "analysis")!.sentences.map((s) => s.text)).toEqual(["saved words."]);
+    d.prepare("DELETE FROM edit_jobs").run();
   });
 });

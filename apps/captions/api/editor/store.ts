@@ -123,15 +123,14 @@ export async function addFeedback(id: string, notes: EditFeedback[]): Promise<nu
 }
 
 /**
- * Whether an edit's cached analysis.json is stale and must re-run analyze: missing, left a source out as unreadable or
- * silent (which may since have been fixed or transcribed), holds audio-sync pairs from an older sync schema, or was
+ * Whether an edit's cached analysis.json is stale and must re-run analyze: missing, pre-sources legacy analysis (which
+ * may have dropped Mac placeholders or missed added sources), holds audio-sync pairs from an older sync schema, or was
  * built for a different source list.
  */
 export function analysisStale(e: Pick<EditMeta, "sources">, a: StepFiles["analysis"] | null): boolean {
-  if (!a) return true;
-  if (a.notes.some((n) => n.includes("has no sound: left out") || n.includes("could not be read"))) return true;
+  if (!a || !a.sources) return true;
   if (a.pairs && Object.keys(a.pairs).length > 0 && a.pairsV !== PAIRS_VERSION) return true;
-  if (a.sources && (a.sources.length !== e.sources.length || e.sources.some((s, i) => a.sources![i] !== s))) return true;
+  if (a.sources.length !== e.sources.length || e.sources.some((s, i) => a.sources![i] !== s)) return true;
   return false;
 }
 

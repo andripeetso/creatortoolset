@@ -3,7 +3,7 @@ import path from "node:path";
 import { DEFAULT_EYELINE, MOMENT_SHAPES, TRACKS, type EditIntro, type Item, type Line, type Sentence, type Timeline, type TimelineSource, type TrackId, type VersionPlan } from "../../contracts/editor";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { wordsOf, type TimedWord } from "../library/transcribe";
 import { energyOf, sentencesOf } from "./analyze";
 import { CUT, cutTake, type CutSettings } from "./cut";
@@ -273,7 +273,10 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
     sources[id] = sourceOf(id, row.title, probe);
     words[id] = w;
     keyOf[id] = row.source_key;
-    energy[id] = await energyOf(id, () => measurable(id, row.source_key), signal);
+    energy[id] = await energyOf(id, () => measurable(id, row.source_key), signal).catch((err) => {
+      if (mayHaveAudio(probe) || signal.aborted) throw err;
+      return new Float32Array();
+    });
   }
   // the separate mics and second cameras of the takes used: their pictures and sound only, never their words
   const rolls = analysis.rolls ?? {};

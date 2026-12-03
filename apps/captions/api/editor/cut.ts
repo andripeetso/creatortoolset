@@ -184,9 +184,17 @@ const WORD_MARGIN_S = 0.04;
 export function speechPieces(e: Float32Array, a: number, b: number, fps: number, c: CutSettings = CUT, words?: TimedWord[]): [number, number][] {
   const fr = (s: number) => Math.max(1, Math.round(s * fps));
   const loud = (f: number) => (e[f] ?? 0) >= c.threshold;
-  const inRange = words?.filter((w) => ((w.s + w.e) / 2) * fps >= a && ((w.s + w.e) / 2) * fps < b) ?? [];
-  const inWord = (f: number) => inRange.some((w) => f >= Math.floor(w.s * fps) && f < Math.max(Math.floor(w.s * fps) + 1, Math.ceil(w.e * fps)));
-  const voiced = (f: number) => loud(f) || inWord(f);
+  const hasWord = new Uint8Array(Math.max(0, b - a));
+  if (words?.length) {
+    for (const w of words) {
+      const mid = ((w.s + w.e) / 2) * fps;
+      if (mid < a || mid >= b) continue;
+      const lo = Math.max(a, Math.floor(w.s * fps));
+      const hi = Math.min(b, Math.max(Math.floor(w.s * fps) + 1, Math.ceil(w.e * fps)));
+      for (let f = lo; f < hi; f++) hasWord[f - a] = 1;
+    }
+  }
+  const voiced = (f: number) => loud(f) || hasWord[f - a] === 1;
   const wordAt = (frame: number) => {
     if (!words?.length) return undefined;
     const t = frame / fps;
@@ -289,10 +297,11 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
     const next = words[i];
     if (!prev) return Math.max(f(next!.s) - pad, 0);
     if (!next) return f(prev.e) + pad;
-    const [lo, hi] = [f(prev.e), f(next.s)].sort((x, y) => x - y);
-    if (!e.length) return Math.round((lo! + hi!) / 2);
-    const a = stay === "before" ? lo! : lo! - 2;
-    const b = stay === "after" ? hi! : hi! + 2;
+    const end = f(prev.e);
+    const start = f(next.s);
+    if (!e.length) return Math.round((end + start) / 2);
+    const a = stay === "before" ? end : Math.min(end, start) - 2;
+    const b = stay === "after" ? start : Math.max(end, start) + 2;
     return pause(e, a, b, stay === "before" ? 1 : -1, Math.max(1, Math.round(c.minSilenceS * fps)), c.threshold) ?? quietest(e, a, b);
   };
   const head = between(i0, "after");

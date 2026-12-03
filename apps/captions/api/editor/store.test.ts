@@ -97,16 +97,19 @@ describe("chat-picked AI on edits", () => {
 });
 
 describe("analysisStale", () => {
-  it("re-analyzes when analysis is missing, left a clip out, holds unversioned pairs, or sources changed", async () => {
+  it("re-analyzes when analysis is missing, legacy (no sources), holds unversioned pairs, or sources changed, without looping on genuinely silent clips", async () => {
     const { analysisStale } = await import("./store");
     const { PAIRS_VERSION } = await import("./sync");
     const edit = { sources: ["v1", "v2"] };
     expect(analysisStale(edit, null)).toBe(true);
+    // legacy analysis without `sources` re-runs once (fixes pre-fix dropped placeholders or added sources)
     expect(analysisStale(edit, { sentences: [], notes: ["“Clip 0210” has no sound: left out"] })).toBe(true);
-    expect(analysisStale(edit, { sentences: [], notes: ["“Clip 0210” could not be read by the Media Library: left out"] })).toBe(true);
-    expect(analysisStale(edit, { sentences: [], notes: [], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } } })).toBe(true);
-    expect(analysisStale(edit, { sentences: [], notes: [], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } }, pairsV: PAIRS_VERSION })).toBe(false);
-    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1"] })).toBe(true);
-    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1", "v2"], pairsV: PAIRS_VERSION })).toBe(false);
+    expect(analysisStale(edit, { sentences: [], notes: [] })).toBe(true);
+    // current analysis whose sources match does NOT re-run forever just because a genuinely silent/unreadable clip was noted
+    expect(analysisStale(edit, { sentences: [], notes: ["“Silent cutaway” has no sound: left out"], sources: ["v1", "v2"], pairsV: PAIRS_VERSION })).toBe(false);
+    expect(analysisStale(edit, { sentences: [], notes: ["“Bad clip” could not be read by the Media Library: left out"], sources: ["v1", "v2"], pairsV: PAIRS_VERSION })).toBe(false);
+    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1", "v2"], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } } })).toBe(true);
+    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1", "v2"], pairs: { "v1~v2": { offset_s: 0, score: 0.2 } }, pairsV: PAIRS_VERSION })).toBe(false);
+    expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1"], pairsV: PAIRS_VERSION })).toBe(true);
   });
 });

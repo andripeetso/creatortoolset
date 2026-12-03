@@ -233,5 +233,20 @@ describe("AI Editor cut", () => {
     expect(tightRes.segments).toHaveLength(1);
     expect(tightRes.segments[0]![0]).toBeLessThanOrEqual(frame(tight[1]!.s));
     expect(tightRes.segments[0]![1]).toBeGreaterThanOrEqual(frame(tight[1]!.e));
+
+    // overlapping ASR timestamps (prev.e > next.s): leeway must still stay outside the kept word
+    const overlap: TimedWord[] = [
+      { w: "old", s: 0.5, e: 1.08 },
+      { w: "keep", s: 0.96, e: 1.48 },
+      { w: "drop", s: 1.36, e: 1.9 },
+    ];
+    const oe = new Float32Array(Math.ceil(2.5 * ENERGY_PER_SECOND));
+    // make dropped words loud and kept word quiet so searching past next.s or before prev.e would clip "keep"
+    oe.fill(0.5, Math.round(0.5 * ENERGY_PER_SECOND), Math.round(0.96 * ENERGY_PER_SECOND));
+    oe.fill(0.5, Math.round(1.48 * ENERGY_PER_SECOND), Math.round(1.9 * ENERGY_PER_SECOND));
+    const overlapRes = cutTake(overlap, 1, 2, "keep", oe, fps);
+    expect(overlapRes.segments).toHaveLength(1);
+    expect(overlapRes.segments[0]![0]).toBeLessThanOrEqual(frame(overlap[1]!.s));
+    expect(overlapRes.segments[0]![1]).toBeGreaterThanOrEqual(frame(overlap[1]!.e));
   });
 });

@@ -20,15 +20,15 @@ describe("look-aways", () => {
     expect(stretches({ fps: 25, step: 6, samples: Array(10).fill(null) })).toEqual([]);
   });
 
-  it("flags full-take and majority-take phone reading instead of calibrating straight-ahead to the downward gaze", () => {
-    const down: GazeSample = [2, -18, 0.5];
+  it("flags full-take and majority-take phone reading without false-flagging a slightly high or angled camera", () => {
+    const down: GazeSample = [2, -24, 0.5];
     // 100% looking down at phone: entire take is one look-away stretch
     expect(stretches({ fps: 25, step: 6, samples: Array(10).fill(down) })).toEqual([[0, 55]]);
     // >50% looking down (samples 0..5 down, 6..9 straight ahead): flags 0..5, NOT the straight-ahead glances 6..9
     expect(stretches({ fps: 25, step: 6, samples: [...Array(6).fill(down), ...Array(4).fill(ahead)] })).toEqual([[0, 31]]);
-    // slightly off-axis tripod camera (within straight-ahead bounds) still calibrates to its own median
-    const slight: GazeSample = [6, -6, 0.5];
-    expect(stretches({ fps: 25, step: 6, samples: Array(10).fill(slight) })).toEqual([]);
+    // slightly high tripod (-14° pitch) or mild 3/4 framing (16° yaw) still calibrates to its own median (0% look-away)
+    expect(stretches({ fps: 25, step: 6, samples: Array(10).fill([4, -14, 0.5] as GazeSample) })).toEqual([]);
+    expect(stretches({ fps: 25, step: 6, samples: Array(10).fill([16, -4, 0.5] as GazeSample) })).toEqual([]);
   });
 
   it("maps a take's look-aways onto the cut through the shots that show them", () => {

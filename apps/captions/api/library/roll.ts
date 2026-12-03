@@ -129,7 +129,10 @@ export async function sortUnsorted(db: DatabaseSync = libraryDb()): Promise<numb
         .prepare(
           `SELECT a.id, a.current_version_id AS v FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
            WHERE a.kind = 'video' AND v.probe IS NOT NULL AND a.id > ?
-             AND (a.roll IS NULL OR (a.filed_roll IS NULL AND a.roll = 'b' AND json_extract(v.probe, '$.vcodec') = 'mac' AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '' AND IFNULL(json_extract(v.probe, '$.format'), '') = ''))
+             AND (a.roll IS NULL OR (a.filed_roll IS NULL AND a.roll = 'b' AND (
+               (json_extract(v.probe, '$.vcodec') = 'mac' AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '' AND IFNULL(json_extract(v.probe, '$.format'), '') = '')
+               OR EXISTS (SELECT 1 FROM transcripts t WHERE t.version_id = v.id)
+             )))
            ORDER BY a.id LIMIT 200`,
         )
         .all(after) as { id: string; v: string }[];

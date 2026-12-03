@@ -137,6 +137,20 @@ describe("sorting the clips in a library", () => {
     expect(rollOf(misfiled)).toBe("b");
     await sortUnsorted(d());
     expect(rollOf(misfiled)).toBe("a");
+
+    // already-probed phone-reading take previously overridden to roll='b' by AI is promoted back to 'a' on startup
+    const phone = clip("video", probe(30));
+    saveTranscript(d(), phone, "device", "en", talk);
+    saveDescribed(d(), phone, { description: "Person looks down at phone.", tags: [], roll: "b" }, "test");
+    d().prepare("UPDATE assets SET roll = 'b' WHERE current_version_id = ?").run(phone);
+    // manually filed B-roll stays B-roll even with continuous speech
+    const filedB = clip("video", probe(30));
+    saveTranscript(d(), filedB, "device", "en", talk);
+    saveDescribed(d(), filedB, { description: "Person looks down at phone.", tags: [], roll: "b" }, "test");
+    d().prepare("UPDATE assets SET roll = 'b', filed_roll = 'b' WHERE current_version_id = ?").run(filedB);
+    await sortUnsorted(d());
+    expect(rollOf(phone)).toBe("a");
+    expect(rollOf(filedB)).toBe("b");
   });
 
   it("footage put in the AI Editor's A-roll folder is A-roll for good, silent or not", async () => {
