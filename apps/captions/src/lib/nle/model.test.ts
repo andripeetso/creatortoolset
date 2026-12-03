@@ -187,14 +187,71 @@ describe("nle model", () => {
     expect(spans(p.tl, "V2")).toEqual([[10, 40, 0], [90, 40, 0]]);
   });
 
-  it("keeps a source in a whole frame when the source's frame rate isn't the timeline's", () => {
-    // a 29.97 fps file on a 25 fps timeline: cutting, trimming or slipping lands between source frames
-    const tl = reel();
-    tl.sources.cam.fps = 29.97;
-    const k = key(tl, "V1", 0);
-    const ins = [blade(tl, 7), trim(tl, k, "head", 7), slip(tl, k, 7)].flatMap((t) => t.tracks.V1.items.map((i) => i.in));
-    expect(ins.every(Number.isInteger)).toBe(true);
-    expect(handCheck(toSaved(blade(tl, 7)), { edj_version: 2, tracks: { V1: [], A1: [], V2: [], A2: ["gain_db"] } })).toEqual([]);
+  it("keeps a source in a whole frame without running past the file when the source's frame rate isn't the timeline's", () => {
+    const renders = { edj_version: 2, tracks: { V1: [], A1: [], V2: [], A2: ["gain_db"] } };
+    const check = (t: NleTimeline) => {
+      const saved = toSaved(t);
+      expect(saved.tracks.V1.items.every((i) => Number.isInteger(i.in))).toBe(true);
+      expect(handCheck(saved, renders)).toEqual([]);
+      return saved;
+    };
+
+    // 25 fps file (dur 150) on a 30 fps timeline, full length (len 180): rounding in up would exceed dur
+    const tail25 = withKeys({
+      edj_version: 1,
+      timeline: { fps: 30, width: 1080, height: 1920, duration: 180 },
+      sources: {
+        lead: { path: "/m/lead.mp4", fps: 30, dur: 300 },
+        clip: { path: "/m/clip25.mp4", fps: 25, dur: 150 },
+      },
+      tracks: {
+        V1: { items: [{ src: "lead", rec: 0, len: 30, in: 0 }, { src: "clip", rec: 30, len: 180, in: 0 }] },
+      },
+    });
+    const leadK = key(tail25, "V1", 0);
+    const clipK = key(tail25, "V1", 30);
+    expect(check(blade(tail25, 49)).tracks.V1.items[2]!.in).toBe(15);
+    expect(check(trim(tail25, clipK, "head", 19)).tracks.V1.items[1]!.in).toBe(15);
+    expect(check(roll(tail25, leadK, 19)).tracks.V1.items[1]!.in).toBe(15);
+
+    // slide pushes a middle clip right, head-trimming the mixed-fps tail clip after it
+    const withMid = withKeys({
+      edj_version: 1,
+      timeline: { fps: 30, width: 1080, height: 1920, duration: 240 },
+      sources: {
+        lead: { path: "/m/lead.mp4", fps: 30, dur: 300 },
+        mid: { path: "/m/mid.mp4", fps: 30, dur: 300 },
+        clip: { path: "/m/clip25.mp4", fps: 25, dur: 150 },
+      },
+      tracks: {
+        V1: {
+          items: [
+            { src: "lead", rec: 0, len: 30, in: 0 },
+            { src: "mid", rec: 30, len: 30, in: 0 },
+            { src: "clip", rec: 60, len: 180, in: 0 },
+          ],
+        },
+      },
+    });
+    expect(check(slide(withMid, key(withMid, "V1", 30), 19)).tracks.V1.items[2]!.in).toBe(15);
+
+    // slip all the way to room.after on a 25 fps clip (dur 100, len 59 -> room.after = 61 -> rawIn 50.833 -> must floor to 50)
+    const slipTl = withKeys({
+      edj_version: 1,
+      timeline: { fps: 30, width: 1080, height: 1920, duration: 59 },
+      sources: { clip: { path: "/m/clip25.mp4", fps: 25, dur: 100 } },
+      tracks: { V1: { items: [{ src: "clip", rec: 0, len: 59, in: 0 }] } },
+    });
+    expect(check(slip(slipTl, key(slipTl, "V1", 0), 999)).tracks.V1.items[0]!.in).toBe(50);
+
+    // 29.97 fps DJI file (dur 1000) on a 30 fps timeline (full length 1001): blade in the first half must not overflow
+    const dji = withKeys({
+      edj_version: 1,
+      timeline: { fps: 30, width: 1080, height: 1920, duration: 1001 },
+      sources: { dji: { path: "/m/dji.mp4", fps: 29.97, dur: 1000 } },
+      tracks: { V1: { items: [{ src: "dji", rec: 0, len: 1001, in: 0 }] } },
+    });
+    expect(check(blade(dji, 400)).tracks.V1.items[1]!.in).toBe(399);
   });
 
   it("unlinks, so a shot moves without its voice", () => {

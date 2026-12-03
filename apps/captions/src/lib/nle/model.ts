@@ -190,11 +190,24 @@ export function withLinked(tl: NleTimeline, keys: string[]): string[] {
 const trackOf = (tl: NleTimeline, key: string) => find(tl, key)?.track;
 const lockedAny = (tl: NleTimeline, keys: string[]) => keys.some((k) => tl.tracks[trackOf(tl, k) ?? ""]?.locked);
 
+/** Whole source frame for `in`, flooring instead of rounding up if rounding would push a valid clip past `src.dur`. */
+function snapIn(tl: NleTimeline, it: NleItem, rawIn: number, len: number): number {
+  let f = Math.max(0, Math.round(rawIn));
+  const dur = boundedDur(tl.sources[it.src]);
+  if (dur !== null && !it.freeze) {
+    const r = rateOf(tl, it);
+    const need = Math.ceil(len * r - 1e-6);
+    if (f + need > dur && rawIn + len * r <= dur + 1e-3) f = Math.max(0, Math.min(Math.floor(rawIn), dur - need));
+  }
+  return f;
+}
+
 /** A clip cut in two at timeline frame `f` (inside it): the left part keeps its handle. */
 function cutAt(tl: NleTimeline, it: NleItem, f: number): [NleItem, NleItem] {
   const d = f - it.rec;
+  const len = it.len - d;
   const { trans: _, ...rest } = clone(it);
-  const right = { ...rest, _k: newKey(), rec: f, len: it.len - d, in: Math.round(it.in + d * rateOf(tl, it)), fade_in: undefined };
+  const right = { ...rest, _k: newKey(), rec: f, len, in: snapIn(tl, it, it.in + d * rateOf(tl, it), len), fade_in: undefined };
   // the fade in and the transition stay on the left part, the fade out on the right one
   return [{ ...it, len: d, fade_out: undefined }, right];
 }
@@ -313,8 +326,8 @@ export function trim(tl: NleTimeline, key: string, edge: Edge, d: number, ripple
     const i = find(out, k)!.item;
     if (edge === "tail") i.len += d;
     else {
-      i.in = Math.round(i.in + d * rateOf(out, i));
       i.len -= d;
+      i.in = snapIn(out, i, i.in + d * rateOf(out, i), i.len);
       if (!ripple_) i.rec += d;
     }
   }
@@ -345,7 +358,7 @@ export function roll(tl: NleTimeline, key: string, d: number): NleTimeline {
     const b = find(out, p.next._k!)!.item;
     b.rec += d;
     b.len -= d;
-    b.in = Math.round(b.in + d * rateOf(out, b));
+    b.in = snapIn(out, b, b.in + d * rateOf(out, b), b.len);
   }
   return fixTrans(out);
 }
@@ -363,7 +376,7 @@ export function slip(tl: NleTimeline, key: string, d: number): NleTimeline {
   const out = clone(tl);
   for (const k of group) {
     const i = find(out, k)!.item;
-    i.in = Math.round(i.in + d * rateOf(out, i));
+    i.in = snapIn(out, i, i.in + d * rateOf(out, i), i.len);
   }
   return fixTrans(out);
 }
@@ -937,7 +950,7 @@ export function slide(tl: NleTimeline, key: string, d: number): NleTimeline {
     const n = find(out, next._k!)!.item;
     n.rec += d;
     n.len -= d;
-    n.in = Math.round(n.in + d * rateOf(out, n));
+    n.in = snapIn(out, n, n.in + d * rateOf(out, n), n.len);
   }
   return fixTrans(sortAll(out));
 }
