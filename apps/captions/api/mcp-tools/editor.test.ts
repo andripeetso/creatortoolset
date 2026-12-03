@@ -18,7 +18,7 @@ const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { NeedsKey } = await import("../library/transcribe");
 const { STEPS, tick } = await import("../editor/worker");
-const { readDraft, readStep, saveDraft, saveFiled, saveStep } = await import("../editor/store");
+const { readDraft, readEdit, readStep, saveDraft, saveEdit, saveFiled, saveStep, viewOf } = await import("../editor/store");
 const { draftView } = await import("../editor/edits");
 const { emptyTracks } = await import("../editor/timeline");
 const { addVersion, fileTimelineView } = await import("../review");
@@ -386,6 +386,48 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
       expect(cleared.error).toBe(false);
       expect(cleared.value).toMatchObject({ changed: ["steps"], steps: [] });
       expect((await editOf(id)).steps).toEqual([]);
+      await drain();
+
+      // changing steps alongside a cut-shaping field (brief) saves both without queueing post on the stale draft
+      await saveStep(id, "voice", { ver_a: { adobe: "failed-session-id" } });
+      const withBrief = await tool(anaKey, "editor_update", { edit: id, brief: "Tighter pacing", steps: ["face-refine"] });
+      expect(withBrief.error).toBe(false);
+      expect(withBrief.value.note).toContain("editor_run from script");
+      expect((await editOf(id)).jobs.some((j) => j.kind === "post" && j.state === "queued")).toBe(false);
+      // changing steps without changing voice keeps failed voice sessions in voice.json intact
+      const stepOnly = await tool(anaKey, "editor_update", { edit: id, steps: [] });
+      expect(stepOnly.error).toBe(false);
+      expect(readStep(id, "voice")).toEqual({ ver_a: { adobe: "failed-session-id" } });
+      await drain();
+
+      // an older edit with steps: undefined cleared to [] reports nothing changed and no queued post note
+      const meta = readEdit(id)!;
+      delete meta.steps;
+      await saveEdit(meta);
+      const noop = await tool(anaKey, "editor_update", { edit: id, steps: [] });
+      expect(noop.error).toBe(false);
+      expect(noop.value).toMatchObject({ changed: [], note: expect.stringContaining("Nothing changed") });
+
+      // an edit whose draft uses unprocessed local clips queues no post job, so editor_update does not claim one was queued
+      const localId = await edit("Tiny local");
+      const v1 = readDraft(id, "v1")!;
+      await saveDraft(localId, "v1", {
+        ...v1,
+        timeline: { ...v1.timeline, sources: { loc1: { versionId: "ver_loc1", name: "cam.mov", fps: 30, tc: 0, dur: 90, w: 1920, h: 1080, local: true } } },
+      });
+      const localStep = await tool(anaKey, "editor_update", { edit: localId, steps: ["face-refine"] });
+      expect(localStep.error).toBe(false);
+      expect(localStep.value.changed).toEqual(["steps"]);
+      expect(localStep.value.note ?? "").not.toContain("Post-processing is queued");
+
+      // viewOf uses the viewer's own paired computers rather than only the workspace owner's
+      const nicoMac = pairDevice("nico", "Nico's Mac");
+      setDeviceWork(nicoMac.device.id, { v: 1, steps: ["nico-step"], at: Date.now() });
+      try {
+        expect(viewOf(readEdit(id)!, "nico").stepDefs).toEqual([{ id: "nico-step", title: "nico-step", onComputer: true }]);
+      } finally {
+        setDeviceWork(nicoMac.device.id, { v: 1, steps: [], at: Date.now() });
+      }
     } finally {
       setDeviceWork(mac.device.id, { v: 1, steps: [], at: Date.now() });
     }

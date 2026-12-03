@@ -176,12 +176,13 @@ export const editorTools: ToolModule = {
       const e = await ctx.json(path, "PATCH", body);
       // what the route kept, not what was sent: it clamps versions and leaves out an empty name or a wrong type
       const field = (k: keyof typeof FIELDS) => (k === "add_sources" ? "sources" : FIELDS[k]);
-      const changed = sent.filter((k) => JSON.stringify(before[field(k)]) !== JSON.stringify(e[field(k)]));
+      const valOf = (o: Args, k: keyof typeof FIELDS) => (k === "steps" ? (o.steps ?? []) : o[field(k)]);
+      const changed = sent.filter((k) => JSON.stringify(valOf(before, k)) !== JSON.stringify(valOf(e, k)));
       const cut = ((e.drafts as unknown[] | undefined) ?? []).length > 0;
       // new footage is read by analyze: in a run that already read the edit's footage it is not, so that run is followed by one from analyze
       const from = changed.includes("add_sources") ? "analyze" : changed.some((k) => ["brief", "script", "versions", "target_s"].includes(k)) ? "script" : changed.some((k) => k === "broll_folder" || k === "intro") ? "draft" : "";
       const readWithout = !cut && from === "analyze" && jobsOf(e).some((j) => j.kind === "analyze" && j.state !== "queued");
-      const postQueued = cut && changed.includes("steps") && !from;
+      const postQueued = changed.includes("steps") && !from && jobsOf(e).some((j) => j.kind === "post" && going(j));
       return {
         ...pick(e, ["id", "name"]),
         changed,

@@ -1,7 +1,7 @@
 // The assistant's folder_list route (POST /api/assistant/folder-list): which folders it may look in, and the two
 // setups, a server on the person's own computer that walks the folder itself and a hosted one that has their Mac do it.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -276,5 +276,31 @@ describe("folder_list with a studio's folder (one list, the computer's id)", () 
     expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Tiny/SHOOT/FOOTAGE" } });
     await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "ok.mp4", size: 5 }], deeper: 0 }, as);
     expect((await askedDup).status).toBe(200);
+
+    // Case 4: live Mac shares the server's hostname while local disk reading is off — still beats an offline Mac via relay
+    process.env.LIBRARY_WATCH_FOLDERS = "0";
+    try {
+      saveReport(live.device.id, {
+        drivers: [],
+        homes: [],
+        at: Date.now(),
+        machine: { host: hostname(), cpus: 12, memGb: 32, disks: [] },
+      });
+      keep([
+        { host: stale.device.id, path: "/Volumes/Tiny/SHOOT" },
+        { host: live.device.id, path: "/Volumes/Tiny/SHOOT" },
+      ]);
+      const askedSameHost = list({ path: "/Volumes/Tiny/SHOOT/FOOTAGE" });
+      job = null;
+      for (let i = 0; i < 50 && !job; i++) {
+        job = await claim();
+        if (!job) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Tiny/SHOOT/FOOTAGE" } });
+      await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "same.mp4", size: 8 }], deeper: 0 }, as);
+      expect((await askedSameHost).status).toBe(200);
+    } finally {
+      delete process.env.LIBRARY_WATCH_FOLDERS;
+    }
   });
 });

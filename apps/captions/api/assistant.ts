@@ -30,8 +30,9 @@ import { inProjectOf, projectOf } from "./lib/project-of";
 import { readFile } from "node:fs/promises";
 import { deviceOf, isOnline, isThisMachine, listDevices } from "./lib/devices";
 import { storageOf } from "./devices-storage";
+import { joinRoot } from "../contracts/places";
 import { FOLDER_LIST, folderHere, knownDurations, listing, noMacFor, walkFolder, walkOnMac } from "./lib/folder-list";
-import { withMounts } from "./lib/storage";
+import { inside, withMounts } from "./lib/storage";
 import { watchAllowed } from "./library/watch";
 import { clipsHere, librariesHere, libraryChanged, libraryRole } from "./library/access";
 import { libraryDb } from "./library/db";
@@ -2380,14 +2381,9 @@ assistantApp.post("/folder-list", async (c) => {
   );
   const kept = allStorage.filter((f) => folderIn(f, inWs));
   const gave = turn ? chatGave(u.username, turn) : null;
-  const relOf = (p: string, base: string): string | null => {
-    if (p === base) return "";
-    const pre = base.endsWith("/") ? base : `${base}/`;
-    return p.startsWith(pre) ? p.slice(pre.length) : null;
-  };
-  const joinPath = (base: string, rel: string) => (rel ? `${base.replace(/\/+$/, "")}/${rel}` : base);
   const rankOf = (h: string): { host?: string; rank: number } => {
-    if (h === THIS_COMPUTER || isThisMachine(h)) return { host: h, rank: here ? 0 : 3 };
+    if (h === THIS_COMPUTER) return { host: h, rank: here ? 0 : 3 };
+    if (here && isThisMachine(h)) return { host: h, rank: 0 };
     // a plug-in's folder may name its computer in its own words: then any Mac of theirs that is on walks it
     if (!deviceOf(h)) return { host: undefined, rank: 2 };
     return { host: h, rank: noMacFor(u.username, h) === null ? 1 : 3 };
@@ -2395,12 +2391,15 @@ assistantApp.post("/folder-list", async (c) => {
   const picks: { host?: string; path: string; drive: boolean; rank: number }[] = [];
   for (const f of kept) {
     const roots = [{ host: f.origin.host, path: full(f.origin.path) }, ...Object.entries(f.reach).map(([host, r]) => ({ host, path: full(r.path) }))];
-    const hit = roots.find((r) => within(asked, r.path));
-    if (!hit) continue;
-    const rel = relOf(asked, hit.path)!;
+    let rel: string | null = null;
+    for (const r of roots) {
+      rel = inside(asked, r.path);
+      if (rel !== null) break;
+    }
+    if (rel === null) continue;
     for (const r of roots) {
       const { host, rank } = rankOf(r.host);
-      picks.push({ host, path: joinPath(r.path, rel), drive: rel === "", rank });
+      picks.push({ host, path: joinRoot(r.path, rel), drive: rel === "", rank });
     }
   }
   picks.sort((a, b) => a.rank - b.rank);

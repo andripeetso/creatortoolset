@@ -95,7 +95,7 @@ async function load(c: C, use = false) {
 type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
 
 /** The edit's view for the caller: `locked` when its name and the trash are not theirs. */
-const viewFor = (r: Loaded, e: EditMeta = r.e) => ({ ...viewOf(e), ...(mayRename(r.user, e, r.role) ? {} : { locked: true as const }) });
+const viewFor = (r: Loaded, e: EditMeta = r.e) => ({ ...viewOf(e, r.user), ...(mayRename(r.user, e, r.role) ? {} : { locked: true as const }) });
 const NOT_YOURS = { error: "Only the edit's maker or the workspace's owner renames it or moves it to the trash", code: "forbidden" } as const;
 
 /** Whose editor settings and styles the caller works with: the team owner's in a workspace given to them, else their own. */
@@ -603,26 +603,36 @@ editorApp.patch("/:id", async (c) => {
     else delete e.byTool;
     await saveEdit(e);
     // another spoken language on an edit that was already analyzed: stop any active run and read its footage again in that language
+    let reanalyzed = false;
     if (patch.languages !== undefined && JSON.stringify(patch.languages) !== JSON.stringify(now.languages ?? [])) {
       const jobs = jobsOf(e.id);
       if (jobs.some((j) => j.kind === "analyze")) {
         if (jobs.some((j) => j.state === "running")) stopEdit(e.id);
         enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, "analyze", r.user, true, "edit_jobs");
+        reanalyzed = true;
       }
     }
     const liveDrafts = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
+    const recutsCut =
+      reanalyzed ||
+      add.length > 0 ||
+      (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
+    const stepsChanged = patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? []);
+    const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
     // another set of post-processing steps: re-run post (which chains sound, preview and Review), keeping the cut as it is
-    if (patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? [])) await recutPost(e, liveDrafts, r.user);
+    if (!recutsCut && stepsChanged) {
+      if (voiceChanged) await forgetFailed(e.id);
+      recutPost(e, liveDrafts, r.user);
+    }
     // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
-    else if (patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null)) await recutSound(e, liveDrafts, r.user);
+    else if (!recutsCut && voiceChanged) await recutSound(e, liveDrafts, r.user);
     return e;
   });
   return e ? c.json(viewFor(r, readEdit(e.id)!)) : notFound(c);
 });
 
 /** Each named version's post-processing run again (post → sound/preview → Review), its cut as it is. */
-async function recutPost(e: EditMeta, names: string[], user: string) {
-  await forgetFailed(e.id);
+function recutPost(e: EditMeta, names: string[], user: string) {
   for (const n of names) {
     if (hasLocalSources(readDraft(e.id, n)?.timeline)) continue;
     enqueueJob(libraryDb(), e.workspaceId, `${e.id}:${n}`, "post", user, true, "edit_jobs");

@@ -109,4 +109,22 @@ describe("work /:id/ai and /:id/call keepalive streaming", () => {
     expect(res.headers.get("x-accel-buffering")).toBe("no");
     expect(await res.json()).toEqual({ error: "Not this account's edit" });
   });
+
+  it("stops the keepalive timer cleanly when the client cancels mid-call", async () => {
+    let finish!: (v: unknown) => void;
+    aiHandler = () => new Promise((r) => (finish = r));
+
+    const res = await app.request(`/api/devices/relay/work/${jobId}/ai`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ system: "s", user: "u" }),
+    });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    await reader.cancel();
+    // resolving after the client left must not throw or reject
+    finish({ text: "late", provider: "anthropic", mac: false });
+    await new Promise((r) => setTimeout(r, 60));
+  });
 });

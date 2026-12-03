@@ -902,7 +902,7 @@ const nameOf = (username: string) => {
   return user ? shownName(user) : username;
 };
 
-export function viewOf(e: EditMeta): Edit {
+export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
   const { trashedAt: _, ...meta } = e;
   delete meta.byTool; // the server's own mark (finished.ts): `meta` is this call's own copy
   const a = readStep(e.id, "analysis");
@@ -911,7 +911,7 @@ export function viewOf(e: EditMeta): Edit {
   const cards = cardsView(e.id, drafts);
   const jobs = jobsOf(e.id);
   const passes = passesView(e, drafts, jobs.some((j) => j.state === "queued" || j.state === "running"));
-  const stepDefs = availableSteps(ownerOf(e));
+  const stepDefs = availableSteps(viewer);
   return {
     ...meta,
     ...summaryOf(e, drafts),
