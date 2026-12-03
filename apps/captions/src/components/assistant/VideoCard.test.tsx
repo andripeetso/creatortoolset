@@ -31,14 +31,15 @@ afterEach(() => {
 });
 
 describe("a ready cut in the chat", () => {
-  it("never mounts a <video> player and renders compact cards with Open in Editor, next-pass, Reject, and Move to trash buttons", () => {
+  it("never mounts a <video> player and renders compact cards with Open in Editor, next-pass, and Reject (no trash on Draft 2+)", () => {
     const el = show([cut, { ...cut, id: "v", cut: undefined }]);
     expect(el.querySelectorAll("video")).toHaveLength(0);
     // Draft 2: the trash would take Draft 1 with it, so only Reject
     expect(buttons()).toEqual(["Add B-roll", "Reject"]);
     const links = [...el.querySelectorAll("a")].map((a) => [a.getAttribute("href"), a.textContent]);
     expect(links).toEqual([
-      ["/review/a1?v=2", "0:42Tiny tumblesDraft 2Click to open in Review"],
+      ["/review/a1?v=2", "0:42"],
+      ["/review/a1?v=2", "Tiny tumblesDraft 2"],
       ["/review/a1?v=2", "Open in Review"],
       ["/editor/e1/v1", "Open in Editor"],
       ["/review/a1?v=2", "0:42Tiny tumbles · Draft 2Click to open"],
@@ -52,11 +53,11 @@ describe("a ready cut in the chat", () => {
     const items = [...el.querySelectorAll("li")];
     expect(items[0]!.getAttribute("data-stage")).toBe("review");
     expect(items[0]!.textContent).toContain("Viewing");
-    expect(items[0]!.textContent).toContain("Open in Review on the right");
+    expect([...items[0]!.querySelectorAll("a")].find((x) => x.textContent === "Open in Review")?.getAttribute("aria-current")).toBe("page");
     expect(items[1]!.getAttribute("data-stage")).toBeNull();
     expect(items[1]!.textContent).not.toContain("Viewing");
 
-    // When editing Version B on the right, Version B shows Editing + an Open in Review action button
+    // When editing Version B on the right, Version B shows Editing + highlights Open in Editor
     act(() => root!.unmount());
     host!.remove();
     const elEd = show([a, b], "/editor/e1/v2");
@@ -65,6 +66,7 @@ describe("a ready cut in the chat", () => {
     expect(edItems[1]!.getAttribute("data-stage")).toBe("editor");
     expect(edItems[1]!.textContent).toContain("Editing");
     expect([...edItems[1]!.querySelectorAll("a")].map((x) => x.textContent)).toContain("Open in Review");
+    expect([...edItems[1]!.querySelectorAll("a")].find((x) => x.textContent === "Open in Editor")?.getAttribute("aria-current")).toBe("page");
   });
 
   it("clears active stage badge while the right pane is hidden in chat mode and reveals it when a card is clicked", () => {
@@ -80,10 +82,10 @@ describe("a ready cut in the chat", () => {
     expect(useChatMode.getState().bare).toBe(false);
   });
 
-  it("a cut without a next pass has no Add button, without its timeline has no Open in Editor, and keeps Reject and Move to trash", () => {
-    const el = show([{ ...cut, cut: { asset: "a1", n: 1 } }]);
-    expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=2", "/review/a1?v=2"]);
-    expect(buttons()).toEqual(["Reject", "Move to trash"]);
+  it("a first-draft cut without a next pass has no Add button, without its timeline has no Open in Editor, and keeps Reject and Trash", () => {
+    const el = show([{ ...cut, title: "Tiny tumbles · Draft 1", href: "/review/a1?v=1", cut: { asset: "a1", n: 1 } }]);
+    expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=1", "/review/a1?v=1", "/review/a1?v=1"]);
+    expect(buttons()).toEqual(["Reject", "Trash"]);
   });
 
   it("the next-pass button approves that version to start the pass in one POST", async () => {
@@ -115,7 +117,7 @@ describe("a ready cut in the chat", () => {
     await press(0); // Restore
     expect(calls[1]).toEqual({ url: "/api/review/assets/a1/approval", body: { status: "needs_review", version: 1 } });
     expect(el.querySelector("video")).toBeNull();
-    expect(buttons()).toEqual(["Reject", "Move to trash"]);
+    expect(buttons()).toEqual(["Reject", "Trash"]);
   });
 
   it("a rejected Draft 2+ card shows Restore without Delete so it cannot trash earlier drafts", () => {
@@ -188,11 +190,14 @@ describe("a ready cut in the chat", () => {
     ]);
     const items = [...el.querySelectorAll("li")];
     expect(items[0]!.textContent).toContain("Changes requested");
-    expect([...items[0]!.querySelectorAll("button")].map((b) => b.textContent || b.getAttribute("aria-label"))).toEqual(["Reject", "Move to trash"]);
+    expect([...items[0]!.querySelectorAll("button")].map((b) => b.textContent || b.getAttribute("aria-label"))).toEqual(["Reject", "Trash"]);
     expect(items[1]!.textContent).toContain("Approved");
     expect([...items[1]!.querySelectorAll("button")]).toHaveLength(0);
-    // a draft in the trash is one thin line: its name, its draft tag, no thumbnail
+    // a draft in the trash is one thin line: its name struck, its draft tag unstruck, no thumbnail
     expect(items[2]!.textContent).toBe("Tiny tumblesDraft 2In trash");
+    const spans = [...items[2]!.querySelectorAll("p span")];
+    expect(spans[0]!.className).toContain("line-through");
+    expect(spans[1]!.className).not.toContain("line-through");
     expect(items[2]!.querySelector("img")).toBeNull();
     expect(items[2]!.querySelector("video")).toBeNull();
     expect([...items[2]!.querySelectorAll("button")]).toHaveLength(0);

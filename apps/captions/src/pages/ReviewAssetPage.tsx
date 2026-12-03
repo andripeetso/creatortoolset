@@ -602,8 +602,17 @@ function Review({
   focusRef.current = focusComment;
   const patchRef = useRef(patchComments);
   patchRef.current = patchComments;
+  const returnToTimeline = () => {
+    composerBox.current?.blur();
+    if (player.current) player.current.focus({ preventScroll: true });
+    else (document.activeElement as HTMLElement | null)?.blur();
+  };
+
   useEffect(() => {
-    if (!offered) return;
+    if (!offered) {
+      useFeedback.setState({ count: null, current: null });
+      return;
+    }
     const vThreads = view.comments
       .filter((c) => c.version === n && !c.parentId)
       .sort((a, b) => (a.t ?? Infinity) - (b.t ?? Infinity) || a.createdAt - b.createdAt);
@@ -619,8 +628,8 @@ function Review({
         patch: (fn) => patchRef.current(fn),
       },
     });
-    return () => useFeedback.setState({ count: null, current: null });
   }, [offered, asset.id, asset.name, n, view.comments]);
+  useEffect(() => () => useFeedback.setState({ count: null, current: null }), []);
 
   const needName = () => {
     if (!guest || name.trim()) return false;
@@ -645,6 +654,8 @@ function Review({
     const at = video.current?.currentTime ?? time;
     const timed = withTime || draft.length > 0;
     const [a, b] = rangeIn === null ? [at, undefined] : [Math.min(rangeIn, rangeOut ?? at), Math.max(rangeIn, rangeOut ?? at)];
+    // Snap keys back to the player/timeline immediately on Enter — don't wait for the POST round-trip
+    returnToTimeline();
     setPosting(true);
     setPostError("");
     try {
@@ -676,10 +687,9 @@ function Review({
           useFeedback.setState((s) => (s.added?.id === c.id ? { added: null } : s));
         }, 1800);
       }
-      // the keys go back to the player: Space plays, not a space in the next comment
-      (document.activeElement as HTMLElement | null)?.blur();
     } catch (e) {
       setPostError((e as Error).message);
+      composerBox.current?.focus();
     } finally {
       setPosting(false);
     }
@@ -867,7 +877,7 @@ function Review({
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         {/* ---------- player ---------- */}
-        <div ref={player} className="flex min-h-0 min-w-0 flex-col bg-zinc-900 dark:bg-black lg:flex-1">
+        <div ref={player} tabIndex={-1} className="flex min-h-0 min-w-0 flex-col bg-zinc-900 outline-none dark:bg-black lg:flex-1">
           <div ref={stage} style={rulers ? { paddingLeft: RULER, paddingTop: RULER } : undefined}
             className="relative flex h-[40dvh] items-center justify-center overflow-hidden lg:h-auto lg:min-h-0 lg:flex-1">
             {version.status === "ready" && !version.removed && (
@@ -1205,12 +1215,12 @@ function Review({
               onFocus={pause}
               autoFocus={besideChat}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void post();
                 } else if (e.key === "Escape") { // the range and the picked item go too
                   clearRange();
-                  e.currentTarget.blur();
+                  returnToTimeline();
                 }
               }}
               rows={3}

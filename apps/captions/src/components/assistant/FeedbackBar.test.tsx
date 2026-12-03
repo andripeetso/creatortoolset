@@ -11,6 +11,7 @@ const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn(async
 vi.mock("@/lib/dialogs", () => ({ confirmDialog: confirmDialogMock }));
 
 import { FeedbackBar, chatFeedbackVideos, shortenTitles } from "./FeedbackBar";
+import { VideoCards } from "./VideoCard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -83,16 +84,52 @@ describe("FeedbackBar multi-video feedback strip", () => {
     ]);
 
     const el = renderBar(withReplaced);
-    expect(el.textContent).toContain("3 open across 2 videos");
+    expect(el.textContent).toContain("3 open");
+    expect(el.querySelector('[title*="across 2 videos"]')).not.toBeNull();
     // one plain line until it is unrolled
     expect(el.textContent).toContain("Video feedback");
-    expect(el.querySelectorAll('[role="listitem"]').length).toBe(0);
+    expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
-    const pills = [...el.querySelectorAll('[role="listitem"]')].map((b) => b.textContent);
-    expect(pills).toEqual(["Version A2", "Version B1", "Version C"]);
+    // unrolling shows one dropdown instead of a stack of pills
+    const trigger = el.querySelector<HTMLButtonElement>('button[aria-label="Switch video"]')!;
+    expect(trigger.textContent).toContain("Version A");
+    act(() => trigger.click());
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].map((b) => b.textContent);
+    expect(options).toEqual(["Version A2", "Version B1", "Version CNeeds review"]);
   });
 
-  it("opens the current video's feedback list by default in feedback mode, seeks live, and lets the user untoggle it", async () => {
+  it("skips empty rejected drafts unless open on the right, and preserves draft numbers on fallback current videos", () => {
+    const withRejected: AssistantMessage[] = [
+      {
+        id: "m1",
+        role: "assistant",
+        text: "Drafts",
+        at: 1000,
+        media: [
+          { id: "review:a1:4", kind: "video", title: "Campaign – Video 1 · Draft 4", src: "/p1", href: "/review/a1?v=4", cut: { asset: "a1", n: 4, state: "rejected" } },
+          { id: "review:a2:5", kind: "video", title: "Campaign – Video 2 · Draft 5 · Version A", src: "/p2", href: "/review/a2?v=5", cut: { asset: "a2", n: 5, state: "rejected", comments: 1, openComments: 1 } },
+          { id: "review:a3:5", kind: "video", title: "Campaign – Video 2 · Draft 5 · Version B", src: "/p3", href: "/review/a3?v=5", cut: { asset: "a3", n: 5 } },
+        ],
+      },
+    ];
+    // a1 is rejected with 0 comments and not current -> omitted; a2 has a comment -> kept; current a1:3 not in messages -> keeps Draft 3
+    const videos = chatFeedbackVideos(withRejected, {
+      asset: "a1",
+      n: 3,
+      title: "Campaign – Video 1",
+      href: "/review/a1?v=3",
+      comments: [],
+      focus: vi.fn(),
+      patch: vi.fn(),
+    });
+    expect(videos.map((v) => v.shortTitle)).toEqual([
+      "Video 2 · Draft 5 · Version A",
+      "Video 2 · Draft 5 · Version B",
+      "Video 1 · Draft 3",
+    ]);
+  });
+
+  it("opens the current video's feedback list by default in feedback mode, seeks live, and lets the user hide and re-show it", async () => {
     const focus = vi.fn();
     useFeedback.setState({
       count: 1,
@@ -109,9 +146,12 @@ describe("FeedbackBar multi-video feedback strip", () => {
     });
 
     const el = renderBar(msgWithCuts);
-    // Short header label keeps Back to chat safe at narrow chat widths
-    expect(el.textContent).toContain("Feedback mode");
+    // Header uses a compact video selector dropdown instead of stacked pills
+    expect(el.textContent).toContain("Feedback");
+    expect(el.querySelector('button[aria-label="Switch video"]')?.textContent).toContain("Version A");
     expect(el.textContent).toContain("Back to chat");
+    // Compact drawer header does not repeat the full video title under the dropdown
+    expect(el.textContent).not.toContain("Campaign – Video 2 · Draft 2 · Version A");
     // Drawer is visible immediately in feedback mode without an extra click
     expect(el.textContent).toContain("0:14");
     expect(el.textContent).toContain("Cut tighter here");
@@ -120,13 +160,17 @@ describe("FeedbackBar multi-video feedback strip", () => {
     await act(async () => jumpBtn.click());
     expect(focus).toHaveBeenCalledWith(expect.objectContaining({ id: "c1", t: 14 }));
 
-    // Clicking the active pill untoggles / collapses the list
-    const firstPill = el.querySelectorAll<HTMLButtonElement>('[role="listitem"]')[0]!;
-    await act(async () => firstPill.click());
+    // Clicking Hide collapses the list to a quiet one-line re-open button
+    const hideBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Hide feedback list"]')!;
+    await act(async () => hideBtn.click());
     expect(el.textContent).not.toContain("Cut tighter here");
+    expect(el.textContent).toContain("Show 1 open comment");
+    const showBtn = [...el.querySelectorAll("button")].find((b) => b.textContent?.includes("Show 1 open comment"))!;
+    await act(async () => showBtn.click());
+    expect(el.textContent).toContain("Cut tighter here");
   });
 
-  it("in feedback mode lights only the video on the right, and another video's pill opens that video there", async () => {
+  it("in feedback mode stays sleek with 0 comments and switches the Review video from the header dropdown", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     useChatMode.setState({ on: true, page: false, bare: false });
@@ -136,11 +180,17 @@ describe("FeedbackBar multi-video feedback strip", () => {
       current: { asset: "a1", n: 2, title: "Campaign – Video 2 · Draft 2 · Version A", href: "/review/a1?v=2", comments: [], focus: vi.fn(), patch: vi.fn() },
     });
     const el = renderBar(msgWithCuts);
-    const pills = [...el.querySelectorAll<HTMLButtonElement>('[role="listitem"]')];
-    expect(pills.map((p) => p.getAttribute("aria-current"))).toEqual(["true", null, null]);
+    // No empty drawer and no stacked pills when current video has 0 comments
+    expect(el.textContent).not.toContain("No comments on this video yet.");
+    expect(el.querySelectorAll('[role="listitem"]').length).toBe(0);
 
-    await act(async () => pills[1]!.click());
-    // no second selection beside the video being commented on: Version B opens on the right, and the page shows
+    const trigger = el.querySelector<HTMLButtonElement>('button[aria-label="Switch video"]')!;
+    await act(async () => trigger.click());
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    expect(options.map((o) => o.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
+
+    await act(async () => options[1]!.click());
+    // Picking Version B opens it on the right and reveals the Review page
     expect(el.querySelector("output")!.textContent).toBe("/review/a2?v=2");
     expect(useChatMode.getState().page).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
@@ -189,17 +239,17 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(el.textContent).toContain("Fresh feedback");
     expect(el.textContent).toContain("Added");
     expect(el.querySelector("li.ct-feedback-land")).not.toBeNull();
-    expect(el.querySelector(".ct-feedback-pop")?.textContent).toBe("2");
+    expect(el.querySelector(".ct-feedback-pop")?.textContent).toContain("2 open");
 
-    // Switching back to chat folds the drawer and the video pills away, behind the one line
+    // Switching back to chat folds the drawer behind the one neutral line
     act(() => {
       useFeedback.setState({ on: false, added: null });
     });
     expect(el.textContent).not.toContain("Fresh feedback");
     expect(el.textContent).toContain("Video feedback");
-    expect(el.querySelectorAll('[role="listitem"]').length).toBe(0);
+    expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
-    expect(el.querySelectorAll('[role="listitem"]').length).toBe(3);
+    expect(el.querySelector('button[aria-label="Switch video"]')).not.toBeNull();
   });
 
   it("clears previous video comments on switch, reveals hidden chat pane on jump, and confirms before delete", async () => {
@@ -232,12 +282,9 @@ describe("FeedbackBar multi-video feedback strip", () => {
     useChatMode.setState({ on: true, page: false, bare: false });
 
     const el = renderBar(msgWithCuts);
-    act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
-    const pills = el.querySelectorAll<HTMLButtonElement>('[role="listitem"]');
-
-    // Open Video A and verify its comment loads
+    // Unrolling immediately loads the default video (Version A) in 1 click
     await act(async () => {
-      pills[0]!.click();
+      el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
       await new Promise((r) => setTimeout(r, 10));
     });
     expect(el.textContent).toContain("Note on A");
@@ -267,16 +314,19 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/review/assets/a1/comments/c1", expect.objectContaining({ method: "DELETE" }));
     expect(el.textContent).not.toContain("Note on A");
 
-    // Put a comment back on A, reload A, then switch to B while B is still loading: A's comment must not linger under B
+    // Put a comment back on A, collapse & re-open, then switch to B via dropdown while B is still loading: A's comment must not linger under B
     a1Comments = [{ id: "c1b", version: 2, t: 12, text: "Second note on A", author: "ana", createdAt: 1500, mine: false }];
-    await act(async () => pills[0]!.click());
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Hide feedback list"]')!.click());
     await act(async () => {
-      pills[0]!.click();
+      el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
       await new Promise((r) => setTimeout(r, 10));
     });
     expect(el.textContent).toContain("Second note on A");
 
-    await act(async () => pills[1]!.click());
+    const trigger = el.querySelector<HTMLButtonElement>('button[aria-label="Switch video"]')!;
+    await act(async () => trigger.click());
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    await act(async () => options[1]!.click());
     expect(el.textContent).not.toContain("Second note on A");
     expect(el.textContent).toContain("Loading feedback");
 
@@ -292,5 +342,195 @@ describe("FeedbackBar multi-video feedback strip", () => {
       await new Promise((r) => setTimeout(r, 10));
     });
     expect(el.textContent).toContain("Note on B");
+  });
+
+  it("lets the user edit their own comments inline (button or double-click) with Enter to save and Escape to cancel", async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/review/assets/a1/comments/c1" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { text?: string };
+        return Promise.resolve(new Response(JSON.stringify({ id: "c1", text: body.text, editedAt: 5000 })));
+      }
+      return Promise.resolve(new Response(JSON.stringify({})));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let live = [
+      { id: "c1", version: 2, t: 11, text: "Original typo", author: "me", createdAt: 1000, mine: true },
+      { id: "c2", version: 2, t: 20, text: "Someone else", author: "ana", createdAt: 2000, mine: false },
+    ];
+    const syncCurrent = () => {
+      useFeedback.setState({
+        count: live.length,
+        on: true,
+        current: {
+          asset: "a1",
+          n: 2,
+          title: "Campaign – Video 2 · Draft 2 · Version A",
+          href: "/review/a1?v=2",
+          comments: live,
+          focus: vi.fn(),
+          patch: (fn) => {
+            live = fn(live);
+            syncCurrent();
+          },
+        },
+      });
+    };
+    syncCurrent();
+
+    const el = renderBar(msgWithCuts);
+    // Only own comments get an Edit button
+    const editBtns = el.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit comment"]');
+    expect(editBtns.length).toBe(1);
+
+    // Click Edit -> opens inline textarea; Escape cancels without PATCH
+    await act(async () => editBtns[0]!.click());
+    const box1 = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit comment text"]')!;
+    expect(box1).not.toBeNull();
+    expect(box1.value).toBe("Original typo");
+    await act(async () => {
+      box1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(el.querySelector('textarea[aria-label="Edit comment text"]')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Double-click comment text -> opens inline textarea; edit + Enter saves via PATCH and blurs focus
+    const textBtn = [...el.querySelectorAll("button")].find((b) => b.textContent?.includes("Original typo"))!;
+    await act(async () => {
+      textBtn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    const box2 = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit comment text"]')!;
+    expect(box2).not.toBeNull();
+    box2.focus();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(box2, "Fixed wording");
+      box2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      box2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/review/assets/a1/comments/c1",
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ text: "Fixed wording" }) }),
+    );
+    expect(el.querySelector('textarea[aria-label="Edit comment text"]')).toBeNull();
+    expect(el.textContent).toContain("Fixed wording");
+    expect(el.textContent).toContain("(edited)");
+    expect(document.activeElement?.tagName).not.toBe("TEXTAREA");
+  });
+
+  it("scrolls to the picked video's card in the chat when selected from the video dropdown", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ asset: { id: "a2", name: "B", versions: [{ n: 2 }] }, comments: [] })))));
+    useFeedback.setState({
+      count: 0,
+      on: true,
+      current: { asset: "a1", n: 2, title: "Campaign – Video 2 · Draft 2 · Version A", href: "/review/a1?v=2", comments: [], focus: vi.fn(), patch: vi.fn() },
+    });
+
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() =>
+      root!.render(
+        <MemoryRouter>
+          <VideoCards media={msgWithCuts[0]!.media} />
+          <FeedbackBar messages={msgWithCuts} />
+          <Where />
+        </MemoryRouter>,
+      ),
+    );
+
+    const targetCard = host.querySelector<HTMLLIElement>('li[data-feedback-cut="a2:2"]')!;
+    expect(targetCard).not.toBeNull();
+    const scrollIntoView = vi.fn();
+    targetCard.scrollIntoView = scrollIntoView;
+
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Switch video"]')!;
+    await act(async () => trigger.click());
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    await act(async () => {
+      options[1]!.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+    expect(host.querySelector("output")!.textContent).toBe("/review/a2?v=2");
+
+    // Once the switched video finishes loading into Review, scroll runs again after the new drawer settles
+    await act(async () => {
+      useFeedback.setState({
+        count: 1,
+        current: {
+          asset: "a2",
+          n: 2,
+          title: "Campaign – Video 2 · Draft 2 · Version B",
+          href: "/review/a2?v=2",
+          comments: [{ id: "c2", version: 2, t: 5, text: "Swap clip", author: "me", createdAt: 1000, mine: true }],
+          focus: vi.fn(),
+          patch: vi.fn(),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the edit draft open with an error when PATCH fails, then saves on a fetched non-current video", async () => {
+    let failNext = true;
+    let stored = [{ id: "c1", version: 2, t: 9, text: "Old note", author: "me", createdAt: 1000, mine: true }];
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes("/api/review/assets/a1?quiet")) {
+        return Promise.resolve(new Response(JSON.stringify({ asset: { id: "a1", name: "A", versions: [{ n: 2 }] }, comments: stored })));
+      }
+      if (url === "/api/review/assets/a1/comments/c1" && init?.method === "PATCH") {
+        if (failNext) {
+          failNext = false;
+          return Promise.resolve(new Response(JSON.stringify({ error: "Save failed" }), { status: 500 }));
+        }
+        const body = JSON.parse(String(init.body)) as { text?: string };
+        stored = [{ ...stored[0]!, text: body.text!, editedAt: 9000 } as (typeof stored)[number] & { editedAt: number }];
+        return Promise.resolve(new Response(JSON.stringify(stored[0])));
+      }
+      return Promise.resolve(new Response(JSON.stringify({})));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const el = renderBar(msgWithCuts);
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(el.textContent).toContain("Old note");
+
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Edit comment"]')!.click());
+    const box = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit comment text"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(box, "Updated on fetched list");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // First save fails: editor stays open with the user's typed draft and displays the error
+    const saveBtn = [...el.querySelectorAll("button")].find((b) => b.textContent === "Save")!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(el.textContent).toContain("Save failed");
+    const keptBox = el.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit comment text"]')!;
+    expect(keptBox).not.toBeNull();
+    expect(keptBox.value).toBe("Updated on fetched list");
+
+    // Second save succeeds: closes editor and shows updated text + (edited)
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(el.querySelector('textarea[aria-label="Edit comment text"]')).toBeNull();
+    expect(el.textContent).toContain("Updated on fetched list");
+    expect(el.textContent).toContain("(edited)");
   });
 });

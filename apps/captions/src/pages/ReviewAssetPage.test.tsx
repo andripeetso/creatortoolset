@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReviewView } from "@/lib/review";
 import { useAuth, type Me } from "@/lib/auth";
+import { useChatMode } from "@/lib/chat-mode";
+import { useFeedback } from "@/lib/review-feedback";
 import { useWorkPrefs } from "@/lib/setup";
+import { FeedbackSlot } from "@/components/assistant/FeedbackBar";
 
 // the editor's default keys, so the page never asks the server for the person's own
 useWorkPrefs.setState({ prefs: {} as never });
@@ -19,7 +22,10 @@ const h = vi.hoisted(() => ({ view: null as unknown }));
 
 vi.mock("@/lib/local-cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/local-cache")>()),
-  useCachedLoad: () => ({ data: h.view, set: () => {}, refresh: async () => {} }),
+  useCachedLoad: () => {
+    const [data, set] = useState(h.view);
+    return { data, set, refresh: async () => {} };
+  },
 }));
 
 vi.mock("@/plugins.gen", async () => {
@@ -72,6 +78,9 @@ afterEach(async () => {
   host?.remove();
   root = null;
   host = null;
+  useChatMode.setState({ on: false, shown: false, page: true, bare: false });
+  useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null });
+  vi.unstubAllGlobals();
 });
 
 describe("the Review page's player follows a plug-in's play plan", () => {
@@ -181,5 +190,94 @@ describe("the voice choices under the player", () => {
     await render({ ...view, asset: { ...view.asset, versions: [{ ...version, stems: older }] } });
     expect(host!.querySelector(off)).not.toBeNull();
     expect(host!.querySelector('button[title="Enhanced voice"]')).not.toBeNull();
+  });
+});
+
+describe("submitting a comment snaps focus back to the timeline", () => {
+  it("moves focus to the player immediately on Enter and keeps FeedbackSlot mounted without stealing focus back", async () => {
+    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
+    useChatMode.setState({ on: true, shown: true, page: true, bare: false });
+    useFeedback.setState({ on: true });
+    h.view = view;
+
+    const counts: Array<number | null> = [];
+    const unsub = useFeedback.subscribe((s, prev) => {
+      if (s.count !== prev.count) counts.push(s.count);
+    });
+
+    let resolvePost!: (r: Response) => void;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/review/assets/a1/comments" && init?.method === "POST") {
+        return new Promise<Response>((r) => {
+          resolvePost = r;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({})));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Mirrors AssistantDock: mounts FeedbackSlot while feedback mode is on and count !== null
+    function DockMirror() {
+      const feedbackOn = useFeedback((s) => s.on && s.count !== null);
+      return feedbackOn ? <FeedbackSlot /> : null;
+    }
+
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter initialEntries={["/review/a1"]}>
+          <DockMirror />
+          <Routes>
+            <Route path="/review/:assetId" element={<ReviewAssetPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => {});
+
+    const box = host.querySelector<HTMLTextAreaElement>('textarea[placeholder="Write a comment"]')!;
+    expect(box).not.toBeNull();
+    box.focus();
+    expect(document.activeElement).toBe(box);
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(box, "Tighten this cut");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    counts.length = 0;
+    await act(async () => {
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
+    // Focus snaps away from the textarea to the player immediately, before the POST finishes
+    const player = host.querySelector<HTMLDivElement>('div[tabindex="-1"]')!;
+    expect(player).not.toBeNull();
+    expect(document.activeElement).toBe(player);
+
+    // Resolve the POST: count moves 0 -> 1 without dipping to null, and focus stays on the player
+    await act(async () => {
+      resolvePost(
+        new Response(
+          JSON.stringify({
+            id: "c-new",
+            version: 1,
+            t: 2,
+            text: "Tighten this cut",
+            author: "owner",
+            createdAt: 1000,
+            mine: true,
+          }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    unsub();
+    expect(counts).toEqual([1]);
+    expect(document.activeElement).toBe(player);
   });
 });

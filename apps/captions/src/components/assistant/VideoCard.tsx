@@ -126,13 +126,13 @@ function CardThumb({ poster, duration, wide = false, muted = false }: { poster?:
  * A cut's title with its draft ("Draft 2 · Version A", contracts draftName) set apart as a tag: drafts tell apart at a
  * glance, and a narrow chat cuts the name short, never the draft.
  */
-function CutTitle({ title }: { title: string }) {
+function CutTitle({ title, struck = false }: { title: string; struck?: boolean }) {
   const at = title.lastIndexOf(" · Draft ");
-  if (at < 0) return <span className="min-w-0 truncate">{title}</span>;
+  if (at < 0) return <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{title}</span>;
   return (
     <>
-      <span className="min-w-0 truncate">{title.slice(0, at)}</span>
-      <span className="shrink-0 rounded-md bg-foreground/10 px-1.5 py-px text-[11px] font-semibold tabular-nums">{title.slice(at + 3)}</span>
+      <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{title.slice(0, at)}</span>
+      <span className={`shrink-0 rounded-md bg-foreground/10 px-1.5 py-px text-[11px] font-semibold tabular-nums ${struck ? "opacity-75" : ""}`}>{title.slice(at + 3)}</span>
     </>
   );
 }
@@ -174,6 +174,7 @@ function CutButtons({
   media,
   cut,
   state,
+  stage,
   open,
   onReject,
   onDelete,
@@ -183,6 +184,7 @@ function CutButtons({
   media: AssistantMedia;
   cut: Cut;
   state?: CutState;
+  stage: Stage;
   open: (e: MouseEvent, href: string) => void;
   onReject?: () => void;
   onDelete?: () => void;
@@ -205,14 +207,22 @@ function CutButtons({
   const error = passError || rejectError;
   const showReject = !!onReject && state !== "approved";
   const showDelete = !!onDelete && state !== "approved";
+  const reviewBtn =
+    stage === "review"
+      ? "whitespace-nowrap border border-[color-mix(in_srgb,var(--workspace-tint)_55%,transparent)] bg-[color-mix(in_srgb,var(--workspace-tint)_10%,hsl(var(--background)))] text-foreground"
+      : outline;
+  const editorBtn =
+    stage === "editor"
+      ? "whitespace-nowrap border border-sky-500/60 bg-sky-500/10 text-foreground"
+      : outline;
   return (
     <div className="space-y-1 border-t border-border/60 px-2.5 py-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${outline}`}>
+        <a href={media.href} onClick={(e) => open(e, media.href)} aria-current={stage === "review" ? "page" : undefined} className={`${btn} ${reviewBtn}`}>
           Open in Review
         </a>
         {cut.editor && (
-          <a href={cut.editor!} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${outline}`}>
+          <a href={cut.editor!} onClick={(e) => open(e, cut.editor!)} aria-current={stage === "editor" ? "page" : undefined} className={`${btn} ${editorBtn}`}>
             Open in Editor
           </a>
         )}
@@ -243,9 +253,10 @@ function CutButtons({
                 onClick={onDelete}
                 aria-label="Move to trash"
                 title="Move draft and edit to trash"
-                className={`${btn} inline-flex items-center justify-center border border-border bg-background/80 px-2 text-muted-foreground hover:border-destructive/50 hover:text-destructive`}
+                className={`${btn} inline-flex items-center justify-center gap-1 border border-border bg-background/80 text-muted-foreground hover:border-destructive/50 hover:text-destructive`}
               >
                 <Trash2 className="size-3.5 shrink-0" aria-hidden />
+                <span>Trash</span>
               </button>
             )}
           </div>
@@ -349,11 +360,12 @@ function CutCard({
     const activeCollapsed = state !== "removed" ? stage : null;
     return (
       <li
+        data-feedback-cut={`${cut.asset}:${cut.n}`}
         data-cut-state={state}
         data-stage={activeCollapsed ?? undefined}
         className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200 ${stageCardClass(activeCollapsed, "border-border/70 bg-muted/35")}`}
       >
-        <div className="flex items-center gap-2.5 px-2.5 py-2">
+        <div className={`flex items-center gap-2.5 px-2.5 ${state === "removed" ? "py-1.5" : "py-2"}`}>
           {/* a draft in the trash is one thin line: nothing on it opens */}
           {state !== "removed" && (
             <a href={v.href} onClick={(e) => open(e, v.href)} className="shrink-0" title="Open in Review">
@@ -370,49 +382,51 @@ function CutCard({
             <div className="flex items-center gap-1.5">
               {state === "removed" ? (
                 <>
-                  <p className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground line-through" title={v.title}>
-                    <CutTitle title={v.title} />
+                  <p className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground" title={v.title}>
+                    <CutTitle title={v.title} struck />
                   </p>
                   <span className="shrink-0 text-xs text-muted-foreground">In trash</span>
                 </>
               ) : (
-                <a href={v.href} onClick={(e) => open(e, v.href)} className={`flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:underline ${struck ? "line-through" : ""}`} title={v.title}>
-                  <CutTitle title={v.title} />
+                <a href={v.href} onClick={(e) => open(e, v.href)} className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:underline" title={v.title}>
+                  <CutTitle title={v.title} struck={struck} />
                 </a>
               )}
               {activeCollapsed && <StageBadge stage={activeCollapsed} />}
             </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
-              {state === "updating" && (
-                <>
-                  {cut.rejected && (
-                    <>
-                      <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
-                        <span className="size-1.5 rounded-full bg-rose-500" aria-hidden />
-                        Rejected
-                      </span>
-                      <span className="text-muted-foreground" aria-hidden>·</span>
-                    </>
-                  )}
-                  <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
-                    <Loader2 className="size-3 shrink-0 motion-safe:animate-spin" aria-hidden />
-                    Making Draft {cut.n + 1}
+            {state !== "removed" && (
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
+                {state === "updating" && (
+                  <>
+                    {cut.rejected && (
+                      <>
+                        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                          <span className="size-1.5 rounded-full bg-rose-500" aria-hidden />
+                          Rejected
+                        </span>
+                        <span className="text-muted-foreground" aria-hidden>·</span>
+                      </>
+                    )}
+                    <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
+                      <Loader2 className="size-3 shrink-0 motion-safe:animate-spin" aria-hidden />
+                      Making Draft {cut.n + 1}
+                    </span>
+                  </>
+                )}
+                {state === "replaced" && (
+                  <a href={latestHref} onClick={(e) => open(e, latestHref)} className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground hover:underline">
+                    <span>Replaced by Draft {cut.latest}</span>
+                    <ArrowUpRight className="size-3 shrink-0" aria-hidden />
+                  </a>
+                )}
+                {state === "rejected" && (
+                  <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                    <span className="size-1.5 rounded-full bg-rose-500" aria-hidden />
+                    Rejected
                   </span>
-                </>
-              )}
-              {state === "replaced" && (
-                <a href={latestHref} onClick={(e) => open(e, latestHref)} className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground hover:underline">
-                  <span>Replaced by Draft {cut.latest}</span>
-                  <ArrowUpRight className="size-3 shrink-0" aria-hidden />
-                </a>
-              )}
-              {state === "rejected" && (
-                <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
-                  <span className="size-1.5 rounded-full bg-rose-500" aria-hidden />
-                  Rejected
-                </span>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
           {state === "rejected" && (
             <div className="flex shrink-0 items-center gap-1.5">
@@ -441,76 +455,82 @@ function CutCard({
     );
   }
 
-  const subtitle = stage === "review" ? "Open in Review on the right" : stage === "editor" ? "Open in Editor on the right" : "Click to open in Review";
-
   return (
     <li
+      data-feedback-cut={`${cut.asset}:${cut.n}`}
       data-cut-state={state ?? "active"}
       data-stage={stage ?? undefined}
       className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 ${stageCardClass(stage)}`}
     >
-      <a
-        href={v.href}
-        onClick={(e) => open(e, v.href)}
-        className="flex items-center gap-2.5 px-2.5 py-2 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--tint)]"
-      >
-        <CardThumb poster={v.poster} duration={v.duration} />
-        <span className="min-w-0 flex-1">
-          <span className="flex items-center gap-1.5">
-            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-foreground" title={v.title}>
+      <div className="flex items-center gap-2.5 px-2.5 py-2">
+        <a
+          href={v.href}
+          onClick={(e) => open(e, v.href)}
+          title="Open in Review"
+          className="shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+        >
+          <CardThumb poster={v.poster} duration={v.duration} />
+        </a>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <a
+              href={v.href}
+              onClick={(e) => open(e, v.href)}
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+              title={v.title}
+            >
               <CutTitle title={v.title} />
-            </span>
+            </a>
             <StageBadge stage={stage} />
-          </span>
-          <span className="mt-0.5 block truncate text-xs text-muted-foreground">{subtitle}</span>
-        </span>
-      </a>
-      <div className="flex flex-wrap items-center gap-1.5 px-2.5 pb-2">
-        {totalComments > 0 && (
-          <button
-            type="button"
-            aria-expanded={feedbackOpen}
-            onClick={() => setFeedbackOpen((x) => !x)}
-            className={
-              openComments > 0
-                ? "inline-flex shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--workspace-tint)] transition-colors hover:bg-[color-mix(in_srgb,var(--workspace-tint)_22%,transparent)] dark:text-white"
-                : "inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
-            }
-          >
-            {openComments > 0 ? (
-              <MessageSquareText className="size-3 shrink-0" aria-hidden />
-            ) : (
-              <Check className="size-3 shrink-0" aria-hidden />
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {totalComments > 0 && (
+              <button
+                type="button"
+                aria-expanded={feedbackOpen}
+                onClick={() => setFeedbackOpen((x) => !x)}
+                className={
+                  openComments > 0
+                    ? "inline-flex shrink-0 items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--workspace-tint)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--workspace-tint)] transition-colors hover:bg-[color-mix(in_srgb,var(--workspace-tint)_22%,transparent)] dark:text-white"
+                    : "inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/15 dark:text-emerald-400"
+                }
+              >
+                {openComments > 0 ? (
+                  <MessageSquareText className="size-3 shrink-0" aria-hidden />
+                ) : (
+                  <Check className="size-3 shrink-0" aria-hidden />
+                )}
+                <span>{openComments > 0 ? `${openComments} feedback` : `${totalComments} resolved`}</span>
+                {feedbackOpen ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
+              </button>
             )}
-            <span>{openComments > 0 ? `${openComments} feedback` : `${totalComments} resolved`}</span>
-            {feedbackOpen ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
-          </button>
-        )}
-        {state === "changes" && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 text-[11px] font-medium text-orange-600 dark:text-orange-400">
-            <span className="size-1.5 rounded-full bg-orange-500" aria-hidden />
-            Changes requested
-          </span>
-        )}
-        {state === "approved" && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-            <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
-            Approved
-          </span>
-        )}
-        {!state && totalComments === 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            <span className="size-1.5 rounded-full border border-muted-foreground/60" aria-hidden />
-            Needs review
-          </span>
-        )}
+            {state === "changes" && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 text-[11px] font-medium text-orange-600 dark:text-orange-400">
+                <span className="size-1.5 rounded-full bg-orange-500" aria-hidden />
+                Changes requested
+              </span>
+            )}
+            {state === "approved" && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                Approved
+              </span>
+            )}
+            {!state && totalComments === 0 && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                <span className="size-1.5 rounded-full border border-muted-foreground/60" aria-hidden />
+                Needs review
+              </span>
+            )}
+          </div>
+        </div>
       </div>
       {feedbackOpen && totalComments > 0 && (
         <div className="mx-2.5 mb-2 overflow-hidden rounded-lg border border-border/80 bg-background">
           <FeedbackComments asset={cut.asset} n={cut.n} href={v.href} countHint={totalComments} />
         </div>
       )}
-      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={trashable ? () => void remove() : undefined} rejecting={busy} rejectError={error} />
+      <CutButtons media={v} cut={cut} state={state} stage={stage} open={open} onReject={() => void reject()} onDelete={trashable ? () => void remove() : undefined} rejecting={busy} rejectError={error} />
     </li>
   );
 }

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
-import { ArrowUpRight, Check, Loader2, MessageSquarePlus, Play, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Check, Loader2, MessageSquarePlus, Pencil, Play, Trash2, X } from "lucide-react";
 import { useChatMode, washTo } from "@/lib/chat-mode";
 import { confirmDialog } from "@/lib/dialogs";
 import { reviewApi, timecode, type ReviewComment, type ReviewView } from "@/lib/review";
@@ -12,10 +12,12 @@ export interface FeedbackCommentsProps {
   href: string;
   /** Live comment count hint from the parent card/bar so the list refetches when comments are added elsewhere. */
   countHint?: number;
-  /** Optional drawer header title (shown in FeedbackBar's expanded drawer). */
-  title?: string;
+  /** Optional drawer header title or control (e.g. video picker dropdown). */
+  title?: ReactNode;
   /** Optional status text shown alongside the header title. */
   statusLabel?: string;
+  /** Compact header (status + close only) when the parent bar already names the active video. */
+  compactHeader?: boolean;
   /** Close handler for the FeedbackBar drawer. */
   onClose?: () => void;
 }
@@ -37,7 +39,7 @@ const revealPage = () => {
  * Interactive list of timecoded Review comments for one cut version, shared by FeedbackBar and CutCard.
  * Uses the open Review page's live list when viewing that video (instant seek, zero fetch), else fetches ?quiet.
  */
-export function FeedbackComments({ asset, n, href, countHint, title, statusLabel, onClose }: FeedbackCommentsProps) {
+export function FeedbackComments({ asset, n, href, countHint, title, statusLabel, compactHeader, onClose }: FeedbackCommentsProps) {
   const navigate = useNavigate();
   const current = useFeedback((s) => s.current);
   const rev = useFeedback((s) => s.rev);
@@ -46,12 +48,18 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
   const isCurrent = !!current && current.asset === asset && current.n === n;
   const justAddedId = added && added.asset === asset && added.n === n ? added.id : null;
   const itemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+  const editBoxRef = useRef<HTMLTextAreaElement>(null);
   const key = `${asset}:${n}`;
 
   const [fetched, setFetched] = useState<{ key: string; list: ReviewComment[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+
+  useEffect(() => {
+    setEditing(null);
+  }, [key]);
 
   useEffect(() => {
     if (isCurrent) return;
@@ -82,6 +90,17 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
     itemRefs.current.get(justAddedId)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   }, [justAddedId, comments.length]);
 
+  useEffect(() => {
+    if (!editing) return;
+    itemRefs.current.get(editing.id)?.scrollIntoView?.({ block: "nearest" });
+    const el = editBoxRef.current;
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+  }, [editing?.id]);
+
   const jumpTo = (c: ReviewComment) => {
     revealPage();
     if (isCurrent) {
@@ -98,18 +117,57 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
     if (!isCurrent) navigate(href);
   };
 
+  const updateList = (fn: (list: ReviewComment[]) => ReviewComment[]) => {
+    if (isCurrent) {
+      current.patch(fn);
+    } else {
+      setFetched((cur) => (cur?.key === key ? { key, list: fn(cur.list) } : cur));
+    }
+    useFeedback.setState((s) => ({ rev: s.rev + 1 }));
+  };
+
+  const startEdit = (c: ReviewComment) => {
+    if (busyId === c.id) return;
+    setError("");
+    setEditing({ id: c.id, text: c.text });
+  };
+
+  const cancelEdit = () => {
+    editBoxRef.current?.blur();
+    setEditing(null);
+  };
+
+  const saveEdit = async (c: ReviewComment) => {
+    if (!editing || editing.id !== c.id || busyId === c.id) return;
+    const next = editing.text.trim();
+    if (!next) return;
+    if (next === c.text.trim()) {
+      cancelEdit();
+      return;
+    }
+    editBoxRef.current?.blur();
+    setBusyId(c.id);
+    setError("");
+    try {
+      const updated = await api.editComment(c.id, { text: next });
+      updateList((list) =>
+        list.map((x) => (x.id === c.id ? { ...x, ...updated, text: updated?.text ?? next, editedAt: updated?.editedAt ?? Date.now() } : x)),
+      );
+      setEditing(null);
+    } catch (e) {
+      setError((e as Error).message || "Could not update comment");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const toggleResolved = async (c: ReviewComment) => {
     setBusyId(c.id);
     setError("");
     const next = !c.resolved;
     try {
       await api.editComment(c.id, { resolved: next });
-      if (isCurrent) {
-        current.patch((list) => list.map((x) => (x.id === c.id ? { ...x, resolved: next } : x)));
-      } else {
-        setFetched((cur) => (cur?.key === key ? { key, list: cur.list.map((x) => (x.id === c.id ? { ...x, resolved: next } : x)) } : cur));
-      }
-      useFeedback.setState((s) => ({ rev: s.rev + 1 }));
+      updateList((list) => list.map((x) => (x.id === c.id ? { ...x, resolved: next } : x)));
     } catch (e) {
       setError((e as Error).message || "Could not update comment");
     } finally {
@@ -123,12 +181,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
     setError("");
     try {
       await api.deleteComment(c.id);
-      if (isCurrent) {
-        current.patch((list) => list.filter((x) => x.id !== c.id && x.parentId !== c.id));
-      } else {
-        setFetched((cur) => (cur?.key === key ? { key, list: cur.list.filter((x) => x.id !== c.id) } : cur));
-      }
-      useFeedback.setState((s) => ({ rev: s.rev + 1 }));
+      updateList((list) => list.filter((x) => x.id !== c.id && x.parentId !== c.id));
     } catch (e) {
       setError((e as Error).message || "Could not delete comment");
     } finally {
@@ -136,11 +189,34 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
     }
   };
 
+  const hasHeader = !!title || !!compactHeader;
+
   return (
     <div className="text-xs text-foreground">
-      {title && (
+      {compactHeader ? (
+        <div className="flex items-center justify-between gap-2 border-b border-border/50 px-2.5 py-1 text-[11px] text-muted-foreground">
+          <span
+            key={justAddedId ? `pop-${added?.at}` : "status"}
+            className={justAddedId ? "ct-feedback-pop font-medium text-foreground" : undefined}
+          >
+            {statusLabel ?? `${comments.length} comment${comments.length === 1 ? "" : "s"}`}
+          </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Hide feedback list"
+              title="Hide feedback list"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <span>Hide</span>
+              <X className="size-3" aria-hidden />
+            </button>
+          )}
+        </div>
+      ) : title ? (
         <div className="flex items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
-          <span className="min-w-0 flex-1 truncate font-medium" title={title}>{title}</span>
+          <div className="min-w-0 flex-1">{title}</div>
           {statusLabel && <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{statusLabel}</span>}
           {!(isCurrent && feedbackOn) && (
             <button
@@ -179,7 +255,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
             </button>
           )}
         </div>
-      )}
+      ) : null}
 
       {loading && !comments.length ? (
         <div className="flex items-center gap-1.5 px-2.5 py-2 text-muted-foreground">
@@ -189,7 +265,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
       ) : comments.length === 0 ? (
         <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-muted-foreground">
           <span>No comments on this video yet.</span>
-          {!title && (
+          {!hasHeader && (
             <button
               type="button"
               onClick={openFeedback}
@@ -205,6 +281,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
           {comments.map((c) => {
             const busy = busyId === c.id;
             const isNew = justAddedId === c.id;
+            const isEditing = editing?.id === c.id;
             const tc = c.t !== undefined ? `${timecode(c.t, 0)}${c.tEnd !== undefined ? `–${timecode(c.tEnd, 0)}` : ""}` : null;
             return (
               <li
@@ -226,57 +303,119 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
                   <Play className="size-2.5 fill-current" aria-hidden />
                   <span>{tc ?? "Note"}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => jumpTo(c)}
-                  className={`min-w-0 flex-1 text-left leading-snug ${c.resolved ? "text-muted-foreground line-through" : "text-foreground"}`}
-                >
-                  <span className="line-clamp-2 break-words">{commentSummary(c)}</span>
-                  {c.anchor && (
-                    <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">
-                      Clip: {c.anchor.label}
-                    </span>
-                  )}
-                </button>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  {isNew && (
-                    <span className="mr-0.5 inline-flex items-center gap-0.5 rounded-full bg-[var(--workspace-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                      <Check className="size-2.5" aria-hidden />
-                      <span>Added</span>
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void toggleResolved(c)}
-                    aria-label={c.resolved ? "Reopen comment" : "Resolve comment"}
-                    title={c.resolved ? "Reopen comment" : "Mark resolved"}
-                    className={`rounded p-1 transition-colors disabled:opacity-50 ${
-                      c.resolved
-                        ? "text-emerald-600 hover:bg-muted dark:text-emerald-400"
-                        : "text-muted-foreground hover:bg-muted hover:text-emerald-600 dark:hover:text-emerald-400"
-                    }`}
-                  >
-                    <Check className="size-3" aria-hidden />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void remove(c)}
-                    aria-label="Delete comment"
-                    title="Delete comment"
-                    className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive disabled:opacity-50"
-                  >
-                    <Trash2 className="size-3" aria-hidden />
-                  </button>
-                </div>
+                {isEditing ? (
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <textarea
+                      ref={editBoxRef}
+                      value={editing.text}
+                      disabled={busy}
+                      rows={2}
+                      aria-label="Edit comment text"
+                      onChange={(e) => setEditing((cur) => (cur?.id === c.id ? { ...cur, text: e.target.value } : cur))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void saveEdit(c);
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelEdit();
+                        }
+                      }}
+                      className="[field-sizing:content] max-h-32 w-full resize-none rounded border border-[var(--workspace-tint)] bg-background px-1.5 py-1 text-xs leading-snug text-foreground outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={cancelEdit}
+                        className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !editing.text.trim()}
+                        onClick={() => void saveEdit(c)}
+                        className="rounded bg-[var(--workspace-tint)] px-2 py-0.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        {busy ? "Saving…" : "Save"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => jumpTo(c)}
+                      onDoubleClick={c.mine ? () => startEdit(c) : undefined}
+                      title={c.mine ? "Jump to frame (double-click to edit)" : undefined}
+                      className={`min-w-0 flex-1 text-left leading-snug ${c.resolved ? "text-muted-foreground line-through" : "text-foreground"}`}
+                    >
+                      <span className="line-clamp-2 break-words">
+                        {commentSummary(c)}
+                        {c.editedAt && <span className="ml-1 text-[10px] text-muted-foreground">(edited)</span>}
+                      </span>
+                      {c.anchor && (
+                        <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">
+                          Clip: {c.anchor.label}
+                        </span>
+                      )}
+                    </button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {isNew && (
+                        <span className="mr-0.5 inline-flex items-center gap-0.5 rounded-full bg-[var(--workspace-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                          <Check className="size-2.5" aria-hidden />
+                          <span>Added</span>
+                        </span>
+                      )}
+                      {c.mine && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => startEdit(c)}
+                          aria-label="Edit comment"
+                          title="Edit comment"
+                          className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                        >
+                          <Pencil className="size-3" aria-hidden />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void toggleResolved(c)}
+                        aria-label={c.resolved ? "Reopen comment" : "Resolve comment"}
+                        title={c.resolved ? "Reopen comment" : "Mark resolved"}
+                        className={`rounded p-1 transition-colors disabled:opacity-50 ${
+                          c.resolved
+                            ? "text-emerald-600 hover:bg-muted dark:text-emerald-400"
+                            : "text-muted-foreground hover:bg-muted hover:text-emerald-600 dark:hover:text-emerald-400"
+                        }`}
+                      >
+                        <Check className="size-3" aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void remove(c)}
+                        aria-label="Delete comment"
+                        title="Delete comment"
+                        className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive disabled:opacity-50"
+                      >
+                        <Trash2 className="size-3" aria-hidden />
+                      </button>
+                    </div>
+                  </>
+                )}
               </li>
             );
           })}
         </ul>
       )}
 
-      {!title && comments.length > 0 && (
+      {!hasHeader && comments.length > 0 && (
         <div className="flex items-center justify-end gap-1.5 border-t border-border/50 px-2.5 py-1">
           <button
             type="button"

@@ -1,13 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { Check, ChevronDown, ChevronRight, MessageSquareText } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronsUpDown, MessageSquareText } from "lucide-react";
 import type { AssistantMessage, CutState } from "@contracts/assistant";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useChatMode, washTo } from "@/lib/chat-mode";
 import { useFeedback, type CurrentFeedback } from "@/lib/review-feedback";
 import { FeedbackComments } from "./FeedbackComments";
 
 const setSlot = (el: HTMLElement | null) => useFeedback.setState({ slot: el });
 const toggle = () => useFeedback.setState((s) => ({ on: !s.on }));
+
+function scrollToChatVideo(key: string) {
+  let target: HTMLElement | undefined;
+  for (const el of document.querySelectorAll<HTMLElement>("[data-feedback-cut]")) {
+    if (el.dataset.feedbackCut === key) target = el;
+  }
+  target?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+}
 
 export interface FeedbackVideoItem {
   key: string;
@@ -35,7 +44,7 @@ export function shortenTitles(titles: string[]): string[] {
 
 /**
  * Unique reviewable videos from this chat's cut cards plus the currently open Review video, with live comment counts
- * and statuses. Skips replaced/trashed cuts unless they are currently open in Review.
+ * and statuses. Skips replaced/trashed cuts unless currently open, and rejected cuts with no comments unless open.
  */
 export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, current: CurrentFeedback | null): FeedbackVideoItem[] {
   const byKey = new Map<string, Omit<FeedbackVideoItem, "shortTitle">>();
@@ -50,6 +59,10 @@ export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, cur
         ? current.comments.filter((c) => !c.resolved).length
         : (cut.openComments ?? cut.comments ?? 0);
       if ((cut.state === "removed" || cut.state === "replaced") && !isCurrent) {
+        byKey.delete(key);
+        continue;
+      }
+      if (cut.state === "rejected" && !isCurrent && comments === 0) {
         byKey.delete(key);
         continue;
       }
@@ -69,11 +82,12 @@ export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, cur
   if (current) {
     const key = `${current.asset}:${current.n}`;
     if (!byKey.has(key)) {
+      const title = current.n > 0 && !/\bDraft \d+\b/.test(current.title) ? `${current.title} · Draft ${current.n}` : current.title;
       byKey.set(key, {
         key,
         asset: current.asset,
         n: current.n,
-        title: current.title,
+        title,
         href: current.href,
         comments: current.comments.length,
         openComments: current.comments.filter((c) => !c.resolved).length,
@@ -86,7 +100,7 @@ export function chatFeedbackVideos(messages: AssistantMessage[] | undefined, cur
   return items.map((x, i) => ({ ...x, shortTitle: short[i]! }));
 }
 
-function statusText(v: FeedbackVideoItem): string | undefined {
+function statusText(v: FeedbackVideoItem): string {
   if (v.state === "approved") return "Approved";
   if (v.state === "changes") return "Changes requested";
   if (v.state === "rejected") return "Rejected";
@@ -95,13 +109,125 @@ function statusText(v: FeedbackVideoItem): string | undefined {
   return "Needs review";
 }
 
+function VideoStatusDot({ v }: { v: FeedbackVideoItem }) {
+  const allDone = v.comments > 0 && v.openComments === 0;
+  if (v.state === "approved" || allDone) {
+    return <Check className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />;
+  }
+  if (v.state === "changes") return <span className="size-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden />;
+  if (v.state === "rejected") return <span className="size-1.5 shrink-0 rounded-full bg-rose-500" aria-hidden />;
+  if (v.openComments > 0 || v.isCurrent) return <span className="size-1.5 shrink-0 rounded-full bg-[var(--workspace-tint)]" aria-hidden />;
+  return <span className="size-1.5 shrink-0 rounded-full border border-muted-foreground/60" aria-hidden />;
+}
+
+function VideoPicker({
+  videos,
+  selected,
+  onSelect,
+  onTint,
+}: {
+  videos: FeedbackVideoItem[];
+  selected: FeedbackVideoItem;
+  onSelect: (v: FeedbackVideoItem) => void;
+  onTint?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+
+  if (videos.length <= 1) {
+    return (
+      <span
+        className={onTint ? "min-w-0 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]" : "min-w-0 truncate font-medium text-foreground"}
+        title={selected.title}
+      >
+        {selected.shortTitle}
+      </span>
+    );
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label="Switch video"
+          aria-haspopup="listbox"
+          title={`Switch video · ${selected.title}`}
+          className={
+            onTint
+              ? "inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-white/25 bg-black/20 px-1.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-black/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+              : "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+          }
+        >
+          {!onTint && <VideoStatusDot v={selected} />}
+          <span className="min-w-0 truncate">{selected.shortTitle}</span>
+          <ChevronsUpDown className={onTint ? "size-3 shrink-0 opacity-85" : "size-3 shrink-0 text-muted-foreground"} aria-hidden />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent side="top" align="start" sideOffset={6} className="w-72 max-w-[calc(100vw-2rem)] p-1 text-xs">
+        <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+          Videos in this chat ({videos.length})
+        </div>
+        <div role="listbox" aria-label="Videos in this chat" className="max-h-60 space-y-0.5 overflow-y-auto">
+          {videos.map((v) => {
+            const isSelected = v.key === selected.key;
+            const hasOpen = v.openComments > 0;
+            const allDone = v.comments > 0 && v.openComments === 0;
+            return (
+              <button
+                key={v.key}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                title={`${v.title} · ${statusText(v)}`}
+                onClick={() => {
+                  setOpen(false);
+                  onSelect(v);
+                }}
+                className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                  isSelected ? "bg-muted font-medium text-foreground" : "text-foreground/90 hover:bg-muted/60"
+                }`}
+              >
+                <VideoStatusDot v={v} />
+                <span className="min-w-0 flex-1 truncate">{v.shortTitle}</span>
+                {v.state === "rejected" && (
+                  <span className="shrink-0 text-[10px] text-rose-600 dark:text-rose-400">Rejected</span>
+                )}
+                {v.state === "changes" && (
+                  <span className="shrink-0 text-[10px] text-orange-600 dark:text-orange-400">Changes</span>
+                )}
+                {v.state === "approved" && (
+                  <span className="shrink-0 text-[10px] text-emerald-600 dark:text-emerald-400">Approved</span>
+                )}
+                {hasOpen ? (
+                  <span className="shrink-0 rounded-full bg-[var(--workspace-tint)] px-1.5 text-[10px] font-semibold text-white tabular-nums">
+                    {v.openComments}
+                  </span>
+                ) : allDone && v.state !== "approved" ? (
+                  <span className="shrink-0 text-[10px] text-emerald-600 dark:text-emerald-400">Done</span>
+                ) : !v.state ? (
+                  <span className="shrink-0 text-[10px] text-muted-foreground">Needs review</span>
+                ) : null}
+                {isSelected ? (
+                  <Check className="size-3.5 shrink-0 text-[var(--workspace-tint)]" aria-hidden />
+                ) : (
+                  <span className="size-3.5 shrink-0" aria-hidden />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 /**
  * Over the message box while a Review video stands beside the chats OR any cut in this chat has feedback: one plain
- * line until it is unrolled or feedback mode is on, then all feedbacked/active videos with live statuses, inline
- * timecoded comments to jump/resolve/delete. Switches the box into workspace-tinted feedback mode and back.
+ * neutral line until unrolled or feedback mode is on. A compact video/version dropdown replaces stacked video pills so
+ * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
  *
- * In feedback mode the box writes on the video on the right, so the one picked here is always that video: its pill is
- * the lit one, its comments the list, and another video's pill opens that video on the right.
+ * In feedback mode the box writes on the video on the right, so the dropdown shows that video and picking another one
+ * opens it on the right.
  *
  * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
  * classes grey (tailwind.config.js), and this mode has to stand out.
@@ -122,7 +248,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const totalOpen = videos.reduce((sum, v) => sum + v.openComments, 0);
 
   const active = on && count !== null;
-  const currentItem = videos.find((v) => v.isCurrent);
+  const currentItem = videos.find((v) => v.isCurrent) ?? null;
   const currentKey = currentItem?.key ?? null;
 
   // Posting a comment reveals the drawer even if collapsed so the user watches it land.
@@ -144,6 +270,13 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
     prevActive.current = active;
   }, [active]);
 
+  const pendingScroll = useRef<string | null>(null);
+  const scheduleScroll = (key: string) => {
+    const run = () => scrollToChatVideo(key);
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else run();
+  };
+
   // Switching to a different video follows the newly opened video.
   const prevCurrentKey = useRef(currentKey);
   useEffect(() => {
@@ -151,195 +284,173 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
       prevCurrentKey.current = currentKey;
       setPickedKey(null);
       setDismissed(false);
+      if (currentKey && pendingScroll.current === currentKey) {
+        pendingScroll.current = null;
+        scheduleScroll(currentKey);
+      }
     }
   }, [currentKey]);
 
   if (count === null && totalComments === 0) return null;
 
-  const expandedKey = active
-    ? currentItem && !dismissed && (pickedKey === currentItem.key || currentItem.comments > 0) ? currentItem.key : null
-    : pickedKey && videos.some((v) => v.key === pickedKey) ? pickedKey : null;
-  const hasStrip = videos.length > 1 || totalComments > 0;
-  // out of feedback mode the videos and their comments stay folded away until the line is unrolled
-  const showStrip = hasStrip && (active || unrolled);
-  const expanded = showStrip && expandedKey ? videos.find((v) => v.key === expandedKey) ?? null : null;
+  const canUnroll = videos.length > 0 && (videos.length > 1 || totalComments > 0);
   const currentCount = currentItem?.comments ?? count ?? 0;
+  const chatSelected = (pickedKey && videos.find((v) => v.key === pickedKey)) || currentItem || withFeedback[0] || videos[0] || null;
+  const expanded = active
+    ? currentItem && !dismissed && currentItem.comments > 0 ? currentItem : null
+    : unrolled ? chatSelected : null;
 
   const collapse = () => {
-    setPickedKey(null);
     if (active) setDismissed(true);
+    else setUnrolled(false);
   };
 
-  const unroll = () => {
-    if (unrolled) setPickedKey(null);
-    setUnrolled(!unrolled);
-  };
-
-  const toggleVideo = (v: FeedbackVideoItem) => {
-    if (active && !v.isCurrent) {
-      // as a video card's click: the page beside the chats shows, then that video on it
-      const cm = useChatMode.getState();
-      if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
-      navigate(v.href);
-    } else if (v.key === expandedKey) {
-      collapse();
-    } else {
-      setPickedKey(v.key);
-      setDismissed(false);
+  const selectVideo = (v: FeedbackVideoItem) => {
+    scheduleScroll(v.key);
+    if (active) {
+      if (!v.isCurrent) {
+        pendingScroll.current = v.key;
+        const cm = useChatMode.getState();
+        if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
+        navigate(v.href);
+      }
+      return;
     }
+    setPickedKey(v.key);
+    setUnrolled(true);
   };
 
-  const subtitle = active
-    ? withFeedback.length > 1
-      ? `${currentCount} on this · ${totalOpen > 0 ? `${totalOpen} open` : `${totalComments} total`} across ${withFeedback.length} videos`
-      : `${currentCount} comment${currentCount === 1 ? "" : "s"} on this video · the chat reads them`
-    : withFeedback.length > 0
-      ? `${totalOpen > 0 ? `${totalOpen} open` : `${totalComments} resolved`} across ${withFeedback.length === 1 ? "1 video" : `${withFeedback.length} videos`} · the chat reads them`
-      : "Timecoded comments on this video";
+  if (active) {
+    const hasComments = !!currentItem && currentItem.comments > 0;
+    const showDrawer = !!expanded;
+    const showHiddenBar = hasComments && dismissed;
+    const hasBody = showDrawer || showHiddenBar;
 
-  const head = (
+    return (
+      <div
+        className={`mx-4 -mb-4 overflow-hidden rounded-t-2xl border border-b-0 border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_6%,hsl(var(--background)))] text-xs motion-safe:animate-in motion-safe:fade-in ${
+          hasBody ? "pb-4" : ""
+        }`}
+      >
+        <div
+          className={`flex min-h-7 items-center gap-1.5 bg-[var(--workspace-tint)] px-2.5 text-white ${
+            hasBody ? "py-1.5" : "pt-1.5 pb-5"
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <MessageSquareText className="size-3.5 shrink-0" aria-hidden />
+            <span className="shrink-0 font-semibold [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]">
+              {videos.length > 1 ? "Feedback" : "Feedback mode"}
+            </span>
+            {currentItem ? (
+              <VideoPicker videos={videos} selected={currentItem} onSelect={selectVideo} onTint />
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]">
+                {currentCount} comment{currentCount === 1 ? "" : "s"}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={toggle}
+            className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-black hover:bg-white/90"
+          >
+            Back to chat
+          </button>
+        </div>
+
+        {showDrawer && (
+          <div className="px-2.5 pt-2 pb-1">
+            <div className="overflow-hidden rounded-xl border border-border/80 bg-background text-foreground shadow-xs motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200">
+              <FeedbackComments
+                key={expanded.key}
+                asset={expanded.asset}
+                n={expanded.n}
+                href={expanded.href}
+                countHint={expanded.comments}
+                compactHeader
+                statusLabel={statusText(expanded)}
+                onClose={collapse}
+              />
+            </div>
+          </div>
+        )}
+
+        {showHiddenBar && currentItem && (
+          <div className="px-3 pt-1.5 pb-0.5">
+            <button
+              type="button"
+              onClick={() => setDismissed(false)}
+              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <ChevronRight className="size-3 shrink-0" aria-hidden />
+              <span>
+                Show {currentItem.openComments > 0 ? `${currentItem.openComments} open` : currentItem.comments} comment
+                {(currentItem.openComments > 0 ? currentItem.openComments : currentItem.comments) === 1 ? "" : "s"}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const chatSubtitle = withFeedback.length > 0
+    ? totalOpen > 0
+      ? `${totalOpen} open`
+      : `${totalComments} resolved`
+    : "Timecoded notes";
+
+  const chatSubtitleTitle = withFeedback.length > 1
+    ? `${totalOpen > 0 ? `${totalOpen} open` : `${totalComments} resolved`} across ${withFeedback.length} videos — the chat reads these comments when you ask for changes`
+    : "The chat reads these comments when you ask for changes";
+
+  const chatHead = (
     <>
-      <MessageSquareText className={active ? "size-3.5 shrink-0" : "size-3.5 shrink-0 text-muted-foreground"} aria-hidden />
-      <span className={active ? "shrink-0 font-medium [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "shrink-0 font-medium"}>
-        {active ? "Feedback mode" : "Video feedback"}
-      </span>
-      <span className={active ? "min-w-0 flex-1 truncate text-white/95 [text-shadow:0_1px_1px_rgb(0_0_0/0.22)]" : "min-w-0 flex-1 truncate text-muted-foreground"}>
-        {subtitle}
+      <MessageSquareText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="shrink-0 font-medium">Video feedback</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={chatSubtitleTitle}>
+        {chatSubtitle}
       </span>
     </>
   );
 
   return (
-    <div
-      className={
-        active
-          ? "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-[var(--workspace-tint)] bg-[var(--workspace-tint)] px-3 pt-1.5 pb-5 text-xs text-white motion-safe:animate-in motion-safe:fade-in"
-          : "mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in"
-      }
-    >
+    <div className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in">
       <div className="flex min-h-6 items-center gap-2">
-        {hasStrip && !active ? (
+        {canUnroll ? (
           <button
             type="button"
             aria-expanded={unrolled}
-            onClick={unroll}
+            onClick={() => setUnrolled(!unrolled)}
             className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
           >
             {unrolled ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
-            {head}
+            {chatHead}
           </button>
         ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-2">{head}</div>
+          <div className="flex min-w-0 flex-1 items-center gap-2">{chatHead}</div>
         )}
         {count !== null && (
           <button
             type="button"
             onClick={toggle}
-            className={
-              active
-                ? "shrink-0 rounded-md bg-white px-2 py-0.5 text-xs font-semibold text-black hover:bg-white/90"
-                : "shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-foreground hover:bg-foreground/5"
-            }
+            className="shrink-0 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-background"
           >
-            {active ? "Back to chat" : "Switch to feedback mode"}
+            Feedback mode
           </button>
         )}
       </div>
-
-      {showStrip && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5" role="list" aria-label="Videos in this chat">
-          {videos.map((v) => {
-            const isOpen = expanded?.key === v.key;
-            const hasOpen = v.openComments > 0;
-            const allDone = v.comments > 0 && v.openComments === 0;
-            const justAdded = !!added && added.asset === v.asset && added.n === v.n;
-            // on the tint: every pill in feedback mode but the lit one (the video on the right)
-            const onTint = active && !v.isCurrent;
-            const pillClass = active
-              ? v.isCurrent
-                ? "bg-white text-black shadow-xs"
-                : "bg-black/20 text-white/95 hover:bg-black/30"
-              : isOpen
-                ? "border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_14%,hsl(var(--background)))] text-foreground"
-                : v.isCurrent
-                  ? "border-[color-mix(in_srgb,var(--workspace-tint)_55%,transparent)] bg-background text-foreground hover:bg-muted/60"
-                  : hasOpen
-                    ? "border-[color-mix(in_srgb,var(--workspace-tint)_35%,transparent)] bg-background/85 text-foreground hover:bg-background"
-                    : "border-border/70 bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground";
-            return (
-              <button
-                key={v.key}
-                type="button"
-                role="listitem"
-                aria-expanded={onTint ? undefined : isOpen}
-                aria-current={active && v.isCurrent ? "true" : undefined}
-                title={`${onTint ? "Open " : ""}${v.title} · ${statusText(v)}`}
-                onClick={() => toggleVideo(v)}
-                className={`inline-flex max-w-full items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${active ? "" : "border"} ${pillClass}`}
-              >
-                {onTint ? null : isOpen ? (
-                  <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden />
-                ) : (
-                  <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />
-                )}
-                {v.state === "approved" || allDone ? (
-                  <Check className={`size-3 shrink-0 ${onTint ? "text-white" : "text-emerald-600 dark:text-emerald-400"}`} aria-hidden />
-                ) : v.state === "changes" ? (
-                  <span className="size-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden />
-                ) : v.state === "rejected" ? (
-                  <span className="size-1.5 shrink-0 rounded-full bg-rose-500" aria-hidden />
-                ) : hasOpen ? (
-                  <span className={`size-1.5 shrink-0 rounded-full ${onTint ? "bg-white" : "bg-[var(--workspace-tint)]"}`} aria-hidden />
-                ) : (
-                  <span className={`size-1.5 shrink-0 rounded-full border ${onTint ? "border-white/70" : "border-muted-foreground/60"}`} aria-hidden />
-                )}
-                <span className="max-w-[11rem] truncate">{v.shortTitle}</span>
-                {hasOpen ? (
-                  <span
-                    key={justAdded ? `pop-${added.at}` : "count"}
-                    className={`shrink-0 rounded-full px-1.5 text-[10px] font-semibold tabular-nums ${
-                      justAdded ? "ct-feedback-pop" : ""
-                    } ${
-                      onTint
-                        ? "bg-white text-black"
-                        : "bg-[var(--workspace-tint)] text-white"
-                    }`}
-                  >
-                    {v.openComments}
-                  </span>
-                ) : allDone ? (
-                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
-                    Done
-                  </span>
-                ) : v.state === "approved" ? (
-                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
-                    Approved
-                  </span>
-                ) : v.state === "changes" ? (
-                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-orange-600 dark:text-orange-400"}`}>
-                    Changes
-                  </span>
-                ) : v.state === "rejected" ? (
-                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-rose-600 dark:text-rose-400"}`}>
-                    Rejected
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       {expanded && (
-        <div className="mt-2 overflow-hidden rounded-xl border border-border/80 bg-background text-foreground shadow-sm motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200">
+        <div className="mt-2 overflow-hidden rounded-xl border border-border/80 bg-background text-foreground shadow-xs motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200">
           <FeedbackComments
             key={expanded.key}
             asset={expanded.asset}
             n={expanded.n}
             href={expanded.href}
             countHint={expanded.comments}
-            title={expanded.title}
-            statusLabel={statusText(expanded)}
+            title={<VideoPicker videos={videos} selected={expanded} onSelect={selectVideo} />}
+            statusLabel={videos.length <= 1 ? statusText(expanded) : undefined}
             onClose={collapse}
           />
         </div>
@@ -350,5 +461,5 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
 
 /** Where the Review page draws its comment box in feedback mode (it portals it here). */
 export function FeedbackSlot() {
-  return <div ref={setSlot} className="relative rounded-2xl border-2 border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_8%,hsl(var(--background)))] p-3" />;
+  return <div ref={setSlot} className="relative rounded-2xl border-2 border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_6%,hsl(var(--background)))] p-3" />;
 }
