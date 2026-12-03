@@ -12,7 +12,7 @@ import { pluginCopySources, type DeviceJobSlot } from "../lib/plugin";
 import { accountOf, libraryChanged, libraryRole } from "./access";
 import { blobs, fileBlur, libraryDb } from "./db";
 import { triesOn } from "./places";
-import { downloadName } from "./routes";
+import { downloadName } from "./helpers";
 import { dropOriginal } from "./worker";
 
 /**

@@ -5,7 +5,6 @@
 //   node scripts/doctor.mjs --self-test              the checks' own tests, no network
 // (bare `pnpm doctor` is pnpm's own command, so the script is run with `pnpm run`.)
 // Reads .env in this folder, then the environment. It never prints a key or a secret.
-import "dotenv/config";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -15,6 +14,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+
+try { process.loadEnvFile(); } catch (e) { if (e?.code !== "ENOENT") throw e; }
 
 const run = promisify(execFile);
 const env = process.env;

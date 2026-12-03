@@ -51,11 +51,12 @@ import { deviceForToken, deviceOf, isOnline, listDevices } from "../lib/devices"
 import { actionDone, goOnFor } from "../lib/action-done";
 import { addFolder } from "../devices-storage";
 import { workspaceById } from "../lib/workspaces";
-import { EVERY_WORKSPACE, FOLDER_LABELS, finalsDirName, importTarget, libraryBase, THIS_COMPUTER } from "../../contracts/storage";
+import { FOLDER_LABELS, finalsDirName, libraryBase, THIS_COMPUTER } from "../../contracts/storage";
 import { quickPrint } from "../work/files";
 import { libraryWorkspace } from "../work/server-work";
 import { serverKind } from "../lib/env";
 import { WORK_MIN } from "../../contracts/work";
+import { downloadName, foldersFor, mimeOf } from "./helpers";
 
 /**
  * Media Library routes (tasks/media-library-plan.md, sections 4 and 7). Mounted at /api/library.
@@ -88,40 +89,7 @@ const busy = new Set<string>();
 /** Bytes as people read them: "12.4 GB", "8 GB", "300 MB". */
 const gb = (bytes: number) => (bytes >= GiB ? `${Number((bytes / GiB).toFixed(1))} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
 
-export { kindOf };
-
-const MIME: [RegExp, string][] = [
-  [/\.(mp4|m4v)$/i, "video/mp4"],
-  [/\.mov$/i, "video/quicktime"],
-  [/\.webm$/i, "video/webm"],
-  [/\.mkv$/i, "video/x-matroska"],
-  [/\.avi$/i, "video/x-msvideo"],
-  [/\.mxf$/i, "application/mxf"],
-  [/\.(m4a|aac)$/i, "audio/mp4"],
-  [/\.mp3$/i, "audio/mpeg"],
-  [/\.wav$/i, "audio/wav"],
-  [/\.(ogg|opus)$/i, "audio/ogg"],
-  [/\.flac$/i, "audio/flac"],
-  [/\.aiff?$/i, "audio/aiff"],
-  [/\.caf$/i, "audio/x-caf"],
-  [/\.(jpe?g)$/i, "image/jpeg"],
-  [/\.png$/i, "image/png"],
-  [/\.webp$/i, "image/webp"],
-  [/\.gif$/i, "image/gif"],
-  [/\.heic$/i, "image/heic"],
-  [/\.heif$/i, "image/heif"],
-  [/\.dng$/i, "image/x-adobe-dng"],
-  [/\.(cr2|cr3)$/i, "image/x-canon-raw"],
-  [/\.arw$/i, "image/x-sony-arw"],
-  [/\.nef$/i, "image/x-nikon-nef"],
-  [/\.raf$/i, "image/x-fuji-raf"],
-  [/\.rw2$/i, "image/x-panasonic-rw2"],
-  [/\.orf$/i, "image/x-olympus-orf"],
-  [/\.tiff?$/i, "image/tiff"],
-];
-export const mimeOf = (filename: string) => MIME.find(([re]) => re.test(filename))?.[1] ?? "application/octet-stream";
-const EXT: Record<string, string> = { "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm", "video/x-matroska": ".mkv", "video/x-msvideo": ".avi", "application/mxf": ".mxf",
-  "audio/mp4": ".m4a", "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/flac": ".flac", "audio/aiff": ".aiff", "audio/x-caf": ".caf", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif" };
+export { downloadName, foldersFor, kindOf, mimeOf };
 
 /**
  * The library's read videos (or `versionId` alone) that want a proxy (media/proxy.ts wantsProxy) and have none, nor one
@@ -150,16 +118,6 @@ export function unproxied(libraryId: string, versionId?: string, hosted = false)
     const macUnplayable = macSingle && isUnplayable(p);
     return wantsProxy(p, want) || macUnplayable;
   });
-}
-
-/** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's extension. */
-export function downloadName(versionId: string): string {
-  const v = db().prepare("SELECT a.title, v.source_path, v.mime FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
-    | { title: string; source_path: string | null; mime: string | null }
-    | undefined;
-  if (!v) return "download";
-  const name = v.source_path ? path.basename(v.source_path) : `${v.title}${EXT[v.mime ?? ""] ?? ""}`;
-  return name.replace(/[\\/:\x00-\x1f]/g, "_") || "download";
 }
 
 /**
@@ -415,24 +373,6 @@ export const COMPUTER_SAVE = { ms: 30_000 };
  * Source media folder (the import rule, importTarget; a finished file: its Final exports folder) on whichever of the asker's computers takes the task (work/tasks/library-save.ts), which
  * indexes it there in place. With none online it waits for one, and the answer is the one line naming the folder.
  */
-/**
- * Where a save into `lib` lands on each of `username`'s computers that has a folder for it (the import rule): the
- * Imports/<importName, or the day>/ of its first Source media folder there, or for a finished file its Final exports folder.
- */
-export async function foldersFor(username: string, lib: string, use: "media" | "exports", importName?: string): Promise<Record<string, { id: string; path: string; media?: string }>> {
-  const { librariesOf, useOf } = await import("./report");
-  const { storageOf } = await import("../devices-storage");
-  const folders: Record<string, { id: string; path: string; media?: string }> = {};
-  // the workspace's own folder before one for every workspace, then in list order
-  const all = (await storageOf(username)).folders;
-  for (const f of [...all].sort((a, b) => Number(a.workspace === EVERY_WORKSPACE) - Number(b.workspace === EVERY_WORKSPACE))) {
-    if (useOf(f) !== use || folders[f.origin.host] || deviceOf(f.origin.host)?.owner !== username) continue;
-    if (!(await librariesOf(username, f, false)).some((l) => l.id === lib)) continue;
-    folders[f.origin.host] = use === "media" ? { id: f.id, path: importTarget([f.origin.path], importName)!, media: f.origin.path } : { id: f.id, path: f.origin.path };
-  }
-  return folders;
-}
-
 async function saveOnComputer(username: string, lib: string, file: string, filename: string, sources: string[], footage: boolean, sound?: Sound, after?: SaveAfter, importName?: string, blur?: Blur, blurredOf?: string): Promise<SavedTo> {
   const { awaitTask, startTask, taskOf } = await import("../work/tasks");
   const use = footage || sound ? "media" : "exports";

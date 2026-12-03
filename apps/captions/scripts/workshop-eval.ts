@@ -41,7 +41,6 @@
  * did with the rewrite history and the folder first; a rule written to pass the
  * grader is the bloat that is rejected (words stay the author's).
  */
-import "dotenv/config";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -52,6 +51,8 @@ import { blocksFromMarkdown, newDocument } from "../api/lib/workshop/doc";
 import type { EditPair } from "../api/lib/workshop/edit-log";
 import { readThrough } from "../api/lib/workshop/readthrough";
 import type { DocKind } from "../api/lib/workshop/types";
+
+try { process.loadEnvFile?.(); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e; }
 
 export interface EvalCase {
   id: string;

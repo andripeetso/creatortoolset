@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parse } from "dotenv";
+import { parseEnv } from "node:util";
 import { hostLists } from "./plugin-host.mjs";
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -155,7 +155,7 @@ export function generate({ root = APP_ROOT, sourceRoot = root, names = null, env
 // Command line: read .env for the unset-env report, pick plug-ins from CT_PLUGINS, print the result.
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const envFile = path.join(APP_ROOT, ".env");
-  const env = { ...(existsSync(envFile) ? parse(read(envFile)) : {}), ...process.env };
+  const env = { ...(existsSync(envFile) ? parseEnv(read(envFile)) : {}), ...process.env };
   const names = process.env.CT_PLUGINS === undefined ? null : process.env.CT_PLUGINS.split(",").map((s) => s.trim()).filter(Boolean);
   try {
     const { ids, warnings } = generate({ root: APP_ROOT, names, env, host: process.env.CT_PLUGIN_HOST === "1" });

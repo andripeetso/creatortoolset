@@ -371,7 +371,7 @@ export async function transcribeWav(
     const stepS = CHUNK_S - OVERLAP_S;
     const stepBytes = Math.floor(stepS * bytesPerSec) & ~1;
     const chunkBytes = Math.ceil(CHUNK_S * bytesPerSec) & ~1;
-    if (stepBytes <= 0) return { error: "Invalid audio format", reason: "other" };
+    if (stepBytes <= 0) return { error: "Invalid audio format", reason: "unavailable" };
     const chunks: { offsetS: number; pcm: Uint8Array }[] = [];
     for (let off = 0; off < wav.pcm.length; off += stepBytes) {
       chunks.push({

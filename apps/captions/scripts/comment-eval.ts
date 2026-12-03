@@ -9,11 +9,12 @@
  * comments rank. The sheet has an empty "you" column: fill in keep/hide
  * and question yes/no to measure where the thresholds should sit.
  */
-import "dotenv/config";
 import { readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { judgeComments } from "../api/lib/instagram/comment-judge";
+
+try { process.loadEnvFile?.(); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e; }
 
 const args = process.argv.slice(2);
 const option = (name: string) => {

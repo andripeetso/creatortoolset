@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { ffprobeCommand } from "../../ffmpeg-runtime";
 import { blobs, libraryDb } from "../db";
 import { ffmpeg, spawnKillable } from "./run";
 
@@ -172,7 +173,7 @@ export const hasSound = (file: string): Promise<boolean> =>
 
 export function ffprobe(file: string, args: string[], timeoutMs = 30_000): Promise<{ format?: Json; streams?: Json[]; stream_groups?: Json[] }> {
   return new Promise((resolve, reject) => {
-    const p = spawnKillable("ffprobe", ["-v", "error", ...args, "-of", "json", file]);
+    const p = spawnKillable(ffprobeCommand(), ["-v", "error", ...args, "-of", "json", file]);
     let out = "";
     let err = "";
     let timedOut = false;

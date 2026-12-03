@@ -1,7 +1,12 @@
-import "dotenv/config";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ServerKind } from "../../contracts/work";
+
+try {
+  process.loadEnvFile?.();
+} catch (e) {
+  if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+}
 
 // All vars are optional: the app runs fully without auth.
 export const env = {

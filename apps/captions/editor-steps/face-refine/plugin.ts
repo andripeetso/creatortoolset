@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Timeline } from "../../contracts/editor";
-import { ffmpegCommand } from "../../api/ffmpeg-runtime";
+import { ffmpegCommand, ffprobeCommand } from "../../api/ffmpeg-runtime";
 import { env } from "../../api/lib/env";
 import { engineRun, ensureMediapipe } from "../../api/editor/mediapipe";
 import { definePlugin, type EditorStepInput } from "../../api/lib/plugin";
@@ -124,7 +124,7 @@ export async function refineFaces({ files, timeline, values, workDir, signal, sa
   const rt = await ensure(() => say("Face refinement: setting up its face tools, the first time only (a few minutes)"));
   say("Face refinement");
   const ffmpeg = ffmpegCommand();
-  const ffprobe = path.isAbsolute(ffmpeg) && existsSync(path.join(path.dirname(ffmpeg), "ffprobe")) ? path.join(path.dirname(ffmpeg), "ffprobe") : "ffprobe";
+  const ffprobe = ffprobeCommand();
   for (const [id, ranges] of wanted) {
     if (signal.aborted) break;
     const file = files[id]!;

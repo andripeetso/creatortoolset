@@ -19,10 +19,10 @@
  * CADENCE_EVAL_FIXTURES names another folder to read cadence-clip-01.json and cadence-clip-01.reference.txt from
  * (the same shape): the clip here has scrambled placeholder words, so a score on it says nothing about meaning.
  */
-import "dotenv/config";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+try { process.loadEnvFile?.(); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e; }
 import type { ProviderId, ProviderOpts } from "../api/ai-complete";
 import { layoutCues } from "../src/lib/captions";
 import { cueLineCounts, sliceLines, unplannedBreaks } from "../src/lib/caption-layout";

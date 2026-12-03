@@ -21,6 +21,7 @@ import { rootAt } from "../lib/storage";
 import { dropTask, startTask, taskFor } from "../work/tasks";
 import { accountOf, libraryChanged } from "./access";
 import { blobs, fileBlur, libraryDb, librarySetting, libraryUpload } from "./db";
+import { downloadName, foldersFor } from "./helpers";
 import { enqueueJob } from "./jobs";
 
 const dir = () => path.join(env.dataDir, "library", "held");
@@ -50,7 +51,6 @@ export async function pullHeld(versionId: string): Promise<void> {
     .get(versionId) as { lib: string; home: string } | undefined;
   const owner = v && accountOf(v.home);
   if (!v || !owner) return;
-  const { downloadName, foldersFor } = await import("./routes");
   const folders = await foldersFor(owner, v.lib, "media");
   if (!Object.keys(folders).length) return;
   const { libraryWorkspace } = await import("../work/server-work");
@@ -94,7 +94,6 @@ export async function pullStored(versionId: string): Promise<void> {
     .prepare("SELECT device FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'")
     .all(versionId) as { device: string }[];
   if (places.some((p) => deviceOf(p.device)?.owner === owner)) return;
-  const { downloadName, foldersFor } = await import("./routes");
   const folders = await foldersFor(owner, v.lib, "media");
   if (!Object.keys(folders).length) return;
   // the computer's watcher finds the copy in Imports by this (on-mac.ts), so it is this clip there, never a new one

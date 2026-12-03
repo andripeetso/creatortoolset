@@ -5,9 +5,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import dotenv from "dotenv";
 
-dotenv.config();
+try { process.loadEnvFile(); } catch (e) { if (e?.code !== "ENOENT") throw e; }
 
 const [shortVideo, longVideo, runsArg = "10"] = process.argv.slice(2);
 const runs = Number(runsArg);

@@ -1,12 +1,11 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { open, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { convert, cube, metaBoxes, PROFILES, readTag, type Profile, type Tag } from "../../contracts/camera";
-import { ffmpegCommand } from "../../api/ffmpeg-runtime";
+import { ffmpegCommand, ffprobeCommand } from "../../api/ffmpeg-runtime";
 import { definePlugin, type EditorStepInput } from "../../api/lib/plugin";
-import { atomically, ffmpegSlot } from "../../api/library/media/run";
+import { atomically, ffmpegSlot, spawnKillable, withSignal } from "../../api/library/media/run";
 import { parseProbe } from "../../api/library/media/probe";
 
 /**
@@ -35,24 +34,21 @@ export async function metaFrom(file: string): Promise<Uint8Array> {
 
 /** One ffmpeg or ffprobe run in the server-wide limit, its stdout back; `signal` stops it (this process only). */
 function capture(cmd: string, args: string[], signal?: AbortSignal): Promise<Buffer> {
-  return ffmpegSlot(
-    () =>
-      new Promise((resolve, reject) => {
-        const p = spawn(cmd, args);
-        signal?.addEventListener("abort", () => p.kill(), { once: true });
-        const out: Buffer[] = [];
-        let err = "";
-        p.stdout.on("data", (d: Buffer) => out.push(d));
-        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-        p.on("error", reject);
-        p.on("close", (code) => (code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err.trim() || `${cmd} exited ${code}`))));
-      }),
-  );
+  const run = () =>
+    ffmpegSlot(
+      () =>
+        new Promise<Buffer>((resolve, reject) => {
+          const p = spawnKillable(cmd, args);
+          const out: Buffer[] = [];
+          let err = "";
+          p.stdout.on("data", (d: Buffer) => out.push(d));
+          p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+          p.on("error", reject);
+          p.on("close", (code) => (code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err.trim() || `${cmd} exited ${code}`))));
+        }),
+    );
+  return signal ? withSignal(signal, run) : run();
 }
-const ffprobeCommand = () => {
-  const ff = ffmpegCommand();
-  return path.isAbsolute(ff) && existsSync(path.join(path.dirname(ff), "ffprobe")) ? path.join(path.dirname(ff), "ffprobe") : "ffprobe";
-};
 
 /**
  * Looks flat: a few frames, as a player shows them (the file's own tags), have lifted blacks, a short range and little

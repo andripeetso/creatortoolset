@@ -122,7 +122,7 @@ it("refuses API key minting and pairing links from a plain browser, while the Ma
 
 it("refuses read-only accounts on /api/uploads/relay and /api/sfx writes", async () => {
   const { readOnlyFor } = await import("./boot");
-  const reader = { username: "reader", role: "user" as const, off: [], read: ["review" as const, "media" as const] };
+  const reader = { username: "reader", role: "user" as const, cloud: false, off: [], read: ["review" as const, "media" as const] };
   expect(readOnlyFor(reader, "POST", "/api/uploads/relay")).toBe("review");
   expect(readOnlyFor(reader, "POST", "/api/sfx/starter")).toBe("media");
   expect(readOnlyFor(reader, "POST", "/api/sfx/find")).toBe("media");
