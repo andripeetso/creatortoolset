@@ -89,6 +89,18 @@ describe("AI Editor script: takes", () => {
     expect(notes).toEqual(["Extra reuses line L1's take 1-1: it has no other"]);
   });
 
+  it("a revise keeps the take each unchanged line had, whatever the AI scored; a changed line gets a new pick", () => {
+    const m = takeMap(parseScript(JSON.stringify(answer)), sentences, 2);
+    const text = (id: string) => m.lines.find((l) => l.id === id)!.text;
+    // v1 had L1 on its second-best take and L2 with other words: L1 stays on 4-4, L2 is picked afresh
+    const last = [{ name: "v1", lines: [{ id: "L1", text: text("L1"), take: { first: 4, last: 4, score: 0.5 } }, { id: "L2", text: "Older words", take: { first: 5, last: 6, score: 0.5 } }] }];
+    const { plans } = allocate(m.lines, m.versions, last);
+    const takes = (i: number) => plans[i]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`);
+    expect(takes(0)).toEqual(["L1:4-4", "L2:2-3"]);
+    // v2 doesn't take the voice v1 kept
+    expect(takes(1)).toEqual(["L2:5-6", "L1:1-1"]);
+  });
+
   it("refuses an answer with no lines", () => {
     expect(() => parseScript('{"versions": []}')).toThrow(/no lines/);
   });
@@ -172,7 +184,7 @@ describe("AI Editor script: the step", () => {
     const user = await ask([{ at: 1, from: "chat", variant: "v1", text: "Open on the question.", by: "mem-a" }]);
     // both versions as they are now, each line with the take it was cut from, after the sentences
     expect(user).toContain(
-      'sentence 6\n\nThe last versions, line by line (each with the take it has, first..last):\nv1 "Short":\n  L1, take 1..1: We teach rolls\n  L2, take 2..3: Join the class\nv2 "Reversed":\n  L2, take 5..6: Join the class\n  L1, take 4..4: We teach rolls\n\nMake the next version from the last one and change what the notes speak to, nothing else: a line the notes don\'t speak to stays as it is',
+      'sentence 6\n\nThe last versions, line by line (each with the take it has, first..last):\nv1 "Short":\n  L1, at 0:00, take 1..1: We teach rolls\n  L2, at 0:00, take 2..3: Join the class\nv2 "Reversed":\n  L2, at 0:00, take 5..6: Join the class\n  L1, at 0:01, take 4..4: We teach rolls\n\nMake the next version from the last one and change what the notes speak to, nothing else: a line the notes don\'t speak to stays as it is',
     );
     expect(user.endsWith("write all of its lines new.")).toBe(true);
     // no notes: every take is picked from the sentences alone, as a first script is

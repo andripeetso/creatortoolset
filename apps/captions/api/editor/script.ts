@@ -54,12 +54,14 @@ export interface ScriptInput {
   /** what the person said about its versions so far (EditMeta.feedback), oldest first, after the examples; none adds nothing */
   notes?: EditFeedback[];
   /** with notes: each version as it is now, line by line with the take it has (lastOf), so the next one starts from it; read only with notes */
-  last?: { name: string; title: string; lines: { id: string; text: string; take: Pick<Take, "first" | "last"> }[] }[];
+  last?: { name: string; title: string; lines: { id: string; text: string; take: Pick<Take, "first" | "last">; at?: number }[] }[];
 }
 
 /** A revise's ask, as the shot-list revise says it (plan.ts revisePrompt): what the notes don't speak to stays. */
 const REVISE_ASK =
-  "Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don't speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line's takes), and a new line takes the place of each one that changes. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening, or to follow or restore the script), write all of its lines new.";
+  "Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don't speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line's takes), and a new line, with a new id, takes the place of each one that changes (its words or its take). A note's times (0:26) are times in that version's cut, as each line's at says. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening, or to follow or restore the script), write all of its lines new.";
+
+const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
 export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
   const ids = Object.keys(i.titles);
@@ -77,7 +79,7 @@ export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
   // a revise: the last version line by line, after the sentences its takes are numbered by
   if (i.notes?.length && i.last?.length)
     parts.push(
-      `The last version${i.last.length > 1 ? "s" : ""}, line by line (each with the take it has, first..last):\n${i.last.map((v) => `${v.name} ${JSON.stringify(v.title)}:\n${v.lines.map((l) => `  ${l.id}, take ${l.take.first}..${l.take.last}: ${l.text}`).join("\n")}`).join("\n")}`,
+      `The last version${i.last.length > 1 ? "s" : ""}, line by line (each with the take it has, first..last):\n${i.last.map((v) => `${v.name} ${JSON.stringify(v.title)}:\n${v.lines.map((l) => `  ${l.id}, ${l.at !== undefined ? `at ${clock(l.at)}, ` : ""}take ${l.take.first}..${l.take.last}: ${l.text}`).join("\n")}`).join("\n")}`,
       REVISE_ASK,
     );
   return { system: i.packText ? `${SYSTEM}\n\n${i.packText}` : SYSTEM, user: parts.join("\n\n") };
@@ -155,20 +157,33 @@ export function takeMap(raw: RawScript, sentences: Sentence[], count: number): M
 
 const same = (a: Take, b: Take) => a.first === b.first && a.last === b.last;
 
+/** A revise's last versions (lastOf): each line with the take it had. */
+export type LastTakes = { name: string; lines: { id: string; text: string; take: Take }[] }[];
+
 /**
  * Hands out takes: each version in order gets, per line, the best take no earlier version used (scored USABLE or more
  * when the line has one), so versions share no voice while lines have spare takes. A line out of takes reuses its best,
- * with a note.
+ * with a note. In a revise (`last`), a line its version had before with the same words keeps the take it had: what the
+ * notes don't speak to stays, whatever the AI scored this time.
  */
-export function allocate(lines: Line[], versions: Mapped["versions"]): { plans: VersionPlan[]; notes: string[] } {
+export function allocate(lines: Line[], versions: Mapped["versions"], last: LastTakes = []): { plans: VersionPlan[]; notes: string[] } {
   const byId = new Map(lines.map((l) => [l.id, l]));
+  const pin = (v: string, line: Line) => last.find((p) => p.name === v)?.lines.find((l) => l.id === line.id && l.text.trim() === line.text.trim())?.take;
+  // pinned takes are held back from the other versions, so none takes a kept line's voice
   const used = new Map<string, Take[]>();
+  for (const v of versions)
+    for (const id of v.lines) {
+      const t = pin(v.name, byId.get(id)!);
+      if (t) used.set(id, [...(used.get(id) ?? []), t]);
+    }
   const notes: string[] = [];
   const plans = versions.map((v) => ({
     name: v.name,
     title: v.title,
     lines: v.lines.map((id) => {
       const line = byId.get(id)!;
+      const kept = pin(v.name, line);
+      if (kept) return { line: id, take: line.takes.find((t) => same(t, kept)) ?? kept };
       const good = line.takes.filter((t) => t.score >= USABLE);
       const pool = good.length ? good : line.takes;
       const taken = used.get(id) ?? [];
@@ -191,10 +206,16 @@ export function macAway(e: unknown): MacClaudeError | null {
 }
 
 /** Each version of the edit's script as it is now (plan.json: the AI's, with what the person changed in the script table since), for a revise. */
-function lastOf(editId: string): NonNullable<ScriptInput["last"]> {
+function lastOf(editId: string, sentences: Sentence[]): NonNullable<ScriptInput["last"]> & LastTakes {
   const p = readStep(editId, "plan");
   const text = new Map((p?.lines ?? []).map((l) => [l.id, l.text]));
-  return (p?.plans ?? []).filter((v) => v.lines.length).map((v) => ({ name: v.name, title: v.title, lines: v.lines.map((l) => ({ id: l.line, text: text.get(l.line) ?? "", take: l.take })) }));
+  const byN = new Map(sentences.map((s) => [s.n, s]));
+  // where each line starts in the cut, about (takes end to end; a hand trim moves it a little), so a note's 0:26 finds its line
+  const len = (t: Take) => Math.max(0, (byN.get(t.last)?.e ?? 0) - (byN.get(t.first)?.s ?? 0));
+  return (p?.plans ?? []).filter((v) => v.lines.length).map((v) => {
+    let at = 0;
+    return { name: v.name, title: v.title, lines: v.lines.map((l) => ({ id: l.line, text: text.get(l.line) ?? "", take: l.take, at: (at += len(l.take)) - len(l.take) })) };
+  });
 }
 
 function titlesOf(edit: EditMeta, sentences: Sentence[]): Record<string, string> {
@@ -241,6 +262,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     await saveStep(edit.id, "plan", made);
     return;
   }
+  const last = edit.feedback?.length ? lastOf(edit.id, analysis.sentences) : null;
   const { system, user } = scriptPrompt({
     sentences: analysis.sentences,
     titles: titlesOf(edit, analysis.sentences),
@@ -253,7 +275,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     packText: [workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n"),
     examples: await finishedBlock(edit),
     // a version after the first: the person's notes, and the last version to start from (what they don't speak to stays)
-    ...(edit.feedback?.length ? { notes: edit.feedback, last: lastOf(edit.id) } : {}),
+    ...(last && edit.feedback ? { notes: edit.feedback, last } : {}),
   });
   let raw: RawScript;
   try {
@@ -266,7 +288,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
   const mapped = takeMap(raw, analysis.sentences, edit.versions);
   // nothing in what is said makes a video: the edit is planned from the brief instead, never refused
   if (!mapped.lines.length) return planStep({ edit, job, variant: "", signal }, analysis.sentences);
-  const { plans, notes } = allocate(mapped.lines, mapped.versions);
+  const { plans, notes } = allocate(mapped.lines, mapped.versions, last ?? []);
   // the plan as the AI gave it, kept beside the one the person goes on to change: its lines and takes by number, none of its words
   await saveStep(edit.id, "first", { plans: plans.map((p) => ({ name: p.name, lines: p.lines })) });
   await saveStep(edit.id, "plan", { lines: mapped.lines, plans, notes: [...mapped.notes, ...notes] });
