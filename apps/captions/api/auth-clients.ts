@@ -69,8 +69,18 @@ const tokenOf = (c: Context): { scheme: "Bearer" | "DPoP"; token: string } | nul
   return m ? { scheme: m[1].toLowerCase() === "dpop" ? "DPoP" : "Bearer", token: m[2] } : null;
 };
 
+const resolvedCallers = new WeakMap<Request, Caller>();
+
 /** Token first; a request that carries one is answered by it alone, never by the cookie beside it. */
 export function callerOf(c: Context): Caller {
+  const cached = resolvedCallers.get(c.req.raw);
+  if (cached) return cached;
+  const out = resolveCaller(c);
+  resolvedCallers.set(c.req.raw, out);
+  return out;
+}
+
+function resolveCaller(c: Context): Caller {
   const t = tokenOf(c);
   if (!t) {
     // a media ticket stands for its session on its own path (media-ticket.ts), before the cookie
