@@ -353,7 +353,33 @@ export function placeBroll(
   }
   out.tracks.V2.items = placed;
   if (aways.length) notes.push(...coverAways(out, aways, clips, taken, cachedRank, said, turn, opts));
+  pruneUnusedSources(out);
   return { timeline: out, notes };
+}
+
+/** Drops sources no longer referenced by any track item so stale B-roll clips don't linger in timeline.sources. */
+export function pruneUnusedSources(tl: Timeline): void {
+  if (!tl.sources || !tl.tracks) return;
+  const used = new Set<string>();
+  for (const track of Object.values(tl.tracks)) {
+    for (const item of track?.items ?? []) used.add(item.src);
+  }
+  for (const id of Object.keys(tl.sources)) {
+    if (!used.has(id)) delete tl.sources[id];
+  }
+}
+
+/** Strips non-card B-roll cutaways from V2 while preserving drawn animation cards (sources with `.file`) and pruning unused sources. */
+export function clearBroll(tl: Timeline): { timeline: Timeline; removed: number } {
+  const out = structuredClone(tl);
+  const v2 = out.tracks?.V2?.items;
+  if (!v2?.length) return { timeline: out, removed: 0 };
+  const keep = v2.filter((i) => !!out.sources?.[i.src]?.file);
+  const removed = v2.length - keep.length;
+  if (!removed) return { timeline: out, removed: 0 };
+  out.tracks.V2.items = keep;
+  pruneUnusedSources(out);
+  return { timeline: out, removed };
 }
 
 export const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
@@ -539,6 +565,7 @@ export function placeCover(
     if (len < w.len) queue.splice(n + 1, 0, { rec: w.rec + len, len: w.len - len, text: w.text });
   }
   out.tracks.V2.items = placed;
+  pruneUnusedSources(out);
   return { timeline: out, notes: again ? [`${BROLL_NOTE}the folder has less footage than this video is long: ${again} ${again === 1 ? "shot shows" : "shots show"} a moment again`] : [] };
 }
 
@@ -988,6 +1015,24 @@ export function loadBrollQuality(rows: { id: string }[]): Map<string, ClipQualit
   return out;
 }
 
+/** Loads candidate B-roll rows for an edit, stripping own sources, A-roll leaks in broad pools, and clips invisible to the actor. */
+export async function loadBrollCandidates(edit: EditMeta, actor: string, cover: boolean): Promise<{ rows: CollectionRow[]; broad: boolean }> {
+  const col = edit.brollCollectionId
+    ? (libraryDb().prepare("SELECT kind FROM collections WHERE id = ?").get(edit.brollCollectionId) as { kind: string } | undefined)
+    : undefined;
+  const broad = !edit.brollCollectionId || col?.kind === "smart";
+  const lib =
+    cover && !edit.brollCollectionId
+      ? (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)
+      : undefined;
+  // never the edit's own takes; in a broad/smart pool, also strip sibling shoot takes, other talking edits' takes, and talking-head/continuous-speech clips
+  const raw = (edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : []).filter((r) => !edit.sources.includes(r.id));
+  const candidates = broad ? excludeArollFromBroadPool(edit, raw) : raw;
+  // only clips the one who asked for this step may see (store.ts seesClip): a teammate's cut never shows them more than the library does
+  const rows = await filterVisible(actor, candidates);
+  return { rows, broad };
+}
+
 /** The B-roll step for one version's draft: its cutaways from the edit's collection (a cut with no picture: its whole picture), saved over the draft. */
 export async function brollStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   if (!variant) return; // a whole-edit step is not a draft: each version's draft queues its own
@@ -997,20 +1042,26 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   // B-roll goes over the person's own cut, never over an intro (intro.ts) or the reaction on it
   const own = afterIntro(draft.timeline);
   const cover = noPicture(own);
-  if (!edit.brollCollectionId && !cover) return;
-  const col = edit.brollCollectionId
-    ? (libraryDb().prepare("SELECT kind FROM collections WHERE id = ?").get(edit.brollCollectionId) as { kind: string } | undefined)
-    : undefined;
-  const broad = !edit.brollCollectionId || col?.kind === "smart";
-  const lib = cover && !edit.brollCollectionId ? (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined) : undefined;
-  // never the edit's own takes; in a broad/smart pool, also strip sibling shoot takes, other talking edits' takes, and talking-head/continuous-speech clips
-  const raw = (edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : []).filter((r) => !edit.sources.includes(r.id));
-  const candidates = broad ? excludeArollFromBroadPool(edit, raw) : raw;
-  // only clips the one who asked for this step may see (store.ts seesClip): a teammate's cut never shows them more than the library does
-  const rows = await filterVisible(job.actor ?? "", candidates);
+  const hadAiBroll = draft.notes.some((n) => n === `${AI_NOTE} (B-roll)` || n.startsWith(BROLL_NOTE));
+  const clearAndSave = async () => {
+    if (!hadAiBroll) return;
+    const cleared = clearBroll(own);
+    if (!cleared.removed) return;
+    const timeline = introAgain(draft.timeline, cleared.timeline);
+    const ai = `${AI_NOTE} (B-roll)`;
+    await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai)], due: 1 });
+  };
+  if (!edit.brollCollectionId && !cover) {
+    await clearAndSave();
+    return;
+  }
+  const { rows, broad } = await loadBrollCandidates(edit, job.actor ?? "", cover);
   // a cut with no picture and nothing to show is a black video: it waits here, in words, before a preview is made of it (Retry carries on)
   if (!rows.length && cover) throw new NeedsKey(edit.brollCollectionId ? NO_COVER_IN_FOLDER : NO_COVER);
-  if (!rows.length) return;
+  if (!rows.length) {
+    await clearAndSave();
+    return;
+  }
   // read again at this step: the creator may have lost a library or the collection's footage since the edit was made
   if (rowsWorkspace(ownerOf(edit), rows) !== edit.workspaceId) throw new Error("This account can no longer read the B-roll folder");
   const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));

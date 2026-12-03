@@ -354,7 +354,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    let live = [
+    let live: NonNullable<ReturnType<typeof useFeedback.getState>["current"]>["comments"] = [
       { id: "c1", version: 2, t: 11, text: "Original typo", author: "me", createdAt: 1000, mine: true },
       { id: "c2", version: 2, t: 20, text: "Someone else", author: "ana", createdAt: 2000, mine: false },
     ];

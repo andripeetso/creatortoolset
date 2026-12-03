@@ -12,6 +12,7 @@ import {
   freeMoment,
   lineAt,
   placeCover,
+  pruneUnusedSources,
   roomOf,
   secs,
   snapAway,
@@ -383,6 +384,7 @@ export function applyBrollPicks(
   }
 
   out.tracks.V2.items = placed.sort((a, b) => a.rec - b.rec);
+  pruneUnusedSources(out);
   const notes: string[] = [];
   if (keptAways.length) notes.push(`${BROLL_NOTE}the eyes leave the lens in the hook or the call to action, kept on the face: ${secs(keptAways, out.fps)}`);
   if (!cover && keptOnSpeaker > 0) {

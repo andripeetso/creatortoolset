@@ -236,5 +236,18 @@ describe("AI-directed B-roll (broll-ai)", () => {
       opts: {},
     });
     expect(fallback).toBeNull();
+
+    // Clearing broll_folder strips stale non-card V2 cutaways and prunes unused sources, while keeping drawn .file cards
+    const withCard = structuredClone(saved.timeline);
+    withCard.sources["card-c1"] = { versionId: "card-c1", name: "Card 1", fps: 25, tc: 0, dur: 50, w: 1080, h: 1920, file: "cards/v1/c1.mp4" };
+    withCard.tracks.V2.items.push({ src: "card-c1", in: 0, len: 50, rec: 50 });
+    await saveDraft(edit.id, "v1", { timeline: withCard, notes: saved.notes });
+
+    await brollStep({ edit: { ...edit, brollCollectionId: null }, job, variant: "v1", signal: new AbortController().signal });
+    const cleared = readDraft(edit.id, "v1")!;
+    expect(cleared.timeline.tracks.V2.items.map((i) => i.src)).toEqual(["card-c1"]);
+    expect(cleared.timeline.sources["ver_b1"]).toBeUndefined();
+    expect(cleared.timeline.sources["card-c1"]).toBeDefined();
+    expect(cleared.due).toBe(1);
   });
 });

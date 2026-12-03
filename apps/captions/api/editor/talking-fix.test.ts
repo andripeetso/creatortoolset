@@ -230,4 +230,51 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
     };
     expect(await fixTalkingCut(edit, "fix_u6", { timeline: tl, notes: [] }, verdict, {})).toBeNull();
   });
+
+  it("trims a duplicated word across linked external-mic V1/A1 cuts cleanly", async () => {
+    createUser("fix_u7", "pw123456");
+    const edit = (await createEdit("fix_u7", { sources: ["cam", "mic"], brief: "Tiny Acrobatics promo" }))!;
+    const tracks = emptyTracks();
+    tracks.V1.items = [
+      { src: "cam", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "cam", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    tracks.A1.items = [
+      { src: "mic", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "mic", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    const tl: Timeline = {
+      name: "Talk ext-mic v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        cam: src("cam", "Camera", 1080, 1920, 500, 25),
+        mic: src("mic", "Boom Mic", 0, 0, 500, 25),
+      },
+      tracks,
+      markers: [],
+    };
+    const words = {
+      mic: [
+        { w: "Puppies", s: 0.1, e: 0.6 },
+        { w: "love", s: 0.7, e: 1.0 },
+        { w: "mats", s: 1.2, e: 1.7 },
+        { w: "mats", s: 4.05, e: 4.45 },
+        { w: "every", s: 4.6, e: 5.0 },
+        { w: "day", s: 5.2, e: 5.8 },
+      ],
+    };
+    expect(wordSlips(tl, words)).toHaveLength(1);
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "said twice across a cut: “mats | mats”", at: 2, dur: 3 }],
+    };
+    const fixed = await fixTalkingCut(edit, "fix_u7", { timeline: tl, notes: [] }, verdict, words);
+    expect(fixed).not.toBeNull();
+    expect(wordSlips(fixed!.timeline, words)).toHaveLength(0);
+    expect(fixed!.timeline.tracks.V1.items[1]!.len).toBe(fixed!.timeline.tracks.A1.items[1]!.len);
+    expect(fixed!.timeline.tracks.V1.items[1]!.in).toBe(fixed!.timeline.tracks.A1.items[1]!.in);
+  });
 });

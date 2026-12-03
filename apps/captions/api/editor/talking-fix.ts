@@ -5,8 +5,9 @@ import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
+import { onComputer } from "../work/on-computer";
 import { wordSlips } from "./checks";
-import { brollRows, coverZoom, freeMoment, loadBrollQuality, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
+import { coverZoom, freeMoment, loadBrollCandidates, loadBrollQuality, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
 import { pictureShots, type PictureShot } from "./critique";
 import { sourceOf } from "./timeline";
 import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
@@ -65,10 +66,21 @@ For each failed cutaway, you get what is being said under it, why the previous c
 - When cover mode is active (voice-only, no speaker video), you MUST pick the best clean candidate clip so the screen is never black.
 Answer with JSON only: {"picks": [{"n": 1, "clip": "C2" | null}]}`;
 
-/** Loads candidate replacement clips from the edit's B-roll collection, excluding failed and already-used clips. */
-function loadReplacementPool(edit: EditMeta, excludeIds: Set<string>): { pool: TimelineSource[]; quality: Map<string, ClipQuality>; descs: Map<string, string> } {
-  if (!edit.brollCollectionId) return { pool: [], quality: new Map(), descs: new Map() };
-  const rows = brollRows(edit.brollCollectionId).filter((r) => !edit.sources.includes(r.id) && !excludeIds.has(r.id));
+/** Loads candidate replacement clips from the edit's B-roll pool (safe on remote computers, A-roll filtered on broad pools, and visibility-checked). */
+async function loadReplacementPool(
+  edit: EditMeta,
+  actor: string,
+  cover: boolean,
+  excludeIds: Set<string>,
+): Promise<{ pool: TimelineSource[]; quality: Map<string, ClipQuality>; descs: Map<string, string> }> {
+  if (onComputer.on || (!edit.brollCollectionId && !cover)) return { pool: [], quality: new Map(), descs: new Map() };
+  let rows;
+  try {
+    const loaded = await loadBrollCandidates(edit, actor, cover);
+    rows = loaded.rows.filter((r) => !excludeIds.has(r.id));
+  } catch {
+    return { pool: [], quality: new Map(), descs: new Map() };
+  }
   if (!rows.length) return { pool: [], quality: new Map(), descs: new Map() };
   const quality = loadBrollQuality(rows);
   const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));
@@ -234,11 +246,12 @@ function fixDuplicateWordSlips(
     const aIdx = aItems.findIndex((i) => i.rec === cutRec);
     if (aIdx <= 0) continue;
     const aItem = aItems[aIdx]!;
-    const vItem = cur.tracks.V1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && i.src === aItem.src);
-    const src = cur.sources[aItem.src];
-    if (!vItem || !src) continue;
+    const vItem = cur.tracks.V1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && (i.src === aItem.src || (!!aItem.link && i.link === aItem.link)));
+    const aSrc = cur.sources[aItem.src];
+    const vSrc = vItem ? cur.sources[vItem.src] : undefined;
+    if (!vItem || !aSrc || !vSrc) continue;
 
-    const aInS = aItem.in / src.fps;
+    const aInS = aItem.in / aSrc.fps;
     const aEndS = aInS + aItem.len / cur.fps;
     const mine = (words[aItem.src] ?? []).filter((w) => (w.s + w.e) / 2 >= aInS && (w.s + w.e) / 2 < aEndS && !FILLERS.has(token(w.w)) && token(w.w));
     const [w0, w1] = mine;
@@ -247,15 +260,16 @@ function fixDuplicateWordSlips(
     const nextInS = Math.max(w0.e, w1.s - 0.03);
     const trimF = Math.round((nextInS - aInS) * cur.fps);
     if (trimF < 2 || aItem.len - trimF < Math.round(0.4 * cur.fps)) continue;
-    const srcTrimF = Math.round((trimF * src.fps) / cur.fps);
+    const aSrcTrimF = Math.round((trimF * aSrc.fps) / cur.fps);
+    const vSrcTrimF = Math.round((trimF * vSrc.fps) / cur.fps);
 
     const cand = structuredClone(cur);
     const cA = cand.tracks.A1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && i.src === aItem.src);
     const cV = cand.tracks.V1.items.find((i) => i.rec === vItem.rec && i.len === vItem.len && i.src === vItem.src);
     if (!cA || !cV) continue;
-    cA.in += srcTrimF;
+    cA.in += aSrcTrimF;
     cA.len -= trimF;
-    cV.in += srcTrimF;
+    cV.in += vSrcTrimF;
     cV.len -= trimF;
 
     for (const item of cand.tracks.A1.items) if (item !== cA && item.rec > cutRec) item.rec -= trimF;
@@ -393,7 +407,7 @@ export async function fixTalkingCut(
   // Handle requested replacements (cover mode or explicit fix: "replace")
   if (toReplace.length) {
     const exclude = new Set<string>([...failedSrcIds, ...tl.tracks.V2.items.map((i) => i.src)]);
-    const { pool, quality, descs } = loadReplacementPool(edit, exclude);
+    const { pool, quality, descs } = await loadReplacementPool(edit, actor, cover, exclude);
     const picks = await chooseReplacements(edit, actor, tl, cover, toReplace, pool, quality, descs, signal);
     const taken = new Map<string, [number, number][]>();
 

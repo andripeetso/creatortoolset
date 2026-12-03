@@ -207,7 +207,14 @@ export const editorTools: ToolModule = {
         ...(!changed.length
           ? { note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." }
           : cut && from
-            ? { note: from === "broll" ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact." : `The drafts are as they were: editor_run from ${from} cuts them again with this.` }
+            ? {
+                note:
+                  from === "broll"
+                    ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact."
+                    : from === "script" && (changed.includes("broll_folder") || changed.includes("animation_style"))
+                      ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the existing V1 speaker cut intact; only use editor_run from script if you want to recut V1 from scratch."
+                      : `The drafts are as they were: editor_run from ${from} cuts them again with this.`,
+              }
             : postQueued
               ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
               : cardsQueued

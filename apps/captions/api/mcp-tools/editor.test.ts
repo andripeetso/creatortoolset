@@ -324,6 +324,9 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     await drain();
     expect((await tool(anaKey, "editor_update", { edit: id, brief: "Calm and slow" })).value.note).toBe("The drafts are as they were: editor_run from script cuts them again with this.");
     expect((await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_a" })).value.note).toBe("The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact.");
+    expect((await tool(anaKey, "editor_update", { edit: id, brief: "Full-bleed B-roll only", broll_folder: "none" })).value.note).toBe(
+      "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the existing V1 speaker cut intact; only use editor_run from script if you want to recut V1 from scratch.",
+    );
     expect((await tool(anaKey, "editor_update", { edit: id, name: "Tiny tumbles" })).value.note).toBeUndefined();
 
     // attaching an animation style directly to the edit queues cards on existing drafts

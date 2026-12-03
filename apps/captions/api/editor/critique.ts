@@ -438,7 +438,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     }
     if (signal.aborted) return;
     if (fixed) {
-      await saveDraft(edit.id, variant, { ...looked, timeline: fixed.timeline, notes: fixed.notes, due: 2 });
+      const { critique: _c, unchecked: _u, ...cleanDraft } = looked;
+      await saveDraft(edit.id, variant, { ...cleanDraft, timeline: fixed.timeline, notes: fixed.notes, due: 2 });
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "post", job.actor, true, "edit_jobs");
       return;
     }

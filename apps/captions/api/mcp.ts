@@ -94,7 +94,10 @@ song; with none named, one among the sources, else the library's.
 An edit waits while the Media Library is still describing its footage, and its step says so; when the user says to cut
 it now, editor_run with now=true cuts from what is ready. editor_get lists the footage a cut left out (left_out): say
 that first when it is there. The user's notes on a cut go to editor_feedback in their own words, never into the brief:
-the next version is made from the last one, changing what they named.
+the next version is made from the last one, changing what they named. When a talking-head cut is already made and the
+user only asks to add or change B-roll or animated cards (or updates broll_folder / animation_style), use editor_run from
+broll or cards so V1 stays untouched — never re-run from script or draft unless they ask to recut the speaker takes. For
+targeted trims, cuts, or punch-ins on an existing draft, use editor_cut instead of regenerating the whole cut.
 Editing styles: when the brief names one of the user's styles or clearly is that kind of edit, pass it as
 editor_create's style; when none fits, make one named for the kind of edit ("Hard edit") with editor_style_save first
 and pass that. A style can hold a playbook: what that kind of edit is, its structure, its pace in numbers, its
