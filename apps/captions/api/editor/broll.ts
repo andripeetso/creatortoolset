@@ -1080,30 +1080,13 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
           .trim()
       : (edit.brief ?? "").trim()
   ).slice(0, 600);
-  const queryTexts: string[] = [];
-  if (topic) queryTexts.push(topic);
-  if (cover) {
-    for (const w of coverWindows(own)) queryTexts.push(said(w.rec, w.len) || w.text);
-  } else {
-    const baseWins = baseWindows(own, look.spans);
-    for (const w of baseWins) queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
-    if (look.spans.length) {
-      const { end, cta, need, cuts } = awayPlan(own, look.spans);
-      const occ: [number, number][] = baseWins.map((w) => [w.rec, w.rec + w.len]);
-      for (const [a0, b0] of subtract(need, occ)) {
-        const wins = snapAway(own, occ, cuts, cta, end, a0, b0);
-        for (const w of wins) {
-          queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
-          occ.push([w.rec, w.rec + w.len]);
-        }
-      }
-    }
-  }
+  const { collectWindows, directBroll } = await import("./broll-ai");
+  const collected = collectWindows(own, look.spans, cover, said);
+  const queryTexts = [...(topic ? [topic] : []), ...collected.windows.map((w) => w.said)];
   const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
   const opts: BrollMatchOpts = { startAt, topic: topic || undefined, ...(quality.size ? { quality } : {}) };
-  const { directBroll } = await import("./broll-ai");
-  const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover, rank, said, opts, signal });
+  const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover, rank, said, opts, collected, signal });
   if (signal.aborted) return;
   const placed = directed ?? (cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts));
   const timeline = introAgain(draft.timeline, placed.timeline);

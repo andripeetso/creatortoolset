@@ -622,15 +622,19 @@ editorApp.patch("/:id", async (c) => {
       (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
     const stepsChanged = patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? []);
     const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
+    const animChanged = patch.animation !== undefined && animationOf(e) !== animationOf(now);
+    // another animation style on an edit with drafts: queue cards first (which chains post, sound, preview and Review)
+    if (!recutsCut && animChanged) {
+      if (voiceChanged) await forgetFailed(e.id);
+      recutCards(e, liveDrafts, r.user);
+    }
     // another set of post-processing steps: re-run post (which chains sound, preview and Review), keeping the cut as it is
-    if (!recutsCut && stepsChanged) {
+    else if (!recutsCut && stepsChanged) {
       if (voiceChanged) await forgetFailed(e.id);
       recutPost(e, liveDrafts, r.user);
     }
     // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
     else if (!recutsCut && voiceChanged) await recutSound(e, liveDrafts, r.user);
-    // another animation style on an edit with drafts (when the cut itself wasn't changed): queue cards directly on live drafts
-    else if (!recutsCut && patch.animation !== undefined && animationOf(e) !== animationOf(now)) recutCards(e, liveDrafts, r.user);
     return e;
   });
   return e ? c.json(viewFor(r, readEdit(e.id)!)) : notFound(c);
@@ -707,11 +711,15 @@ editorApp.post("/:id/run", async (c) => {
   const db = libraryDb();
   if (from === "broll" || from === "cards") {
     const allLive = draftNames(r.e.id).filter((n) => !r.e.marks?.[n]?.trashedAt);
-    const targets = typeof b.draft === "string" && allLive.includes(b.draft) ? [b.draft] : allLive;
+    if (typeof b.draft === "string" && !allLive.includes(b.draft)) return notFound(c);
+    const targets = typeof b.draft === "string" ? [b.draft] : allLive;
     const ready = targets.filter((n) => !hasLocalSources(readDraft(r.e.id, n)?.timeline));
+    if (targets.length && !ready.length) {
+      return c.json({ error: "Process and ingest local clips to Media Library before running this step", code: "local_unprocessed" }, 409);
+    }
     if (ready.length) {
       for (const n of ready) enqueueJob(db, r.e.workspaceId, `${r.e.id}:${n}`, from, r.user, true, "edit_jobs");
-    } else if (!targets.length) {
+    } else {
       enqueueJob(db, r.e.workspaceId, `${r.e.id}:`, from, r.user, true, "edit_jobs");
     }
   } else {

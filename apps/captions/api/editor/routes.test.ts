@@ -880,6 +880,55 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(editAfterRelink.jobs.some((j) => j.kind === "post" && j.variant === "v1")).toBe(true);
     await stopAll(id);
   });
+
+  it("PATCH /:id animation queues cards (even with steps), and POST /:id/run broll/cards validates draft and local sources", async () => {
+    const a1 = await json<{ id: string }>(call("maker", "POST", "/api/editor/animation-styles", { name: "Paper Cards" }));
+    const a2 = await json<{ id: string }>(call("maker", "POST", "/api/editor/animation-styles", { name: "Bold Cards" }));
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const baseTl = {
+      name: "v",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: { ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 25, tc: 0, dur: 100, w: 1080, h: 1920 } },
+      tracks: { ...emptyTracks(), V1: { name: "Speaker", items: [{ src: "ver_a1", in: 0, len: 100, rec: 0 }] } },
+      markers: [],
+    };
+    await saveDraft(id, "v1", { timeline: baseTl, notes: [] });
+    await saveDraft(id, "v2", { timeline: baseTl, notes: [] });
+
+    // 1. PATCH animation alone queues cards on all live drafts
+    const p1 = await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { animation: a1.id }));
+    expect(p1.jobs.filter((j) => j.kind === "cards" && j.state === "queued").map((j) => j.variant).sort()).toEqual(["v1", "v2"]);
+    await stopAll(id);
+
+    // 2. PATCH animation + steps together still queues cards first (not only post)
+    const p2 = await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { animation: a2.id, steps: [{ id: "face", values: {} }] }));
+    expect(p2.jobs.filter((j) => j.kind === "cards" && j.state === "queued").map((j) => j.variant).sort()).toEqual(["v1", "v2"]);
+    await stopAll(id);
+
+    // 3. POST /run from broll with a specific live draft queues only that draft
+    const r1 = await json<Edit>(call("maker", "POST", `/api/editor/${id}/run`, { from: "broll", draft: "v1" }));
+    expect(r1.jobs.filter((j) => j.kind === "broll" && j.state === "queued").map((j) => j.variant)).toEqual(["v1"]);
+    await stopAll(id);
+
+    // 4. POST /run from broll with an unknown draft returns 404 and queues nothing
+    const rBad = await call("maker", "POST", `/api/editor/${id}/run`, { from: "broll", draft: "v9" });
+    expect(rBad.status).toBe(404);
+    const afterBad = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
+    expect(afterBad.jobs.filter((j) => j.kind === "broll" && j.state === "queued")).toEqual([]);
+
+    // 5. POST /run from cards on a draft with unprocessed local sources returns 409 local_unprocessed
+    const localTl = {
+      ...baseTl,
+      sources: { local_x: { versionId: "local_x", name: "Raw", fps: 25, tc: 0, dur: 100, w: 1080, h: 1920, local: true as const } },
+      tracks: { ...emptyTracks(), V1: { name: "Speaker", items: [{ src: "local_x", in: 0, len: 100, rec: 0 }] } },
+    };
+    await saveDraft(id, "v1", { timeline: localTl, notes: [] });
+    const rLoc = await call("maker", "POST", `/api/editor/${id}/run`, { from: "cards", draft: "v1" });
+    expect(rLoc.status).toBe(409);
+    expect(await json(rLoc)).toMatchObject({ code: "local_unprocessed" });
+  });
 });
 
 

@@ -134,15 +134,17 @@ describe("AI-directed B-roll (broll-ai)", () => {
       [3, { w: 3, clip: "v_pup", atS: 4, why: "solution line shows puppy on floor" }],
     ]);
     const res = applyBrollPicks(tl, pool, windows, picks, [], false);
-    expect(res.timeline.tracks.V1.items).toEqual(tl.tracks.V1.items);
-    expect(res.timeline.tracks.V2.items).toHaveLength(1);
-    expect(res.timeline.tracks.V2.items[0]?.src).toBe("v_pup");
-    expect(res.timeline.tracks.V2.items[0]?.in).toBe(100); // 4s * 25fps
-    expect(res.notes.some((n) => n.includes("kept 2 beats on the speaker"))).toBe(true);
+    expect(res).not.toBeNull();
+    expect(res!.timeline.tracks.V1.items).toEqual(tl.tracks.V1.items);
+    expect(res!.timeline.tracks.V2.items).toHaveLength(1);
+    expect(res!.timeline.tracks.V2.items[0]?.src).toBe("v_pup");
+    expect(res!.timeline.tracks.V2.items[0]?.in).toBe(100); // 4s * 25fps
+    expect(res!.notes.some((n) => n.includes("kept 2 beats on the speaker"))).toBe(true);
 
     // Landscape clip in vertical timeline gets coverZoom so no black bars appear
     const landRes = applyBrollPicks(tl, pool, windows, new Map([[3, { w: 3, clip: "v_land" }]]), [], false);
-    expect(landRes.timeline.tracks.V2.items[0]?.zoom).toBeGreaterThan(3);
+    expect(landRes).not.toBeNull();
+    expect(landRes!.timeline.tracks.V2.items[0]?.zoom).toBeGreaterThan(3);
   });
 
   it("applyBrollPicks in cover mode fills null picks so no frame is ever black", () => {
@@ -153,8 +155,13 @@ describe("AI-directed B-roll (broll-ai)", () => {
     const { windows } = collectWindows(tl, [], true, () => "");
     const picks = new Map(windows.map((w) => [w.index, { w: w.index, clip: null }]));
     const res = applyBrollPicks(tl, pool, windows, picks, [], true);
-    const covered = res.timeline.tracks.V2.items.reduce((n, i) => n + i.len, 0);
+    expect(res).not.toBeNull();
+    const covered = res!.timeline.tracks.V2.items.reduce((n, i) => n + i.len, 0);
     expect(covered).toBe(400);
+
+    // When a cover clip is shorter than a window and leaves a gap, applyBrollPicks returns null so brollStep falls back to placeCover with real rank + said
+    const shortPool = [src("v_short", "Short Clip", 1080, 1920, 20, 25)];
+    expect(applyBrollPicks(tl, shortPool, windows, picks, [], true)).toBeNull();
   });
 
   it("brollStep uses the AI director when an AI route is configured and leaves negated beats on the speaker", async () => {

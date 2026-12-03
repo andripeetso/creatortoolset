@@ -90,7 +90,8 @@ describe.skipIf(rootReplaced)("an animation style set up by talking", () => {
     // the brief as the AI sends it: other case and spacing than typed. What is kept is the person's wording
     const made = await tool(t.token, "animation_style_save", { name: "Tiny paper", brief: "torn paper and   WARM light, nothing bounces", pictures: 2 });
     const id = made.value.id as string;
-    expect(made.value).toEqual({ id, name: "Tiny paper", has_brief: true, pictures: 2, made: true, added: 2, note: "Its sheet is open for the user.", link: `http://localhost/editor?tab=animation&style=${id}` });
+    const attachHint = "To use this animation style on an edit, pass its id or name to editor_update (animation_style), editor_create (animation_style), or attach it to an editing style with editor_style_save (animation_style).";
+    expect(made.value).toEqual({ id, name: "Tiny paper", has_brief: true, pictures: 2, made: true, added: 2, note: `Its sheet is open for the user. ${attachHint}`, link: `http://localhost/editor?tab=animation&style=${id}` });
     expect(made.text).not.toContain("Torn paper"); // the words never come back through the tool
     expect(await styleOf(id)).toMatchObject({ name: "Tiny paper", brief: "Torn paper and warm light, nothing bounces" });
     expect((await styleOf(id)).pictures.map((p) => p.kind)).toEqual(["inspiration", "inspiration"]);
@@ -143,7 +144,15 @@ describe.skipIf(rootReplaced)("an animation style set up by talking", () => {
     await newChat();
     await site("/api/assistant/navigated", "POST", {}); // the page an earlier reply opened is taken, as the dock takes it
     const made = await tool(anaKey, "animation_style_save", { name: "Tiny outside", brief: "Hand-drawn lines on cream paper" });
-    expect(made.value).toEqual({ id: expect.any(String), name: "Tiny outside", has_brief: true, pictures: 0, made: true, link: `http://localhost/editor?tab=animation&style=${made.value.id}` });
+    expect(made.value).toEqual({
+      id: expect.any(String),
+      name: "Tiny outside",
+      has_brief: true,
+      pictures: 0,
+      made: true,
+      note: "To use this animation style on an edit, pass its id or name to editor_update (animation_style), editor_create (animation_style), or attach it to an editing style with editor_style_save (animation_style).",
+      link: `http://localhost/editor?tab=animation&style=${made.value.id}`,
+    });
     expect(await opened()).toBeFalsy();
     expect(await tool(anaKey, "animation_style_save", { id: made.value.id, pictures: 1 })).toMatchObject({ error: true, text: expect.stringContaining("Pictures come from the app's own chat") });
     expect(await tool(anaKey, "animation_style_save", { brief: "No name" })).toMatchObject({ error: true, text: "Give the new style a name." });
@@ -181,7 +190,7 @@ describe.skipIf(rootReplaced)("a long text pasted with the message", () => {
     // the passage as the AI sends it: another case, and across a line break of the paste
     const made = await tool(t.token, "animation_style_save", { name: "Tiny cut paper", brief: "everything to feel like CUT PAPER on a desk. warm light from the left, soft shadows under each piece" });
     expect(made.value).toMatchObject({ name: "Tiny cut paper", has_brief: true, made: true });
-    expect(made.value.note).toBe("The description was taken word for word from the text the user pasted: tell them so in one short line. Its sheet is open for the user.");
+    expect(made.value.note).toBe("The description was taken word for word from the text the user pasted: tell them so in one short line. Its sheet is open for the user. To use this animation style on an edit, pass its id or name to editor_update (animation_style), editor_create (animation_style), or attach it to an editing style with editor_style_save (animation_style).");
     // the paste's own wording, on one line
     expect((await styleOf(made.value.id)).brief).toBe("everything to feel like cut paper on a desk. Warm light from the left, soft shadows under each piece");
     expect(await opened()).toBe(`/editor?tab=animation&style=${made.value.id}`);

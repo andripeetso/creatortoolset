@@ -19,6 +19,7 @@ import { finishedProfile, styleBlock } from "../editor/styles";
 import { analyzeGate } from "../editor/analyze";
 import { indexGate } from "../editor/index";
 import { finishedBlock } from "../editor/finished";
+import { brollReplacementCandidates } from "../editor/talking-fix";
 import { gates } from "./place";
 
 // the gates a claim runs on the server for a computer's step; their output is its pkg.gate (on-computer.ts gateOf)
@@ -101,6 +102,16 @@ const CALLS: Record<string, (h: { edit: EditMeta; actor: string }, args: unknown
   },
   // the transcripts of the edit's own takes, for the look's word checks (critique.ts)
   editorWords: async ({ edit }) => Object.fromEntries(edit.sources.map((id) => [id, wordsOf(libraryDb(), id) ?? []])),
+  // ranked B-roll replacement candidates for round-1 talking-head/cover self-fixes (talking-fix.ts)
+  brollReplacements: ({ edit, actor }, [cover, excludeIds, queries, vertical]) =>
+    brollReplacementCandidates(
+      edit,
+      actor,
+      cover === true,
+      Array.isArray(excludeIds) ? excludeIds.filter((x): x is string => typeof x === "string") : [],
+      Array.isArray(queries) ? queries.filter((x): x is string => typeof x === "string").slice(0, 20) : [],
+      vertical === true,
+    ),
   // an object, never null: the route's body is the answer
   grade: async ({ edit }) => ({ cdl: await gradeOf(ownerOf(edit), edit.bundle) }),
 };

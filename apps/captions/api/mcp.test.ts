@@ -560,6 +560,7 @@ describe("Creator Toolset as a remote MCP server", () => {
     // 18755 -> 18816: media_import_folder works on the user's computer (copied into Imports/ when outside a Media folder,
     // mounted camera cards/external drives, .srt/.vtt script files)
     // 18816 -> 18913: editor_create's broll_folder only when asked (a chat put a B-roll folder on first cuts unasked)
-    expect(Buffer.byteLength(JSON.stringify(TOOLS))).toBe(18913);
+    // 18913 -> 19232: editor_run supports from="broll"/"cards" + draft (keeping locked V1 untouched) and editor_create/editor_update/editor_style_save expose animation_style
+    expect(Buffer.byteLength(JSON.stringify(TOOLS))).toBe(19232);
   });
 });

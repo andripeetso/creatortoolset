@@ -27,7 +27,7 @@ import { env } from "../lib/env";
 import { libraryRole } from "../library/access";
 import { libraryDb } from "../library/db";
 import { cleanSteps } from "./steps";
-import { ownerOf, type EditMeta } from "./store";
+import { animationOf, ownerOf, type EditMeta } from "./store";
 import { ask, onComputer } from "../work/on-computer";
 
 /**
@@ -246,7 +246,7 @@ export function createStyle(username: string, body: Record<string, unknown>, fro
   const given = clean(username, body);
   if (typeof given === "string") return given;
   if (!given.name) return "Give the style a name";
-  const fromAnim = from ? (from.animation === null ? undefined : (from.animation || from.style?.animation)) : undefined;
+  const fromAnim = from ? animationOf(from) : undefined;
   const base = from
     ? { notes: from.style?.notes ?? "", versions: from.versions, targetS: from.targetS, pace: from.style?.pace ?? "tight", punch: punchOf(from.framing.punch), grade: from.bundle.grade, brollCollectionId: from.brollCollectionId, steps: from.steps ?? null, size: from.size ?? null, ...(fromAnim ? { animation: fromAnim } : {}), ...(from.style?.skill ? { skill: from.style.skill } : {}), ...(from.style?.passes ? { passes: true } : {}) }
     : PLAIN;

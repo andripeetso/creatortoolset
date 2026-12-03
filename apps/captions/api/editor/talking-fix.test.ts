@@ -277,4 +277,168 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
     expect(fixed!.timeline.tracks.V1.items[1]!.len).toBe(fixed!.timeline.tracks.A1.items[1]!.len);
     expect(fixed!.timeline.tracks.V1.items[1]!.in).toBe(fixed!.timeline.tracks.A1.items[1]!.in);
   });
+
+  it("never mutates, zooms, or drops an intro reaction PIP on V2", async () => {
+    createUser("fix_u8", "pw123456");
+    const edit = (await createEdit("fix_u8", { sources: ["spk"], brief: "Intro reaction edit" }))!;
+    const tracks = emptyTracks();
+    // Intro on V1 (0..100) with reaction PIP on V2 (50..100, zoom 0.3), followed by speaker (100..250) and bad B-roll (150..200)
+    tracks.V1.items = [
+      { src: "intro_clip", in: 0, len: 100, rec: 0, link: "intro" },
+      { src: "spk", in: 0, len: 150, rec: 100, link: "c1" },
+    ];
+    tracks.A1.items = [
+      { src: "intro_clip", in: 0, len: 100, rec: 0, link: "intro" },
+      { src: "spk", in: 0, len: 150, rec: 100, link: "c1" },
+    ];
+    tracks.V2.items = [
+      { src: "react_pip", in: 0, len: 15, rec: 85, zoom: 0.3, pan: -300, tilt: -500 }, // < 0.8s corner PIP inside intro
+      { src: "bad_broll", in: 0, len: 50, rec: 150 },
+    ];
+    const tl: Timeline = {
+      name: "Intro v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        intro_clip: src("intro_clip", "Intro", 1080, 1920, 200, 25),
+        react_pip: src("react_pip", "Reaction", 1920, 1080, 200, 25),
+        spk: src("spk", "Speaker", 1080, 1920, 250, 25),
+        bad_broll: src("bad_broll", "Bad B-roll", 1080, 1920, 200, 25),
+      },
+      tracks,
+      markers: [],
+    };
+    // Shot 2 is the intro reaction PIP (flagged for framing & drop), shot 4 is the mismatched B-roll
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [
+        { n: 2, why: "black bars and awkward frame crop", at: 3.4, dur: 0.6 },
+        { n: 4, why: "contradicts what is being said", fix: "drop", at: 6, dur: 2 },
+      ],
+    };
+    const fixed = await fixTalkingCut(edit, "fix_u8", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    // Bad B-roll dropped, but intro reaction PIP kept untouched (even though < 0.8s and landscape zoom 0.3)
+    expect(fixed!.timeline.tracks.V2.items).toEqual([
+      { src: "react_pip", in: 0, len: 15, rec: 85, zoom: 0.3, pan: -300, tilt: -500 },
+    ]);
+  });
+
+  it("shifts A3 sound effects and speakers spans when trimming a duplicated word", async () => {
+    createUser("fix_u9", "pw123456");
+    const edit = (await createEdit("fix_u9", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const tracks = emptyTracks();
+    tracks.V1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    tracks.A1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    tracks.A3.items = [{ src: "sfx1", in: 0, len: 10, rec: 90, gainDb: -6 }];
+    const tl: Timeline = {
+      name: "Talk A3 v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        spk: src("spk", "Speaker", 1080, 1920, 500, 25),
+        sfx1: src("sfx1", "Whoosh", 0, 0, 50, 25),
+      },
+      tracks,
+      markers: [],
+      speakers: [
+        { rec: 0, len: 50, speaker: 1 },
+        { rec: 50, len: 75, speaker: 2 },
+      ],
+    };
+    const words = {
+      spk: [
+        { w: "Owners", s: 0.1, e: 0.6 },
+        { w: "buy", s: 0.7, e: 1.0 },
+        { w: "toys", s: 1.2, e: 1.7 },
+        { w: "toys", s: 4.05, e: 4.45 },
+        { w: "every", s: 4.6, e: 5.0 },
+        { w: "year", s: 5.2, e: 5.8 },
+      ],
+    };
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "said twice across a cut: “toys | toys”", at: 2, dur: 3 }],
+    };
+    const fixed = await fixTalkingCut(edit, "fix_u9", { timeline: tl, notes: [] }, verdict, words);
+    expect(fixed).not.toBeNull();
+    const trimF = 75 - fixed!.timeline.tracks.V1.items[1]!.len;
+    expect(trimF).toBeGreaterThan(0);
+    expect(fixed!.timeline.tracks.A3.items[0]!.rec).toBe(90 - trimF);
+    expect(fixed!.timeline.speakers).toEqual([
+      { rec: 0, len: 50, speaker: 1 },
+      { rec: 50, len: 75 - trimF, speaker: 2 },
+    ]);
+  });
+
+  it("fills the tail when a voice-only cover replacement clip is shorter than the failed slot", async () => {
+    createUser("fix_u10", "pw123456");
+    const db = libraryDb();
+    const shortProbe = JSON.stringify({ duration: 1.2, fps: 25, width: 1080, height: 1920, hasAudio: false });
+    const voiceProbe = JSON.stringify({ duration: 4, fps: 25, width: 0, height: 0, hasAudio: true });
+    db.exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_cov', 'fix_u10', 'Lib', 'local', 0);
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_cov', 'lib_cov', NULL, 'B-roll', 'manual', NULL, 0, 'fix_u10');
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES
+        ('ast_vo', 'lib_cov', 'audio', 'Voice', 'fix_u10', 0),
+        ('ast_badc', 'lib_cov', 'video', 'Bad Cover', 'fix_u10', 0),
+        ('ast_sh1', 'lib_cov', 'video', 'Short Clip A', 'fix_u10', 0),
+        ('ast_sh2', 'lib_cov', 'video', 'Short Clip B', 'fix_u10', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES
+        ('ver_vo', 'ast_vo', 1, 'k0', 1, 'x0', 'ready', '${voiceProbe}', 'fix_u10', 0),
+        ('ver_badc', 'ast_badc', 1, 'k1', 1, 'x1', 'ready', '${shortProbe}', 'fix_u10', 0),
+        ('ver_sh1', 'ast_sh1', 1, 'k2', 1, 'x2', 'ready', '${shortProbe}', 'fix_u10', 0),
+        ('ver_sh2', 'ast_sh2', 1, 'k3', 1, 'x3', 'ready', '${shortProbe}', 'fix_u10', 0);
+      UPDATE assets SET current_version_id = 'ver_vo' WHERE id = 'ast_vo';
+      UPDATE assets SET current_version_id = 'ver_badc' WHERE id = 'ast_badc';
+      UPDATE assets SET current_version_id = 'ver_sh1' WHERE id = 'ast_sh1';
+      UPDATE assets SET current_version_id = 'ver_sh2' WHERE id = 'ast_sh2';
+      INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES
+        ('col_cov', 'ast_badc', 0, 'fix_u10'),
+        ('col_cov', 'ast_sh1', 1, 'fix_u10'),
+        ('col_cov', 'ast_sh2', 2, 'fix_u10');
+    `);
+    const edit = (await createEdit("fix_u10", { sources: ["ver_vo"], brollCollectionId: "col_cov", brief: "Voice cover" }))!;
+    const tracks = emptyTracks();
+    tracks.V1.items = [{ src: "ver_vo", in: 0, len: 75, rec: 0 }];
+    tracks.A1.items = [{ src: "ver_vo", in: 0, len: 75, rec: 0 }];
+    tracks.V2.items = [{ src: "ver_badc", in: 0, len: 75, rec: 0 }]; // 3.0s slot; replacements are only 1.2s (30f) each
+    const tl: Timeline = {
+      name: "Cover v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        ver_vo: src("ver_vo", "Voice", 0, 0, 100, 25),
+        ver_badc: src("ver_badc", "Bad Cover", 1080, 1920, 100, 25),
+      },
+      tracks,
+      markers: [],
+    };
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 1, why: "off-topic footage", fix: "replace", at: 0, dur: 3 }],
+    };
+    const fixed = await fixTalkingCut(edit, "fix_u10", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    const v2 = fixed!.timeline.tracks.V2.items;
+    expect(v2.every((i) => i.src !== "ver_badc")).toBe(true);
+    // Total coverage spans the full 75 frames with zero black gap
+    expect(v2.reduce((n, i) => n + i.len, 0)).toBe(75);
+    expect(v2[0]!.rec).toBe(0);
+    for (let i = 1; i < v2.length; i++) {
+      expect(v2[i]!.rec).toBe(v2[i - 1]!.rec + v2[i - 1]!.len);
+    }
+  });
 });

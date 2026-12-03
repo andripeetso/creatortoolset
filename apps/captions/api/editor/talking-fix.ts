@@ -5,11 +5,12 @@ import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
-import { onComputer } from "../work/on-computer";
+import { ask, onComputer } from "../work/on-computer";
 import { wordSlips } from "./checks";
-import { coverZoom, freeMoment, loadBrollCandidates, loadBrollQuality, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
+import { coverZoom, freeMoment, loadBrollCandidates, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
 import { pictureShots, type PictureShot } from "./critique";
-import { sourceOf } from "./timeline";
+import { introLength } from "./intro";
+import { noPicture, sourceOf } from "./timeline";
 import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
 
 /**
@@ -18,8 +19,8 @@ import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
  * issues (contradictory/irrelevant/letterboxed V2 B-roll cutaways, tiny flash slivers, or a
  * duplicated word across a V1/A1 cut), fixes the timeline in place and lets critiqueStep
  * re-render once (round 2) before filing a single clean version in Review.
- * Never mutates drawn animated cards (sources with `.file`) and returns null when nothing
- * fixable changed so unfixable cuts are filed immediately without wasting a re-render.
+ * Never mutates drawn animated cards (sources with `.file`) or intro reaction PIPs (`rec < introLength`)
+ * and returns null when nothing fixable changed so unfixable cuts are filed immediately without wasting a re-render.
  */
 
 const LABEL = "Editor B-roll fix";
@@ -30,7 +31,7 @@ const FILLERS = new Set(["uh", "um", "uhm", "mm", "mhm", "hmm", "ah", "er", "erm
 
 const token = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
 const isCard = (tl: Timeline, item: Item): boolean => !!tl.sources[item.src]?.file;
-const isCoverMode = (tl: Timeline): boolean => tl.tracks.V1.items.length > 0 && tl.tracks.V1.items.every((i) => (tl.sources[i.src]?.w ?? 0) === 0);
+const isProtectedV2 = (tl: Timeline, item: Item, introEnd: number): boolean => isCard(tl, item) || item.rec < introEnd;
 
 const FRAMING_ONLY_RE = /\b(letterbox|pillarbox|black bar|bars|uncropped|aspect|crop|zoom|border|frame)\b/i;
 const CONTENT_BAD_RE = /\b(contradict|mismatch|irrelevant|off[- ]?topic|unrelated|wrong|doesn'?t match|does not match|blur|shaky|dark|junk|menu|black screen|frozen|repeat|duplicate|older|wrong age|wrong subject)\b/i;
@@ -40,6 +41,12 @@ export interface TalkingFixResult {
   timeline: Timeline;
   notes: string[];
   summary: string[];
+}
+
+export interface ReplacementPoolPayload {
+  pool: TimelineSource[];
+  quality: Record<string, ClipQuality>;
+  descs: Record<string, string>;
 }
 
 interface ReplaceRequest {
@@ -66,38 +73,113 @@ For each failed cutaway, you get what is being said under it, why the previous c
 - When cover mode is active (voice-only, no speaker video), you MUST pick the best clean candidate clip so the screen is never black.
 Answer with JSON only: {"picks": [{"n": 1, "clip": "C2" | null}]}`;
 
-/** Loads candidate replacement clips from the edit's B-roll pool (safe on remote computers, A-roll filtered on broad pools, and visibility-checked). */
+/**
+ * Loads up to MAX_CANDIDATES ranked replacement clips from the edit's B-roll pool on the server
+ * (also called by work/serve.ts for paired Macs via `ask("brollReplacements")`).
+ * Ranks the full pool against request queries BEFORE slicing to MAX_CANDIDATES and loading descriptions,
+ * so large smart folders (up to 10,000 clips) surface relevant clips and stay bounded in SQLite.
+ */
+export async function brollReplacementCandidates(
+  edit: EditMeta,
+  actor: string,
+  cover: boolean,
+  excludeIds: string[],
+  queries: string[],
+  vertical: boolean,
+): Promise<ReplacementPoolPayload> {
+  if (!edit.brollCollectionId && !cover) return { pool: [], quality: {}, descs: {} };
+  const excluded = new Set(excludeIds);
+  let rows;
+  try {
+    const loaded = await loadBrollCandidates(edit, actor, cover);
+    rows = loaded.rows.filter((r) => !excluded.has(r.id));
+  } catch {
+    return { pool: [], quality: {}, descs: {} };
+  }
+  if (!rows.length) return { pool: [], quality: {}, descs: {} };
+
+  const qualityMap = loadBrollQuality(rows);
+  const byId = new Map<string, TimelineSource>();
+  for (const r of rows) {
+    if (!r.probe) continue;
+    try {
+      const src = sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary);
+      if (src.w > 0 && src.dur > 0) byId.set(r.id, src);
+    } catch {
+      // ignore malformed probe JSON
+    }
+  }
+  if (!byId.size) return { pool: [], quality: {}, descs: {} };
+
+  const isClean = (id: string) => qualityMap.get(id)?.clean ?? true;
+  const sameSide = (s: TimelineSource) => (vertical ? s.h >= s.w : s.w >= s.h);
+  const pickedIds: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (seen.has(id) || pickedIds.length >= MAX_CANDIDATES || !byId.has(id)) return;
+    seen.add(id);
+    pickedIds.push(id);
+  };
+
+  const nonEmptyQueries = queries.map((q) => q.trim()).filter(Boolean);
+  if (nonEmptyQueries.length) {
+    const rank = rankByWords([...byId.keys()].map((id) => ({ id })));
+    const perQuery = Math.max(4, Math.ceil(MAX_CANDIDATES / nonEmptyQueries.length));
+    for (const q of nonEmptyQueries) {
+      const ranked = rank(q).filter((id) => byId.has(id));
+      const clean = ranked.filter(isClean);
+      for (const id of (clean.length ? clean : ranked).slice(0, perQuery)) add(id);
+    }
+  }
+  if (pickedIds.length < MAX_CANDIDATES) {
+    const rest = [...byId.values()]
+      .filter((s) => !seen.has(s.versionId))
+      .sort((a, b) => Number(isClean(b.versionId)) - Number(isClean(a.versionId)) || Number(sameSide(b)) - Number(sameSide(a)));
+    for (const s of rest) {
+      if (pickedIds.length >= MAX_CANDIDATES) break;
+      add(s.versionId);
+    }
+  }
+
+  const pool = pickedIds.map((id) => byId.get(id)!);
+  const quality: Record<string, ClipQuality> = {};
+  for (const id of pickedIds) {
+    const q = qualityMap.get(id);
+    if (q) quality[id] = q;
+  }
+  const descs: Record<string, string> = {};
+  if (pickedIds.length) {
+    const ph = pickedIds.map(() => "?").join(",");
+    const meta = libraryDb()
+      .prepare(`SELECT v.id, s.tags, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
+      .all(...pickedIds) as { id: string; tags: string | null; description: string | null }[];
+    for (const m of meta) {
+      const parts = [m.tags?.trim(), m.description?.trim()].filter(Boolean).join(" · ");
+      if (parts) descs[m.id] = parts.slice(0, 140);
+    }
+  }
+  return { pool, quality, descs };
+}
+
+/** Loads ranked candidate replacement clips from the server (directly or via work/serve.ts on a paired Mac). */
 async function loadReplacementPool(
   edit: EditMeta,
   actor: string,
   cover: boolean,
   excludeIds: Set<string>,
+  queries: string[],
+  vertical: boolean,
 ): Promise<{ pool: TimelineSource[]; quality: Map<string, ClipQuality>; descs: Map<string, string> }> {
-  if (onComputer.on || (!edit.brollCollectionId && !cover)) return { pool: [], quality: new Map(), descs: new Map() };
-  let rows;
-  try {
-    const loaded = await loadBrollCandidates(edit, actor, cover);
-    rows = loaded.rows.filter((r) => !excludeIds.has(r.id));
-  } catch {
-    return { pool: [], quality: new Map(), descs: new Map() };
-  }
-  if (!rows.length) return { pool: [], quality: new Map(), descs: new Map() };
-  const quality = loadBrollQuality(rows);
-  const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));
-  const d = libraryDb();
-  const ids = pool.map((p) => p.versionId);
-  const descs = new Map<string, string>();
-  if (ids.length) {
-    const ph = ids.map(() => "?").join(",");
-    const meta = d
-      .prepare(`SELECT v.id, s.tags, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
-      .all(...ids) as { id: string; tags: string | null; description: string | null }[];
-    for (const m of meta) {
-      const parts = [m.tags?.trim(), m.description?.trim()].filter(Boolean).join(" · ");
-      if (parts) descs.set(m.id, parts.slice(0, 140));
-    }
-  }
-  return { pool, quality, descs };
+  if (!edit.brollCollectionId && !cover) return { pool: [], quality: new Map(), descs: new Map() };
+  const payload = onComputer.on
+    ? await ask<ReplacementPoolPayload>("brollReplacements", cover, [...excludeIds], queries, vertical).catch(() => null)
+    : await brollReplacementCandidates(edit, actor, cover, [...excludeIds], queries, vertical);
+  if (!payload) return { pool: [], quality: new Map(), descs: new Map() };
+  return {
+    pool: payload.pool,
+    quality: new Map(Object.entries(payload.quality)),
+    descs: new Map(Object.entries(payload.descs)),
+  };
 }
 
 /** Asks the creator's AI to choose replacement clips (or null to return to speaker) for failed V2 cutaways. */
@@ -115,19 +197,7 @@ async function chooseReplacements(
   const out = new Map<number, TimelineSource | null>();
   if (!requests.length || !pool.length) return out;
 
-  const vertical = tl.height > tl.width;
-  const sorted = [...pool]
-    .sort((a, b) => {
-      const ac = quality.get(a.versionId)?.clean ?? true;
-      const bc = quality.get(b.versionId)?.clean ?? true;
-      if (ac !== bc) return ac ? -1 : 1;
-      const aMatch = vertical ? a.h >= a.w : a.w >= a.h;
-      const bMatch = vertical ? b.h >= b.w : b.w >= b.h;
-      if (aMatch !== bMatch) return aMatch ? -1 : 1;
-      return 0;
-    })
-    .slice(0, MAX_CANDIDATES);
-
+  const sorted = pool.slice(0, MAX_CANDIDATES);
   const candidates: CandidateClip[] = sorted.map((src, i) => ({
     tag: `C${i + 1}`,
     src,
@@ -309,7 +379,18 @@ function fixDuplicateWordSlips(
     };
     cand.tracks.V2.items = shiftOverlay(cand.tracks.V2.items);
     if (cand.tracks.A2?.items.length) cand.tracks.A2.items = shiftOverlay(cand.tracks.A2.items);
+    if (cand.tracks.A3?.items.length) cand.tracks.A3.items = shiftOverlay(cand.tracks.A3.items);
     for (const m of cand.markers) if (m.rec > cutRec) m.rec = Math.max(cutRec, m.rec - trimF);
+    if (cand.speakers?.length) {
+      const mapRec = (f: number) => (f <= cutRec ? f : Math.max(cutRec, f - trimF));
+      cand.speakers = cand.speakers
+        .map((s) => {
+          const a = mapRec(s.rec);
+          const b = mapRec(s.rec + s.len);
+          return { ...s, rec: a, len: b - a };
+        })
+        .filter((s) => s.len > 0);
+    }
 
     const afterSlips = wordSlips(cand, words);
     if (afterSlips.length < wordSlips(cur, words).length) {
@@ -318,17 +399,6 @@ function fixDuplicateWordSlips(
     }
   }
   return cur;
-}
-
-/** Removes sources no longer referenced by any track item. */
-function pruneUnusedSources(tl: Timeline): void {
-  const used = new Set<string>();
-  for (const track of Object.values(tl.tracks)) {
-    for (const item of track.items) used.add(item.src);
-  }
-  for (const id of Object.keys(tl.sources)) {
-    if (!used.has(id)) delete tl.sources[id];
-  }
 }
 
 /**
@@ -346,8 +416,9 @@ export async function fixTalkingCut(
   if (verdict.ok || !verdict.fails.length) return null;
 
   const tl = structuredClone(draft.timeline);
+  const introEnd = introLength(tl);
   const shots = pictureShots(tl);
-  const cover = isCoverMode(tl);
+  const cover = noPicture(tl);
   const said = saidUnder(tl, words);
   const summary: string[] = [];
 
@@ -364,7 +435,7 @@ export async function fixTalkingCut(
       const idx = findV2ItemIndex(tl, shot);
       if (idx < 0) continue;
       const item = tl.tracks.V2.items[idx]!;
-      if (isCard(tl, item)) continue; // never drop/mutate drawn animated cards
+      if (isProtectedV2(tl, item, introEnd)) continue; // never drop/mutate drawn animated cards or intro reaction PIPs
 
       const src = tl.sources[item.src];
       const neededZoom = src ? coverZoom(src, tl).zoom : undefined;
@@ -407,17 +478,23 @@ export async function fixTalkingCut(
   // Handle requested replacements (cover mode or explicit fix: "replace")
   if (toReplace.length) {
     const exclude = new Set<string>([...failedSrcIds, ...tl.tracks.V2.items.map((i) => i.src)]);
-    const { pool, quality, descs } = await loadReplacementPool(edit, actor, cover, exclude);
+    const queries = [
+      ...toReplace.map((r) => `${r.want ?? ""} ${r.said}`.trim()),
+      (edit.brief ?? "").trim(),
+    ].filter(Boolean);
+    const { pool, quality, descs } = await loadReplacementPool(edit, actor, cover, exclude, queries, tl.height > tl.width);
     const picks = await chooseReplacements(edit, actor, tl, cover, toReplace, pool, quality, descs, signal);
     const taken = new Map<string, [number, number][]>();
+    const extraV2: Item[] = [];
 
     for (const req of toReplace) {
       const item = tl.tracks.V2.items[req.itemIndex]!;
       const rep = picks.get(req.itemIndex);
       if (rep) {
-        const frames = Math.round((item.len * rep.fps) / tl.fps);
+        const origLen = item.len;
+        const frames = Math.round((origLen * rep.fps) / tl.fps);
         const start = freeMoment(taken.get(rep.versionId) ?? [], frames, rep, undefined, quality.get(rep.versionId)) ?? 0;
-        const maxLen = Math.min(item.len, roomOf(rep, tl.fps));
+        const maxLen = Math.min(origLen, roomOf(rep, tl.fps));
         if (maxLen >= Math.round(MIN_CUTAWAY_S * tl.fps) || cover) {
           tl.sources[rep.versionId] = rep;
           item.src = rep.versionId;
@@ -426,12 +503,35 @@ export async function fixTalkingCut(
           const z = coverZoom(rep, tl);
           if (z.zoom) item.zoom = z.zoom;
           else delete item.zoom;
-          taken.set(rep.versionId, [...(taken.get(rep.versionId) ?? []), [start, start + frames]]);
+          const usedFrames = Math.round((item.len * rep.fps) / tl.fps);
+          taken.set(rep.versionId, [...(taken.get(rep.versionId) ?? []), [start, start + usedFrames]]);
+          // In voice-only cover mode, fill any tail left by a shorter replacement clip so no frame goes black
+          if (cover && item.len < origLen) {
+            let cursor = item.rec + item.len;
+            let remain = origLen - item.len;
+            while (remain > 0) {
+              const filler =
+                pool.find((s) => s.versionId !== rep.versionId && roomOf(s, tl.fps) >= remain && (quality.get(s.versionId)?.clean ?? true)) ??
+                pool.find((s) => s.versionId !== rep.versionId && roomOf(s, tl.fps) > 0) ??
+                rep;
+              const fLen = Math.max(1, Math.min(remain, roomOf(filler, tl.fps)));
+              const fFrames = Math.round((fLen * filler.fps) / tl.fps);
+              const fStart = freeMoment(taken.get(filler.versionId) ?? [], fFrames, filler, undefined, quality.get(filler.versionId)) ?? 0;
+              tl.sources[filler.versionId] = filler;
+              extraV2.push({ src: filler.versionId, in: fStart, len: fLen, rec: cursor, ...coverZoom(filler, tl) });
+              taken.set(filler.versionId, [...(taken.get(filler.versionId) ?? []), [fStart, fStart + fFrames]]);
+              cursor += fLen;
+              remain -= fLen;
+            }
+          }
           summary.push(`replaced failed cutaway at ${req.shot.at.toFixed(1)}s with "${rep.name}"`);
           continue;
         }
       }
       if (!cover) toDrop.add(req.itemIndex);
+    }
+    if (extraV2.length) {
+      tl.tracks.V2.items = [...tl.tracks.V2.items, ...extraV2].sort((a, b) => a.rec - b.rec);
     }
   }
 
@@ -449,8 +549,8 @@ export async function fixTalkingCut(
       const gapStart = Math.round(shot.at * tl.fps);
       const gapEnd = Math.round((shot.at + shot.dur) * tl.fps);
       const v2Sorted = [...tl.tracks.V2.items].sort((a, b) => a.rec - b.rec);
-      const prev = v2Sorted.find((i) => !isCard(tl, i) && Math.abs(i.rec + i.len - gapStart) <= 2);
-      const next = v2Sorted.find((i) => !isCard(tl, i) && Math.abs(i.rec - gapEnd) <= 2);
+      const prev = v2Sorted.find((i) => !isProtectedV2(tl, i, introEnd) && Math.abs(i.rec + i.len - gapStart) <= 2);
+      const next = v2Sorted.find((i) => !isProtectedV2(tl, i, introEnd) && Math.abs(i.rec - gapEnd) <= 2);
       if (!prev || !next) continue;
       const gapLen = next.rec - (prev.rec + prev.len);
       if (gapLen <= 0) continue;
@@ -475,7 +575,7 @@ export async function fixTalkingCut(
     if (summary.length) {
       const minF = Math.round(MIN_CUTAWAY_S * tl.fps);
       const before = tl.tracks.V2.items.length;
-      tl.tracks.V2.items = tl.tracks.V2.items.filter((i) => isCard(tl, i) || i.len >= minF);
+      tl.tracks.V2.items = tl.tracks.V2.items.filter((i) => isProtectedV2(tl, i, introEnd) || i.len >= minF);
       const pruned = before - tl.tracks.V2.items.length;
       if (pruned > 0) summary.push(`removed ${pruned} sub-second B-roll ${pruned === 1 ? "flash" : "flashes"}`);
     }

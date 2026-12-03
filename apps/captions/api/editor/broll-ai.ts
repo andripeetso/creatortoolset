@@ -11,7 +11,6 @@ import {
   coverZoom,
   freeMoment,
   lineAt,
-  placeCover,
   pruneUnusedSources,
   roomOf,
   secs,
@@ -304,7 +303,7 @@ function shortlistClips(
   return { chosen, hints };
 }
 
-/** Places AI-directed picks onto a cloned timeline, preserving V1 and respecting clean stretches, free moments, and coverZoom. */
+/** Places AI-directed picks onto a cloned timeline, preserving V1 and respecting clean stretches, free moments, and coverZoom. Returns null in cover mode if a gap remains so brollStep can fall back to placeCover with its full ranker and spoken words. */
 export function applyBrollPicks(
   tl: Timeline,
   pool: TimelineSource[],
@@ -313,7 +312,7 @@ export function applyBrollPicks(
   keptAways: [number, number][],
   cover: boolean,
   opts: BrollMatchOpts = {},
-): BrollResult {
+): BrollResult | null {
   const out = structuredClone(tl);
   const { clips, byId } = uniqueClips(pool);
   if (!clips.length) {
@@ -378,9 +377,9 @@ export function applyBrollPicks(
     }
   }
 
-  // If cover mode left any gap (e.g. a very short clip), delegate cleanly to placeCover
+  // If cover mode left any gap (e.g. a very short clip), return null so brollStep falls back to placeCover with real rank + said
   if (cover && (!placed.length || placed.reduce((n, i) => n + i.len, 0) < windows.reduce((n, w) => n + w.len, 0))) {
-    return placeCover(tl, pool, () => [], undefined, opts);
+    return null;
   }
 
   out.tracks.V2.items = placed.sort((a, b) => a.rec - b.rec);
@@ -408,14 +407,15 @@ export async function directBroll(args: {
   rank: (text: string) => string[];
   said: (rec: number, len: number) => string;
   opts: BrollMatchOpts;
+  collected?: { windows: BrollWindow[]; keptAways: [number, number][] };
   signal?: AbortSignal;
 }): Promise<BrollResult | null> {
-  const { edit, actor, tl, pool, aways, cover, rank, said, opts, signal } = args;
+  const { edit, actor, tl, pool, aways, cover, rank, said, opts, collected, signal } = args;
   if (!actor || !pool.length) return null;
   const route = aiFor(whoFor(actor), "editor", LABEL);
   if (route.off) return null;
 
-  const { windows, keptAways } = collectWindows(tl, aways, cover, said);
+  const { windows, keptAways } = collected ?? collectWindows(tl, aways, cover, said);
   if (!windows.length) return null;
 
   const { chosen, hints } = shortlistClips(tl, pool, windows, rank, opts.topic, opts.quality);
