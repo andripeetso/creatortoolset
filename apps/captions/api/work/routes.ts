@@ -32,6 +32,69 @@ const FILE_MAX = 8 * 1024 ** 3;
 /** How long a claim is held when nothing waits, and how often it looks again meanwhile. Tests shorten it. */
 export const CLAIM_POLL = { holdMs: 25_000, everyMs: 2000 };
 
+/** How often a held step's AI or server read sends a keepalive byte while waiting, so proxies do not 524. Tests shorten it. */
+export const AI_KEEPALIVE = { ms: 15_000 };
+
+const enc = new TextEncoder();
+const NL = enc.encode("\n");
+
+/**
+ * Streams leading newlines while a long AI call or server read runs, then one JSON value: reverse proxies see headers
+ * and bytes right away instead of timing out with 524, while `res.json()` ignores leading whitespace. The ndjson type
+ * keeps nginx gzip from buffering the small keepalive chunks.
+ */
+function keepaliveJson(run: () => Promise<unknown>): Response {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  const stop = () => {
+    closed = true;
+    if (timer) clearInterval(timer);
+    timer = undefined;
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctl) {
+      const push = (chunk: Uint8Array) => {
+        if (closed) return;
+        try {
+          ctl.enqueue(chunk);
+        } catch {
+          stop();
+        }
+      };
+      push(NL);
+      timer = setInterval(() => push(NL), AI_KEEPALIVE.ms);
+      timer.unref?.();
+      void run()
+        .then(
+          (v) => v ?? null,
+          (e) => ({ error: e instanceof Error ? e.message : String(e) }),
+        )
+        .then((v) => {
+          const wasClosed = closed;
+          stop();
+          if (wasClosed) return;
+          try {
+            ctl.enqueue(enc.encode(JSON.stringify(v)));
+            ctl.close();
+          } catch {
+            // client left mid-call
+          }
+        });
+    },
+    cancel() {
+      stop();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store, no-transform",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
 /** The device behind the ctd_ token; it is alive. */
 function caller(c: Context): Device | null {
   const d = deviceForToken(c.req.header("authorization"));
@@ -233,8 +296,8 @@ workApp.post("/:id/ai", async (c) => {
   const job = held(idOf(c), d.id);
   if (!job) return c.json({ error: "Not found" }, 404);
   const b = await c.req.json().catch(() => null);
-  // the step's spend, as a step on the server adds it up (editor/store.ts spending)
-  return c.json((await spending(job, () => serveAi(job, b))) ?? null);
+  // the step's spend, as a step on the server adds it up (editor/store.ts spending); stream keepalives while AI runs
+  return keepaliveJson(() => spending(job, () => serveAi(job, b)));
 });
 workApp.post("/:id/call", async (c) => {
   const d = caller(c);
@@ -243,11 +306,7 @@ workApp.post("/:id/call", async (c) => {
   if (!job) return c.json({ error: "Not found" }, 404);
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (typeof b?.fn !== "string") return c.json({ error: "fn: a name" }, 400);
-  try {
-    return c.json((await spending(job, () => serveCall(job, b.fn as string, Array.isArray(b.args) ? b.args : []))) ?? null);
-  } catch (e) {
-    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
-  }
+  return keepaliveJson(() => spending(job, () => serveCall(job, b.fn as string, Array.isArray(b.args) ? b.args : [])));
 });
 
 workApp.get("/:id/own", (c) => {
