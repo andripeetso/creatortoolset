@@ -37,6 +37,8 @@ final class UploadEngine: ObservableObject {
     var session = API.session
     /// Where each workspace's uploads go, as its server said this run (`route`), per server and workspace.
     private var targets: [String: UploadItem.Route] = [:]
+    /// In-flight background ticket signing tasks, keyed by upload id, so reconcile/newStep cannot overlap on slice files.
+    private var signing: [UUID: Task<Void, Never>] = [:]
 
     /// (a test gives its own transfers and queue, so nothing leaves the phone)
     init(transfers: Transfers = .shared, store: UploadStore? = nil) {
@@ -105,6 +107,7 @@ final class UploadEngine: ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        signing.removeValue(forKey: id)?.cancel()
         if store.item(id)?.isFinished == false { removed = Array((removed + [id.uuidString]).suffix(500)) }
         Task {
             await transfers.cancel(itemId: id)
@@ -153,6 +156,7 @@ final class UploadEngine: ObservableObject {
     /// Clips sent again from their copies on the phone, as new uploads (a New edit's Try again).
     func restart(_ ids: [UUID]) async {
         for id in ids {
+            signing.removeValue(forKey: id)?.cancel()
             await transfers.cancel(itemId: id)
             store.move(id, to: .picked) {
                 $0.uploadId = nil
@@ -195,7 +199,7 @@ final class UploadEngine: ObservableObject {
                 // clip that started sending meanwhile must not be started twice
                 guard let item = store.item(listed.id), item.isWorking else { continue }
                 if let at = item.nextAttemptAt, at > Date() { continue }
-                if transfers.onTheWay[item.id] != nil { continue }
+                if transfers.onTheWay[item.id] != nil || signing[item.id] != nil { continue }
                 switch item.state {
                 case .preparing: await prepare(item.id)
                 case .confirming: break
@@ -459,6 +463,7 @@ final class UploadEngine: ObservableObject {
     /// Nothing (as an older server gets) when it is not a video or the phone can't read it.
     func made(_ id: UUID, proxies: Bool) async -> [String: Any] {
         guard let item = store.item(id) else { return [:] }
+        let origFilename = item.filename
         let file = AppFiles.upload(id)
         let copy = AppFiles.slices.appendingPathComponent("\(id.uuidString)-720p.mp4")
         var original = item.made
@@ -485,10 +490,21 @@ final class UploadEngine: ObservableObject {
             }
             original = read
         }
-        guard let original else { return [:] }
+        guard var original else { return [:] }
         // the copy takes the original's place only after the upload says so: a stop in between finds it here again
         if original.proxy, FileManager.default.fileExists(atPath: copy.path) {
-            _ = try? FileManager.default.replaceItemAt(file, withItemAt: copy)
+            do {
+                _ = try FileManager.default.replaceItemAt(file, withItemAt: copy)
+            } catch {
+                try? FileManager.default.removeItem(at: copy)
+                let diskSize = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int64 ?? original.size
+                original.proxy = false
+                store.update(id) {
+                    $0.made = original
+                    $0.filename = origFilename
+                    $0.size = diskSize
+                }
+            }
         }
         var json: [String: Any] = ["quick": original.quick]
         if let named = named(id) {
@@ -517,6 +533,7 @@ final class UploadEngine: ObservableObject {
     /// on its way. Its body file is written only after, as the file of a step can be the one being sent (a patch's
     /// has one name at every offset): a refused start writes nothing and changes nothing.
     func newStep(_ id: UUID, _ kind: TransferStep.Kind, offset: Int64 = 0, part: Int = 0) -> TransferStep? {
+        guard signing[id] == nil else { return nil }
         let step = TransferStep(itemId: id, kind: kind, offset: offset, part: part)
         return transfers.refuses(step) ? nil : step
     }
@@ -577,13 +594,20 @@ final class UploadEngine: ObservableObject {
     /// No ticket (no connection): the step waits and is tried again. A session in its last minute is renewed first.
     private func signed(_ request: URLRequest, _ api: API, uploadId: String, step: TransferStep, then: @escaping (URLRequest) -> Void) {
         guard api.needsTicket else { return then(request) }
-        Task { @MainActor in
+        signing[step.itemId] = Task { @MainActor [weak self] in
+            defer { self?.signing[step.itemId] = nil }
             do {
                 let api = await Connections.shared.renewedIfEnding(api)
-                then(try await api.background(request, prefix: "/api/library/uploads/\(uploadId)"))
+                let ready = try await api.background(request, prefix: "/api/library/uploads/\(uploadId)")
+                guard !Task.isCancelled, self != nil else {
+                    try? FileManager.default.removeItem(at: AppFiles.slice(step))
+                    return
+                }
+                then(ready)
             } catch {
                 try? FileManager.default.removeItem(at: AppFiles.slice(step))
-                perform(.retryLater("No connection to the server"), step.itemId)
+                guard !Task.isCancelled else { return }
+                self?.perform(.retryLater("No connection to the server"), step.itemId)
             }
         }
     }

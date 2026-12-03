@@ -1056,8 +1056,9 @@ final class Recorder: ObservableObject {
             do {
                 let page = try await upload(project, destination, workspace) { p in
                     Task { @MainActor in
-                        if case .uploading = self.phase { self.phase = .uploading(p) }
-                        RecordingPreview.setBusy("Uploading \(Int(p * 100))%")
+                        let clamped = p.isFinite ? min(max(p, 0), 1) : 0
+                        if case .uploading = self.phase { self.phase = .uploading(clamped) }
+                        RecordingPreview.setBusy("Uploading \(Int(clamped * 100))%")
                     }
                 }
                 phase = .idle
@@ -1435,10 +1436,10 @@ extension Site {
                                      ["name": name, "mime": "video/mp4", "size": size])
         guard let id = started["id"] as? String, let partSize = started["partSize"] as? Int, partSize > 0 else { throw SiteError.status(0) }
         let root = review ? "/api/uploads/relay/\(id)" : "/api/clips/\(id)"
-        let count = (size + partSize - 1) / partSize
+        let count = max(1, (size + partSize - 1) / partSize)
         let tally = Tally()
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for n in 1...max(1, count) {
+            for n in 1...count {
                 if n > 4 { try await group.next() }
                 group.addTask {
                     try await self.part(file, n: n, partSize: partSize, total: size, root: root)

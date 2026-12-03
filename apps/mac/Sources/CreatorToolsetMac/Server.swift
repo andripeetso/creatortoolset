@@ -438,22 +438,47 @@ final class LocalServer: ObservableObject {
     func move(to dest: URL) async -> String? {
         let from = dataDir
         let fm = FileManager.default
-        let entries = (try? fm.contentsOfDirectory(atPath: dest.path)) ?? []
+        let entries: [String]
+        do {
+            entries = try fm.contentsOfDirectory(atPath: dest.path)
+        } catch {
+            return "Could not read \(dest.lastPathComponent): \(error.localizedDescription)"
+        }
         if let problem = moveProblem(from: from, to: dest, entries: entries, size: 0, free: nil) { return problem }
         // stopped before counting: a running server writes (its pid file, users.json) and the copy would never match
         await stop()
         state = .starting
+        let afterStopEntries: [String]
+        do {
+            afterStopEntries = try fm.contentsOfDirectory(atPath: dest.path)
+        } catch {
+            start()
+            return "Could not read \(dest.lastPathComponent): \(error.localizedDescription)"
+        }
         let before = await Task.detached { folderStats(from) }.value
-        if let problem = moveProblem(from: from, to: dest, entries: entries, size: before.bytes, free: freeBytes(dest)) {
+        if let problem = moveProblem(from: from, to: dest, entries: afterStopEntries, size: before.bytes, free: freeBytes(dest)) {
             start()
             return problem
         }
         let volume = { (u: URL) in (try? u.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject }
         var copied = false
         if let a = volume(from), let b = volume(dest), a.isEqual(b) {
+            let aside = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).moving-\(UUID().uuidString)")
             do {
-                try fm.removeItem(at: dest)
-                try fm.moveItem(at: from, to: dest)
+                try fm.moveItem(at: dest, to: aside)
+                let asideEntries = try fm.contentsOfDirectory(atPath: aside.path)
+                if !asideEntries.filter({ $0 != ".DS_Store" }).isEmpty {
+                    try? fm.moveItem(at: aside, to: dest)
+                    start()
+                    return "Pick an empty folder."
+                }
+                do {
+                    try fm.moveItem(at: from, to: dest)
+                } catch {
+                    try? fm.moveItem(at: aside, to: dest)
+                    throw error
+                }
+                try? fm.removeItem(at: aside)
             } catch {
                 start()
                 return "Could not move it: \(error.localizedDescription)"
