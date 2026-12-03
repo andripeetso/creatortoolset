@@ -20,9 +20,9 @@ import { mayServe, type Received } from "./upload-gate";
 import { blobs, isFinalsCollection, libraryDb, libraryStore } from "./db";
 import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-frame";
 import { externalCanSee, externalRefById } from "./refs";
-import { FINISHED, KINDS } from "./query";
+import { FINISHED, KINDS, ROLL_SUBTREE } from "./query";
 import { assetRef, canSee } from "./sources";
-import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileFolderRoll } from "./roll";
+import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileAssetsRoll, unfileFolderRoll } from "./roll";
 import { workspaceIdOf } from "./describe";
 import { workspaceContext } from "../lib/workshop/context";
 import { canJudge, isSorting, LABEL as SMART_LABEL, ruleOf, sortFolder, suggestWays } from "./smart";
@@ -118,11 +118,9 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
 const under = (start: string) =>
   `(WITH RECURSIVE sub(id) AS (${start} UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub)`;
 
-/** The clips the A-roll or B-roll folder holds: filed as its roll, or in a folder inside it (owner, 2026-11-22: its
- * count is all of them). Params: the roll, the library id, the roll. */
-const IN_ROLL = `(a.roll = ? OR a.id IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${under(
-  "SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1",
-)}))`;
+/** The clips the A-roll or B-roll folder holds: filed/sorted as its roll (never inside the opposite roll's subfolders),
+ * or in a folder inside it (owner, 2026-11-22: its count is all of them). Params: (roll, libraryId, otherRoll, libraryId, roll). */
+const IN_ROLL = `((a.roll = ? AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE})) OR a.id IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE}))`;
 
 // GET /api/library/:id/collections → every folder and collection, flat; the client nests them by parentId. A folder's
 // card shows up to four pictures of its clips (the media route checks each viewer, as it does for the grid)
@@ -166,7 +164,12 @@ collectionApp.get("/:id/collections", async (c) => {
       }
       const roll = rollOf(r.query);
       if (!roll) return toCollection(r);
-      return toCollection(r, (rollCount.get(libraryId, roll, libraryId, roll) as { n: number }).n, thumbs(rollPictures.all(libraryId, roll, libraryId, roll) as { v: string }[]));
+      const other = roll === "a" ? "b" : "a";
+      return toCollection(
+        r,
+        (rollCount.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
+        thumbs(rollPictures.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
+      );
     }),
   });
 });
@@ -291,9 +294,11 @@ collectionApp.delete("/:id/collections/:cid", (c) => {
   // Finals is the library's own folder (finalsCollectionId makes it again), so deleting it would only empty it
   if (isFinalsCollection(row.id)) return c.json({ error: "Finals cannot be deleted: trash its pieces instead", code: "conflict" }, 409);
   const d = db();
+  const oldRoll = ancestorRoll(d, libraryId, row.id);
+  let kept: Deleted;
   d.exec("BEGIN");
   try {
-    const kept: Deleted = {
+    kept = {
       row: d.prepare("SELECT * FROM collections WHERE id = ?").get(row.id) as Record<string, string | number | null>,
       items: d.prepare("SELECT * FROM collection_items WHERE collection_id = ?").all(row.id) as Record<string, string | number | null>[],
       grants: d.prepare("SELECT * FROM library_grants WHERE collection_id = ?").all(row.id) as Record<string, string | number | null>[],
@@ -310,6 +315,12 @@ collectionApp.delete("/:id/collections/:cid", (c) => {
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
+  }
+  if (oldRoll) {
+    if (kept.items.length) unfileAssetsRoll(d, libraryId, kept.items.map((i) => String(i.asset_id)), oldRoll);
+    if (row.kind === "smart" && rollOf(row.query)) {
+      for (const childId of kept.children) unfileFolderRoll(d, libraryId, childId, oldRoll);
+    }
   }
   return c.json({ ok: true });
 });
@@ -357,6 +368,8 @@ collectionApp.post("/:id/collections/:cid/restore", (c) => {
     d.exec("ROLLBACK");
     throw e;
   }
+  const restoredRoll = ancestorRoll(d, libraryId, String(kept.row.id));
+  if (restoredRoll) fileFolderRoll(d, libraryId, String(kept.row.id), restoredRoll);
   deleted.delete(String(kept.row.id));
   return c.json(toCollection(rowIn(libraryId, String(kept.row.id))!));
 });
@@ -372,7 +385,7 @@ collectionApp.get("/:id/counts", (c) => {
               SUM(a.kind = 'video' AND NOT ${FINISHED}) AS video
        FROM assets a WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
     )
-    .get("a", libraryId, "a", "b", libraryId, "b", libraryId) as { a: number | null; b: number | null; image: number | null; video: number | null };
+    .get("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as { a: number | null; b: number | null; image: number | null; video: number | null };
   return c.json({ a: r.a ?? 0, b: r.b ?? 0, image: r.image ?? 0, video: r.video ?? 0 });
 });
 
@@ -431,27 +444,15 @@ async function changeItems(c: Ctx, add: boolean) {
     const del = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ?");
     // taken out of a smart folder or a shoot's folder by hand: never filed there again (smart.ts, shoots.ts)
     const out = d.prepare("INSERT OR IGNORE INTO folder_out (collection_id, asset_id) VALUES (?, ?)");
-    const stillIn = parentRoll
-      ? d.prepare(
-          `SELECT 1 FROM collection_items WHERE asset_id = ? AND collection_id IN ${under(
-            "SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1",
-          )} LIMIT 1`,
-        )
-      : null;
-    const current = parentRoll ? d.prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND filed_roll = ?") : null;
+    const dropped: string[] = [];
     let removed = 0;
     for (const id of ids) {
       const n = del.run(row.id, id).changes as number;
       if (n && (row.rule || row.shoot)) out.run(row.id, id);
-      if (n && parentRoll && !stillIn!.get(id, libraryId, parentRoll)) {
-        const was = current!.get(id, parentRoll) as { v: string } | undefined;
-        if (was) {
-          d.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?").run(id);
-          sortRoll(d, was.v);
-        }
-      }
+      if (n && parentRoll) dropped.push(id);
       removed += n;
     }
+    if (parentRoll && dropped.length) unfileAssetsRoll(d, libraryId, dropped, parentRoll);
     return c.json({ removed });
   }
   // put in by hand: the person's, whatever the rule says

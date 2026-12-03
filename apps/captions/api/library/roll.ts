@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { AssetCard } from "../../contracts/library";
 import { libraryDb } from "./db";
 import { mayHaveAudio, type ProbeSummary } from "./media/probe";
-import { FINISHED } from "./query";
+import { FINISHED, ROLL_SUBTREE } from "./query";
 import type { Segment } from "./transcribe";
 import { inReview } from "./trash";
 
@@ -58,6 +58,7 @@ export function decideRoll(free: Roll | null, ai: Roll | null | undefined): Roll
 interface SortRow {
   asset_id: string;
   kind: string;
+  roll: Roll | null;
   filed_roll: Filed | null;
   finished: number;
   current: number;
@@ -74,7 +75,7 @@ interface SortRow {
 export function sortRoll(db: DatabaseSync, versionId: string): Roll | null {
   const r = db
     .prepare(
-      `SELECT a.id AS asset_id, a.kind, a.filed_roll, ${FINISHED} AS finished, a.current_version_id = v.id AS current, v.probe,
+      `SELECT a.id AS asset_id, a.kind, a.roll, a.filed_roll, ${FINISHED} AS finished, a.current_version_id = v.id AS current, v.probe,
         (SELECT segments FROM transcripts t WHERE t.version_id = v.id) AS segments,
         EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'transcribe' AND j.state IN ('queued', 'running', 'needs_key')) AS hearing,
         (SELECT roll FROM descriptions d WHERE d.version_id = v.id AND d.source = 'ai') AS ai
@@ -89,7 +90,7 @@ export function sortRoll(db: DatabaseSync, versionId: string): Roll | null {
     else if (r.hearing) return null;
     else roll = decideRoll(rollFromSpeech(p.duration, mayHaveAudio(p), r.segments ? (JSON.parse(r.segments) as Segment[]) : null), r.ai);
   }
-  db.prepare("UPDATE assets SET roll = ? WHERE id = ?").run(roll, r.asset_id);
+  if (roll !== r.roll) db.prepare("UPDATE assets SET roll = ? WHERE id = ?").run(roll, r.asset_id);
   return roll;
 }
 
@@ -127,17 +128,22 @@ export async function sortUnsorted(db: DatabaseSync = libraryDb()): Promise<numb
     for (;;) {
       const rows = db
         .prepare(
-          `SELECT a.id, a.current_version_id AS v FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+          `SELECT a.id, a.roll, a.current_version_id AS v FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
            WHERE a.kind = 'video' AND v.probe IS NOT NULL AND a.id > ?
              AND (a.roll IS NULL OR (a.filed_roll IS NULL AND a.roll = 'b' AND (
                (json_extract(v.probe, '$.vcodec') = 'mac' AND IFNULL(json_extract(v.probe, '$.acodec'), '') = '' AND IFNULL(json_extract(v.probe, '$.format'), '') = '')
-               OR EXISTS (SELECT 1 FROM transcripts t WHERE t.version_id = v.id)
+               OR EXISTS (SELECT 1 FROM transcripts t WHERE t.version_id = v.id AND length(t.segments) > 20)
              )))
            ORDER BY a.id LIMIT 200`,
         )
-        .all(after) as { id: string; v: string }[];
+        .all(after) as { id: string; roll: Roll | null; v: string }[];
       if (!rows.length) return n;
-      for (const r of rows) if (sortRoll(db, r.v)) n++;
+      inRollTx(db, () => {
+        for (const r of rows) {
+          const next = sortRoll(db, r.v);
+          if (next && next !== r.roll) n++;
+        }
+      });
       after = rows[rows.length - 1]!.id;
       await new Promise((ok) => setImmediate(ok)); // a big library never holds the server up
     }
@@ -170,6 +176,19 @@ export function ancestorRoll(db: DatabaseSync, libraryId: string, collectionId: 
   return null;
 }
 
+/** Runs a batch of roll updates atomically (nested-safe via SAVEPOINT). */
+function inRollTx(db: DatabaseSync, fn: () => void): void {
+  db.exec("SAVEPOINT roll_batch");
+  try {
+    fn();
+    db.exec("RELEASE roll_batch");
+  } catch (e) {
+    db.exec("ROLLBACK TO roll_batch");
+    db.exec("RELEASE roll_batch");
+    throw e;
+  }
+}
+
 /** Files every raw video inside `collectionId` and its subfolders as `roll` (`onlyUnfiled`: keep clips already filed by hand). */
 export function fileFolderRoll(db: DatabaseSync, libraryId: string, collectionId: string, roll: Roll, onlyUnfiled = false): void {
   const rows = db
@@ -183,7 +202,36 @@ export function fileFolderRoll(db: DatabaseSync, libraryId: string, collectionId
          AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}${onlyUnfiled ? " AND a.filed_roll IS NULL" : ""}`,
     )
     .all(collectionId, libraryId, libraryId) as { id: string }[];
-  for (const r of rows) fileRoll(db, r.id, roll);
+  if (!rows.length) return;
+  inRollTx(db, () => {
+    for (const r of rows) fileRoll(db, r.id, roll);
+  });
+}
+
+/** Clears inherited `filed_roll = oldRoll` and re-sorts `assetIds` that are no longer inside any folder under `oldRoll`. */
+export function unfileAssetsRoll(db: DatabaseSync, libraryId: string, assetIds: string[], oldRoll: Roll): void {
+  if (!assetIds.length) return;
+  const rows: { id: string; v: string }[] = [];
+  for (let i = 0; i < assetIds.length; i += 500) {
+    const slice = assetIds.slice(i, i + 500);
+    const found = db
+      .prepare(
+        `SELECT a.id, a.current_version_id AS v FROM assets a
+         WHERE a.library_id = ? AND a.filed_roll = ? AND a.current_version_id IS NOT NULL
+           AND a.id IN (${slice.map(() => "?").join(",")})
+           AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE})`,
+      )
+      .all(libraryId, oldRoll, ...slice, libraryId, oldRoll) as { id: string; v: string }[];
+    rows.push(...found);
+  }
+  if (!rows.length) return;
+  const clear = db.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?");
+  inRollTx(db, () => {
+    for (const r of rows) {
+      clear.run(r.id);
+      sortRoll(db, r.v);
+    }
+  });
 }
 
 /** Re-sorts videos in `collectionId` and its subfolders whose roll was inherited from `oldRoll` once moved out of that roll folder. */
@@ -193,21 +241,20 @@ export function unfileFolderRoll(db: DatabaseSync, libraryId: string, collection
       `WITH RECURSIVE sub(id) AS (
          SELECT id FROM collections WHERE id = ? AND library_id = ?
          UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
-       ),
-       still(id) AS (
-         SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1
-         UNION SELECT k.id FROM collections k JOIN still ON k.parent_id = still.id
        )
        SELECT DISTINCT a.id, a.current_version_id AS v FROM collection_items i JOIN assets a ON a.id = i.asset_id
        WHERE i.collection_id IN (SELECT id FROM sub) AND a.library_id = ? AND a.filed_roll = ? AND a.current_version_id IS NOT NULL
-         AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN (SELECT id FROM still))`,
+         AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE})`,
     )
     .all(collectionId, libraryId, libraryId, oldRoll, libraryId, oldRoll) as { id: string; v: string }[];
+  if (!rows.length) return;
   const clear = db.prepare("UPDATE assets SET filed_roll = NULL, roll = NULL WHERE id = ?");
-  for (const r of rows) {
-    clear.run(r.id);
-    sortRoll(db, r.v);
-  }
+  inRollTx(db, () => {
+    for (const r of rows) {
+      clear.run(r.id);
+      sortRoll(db, r.v);
+    }
+  });
 }
 
 /** The roll a saved search's stored query lists when it is a roll and nothing else (the A-roll and B-roll folders). */

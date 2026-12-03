@@ -281,4 +281,27 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     const { timeline: fallback } = placeBroll(tl, [landscape, vertical], [], () => []);
     expect(fallback.tracks.V2.items[0]!.src).toBe("vert_random");
   });
+
+  it("never loops a single matched clip while unused B-roll exists, and advances forward chronologically when a small pool must reuse a clip", () => {
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    tl.markers[0]!.note = "Wooden blocks on the mat";
+    tl.markers[1]!.note = "Wooden blocks in the studio";
+    tl.markers[2]!.note = "More wooden blocks here";
+
+    // Ranker returns ONLY one matching clip for every single window (e.g. narrow match or topic fallback):
+    // must still use all 3 distinct clips instead of repeating clip_a 3 times
+    const pool = [src("clip_a", 1000), src("clip_b", 1000), src("clip_c", 1000)];
+    const items = placeBroll(tl, pool, [], () => ["clip_a"]).timeline.tracks.V2.items;
+    expect(items.map((i) => i.src)).toEqual(["clip_a", "clip_b", "clip_c"]);
+
+    // When a 1-clip pool MUST reuse the same clip after startAt jumped to 10 s (frame 300),
+    // the second slice advances forward (>= 300 + len) instead of jumping backwards to frame 0
+    const single = placeBroll(tl, [src("only_clip", 1000)], [], () => ["only_clip"], undefined, {
+      startAt: () => 10,
+    }).timeline.tracks.V2.items;
+    expect(single).toHaveLength(3);
+    expect(single[0]!.in).toBe(300);
+    expect(single[1]!.in).toBeGreaterThanOrEqual(single[0]!.in + single[0]!.len);
+    expect(single[2]!.in).toBeGreaterThanOrEqual(single[1]!.in + single[1]!.len);
+  });
 });

@@ -50,8 +50,9 @@ export function ftsQuery(q: string): string | null {
 }
 
 /** The description people see: a human's wins over the AI's. `source || char(31) || text`, split by toCard. */
-const SHOWN = (version: string) =>
-  `(SELECT source || char(31) || text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC LIMIT 1)`;
+function SHOWN(version: string): string {
+  return `(SELECT source || char(31) || text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC LIMIT 1)`;
+}
 
 /**
  * Finished work, which never has a roll (roll.ts): a file saved as finished (filed_roll 'none': an export, a Review video,
@@ -236,20 +237,27 @@ export function filterClauses(query: SearchQuery): { sql: string; params: (strin
   ];
 }
 
+/** Recursive SQL giving the id of a library's smart A-roll or B-roll folder and every subfolder inside it. Params: (libraryId, roll). */
+export const ROLL_SUBTREE =
+  `(WITH RECURSIVE sub(id) AS (` +
+  `SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1 ` +
+  `UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub)`;
+
 /** SQL filter for `roll` ('a' or 'b'): excludes finished work and clips sitting inside any subfolder of the opposite roll. */
 export function rollClause(libraryId: string, roll: "a" | "b"): { sql: string; params: (string | number)[] } {
   const other = roll === "a" ? "b" : "a";
   return {
-    sql:
-      `a.roll = ? AND NOT ${FINISHED} AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ` +
-      `(WITH RECURSIVE sub(id) AS (SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND json_extract(query, '$.roll') = ? AND (SELECT COUNT(*) FROM json_each(query)) = 1 ` +
-      `UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub))`,
+    sql: `a.roll = ? AND NOT ${FINISHED} AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE})`,
     params: [roll, libraryId, other],
   };
 }
 
 /** The SQL for one page of a library's assets, with `limit + 1` rows so the caller knows there is a next page. */
-export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { sql: string; params: (string | number)[]; limit: number } {
+export function buildAssetQuery(
+  libraryId: string,
+  query: SearchQuery = {},
+  opts?: { select?: string; maxLimit?: number },
+): { sql: string; params: (string | number)[]; limit: number } {
   const where = ["a.library_id = ?", query.trashed ? "a.trashed_at IS NOT NULL" : "a.trashed_at IS NULL AND a.left_hidden_at IS NULL"];
   const params: (string | number)[] = [libraryId];
   const fts = query.q ? ftsQuery(query.q) : null;
@@ -307,10 +315,10 @@ export function buildAssetQuery(libraryId: string, query: SearchQuery = {}): { s
     where.push(`((${order.key}) ${cmp} ? OR ((${order.key}) = ? AND a.id ${cmp} ?))`);
     params.push(at.key, at.key, at.id);
   }
-  const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT)));
+  const limit = Math.min(opts?.maxLimit ?? MAX_LIMIT, Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT)));
   params.push(limit + 1);
   const dir = order.desc ? "DESC" : "ASC";
-  const sql = `SELECT ${CARD}, ${order.key} AS sort_key FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+  const sql = `SELECT ${opts?.select ?? CARD}, ${order.key} AS sort_key FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
     WHERE ${where.join(" AND ")} ORDER BY ${order.key} ${dir}, a.id ${dir} LIMIT ?`;
   return { sql, params, limit };
 }

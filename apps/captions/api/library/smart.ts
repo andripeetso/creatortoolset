@@ -9,6 +9,7 @@ import { keyFor } from "../my-keys";
 import type { SessionUser } from "../users";
 import { blobs, libraryDb } from "./db";
 import { FINISHED } from "./query";
+import { ancestorRoll, fileRoll, unfileAssetsRoll } from "./roll";
 
 /**
  * Smart folders. A plain folder with a rule (collections.rule: the person's own words on what goes in it, "phone
@@ -245,19 +246,28 @@ export async function judge(
 }
 
 /** Files and unfiles by the judge's answer, within `rules`: never a clip the person took out, never one they put in, and a folder it is still unsure of stays as it was. Returns how many it filed. */
-function apply(d: DatabaseSync, answers: Map<string, Verdict>, rules: Rule[]): number {
+function apply(d: DatabaseSync, libraryId: string, answers: Map<string, Verdict>, rules: Rule[]): number {
   const kept = d.prepare("SELECT 1 FROM folder_out WHERE collection_id = ? AND asset_id = ?");
   const add = d.prepare(
     `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by, by_ai)
      SELECT ?, ?, COALESCE(MAX(position), 0) + 1, 'ai', 1 FROM collection_items WHERE collection_id = ?`,
   );
   const drop = d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ? AND by_ai = 1");
+  const ruleRoll = new Map(rules.map((r) => [r.id, ancestorRoll(d, libraryId, r.id)]));
   let filed = 0;
   for (const [asset, v] of answers) {
     for (const r of rules) {
+      const roll = ruleRoll.get(r.id);
       if (v.in.includes(r.id)) {
-        if (!kept.get(r.id, asset)) filed += add.run(r.id, asset, r.id).changes as number;
-      } else if (!v.unsure.includes(r.id)) drop.run(r.id, asset);
+        if (!kept.get(r.id, asset)) {
+          const n = add.run(r.id, asset, r.id).changes as number;
+          filed += n;
+          if (n && roll) fileRoll(d, asset, roll);
+        }
+      } else if (!v.unsure.includes(r.id)) {
+        const n = drop.run(r.id, asset).changes as number;
+        if (n && roll) unfileAssetsRoll(d, libraryId, [asset], roll);
+      }
     }
   }
   return filed;
@@ -270,7 +280,7 @@ export async function fileSmart(d: DatabaseSync, versionId: string, who: Who, wo
   const rules = lib ? rulesOf(d, lib) : [];
   if (!rules.length) return null;
   if (!c) return 0;
-  return apply(d, await judge(who, workspace, [c], rules, examplesOf(d, rules)), rules);
+  return apply(d, lib!, await judge(who, workspace, [c], rules, examplesOf(d, rules)), rules);
 }
 
 // ponytail: in memory, so a restart mid-sort leaves the folder half sorted until its rule is saved again
@@ -290,7 +300,10 @@ export function sortFolder(libraryId: string, folderId: string, who: Who, contex
     const d = libraryDb();
     const rules = rulesOf(d, libraryId).filter((r) => r.id === folderId);
     if (!rules.length) {
+      const oldRoll = ancestorRoll(d, libraryId, folderId);
+      const dropped = oldRoll ? (d.prepare("SELECT asset_id FROM collection_items WHERE collection_id = ? AND by_ai = 1").all(folderId) as { asset_id: string }[]).map((r) => r.asset_id) : [];
       d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND by_ai = 1").run(folderId);
+      if (oldRoll && dropped.length) unfileAssetsRoll(d, libraryId, dropped, oldRoll);
       return 0;
     }
     const clips = clipsOf(d, libraryId);
@@ -301,7 +314,7 @@ export function sortFolder(libraryId: string, folderId: string, who: Who, contex
       const answers = await judge(who, workspace, clips.slice(i, i + 30), rules, examples);
       // the rule may have changed while this step ran: the newer save sorts again
       if (sorting.get(folderId) !== me) return filed;
-      filed += apply(d, answers, rules);
+      filed += apply(d, libraryId, answers, rules);
       emitEvent("library.changed", {});
     }
     return filed;

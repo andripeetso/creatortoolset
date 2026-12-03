@@ -263,4 +263,99 @@ describe("AI Editor: an edit of a voice with no picture", () => {
       dropMyKeys("mem-a");
     }
   });
+
+  it("strips sibling shoot takes, other talking edits' takes, AI talking heads, and transcribed speech takes from smart B-roll, while recursing manual subfolders", async () => {
+    const { brollRows } = await import("./broll");
+    const d = libraryDb();
+    d.exec(`
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES
+        ('col_shoot_xmas', 'lib_a', NULL, 'Christmas Shoot', 'manual', NULL, 0, 'mem-a'),
+        ('col_manual_root', 'lib_a', NULL, 'B-roll Manual', 'manual', NULL, 0, 'mem-a'),
+        ('col_manual_sub', 'lib_a', 'col_manual_root', 'Floor Play', 'manual', NULL, 0, 'mem-a');
+    `);
+    const addVid = (v: string, title: string, desc: string, createdAt: number, opts?: { roll?: "a" | "b"; filed?: "a" | "b"; aiRoll?: "a" | "b"; aiKind?: string }) => {
+      const a = v.replace("ver_", "ast_");
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at, roll, filed_roll) VALUES (?, 'lib_a', 'video', ?, 'mem-a', ?, ?, ?)").run(
+        a, title, createdAt, opts?.roll ?? "b", opts?.filed ?? null,
+      );
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES (?, ?, 1, ?, 1, ?, ?, 'ready', 'mem-a', ?)").run(
+        v, a, `libraries/lib_a/v/${v}/source`, `sha-${v}`, JSON.stringify(video), createdAt,
+      );
+      d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(v, a);
+      d.prepare("INSERT INTO descriptions (version_id, source, text, roll, kind, created_at) VALUES (?, 'ai', ?, ?, ?, 0)").run(
+        v, desc, opts?.aiRoll ?? "b", opts?.aiKind ?? null,
+      );
+      indexAsset(d, a);
+    };
+
+    // All newer than ver_mat/ver_park/ver_ramp and all stuck with roll='b':
+    addVid("ver_v2_take", "V2 Take", "Speaker reading script", 900);
+    addVid("ver_shoot_phone", "Phone Pause", "Speaker staring at phone between takes with toys on floor", 950);
+    addVid("ver_v1_take", "V1 Take", "Another video take with toys on floor", 960);
+    addVid("ver_ai_head", "Selfie Take", "Man looking at phone with toys on floor", 970, { aiKind: "talking head" });
+    addVid("ver_stale_speech", "Stale Speech", "Speaker talking with toys on floor", 980);
+    addVid("ver_real_sub_broll", "Foam Mat Roll", "Two hands rolling out a foam mat", 990, { filed: "b" });
+
+    // Put V2 take and Phone Pause in the same manual shoot folder (NOT under A-roll!)
+    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_shoot_xmas', 'ast_v2_take', 0, 'mem-a'), ('col_shoot_xmas', 'ast_shoot_phone', 1, 'mem-a')").run();
+    // Put ver_real_sub_broll inside a nested subfolder of col_manual_root
+    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_manual_sub', 'ast_real_sub_broll', 0, 'mem-a')").run();
+    // Give ver_stale_speech a continuous-speech transcript (pre-fix stale roll='b' row)
+    saveTranscript(
+      d,
+      "ver_stale_speech",
+      "deepgram",
+      "en",
+      [
+        { start: 0.2, end: 8.5, text: Array.from({ length: 24 }, (_, i) => `word${i}`).join(" ") },
+        { start: 9.0, end: 18.0, text: Array.from({ length: 24 }, (_, i) => `more${i}`).join(" ") },
+      ],
+      [],
+    );
+    // Create another talking edit (Video 1) using ver_v1_take (even though ver_v1_take was misclassified as roll='b')
+    const v1Edit = (await createEdit("mem-a", { sources: ["ver_v1_take"], script: "Video 1 script line." }))!;
+    expect(v1Edit.id).toBeTruthy();
+
+    // 1. Manual folder brollRows recurses into nested subfolders
+    expect(brollRows("col_manual_root").map((r) => r.id)).toEqual(["ver_real_sub_broll"]);
+
+    // 2. Smart B-roll run for Video 2 excludes ALL 4 A-roll leaks (shoot sibling, Video 1's take, AI talking head, stale speech)
+    // while keeping genuine B-roll that shares an auto shoot folder (shoot IS NOT NULL) with the talking take
+    d.exec(`INSERT INTO collections (id, library_id, parent_id, name, kind, shoot, created_at, created_by) VALUES ('col_auto_shoot', 'lib_a', NULL, '2 Dec · Home', 'manual', '{"at":0,"name":"2 Dec · Home"}', 0, 'mem-a')`);
+    addVid("ver_sameday_broll", "Same Day Carousel", "Colorful xylophone carousel spinning", 995);
+    d.prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_auto_shoot', 'ast_v2_take', 0, 'mem-a'), ('col_auto_shoot', 'ast_sameday_broll', 1, 'mem-a')").run();
+
+    const v2Words: TimedWord[] = [
+      { w: "Keep", s: 0.2, e: 0.8 }, { w: "the", s: 0.9, e: 1.3 }, { w: "toys", s: 1.4, e: 2.1 }, { w: "xylophone", s: 2.2, e: 2.7 }, { w: "floor.", s: 2.8, e: 3.6 },
+      { w: "Join", s: 4.0, e: 4.5 }, { w: "now.", s: 4.6, e: 5.5 },
+    ];
+    saveTranscript(d, "ver_v2_take", "deepgram", "en", [], v2Words);
+    const energy = new Float32Array(20 * ENERGY_PER_SECOND);
+    for (const w of v2Words) energy.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    writeFileSync(energyFile("ver_v2_take"), energy);
+    const v2Edit = (await createEdit("mem-a", { sources: ["ver_v2_take"], brollCollectionId: "col_b_smart" }))!;
+    await saveStep(v2Edit.id, "analysis", {
+      sentences: [
+        { n: 1, src: "ver_v2_take", text: "Keep the toys xylophone floor.", s: 0.2, e: 3.6, w0: 0, w1: 4 },
+        { n: 2, src: "ver_v2_take", text: "Join now.", s: 4.0, e: 5.5, w0: 5, w1: 6 },
+      ],
+      notes: [],
+    });
+    await saveStep(v2Edit.id, "plan", {
+      lines: [
+        { id: "L1", text: "Keep the toys xylophone floor", takes: [{ first: 1, last: 1, score: 1 }] },
+        { id: "L2", text: "Join now", takes: [{ first: 2, last: 2, score: 1 }] },
+      ],
+      plans: [{ name: "v1", title: "V2", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }, { line: "L2", take: { first: 2, last: 2, score: 1 } }] }],
+      notes: [],
+    });
+    enqueueJob(d, "mem-a", `${v2Edit.id}:`, "draft", "mem-a", true, "edit_jobs");
+    while (await tick());
+    const v2Srcs = readDraft(v2Edit.id, "v1")!.timeline.tracks.V2.items.map((i) => i.src);
+    expect(v2Srcs.length).toBeGreaterThan(0);
+    expect(v2Srcs).toContain("ver_sameday_broll");
+    for (const leaked of ["ver_v2_take", "ver_shoot_phone", "ver_v1_take", "ver_ai_head", "ver_stale_speech"]) {
+      expect(v2Srcs).not.toContain(leaked);
+    }
+  });
 });

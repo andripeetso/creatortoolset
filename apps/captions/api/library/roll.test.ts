@@ -344,6 +344,34 @@ describe("sorting the clips in a library", () => {
 
     await sortUnsorted(d());
     expect(rollOf(legacy)).toBe("a");
+
+    // 5. Steady-state sortUnsorted performs 0 changes on already-sorted transcribed B-roll
+    const ambientB = clip("video", probe(30, true));
+    saveTranscript(d(), ambientB, "device", "en", [seg(5, 7, 3)]);
+    expect(sortRoll(d(), ambientB)).toBe("b");
+    expect(await sortUnsorted(d())).toBe(0);
+
+    // 6. Deleting a subfolder under A-roll clears inherited filed_roll and re-sorts; restoring it re-files as A-roll
+    const delClip = clip("video", probe(12, false), "col_sub_a");
+    expect(rollOf(delClip)).toBe("a");
+    const delRes = await app.request("/api/library/lib_r/collections/col_sub_a", { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(rollOf(delClip)).toBe("b");
+    const restRes = await app.request("/api/library/lib_r/collections/col_sub_a/restore", { method: "POST" });
+    expect(restRes.status).toBe(200);
+    expect(rollOf(delClip)).toBe("a");
+
+    // 7. Deleting a smart A-roll folder itself unfiles clips inside its promoted child folders
+    d().exec(`
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES
+        ('col_a_temp', 'lib_r', NULL, 'A-roll Temp', 'smart', '{"roll":"a"}', 0, 'ana'),
+        ('col_a_temp_child', 'lib_r', 'col_a_temp', 'Child Shoot', 'manual', NULL, 0, 'ana');
+    `);
+    const childClip = clip("video", probe(12, false), "col_a_temp_child");
+    expect(rollOf(childClip)).toBe("a");
+    const delSmart = await app.request("/api/library/lib_r/collections/col_a_temp", { method: "DELETE" });
+    expect(delSmart.status).toBe(200);
+    expect(rollOf(childClip)).toBe("b");
   });
 });
 

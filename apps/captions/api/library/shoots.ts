@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProbeSummary } from "./media/probe";
+import { ancestorRoll, fileRoll, unfileAssetsRoll } from "./roll";
 
 /**
  * Smart folders by shoot (MEDIA LIBRARY CEO 11-19, after a "Driving" folder swallowed 92 clips of one vlog): in a library
@@ -105,6 +106,8 @@ export function fileShoot(d: DatabaseSync, a: Asset): boolean {
     `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by, by_ai)
      SELECT ?, ?, COALESCE(MAX(position), 0) + 1, 'ai', 1 FROM collection_items WHERE collection_id = ?`,
   ).run(folder, a.id, folder);
+  const inherited = ancestorRoll(d, a.library_id, folder);
+  if (inherited) fileRoll(d, a.id, inherited);
   return true;
 }
 
@@ -118,6 +121,7 @@ export function reshoot(d: DatabaseSync, a: Asset): boolean {
     .prepare("SELECT c.id, c.name, c.shoot FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = ? AND c.shoot IS NOT NULL AND i.by_ai = 1")
     .all(a.id) as { id: string; name: string; shoot: string }[];
   if (!filed.length) return false;
+  const oldRolls = new Set(filed.map((f) => ancestorRoll(d, a.library_id, f.id)).filter((r): r is "a" | "b" => !!r));
   for (const f of filed) {
     d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND asset_id = ?").run(f.id, a.id);
     // left empty, and never touched by the person (renamed, a folder inside, shared): it goes
@@ -129,7 +133,9 @@ export function reshoot(d: DatabaseSync, a: Asset): boolean {
       d.prepare("DELETE FROM collections WHERE id = ?").run(f.id);
     }
   }
-  return fileShoot(d, a);
+  const ok = fileShoot(d, a);
+  for (const r of oldRolls) unfileAssetsRoll(d, a.library_id, [a.id], r);
+  return ok;
 }
 
 /** A name no other top-level folder of the library has: "12 Nov · Costa Rica", then "… 2". */

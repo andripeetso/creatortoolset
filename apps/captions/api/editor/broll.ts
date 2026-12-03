@@ -1,18 +1,23 @@
 import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import { libraryRole } from "../library/access";
 import { libraryDb } from "../library/db";
 import { savedQuery } from "../library/collections";
-import { NeedsKey, wordsOf } from "../library/transcribe";
-import { buildAssetQuery, cursorFor, MAX_LIMIT, type CardRow } from "../library/query";
+import { NeedsKey, wordsOf, type Segment } from "../library/transcribe";
+import { buildAssetQuery, FINISHED } from "../library/query";
+import { readerOf } from "../library/reader";
+import { assetRef, canSee } from "../library/sources";
 import { cosineTop, embedRoute, embedTexts, floorOf, rrf, type EmbedRoute } from "../library/embed";
 import { deviceEmbedModelKept } from "../lib/device-embed";
-import type { ProbeSummary } from "../library/media/probe";
+import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
+import { rollFromSpeech } from "../library/roll";
 import { LOOKAWAY_KIND } from "../../contracts/devices";
 import { isOnline, listDevices } from "../lib/devices";
 import { enqueueJob } from "../library/jobs";
 import { Waiting } from "./analyze";
 import { gazeWanted, onScreen, readGaze, stretches, subtract } from "./lookaway";
+import { allBroll } from "./plan";
 import { brollMinFrames } from "./qa";
-import { AI_NOTE, ownerOf, plainWhy, readDraft, saveDraft, seesClip, sourcesWorkspace, type EditMeta } from "./store";
+import { AI_NOTE, allEdits, ownerOf, plainWhy, readDraft, readStep, saveDraft, type EditMeta } from "./store";
 import { afterIntro, introAgain } from "./intro";
 import { noPicture, sourceOf } from "./timeline";
 import type { StepContext } from "./worker";
@@ -107,38 +112,117 @@ const lineAt = (tl: Timeline, rec: number): string =>
     .filter((m) => m.rec <= rec)
     .sort((a, b) => b.rec - a.rec)[0]?.note ?? "";
 
-/** First free stretch of `frames` in `src`, preferring `sec` (a matched moment inside a long clip) before falling back to frame 0. */
+/** First free stretch of `frames` in `src`, preferring `sec` (matched moment), then advancing forward after already-used stretches before wrapping to frame 0. */
 function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number): number | null {
   if (sec && sec > 0) {
     const from = Math.min(Math.round(sec * src.fps), Math.max(0, src.dur - frames));
     const at = freeStart(used, frames, src.dur, from);
     if (at !== null) return at;
   }
+  if (used.length) {
+    const after = Math.max(...used.map(([, b]) => b));
+    const fwd = freeStart(used, frames, src.dur, after);
+    if (fwd !== null) return fwd;
+  }
   return freeStart(used, frames, src.dur, 0);
 }
 
-/** Candidates for one shot: best matches for `text` (or `topic` when `text` matches nothing), then the rest from `turn`, least-shown first and preferring same orientation on fallback. */
+/** Deduplicates clips with picture into O(1) lookup tables so large B-roll pools stay linear. */
+function uniqueClips(pool: TimelineSource[]): { clips: TimelineSource[]; byId: Map<string, TimelineSource>; indexById: Map<string, number> } {
+  const byId = new Map<string, TimelineSource>();
+  const indexById = new Map<string, number>();
+  const clips: TimelineSource[] = [];
+  for (const s of pool) {
+    if (s.dur <= 0 || s.w <= 0 || byId.has(s.versionId)) continue;
+    indexById.set(s.versionId, clips.length);
+    byId.set(s.versionId, s);
+    clips.push(s);
+  }
+  return { clips, byId, indexById };
+}
+
+/** First candidate in `order` with a free moment of `len` timeline frames (short-circuits on the first hit). */
+function firstFree(
+  order: TimelineSource[],
+  taken: Map<string, [number, number][]>,
+  len: number,
+  tlFps: number,
+  matchedText: string,
+  startAt?: (text: string, versionId: string) => number | undefined,
+): { src: TimelineSource; start: number; frames: number } | null {
+  for (const src of order) {
+    const frames = Math.round((len * src.fps) / tlFps);
+    const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, startAt?.(matchedText, src.versionId));
+    if (start !== null) return { src, start, frames };
+  }
+  return null;
+}
+
+/** Candidates for one shot: unshown matches first, then unshown rest (preferring clips not reserved for upcoming direct matches, then same orientation) so one matched clip is never looped while unused B-roll exists; only after every clip is shown once do already-shown matches come back. */
 function pickOrder(
   tl: Timeline,
   clips: TimelineSource[],
+  byId: Map<string, TimelineSource>,
   taken: Map<string, [number, number][]>,
   turn: number,
   rank: (text: string) => string[],
   text: string,
   topic?: string,
+  reserved?: ReadonlySet<string>,
 ): { order: TimelineSource[]; matchedText: string } {
   const shown = (s: TimelineSource) => taken.get(s.versionId)?.length ?? 0;
   const sameSide = (s: TimelineSource) => (tl.width >= tl.height) === (s.w >= s.h);
   const direct = text ? rank(text) : [];
   const matchedText = direct.length ? text : (topic ?? "");
   const ids = direct.length ? direct : (topic ? rank(topic) : []);
-  const fits = ids.flatMap((id) => clips.filter((c) => c.versionId === id));
-  const rest = clips.map((_, k) => clips[(turn + k) % clips.length]!).filter((c) => !fits.includes(c));
-  // sort is stable: among clips shown equally often, best fit stays first; among fallbacks, same orientation beats opposite
-  const order = [...fits]
-    .sort((a, b) => shown(a) - shown(b))
-    .concat(rest.sort((a, b) => shown(a) - shown(b) || Number(sameSide(b)) - Number(sameSide(a))));
+  const unshownFits: TimelineSource[] = [];
+  const shownFits: TimelineSource[] = [];
+  const fitSet = new Set<string>();
+  for (const id of ids) {
+    const c = byId.get(id);
+    if (c && !fitSet.has(id)) {
+      fitSet.add(id);
+      (shown(c) === 0 ? unshownFits : shownFits).push(c);
+    }
+  }
+  const unshownRest: TimelineSource[] = [];
+  const shownRest: TimelineSource[] = [];
+  for (let k = 0; k < clips.length; k++) {
+    const c = clips[(turn + k) % clips.length]!;
+    if (!fitSet.has(c.versionId)) (shown(c) === 0 ? unshownRest : shownRest).push(c);
+  }
+  const orient = (a: TimelineSource, b: TimelineSource) => Number(sameSide(b)) - Number(sameSide(a));
+  const keepForLater = (a: TimelineSource, b: TimelineSource) => Number(!!reserved?.has(a.versionId)) - Number(!!reserved?.has(b.versionId));
+  const order = unshownFits
+    .concat(unshownRest.sort((a, b) => keepForLater(a, b) || orient(a, b)))
+    .concat(shownFits.sort((a, b) => shown(a) - shown(b)))
+    .concat(shownRest.sort((a, b) => shown(a) - shown(b) || orient(a, b)));
   return { order, matchedText };
+}
+
+/** Memoizes `rank` per placement run so lookahead reservations never re-rank the same window text O(W^2) times. */
+function memoRank(rank: (text: string) => string[]): (text: string) => string[] {
+  const cache = new Map<string, string[]>();
+  return (text) => {
+    if (!text) return [];
+    let hit = cache.get(text);
+    if (!hit) {
+      hit = rank(text);
+      cache.set(text, hit);
+    }
+    return hit;
+  };
+}
+
+/** Collects the top direct-match clip id for each text so fallback shots avoid stealing clips directly matched by upcoming windows. */
+function reservedIds(texts: string[], rank: (text: string) => string[]): Set<string> {
+  const out = new Set<string>();
+  for (const t of texts) {
+    if (!t) continue;
+    const hit = rank(t)[0];
+    if (hit) out.add(hit);
+  }
+  return out;
 }
 
 /**
@@ -158,21 +242,22 @@ export function placeBroll(
 ): BrollResult {
   const out = structuredClone(tl);
   const notes: string[] = [];
-  const clips = pool.filter((s, k) => s.dur > 0 && s.w > 0 && pool.findIndex((o) => o.versionId === s.versionId) === k);
+  const { clips, byId, indexById } = uniqueClips(pool);
   if (!clips.length) {
     out.tracks.V2.items = [];
     return { timeline: out, notes: [`${BROLL_NOTE}no clip with picture in the folder`] };
   }
+  const cachedRank = memoRank(rank);
   const taken = new Map<string, [number, number][]>();
   const placed: Item[] = [];
   let turn = 0;
-  for (const w of windowsOf(tl)) {
-    const { order, matchedText } = pickOrder(tl, clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(tl, w.rec), opts.topic);
-    const pick = order.flatMap((src) => {
-      const frames = Math.round((w.len * src.fps) / tl.fps);
-      const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, opts.startAt?.(matchedText, src.versionId));
-      return start === null ? [] : [{ src, start, frames }];
-    })[0];
+  const wins = windowsOf(tl);
+  const winTexts = wins.map((w) => said?.(w.rec, w.len) || lineAt(tl, w.rec));
+  for (let i = 0; i < wins.length; i++) {
+    const w = wins[i]!;
+    const reserved = reservedIds(winTexts.slice(i + 1), cachedRank);
+    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, winTexts[i]!, opts.topic, reserved);
+    const pick = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt);
     if (!pick) {
       notes.push(`${BROLL_NOTE}no clip has a free moment long enough for the cut at ${w.rec}`);
       continue;
@@ -180,14 +265,27 @@ export function placeBroll(
     taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + pick.frames]]);
     out.sources[pick.src.versionId] = pick.src;
     placed.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec });
-    turn = (clips.indexOf(pick.src) + 1) % clips.length;
+    turn = ((indexById.get(pick.src.versionId) ?? 0) + 1) % clips.length;
   }
   out.tracks.V2.items = placed;
-  if (aways.length) notes.push(...coverAways(out, aways, clips, taken, rank, said, turn, opts));
+  if (aways.length) notes.push(...coverAways(out, aways, clips, taken, cachedRank, said, turn, opts));
   return { timeline: out, notes };
 }
 
 const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
+
+/** Shared look-away setup for `coverAways` and `brollStep`: hook/CTA exclusions, speaker cuts, and uncovered spans. */
+function awayPlan(tl: Timeline, aways: [number, number][]) {
+  const r = rulesAt(tl.fps);
+  const v1 = tl.tracks.V1.items;
+  const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
+  const cta = ctaOf(tl, end);
+  const hold: [number, number][] = [[0, r.hook], [cta, end]];
+  const need = subtract(aways, hold);
+  const kept = subtract(aways, need);
+  const cuts = [...new Set(v1.flatMap((i) => [i.rec, i.rec + i.len]))];
+  return { end, cta, need, kept, cuts };
+}
 
 /** Splits one uncovered look-away `[a0, b0)` into snapped MIN..MAX cutaway windows clear of `occupied`, the hook, and the CTA. */
 function snapAway(tl: Timeline, occupied: [number, number][], cuts: number[], cta: number, end: number, a0: number, b0: number): Window[] {
@@ -227,14 +325,9 @@ export function coverAways(
   startTurn = 0,
   opts: BrollMatchOpts = {},
 ): string[] {
-  const r = rulesAt(out.fps);
-  const v1 = out.tracks.V1.items;
-  const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
-  const cta = ctaOf(out, end);
-  const hold: [number, number][] = [[0, r.hook], [cta, end]];
-  const need = subtract(aways, hold);
-  const kept = subtract(aways, need);
-  const cuts = [...new Set(v1.flatMap((i) => [i.rec, i.rec + i.len]))];
+  const { end, cta, need, kept, cuts } = awayPlan(out, aways);
+  const byId = new Map(clips.map((c) => [c.versionId, c]));
+  const indexById = new Map(clips.map((c, i) => [c.versionId, i]));
   const left: [number, number][] = [];
   let turn = startTurn;
   for (const [a0, b0] of subtract(need, out.tracks.V2.items.map((i): [number, number] => [i.rec, i.rec + i.len]))) {
@@ -242,12 +335,8 @@ export function coverAways(
     const wins = snapAway(out, v2.map((i): [number, number] => [i.rec, i.rec + i.len]), cuts, cta, end, a0, b0);
     const spanEnd = wins[wins.length - 1] ? wins[wins.length - 1]!.rec + wins[wins.length - 1]!.len : b0;
     for (const w of wins) {
-      const { order, matchedText } = pickOrder(out, clips, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic);
-      const pick = order.flatMap((src) => {
-        const frames = Math.round((w.len * src.fps) / out.fps);
-        const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, opts.startAt?.(matchedText, src.versionId));
-        return start === null ? [] : [{ src, start, frames }];
-      })[0];
+      const { order, matchedText } = pickOrder(out, clips, byId, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic);
+      const pick = firstFree(order, taken, w.len, out.fps, matchedText, opts.startAt);
       if (!pick) {
         left.push([w.rec, spanEnd]);
         break;
@@ -255,7 +344,7 @@ export function coverAways(
       taken.set(pick.src.versionId, [...(taken.get(pick.src.versionId) ?? []), [pick.start, pick.start + pick.frames]]);
       out.sources[pick.src.versionId] = pick.src;
       v2.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec });
-      turn = (clips.indexOf(pick.src) + 1) % clips.length;
+      turn = ((indexById.get(pick.src.versionId) ?? 0) + 1) % clips.length;
     }
     v2.sort((x, y) => x.rec - y.rec);
   }
@@ -319,7 +408,7 @@ export function placeCover(
   opts: BrollMatchOpts = {},
 ): BrollResult {
   const out = structuredClone(tl);
-  const clips = pool.filter((s, k) => s.dur > 0 && s.w > 0 && pool.findIndex((o) => o.versionId === s.versionId) === k);
+  const { clips, byId, indexById } = uniqueClips(pool);
   if (!clips.length) {
     out.tracks.V2.items = [];
     return { timeline: out, notes: [`${BROLL_NOTE}no clip with picture in the folder`] };
@@ -333,17 +422,16 @@ export function placeCover(
     taken.set(src.versionId, [...(taken.get(src.versionId) ?? []), [start, start + Math.round((w.len * src.fps) / tl.fps)]]);
     out.sources[src.versionId] = src;
     placed.push({ src: src.versionId, in: start, len: w.len, rec: w.rec });
-    turn = (clips.indexOf(src) + 1) % clips.length;
+    turn = ((indexById.get(src.versionId) ?? 0) + 1) % clips.length;
   };
+  const cachedRank = memoRank(rank);
   const queue = coverWindows(tl);
   for (let n = 0; n < queue.length; n++) {
     const w = queue[n]!;
+    const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank);
     // matched on the words said under this shot when they are known (finer than its whole line), else on its line
-    const { order, matchedText } = pickOrder(tl, clips, taken, turn, rank, said?.(w.rec, w.len) || w.text, opts.topic);
-    const free = order.flatMap((src) => {
-      const start = freeMoment(taken.get(src.versionId) ?? [], Math.round((w.len * src.fps) / tl.fps), src, opts.startAt?.(matchedText, src.versionId));
-      return start === null ? [] : [{ src, start }];
-    })[0];
+    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, said?.(w.rec, w.len) || w.text, opts.topic, reserved);
+    const free = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt);
     if (free) {
       take(free.src, free.start, w);
       continue;
@@ -387,41 +475,182 @@ const roomOf = (s: TimelineSource, fps: number) => Math.floor((s.dur * fps) / s.
 
 interface CollectionRow {
   id: string;
+  asset_id?: string;
+  library_id?: string;
   title: string;
   probe: string | null;
+  filed_roll?: string | null;
 }
 
 /** Max videos loaded from a smart B-roll folder: large enough to search a whole library, bounded for SQLite and memory. */
 export const BROLL_POOL_MAX = 10_000;
 
-/** Pages `buildAssetQuery` up to `BROLL_POOL_MAX` videos so a smart B-roll folder searches the whole library, not only its newest 200. */
+const BROLL_SELECT = "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll";
+
+/** Loads up to `BROLL_POOL_MAX` videos from `buildAssetQuery` in one lightweight query so a smart B-roll folder searches the whole library. */
 function queryBroll(libraryId: string, query: Parameters<typeof buildAssetQuery>[1]): CollectionRow[] {
-  const d = libraryDb();
-  const out: CollectionRow[] = [];
-  let cursor: string | undefined;
-  while (out.length < BROLL_POOL_MAX) {
-    const q = buildAssetQuery(libraryId, { ...query, kind: ["video"], limit: Math.min(MAX_LIMIT, BROLL_POOL_MAX - out.length), cursor });
-    const rows = d.prepare(q.sql).all(...q.params) as unknown as CardRow[];
-    const page = rows.slice(0, q.limit);
-    for (const r of page) out.push({ id: r.version_id, title: r.title, probe: r.probe });
-    if (rows.length <= q.limit || !page.length) break;
-    cursor = cursorFor(page[page.length - 1]!);
-  }
-  return out;
+  const q = buildAssetQuery(libraryId, { ...query, kind: ["video"], limit: BROLL_POOL_MAX }, { select: BROLL_SELECT, maxLimit: BROLL_POOL_MAX });
+  return (libraryDb().prepare(q.sql).all(...q.params) as unknown as CollectionRow[]).slice(0, q.limit);
 }
 
-/** A B-roll collection's clips: a folder's in its order; a smart folder's (B-roll: every clip sorted B-roll) up to BROLL_POOL_MAX videos. */
+/** A B-roll collection's clips: a manual folder and its subfolders in order, or a smart folder up to BROLL_POOL_MAX videos. */
 export function brollRows(collectionId: string): CollectionRow[] {
   const d = libraryDb();
   const col = d.prepare("SELECT library_id, kind, query FROM collections WHERE id = ?").get(collectionId) as { library_id: string; kind: string; query: string | null } | undefined;
   if (col?.kind === "smart") return queryBroll(col.library_id, savedQuery(JSON.parse(col.query ?? "{}")));
   return d
     .prepare(
-      `SELECT v.id, a.title, v.probe FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+      `WITH RECURSIVE sub(id) AS (
+         SELECT id FROM collections WHERE id = ?
+         UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
+       )
+       SELECT v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll
+       FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
        JOIN asset_versions v ON v.id = a.current_version_id
-       WHERE ci.collection_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL ORDER BY ci.position, a.id`,
+       WHERE ci.collection_id IN (SELECT id FROM sub) AND a.kind = 'video'
+         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
+       GROUP BY v.id
+       ORDER BY MIN(CASE WHEN ci.collection_id = ? THEN 0 ELSE 1 END), MIN(ci.position), a.id`,
     )
-    .all(collectionId) as unknown as CollectionRow[];
+    .all(collectionId, collectionId) as unknown as CollectionRow[];
+}
+
+/** Batched library visibility check (same rules as store.ts seesClip, resolving `readerOf` once per library). */
+async function filterVisible(actor: string, rows: CollectionRow[]): Promise<CollectionRow[]> {
+  if (!rows.length) return [];
+  const viewers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
+  const out: CollectionRow[] = [];
+  for (const r of rows) {
+    if (!r.library_id || !r.asset_id) continue;
+    if (!viewers.has(r.library_id)) viewers.set(r.library_id, await readerOf(actor, r.library_id));
+    const viewer = viewers.get(r.library_id);
+    if (!viewer) continue;
+    if (viewer.role === "owner" || (await canSee(viewer, assetRef(r.library_id, r.asset_id, r.id)))) out.push(r);
+  }
+  return out;
+}
+
+const TALKING_KINDS = new Set(["talking head", "talking-head", "selfie", "monologue", "to camera", "interview", "vlog"]);
+
+/**
+ * Strips A-roll leaks out of a broad (smart / whole-library) B-roll pool while respecting clips the user explicitly
+ * filed as B-roll (`filed_roll = 'b'`) and never wiping out real B-roll filmed in the same auto shoot or mixed project folder:
+ * 1. Sibling clips with audio inside manual non-shoot take folders (where at least half of videos are A-roll or `edit.sources`).
+ * 2. Sources of other non-planned talking edits in the same workspace (short-circuited to edits whose sources actually overlap `rows`).
+ * 3. Unfiled clips whose AI description marks them as A-roll / talking head, or whose transcript passes `rollFromSpeech === 'a'`.
+ */
+function excludeArollFromBroadPool(edit: EditMeta, rows: CollectionRow[]): CollectionRow[] {
+  if (!rows.length) return rows;
+  const d = libraryDb();
+  const rawIds = new Set(rows.map((r) => r.id));
+  const blockedVersions = new Set<string>();
+  const blockedTakeFolderAssets = new Set<string>();
+
+  // 1. Sibling clips in manual non-shoot folders that are predominantly talking takes (>= 50% roll='a' or edit.sources)
+  if (edit.sources.length) {
+    const ph = edit.sources.map(() => "?").join(",");
+    const folders = d
+      .prepare(
+        `SELECT DISTINCT ci.collection_id AS id
+         FROM asset_versions v
+         JOIN collection_items ci ON ci.asset_id = v.asset_id
+         JOIN collections c ON c.id = ci.collection_id
+         WHERE v.id IN (${ph}) AND c.kind = 'manual' AND c.shoot IS NULL AND NOT (c.parent_id IS NULL AND c.name = 'Finals')`,
+      )
+      .all(...edit.sources) as { id: string }[];
+    const candidateFolders = folders.map((f) => f.id).filter((id) => id !== edit.brollCollectionId);
+    const takeFolderIds: string[] = [];
+    const stats = d.prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN a.roll = 'a' OR a.current_version_id IN (${ph}) THEN 1 ELSE 0 END) AS talking
+       FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+       WHERE ci.collection_id = ? AND a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`,
+    );
+    for (const fid of candidateFolders) {
+      const s = stats.get(...edit.sources, fid) as { total: number; talking: number } | undefined;
+      if (s && s.total > 0 && s.talking * 2 >= s.total) takeFolderIds.push(fid);
+    }
+    if (takeFolderIds.length) {
+      const fph = takeFolderIds.map(() => "?").join(",");
+      const siblings = d
+        .prepare(`SELECT DISTINCT asset_id FROM collection_items WHERE collection_id IN (${fph})`)
+        .all(...takeFolderIds) as { asset_id: string }[];
+      for (const s of siblings) blockedTakeFolderAssets.add(s.asset_id);
+    }
+  }
+
+  // 2. Sources of other non-planned talking edits in the same workspace (skip edits that share zero clips with `rows`)
+  for (const other of allEdits()) {
+    if (other.id === edit.id || other.trashedAt || other.workspaceId !== edit.workspaceId || other.plan) continue;
+    if (!other.sources.some((s) => rawIds.has(s))) continue;
+    const isTalking = !!other.script?.trim() || (readStep(other.id, "analysis")?.sentences?.length ?? 0) > 0 || !allBroll(other);
+    if (!isTalking) continue;
+    for (const s of other.sources) blockedVersions.add(s);
+  }
+
+  // 3. Unfiled candidates whose AI description says roll='a' / talking head, or whose transcript is continuous A-roll speech
+  const unfiled = rows.filter((r) => !r.filed_roll);
+  const aiAroll = new Set<string>();
+  const transcriptMap = new Map<string, string>();
+  for (let i = 0; i < unfiled.length; i += 500) {
+    const slice = unfiled.slice(i, i + 500).map((r) => r.id);
+    const ph = slice.map(() => "?").join(",");
+    const descs = d
+      .prepare(`SELECT version_id, roll, kind FROM descriptions WHERE source = 'ai' AND version_id IN (${ph})`)
+      .all(...slice) as { version_id: string; roll: string | null; kind: string | null }[];
+    for (const desc of descs) {
+      if (desc.roll === "a" || (desc.kind && TALKING_KINDS.has(desc.kind.trim().toLowerCase()))) aiAroll.add(desc.version_id);
+    }
+    const trs = d
+      .prepare(`SELECT version_id, segments FROM transcripts WHERE version_id IN (${ph})`)
+      .all(...slice) as { version_id: string; segments: string }[];
+    for (const tr of trs) transcriptMap.set(tr.version_id, tr.segments);
+  }
+
+  return rows.filter((r) => {
+    if (r.filed_roll === "b") return true;
+    if (blockedVersions.has(r.id)) return false;
+    if (aiAroll.has(r.id)) return false;
+    let probe: ProbeSummary | null = null;
+    if (r.probe) {
+      try {
+        probe = JSON.parse(r.probe) as ProbeSummary;
+      } catch {
+        /* ignore malformed JSON */
+      }
+    }
+    // Silent cutaways inside a talking-take folder stay usable; only sibling clips with audio are treated as aborted takes
+    if (r.asset_id && blockedTakeFolderAssets.has(r.asset_id) && (!probe || mayHaveAudio(probe))) return false;
+    const segs = transcriptMap.get(r.id);
+    if (segs && probe) {
+      try {
+        if (rollFromSpeech(probe.duration, mayHaveAudio(probe), JSON.parse(segs) as Segment[]) === "a") return false;
+      } catch {
+        /* ignore malformed JSON */
+      }
+    }
+    return true;
+  });
+}
+
+/** O(unique libraries) equivalent of `sourcesWorkspace` for already-loaded B-roll rows (usually 1 library). */
+function rowsWorkspace(owner: string, rows: CollectionRow[]): string | null {
+  const libs = new Set<string>();
+  for (const r of rows) {
+    if (!r.library_id) return null;
+    libs.add(r.library_id);
+  }
+  if (!libs.size) return null;
+  const d = libraryDb();
+  const readWs = d.prepare("SELECT workspace_id FROM libraries WHERE id = ?");
+  let ws: string | null = null;
+  for (const libId of libs) {
+    if (!libraryRole(owner, libId)) return null;
+    const row = readWs.get(libId) as { workspace_id: string } | undefined;
+    if (!row || (ws && ws !== row.workspace_id)) return null;
+    ws = row.workspace_id;
+  }
+  return ws;
 }
 
 /** Why a cut with no picture waits: it has nothing to show. The step is parked (Needs setup) and Retry runs it once there is. */
@@ -443,10 +672,18 @@ const wordsIn = (text: string): string[] => [...new Set((text.toLowerCase().matc
  */
 export function rankByWords(rows: { id: string }[]): (text: string) => string[] {
   const d = libraryDb();
-  const read = d.prepare("SELECT s.title || ' ' || s.tags || ' ' || s.description AS text FROM asset_versions v JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id = ?");
+  const textById = new Map<string, string>();
+  for (let i = 0; i < rows.length; i += 500) {
+    const slice = rows.slice(i, i + 500).map((r) => r.id);
+    const ph = slice.map(() => "?").join(",");
+    const found = d
+      .prepare(`SELECT v.id, s.title || ' ' || s.tags || ' ' || s.description AS text FROM asset_versions v JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
+      .all(...slice) as { id: string; text: string }[];
+    for (const f of found) textById.set(f.id, f.text);
+  }
   const df = new Map<string, number>();
   const clips = rows.map((r) => {
-    const words = new Set(wordsIn((read.get(r.id) as { text: string } | undefined)?.text ?? ""));
+    const words = new Set(wordsIn(textById.get(r.id) ?? ""));
     for (const w of words) df.set(w, (df.get(w) ?? 0) + 1);
     return { id: r.id, words };
   });
@@ -600,27 +837,27 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   const own = afterIntro(draft.timeline);
   const cover = noPicture(own);
   if (!edit.brollCollectionId && !cover) return;
+  const col = edit.brollCollectionId
+    ? (libraryDb().prepare("SELECT kind FROM collections WHERE id = ?").get(edit.brollCollectionId) as { kind: string } | undefined)
+    : undefined;
+  const broad = !edit.brollCollectionId || col?.kind === "smart";
   const lib = cover && !edit.brollCollectionId ? (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined) : undefined;
-  // never the edit's own takes: a take read off a phone can be sorted B-roll, and would show the same words over themselves
-  const all = (edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : []).filter((r) => !edit.sources.includes(r.id));
+  // never the edit's own takes; in a broad/smart pool, also strip sibling shoot takes, other talking edits' takes, and talking-head/continuous-speech clips
+  const raw = (edit.brollCollectionId ? brollRows(edit.brollCollectionId) : lib ? sortedBroll(lib.library_id) : []).filter((r) => !edit.sources.includes(r.id));
+  const candidates = broad ? excludeArollFromBroadPool(edit, raw) : raw;
   // only clips the one who asked for this step may see (store.ts seesClip): a teammate's cut never shows them more than the library does
-  const seen = await Promise.all(all.map((r) => seesClip(job.actor ?? "", r.id)));
-  const rows = all.filter((_, i) => seen[i]);
+  const rows = await filterVisible(job.actor ?? "", candidates);
   // a cut with no picture and nothing to show is a black video: it waits here, in words, before a preview is made of it (Retry carries on)
   if (!rows.length && cover) throw new NeedsKey(edit.brollCollectionId ? NO_COVER_IN_FOLDER : NO_COVER);
   if (!rows.length) return;
   // read again at this step: the creator may have lost a library or the collection's footage since the edit was made
-  if (sourcesWorkspace(ownerOf(edit), rows.map((r) => r.id)) !== edit.workspaceId) throw new Error("This account can no longer read the B-roll folder");
+  if (rowsWorkspace(ownerOf(edit), rows) !== edit.workspaceId) throw new Error("This account can no longer read the B-roll folder");
   const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));
   if (signal.aborted) return;
   // a cut with a picture of its own: its look-aways first, so its B-roll covers them (a voice cut is all cover anyway)
   const look = cover ? { spans: [], notes: [] } : lookAways(edit, job.actor ?? "", variant, own);
   const spoken = Object.fromEntries([...new Set(own.tracks.V1.items.map((i) => i.src))].map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
   const said = saidUnder(own, spoken);
-  const col = edit.brollCollectionId
-    ? (libraryDb().prepare("SELECT kind FROM collections WHERE id = ?").get(edit.brollCollectionId) as { kind: string } | undefined)
-    : undefined;
-  const broad = !edit.brollCollectionId || col?.kind === "smart";
   const topic = (
     broad
       ? [edit.brief, ...own.markers.map((m) => m.note)].filter(Boolean).join(" ").trim() ||
@@ -639,13 +876,8 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
     const baseWins = windowsOf(own);
     for (const w of baseWins) queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
     if (look.spans.length) {
-      const r = rulesAt(own.fps);
-      const v1 = own.tracks.V1.items;
-      const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
-      const cta = ctaOf(own, end);
-      const cuts = [...new Set(v1.flatMap((i) => [i.rec, i.rec + i.len]))];
+      const { end, cta, need, cuts } = awayPlan(own, look.spans);
       const occ: [number, number][] = baseWins.map((w) => [w.rec, w.rec + w.len]);
-      const need = subtract(look.spans, [[0, r.hook], [cta, end]]);
       for (const [a0, b0] of subtract(need, occ)) {
         const wins = snapAway(own, occ, cuts, cta, end, a0, b0);
         for (const w of wins) {
