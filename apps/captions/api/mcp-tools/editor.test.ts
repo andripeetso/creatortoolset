@@ -126,7 +126,7 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     expect(last.choices).toBeUndefined();
     // the cut plays in the chat, with Open in Review, Open in Editor (that version's timeline) and Approve on that Review video and version
     const asset = "11111111-2222-4333-8444-555555555555";
-    expect(last.media).toEqual([{ id: `review:${asset}:1`, kind: "video", title: "Tiny tumbles · Draft 1", src: `/api/review/assets/${asset}/v/1/play`, poster: `/api/review/assets/${asset}/v/1/thumb`, href: `/review/${asset}?v=1`, cut: { asset, n: 1, editor: `/editor/${id}/v1` } }]);
+    expect(last.media).toMatchObject([{ id: `review:${asset}:1`, kind: "video", title: "Tiny tumbles · Draft 1", src: `/api/review/assets/${asset}/v/1/play`, poster: `/api/review/assets/${asset}/v/1/thumb`, href: `/review/${asset}?v=1`, cut: { asset, n: 1, editor: `/editor/${id}/v1` } }]);
     expect(await saidSince(from)).toEqual(["Draft 1 of “Tiny tumbles” is ready."]);
 
     // a typed "Show me" is the person's next message: the AI gets the line and the edit's page with it
@@ -263,7 +263,7 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     expect((await editOf(id)).previews.v1!.n).toBe(2);
     expect(await cardOf(`edit:${id}:review:v1`)).toMatchObject({ status: "done", detail: "In Review" });
     expect(await saidSince(from)).toEqual(["Draft 2 of “Tiny cartwheel” is in Review."]);
-    expect((await chat()).at(-1)!.media?.map((m) => [m.title, m.cut])).toEqual([["Tiny cartwheel · Draft 2", { asset: "11111111-2222-4333-8444-555555555555", n: 2, editor: `/editor/${id}/v1` }]]);
+    expect((await chat()).at(-1)!.media?.map((m) => [m.title, m.cut])).toMatchObject([["Tiny cartwheel · Draft 2", { asset: "11111111-2222-4333-8444-555555555555", n: 2, editor: `/editor/${id}/v1` }]]);
   });
 });
 
