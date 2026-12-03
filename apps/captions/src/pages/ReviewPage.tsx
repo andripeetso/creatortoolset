@@ -328,21 +328,36 @@ export default function ReviewPage() {
 
   /** These videos into a project (null = the top level), all at once. */
   const moveMany = (ids: string[], projectId: string | null) => {
+    if (!ids.length) return;
     const set = new Set(ids);
     const from = new Map((assets ?? []).filter((a) => set.has(a.id)).map((a) => [a.id, a.projectId]));
-    act(
-      Promise.all(ids.map((id) => patchReviewAsset(id, { projectId }))),
-      (l) => l.map((x) => (set.has(x.id) ? { ...x, projectId: projectId ?? undefined } : x)),
-      {
-        what: "moved",
-        n: ids.length,
-        back: () => [
-          Promise.all(ids.map((id) => patchReviewAsset(id, { projectId: from.get(id) ?? null }))),
-          (l) => l.map((x) => (set.has(x.id) ? { ...x, projectId: from.get(x.id) } : x)),
-        ],
-      },
-    );
-    clearPicks();
+    setError("");
+    setAssets((l) => l && l.map((x) => (set.has(x.id) ? { ...x, projectId: projectId ?? undefined } : x)));
+    void settleAll(ids, (id) => patchReviewAsset(id, { projectId })).then(async ({ ok, errors }) => {
+      if (ok.length) dropPicks(ok);
+      await load();
+      if (errors.length) {
+        setError(
+          ok.length
+            ? `Could not move ${errors.length === 1 ? "1 video" : `${errors.length} videos`}: ${errors[0].message}`
+            : errors[0].message,
+        );
+      }
+      if (ok.length) {
+        const okSet = new Set(ok);
+        undoable(
+          "moved",
+          () =>
+            apply(
+              settleAll(ok, (id) => patchReviewAsset(id, { projectId: from.get(id) ?? null })).then((r) => {
+                if (r.errors.length) throw r.errors[0];
+              }),
+              (l) => l.map((x) => (okSet.has(x.id) ? { ...x, projectId: from.get(x.id) } : x)),
+            ),
+          ok.length,
+        );
+      }
+    });
   };
   /** These videos to the trash, after one confirm; ⌘Z restores the ones that moved. */
   const trashMany = (ids: string[]) => {

@@ -17,7 +17,9 @@ const state = {
   projects: [] as ReviewProject[],
   trashed: [] as string[],
   restored: [] as string[],
+  patched: [] as Array<{ id: string; projectId?: string | null }>,
   failDelete: new Set<string>(),
+  failPatch: new Set<string>(),
   confirms: [] as DialogOpts[],
 };
 
@@ -52,6 +54,8 @@ vi.mock("@/lib/review", async (real) => {
     listReviewAssets: async () => [...state.assets],
     listReviewProjects: async () => [...state.projects],
     patchReviewAsset: async (id: string, patch: { finished?: boolean; projectId?: string | null }) => {
+      if (state.failPatch.has(id)) throw new Error(`Locked ${id}`);
+      state.patched.push({ id, projectId: patch.projectId });
       const a = state.assets.find((x) => x.id === id)!;
       if (patch.finished !== undefined) a.done = { finished: patch.finished, at: Date.now() };
       if (patch.projectId !== undefined) a.projectId = patch.projectId ?? undefined;
@@ -108,7 +112,9 @@ beforeEach(() => {
   state.projects = [];
   state.trashed = [];
   state.restored = [];
+  state.patched = [];
   state.failDelete = new Set();
+  state.failPatch = new Set();
   state.confirms = [];
 });
 
@@ -214,5 +220,28 @@ describe("ReviewPage bulk trash and drag-to-trash", () => {
     // A is back, nothing is selected; Shift-clicking C must pick only C, not A..C
     act(() => void cardOf(el, "c").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })));
     expect(el.textContent).toContain("1 video selected");
+  });
+
+  it("handles a partial move failure without losing Undo and keeps the failed video selected", async () => {
+    state.projects = [{ id: "p1", name: "Launch", createdAt: 1 }];
+    state.assets = [asset("a", "Cut A"), asset("b", "Cut B")];
+    state.failPatch.add("a");
+    const el = await mount("/review");
+    act(() => void cardOf(el, "a").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true })));
+    act(() => void cardOf(el, "b").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true })));
+    expect(el.textContent).toContain("2 videos selected");
+
+    const folder = el.querySelector('a[href="/review?p=p1"]')!;
+    await act(async () => void folder.dispatchEvent(dragEvent("drop", { "application/x-review-asset": "a,b" })));
+    await flush();
+
+    expect(state.patched).toEqual([{ id: "b", projectId: "p1" }]);
+    expect(el.textContent).toContain("Could not move 1 video: Locked a");
+    expect(el.textContent).toContain("1 video selected");
+
+    state.patched = [];
+    expect(undoLatest()).toBe(true);
+    await flush();
+    expect(state.patched).toEqual([{ id: "b", projectId: null }]);
   });
 });
