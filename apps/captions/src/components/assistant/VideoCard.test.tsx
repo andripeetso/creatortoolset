@@ -38,6 +38,7 @@ describe("a ready cut in the chat", () => {
     const links = [...el.querySelectorAll("a")].map((a) => [a.getAttribute("href"), a.textContent]);
     expect(links).toEqual([
       ["/review/a1?v=2", "0:42Tiny tumbles · Draft 2Click to open in Review"],
+      ["/review/a1?v=2", "Open in Review"],
       ["/editor/e1/v1", "Open in Editor"],
       ["/review/a1?v=2", "0:42Tiny tumbles · Draft 2Click to open"],
     ]);
@@ -80,7 +81,7 @@ describe("a ready cut in the chat", () => {
 
   it("a cut without a next pass has no Add button, without its timeline has no Open in Editor, and keeps Reject and Move to trash", () => {
     const el = show([{ ...cut, cut: { asset: "a1", n: 2 } }]);
-    expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=2"]);
+    expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=2", "/review/a1?v=2"]);
     expect(buttons()).toEqual(["Reject", "Move to trash"]);
   });
 

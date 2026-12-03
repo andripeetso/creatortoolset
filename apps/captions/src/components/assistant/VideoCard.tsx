@@ -154,12 +154,11 @@ function stageCardClass(stage: Stage, fallback = "border-border bg-background/60
   return fallback;
 }
 
-/** A ready cut's compact action bar: switch to Editor (or back to Review when editing), start the next pass, Reject, and Trash. */
+/** A ready cut's compact action bar: Open in Review, Open in Editor, start the next pass, Reject, and Trash. */
 function CutButtons({
   media,
   cut,
   state,
-  stage,
   open,
   onReject,
   onDelete,
@@ -169,7 +168,6 @@ function CutButtons({
   media: AssistantMedia;
   cut: Cut;
   state?: CutState;
-  stage: Stage;
   open: (e: MouseEvent, href: string) => void;
   onReject?: () => void;
   onDelete?: () => void;
@@ -190,20 +188,15 @@ function CutButtons({
     }
   };
   const error = passError || rejectError;
-  const showReviewLink = stage === "editor";
-  const showEditorLink = stage !== "editor" && !!cut.editor;
   const showReject = !!onReject && state !== "approved";
   const showDelete = !!onDelete && state !== "approved";
-  if (!showReviewLink && !showEditorLink && !cut.next && !showReject && !showDelete && !error) return null;
   return (
     <div className="space-y-1 border-t border-border/60 px-2.5 py-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        {showReviewLink && (
-          <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${outline}`}>
-            Open in Review
-          </a>
-        )}
-        {showEditorLink && (
+        <a href={media.href} onClick={(e) => open(e, media.href)} className={`${btn} ${outline}`}>
+          Open in Review
+        </a>
+        {cut.editor && (
           <a href={cut.editor!} onClick={(e) => open(e, cut.editor!)} className={`${btn} ${outline}`}>
             Open in Editor
           </a>
@@ -221,11 +214,11 @@ function CutButtons({
                 type="button"
                 disabled={rejecting || passState === "busy"}
                 onClick={onReject}
-                aria-label="Reject"
                 title="Reject this draft"
-                className={`${btn} inline-flex items-center justify-center border border-border bg-background/80 px-2 text-muted-foreground hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400`}
+                className={`${btn} inline-flex items-center justify-center gap-1 border border-border bg-background/80 text-muted-foreground hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400`}
               >
                 <X className="size-3.5 shrink-0" aria-hidden />
+                <span>Reject</span>
               </button>
             )}
             {showDelete && (
@@ -495,7 +488,7 @@ function CutCard({
           <FeedbackComments asset={cut.asset} n={cut.n} href={v.href} countHint={totalComments} />
         </div>
       )}
-      <CutButtons media={v} cut={cut} state={state} stage={stage} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
+      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
     </li>
   );
 }
