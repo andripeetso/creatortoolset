@@ -13,6 +13,7 @@ import type { ReviewAsset, ReviewProject } from "@/lib/review";
 
 const state = {
   assets: [] as ReviewAsset[],
+  bin: new Map<string, ReviewAsset>(),
   projects: [] as ReviewProject[],
   trashed: [] as string[],
   restored: [] as string[],
@@ -58,13 +59,20 @@ vi.mock("@/lib/review", async (real) => {
     },
     deleteReviewAsset: async (id: string) => {
       if (state.failDelete.has(id)) throw new Error(`Already deleted ${id}`);
+      const a = state.assets.find((x) => x.id === id);
+      if (a) state.bin.set(id, a);
       state.trashed.push(id);
       state.assets = state.assets.filter((x) => x.id !== id);
       return { ok: true as const };
     },
     restoreReviewAsset: async (id: string) => {
       state.restored.push(id);
-      return { id } as ReviewAsset;
+      const a = state.bin.get(id);
+      if (a) {
+        state.bin.delete(id);
+        state.assets = [a, ...state.assets];
+      }
+      return (a ?? { id }) as ReviewAsset;
     },
   };
 });
@@ -96,6 +104,7 @@ let host: HTMLDivElement | undefined;
 
 beforeEach(() => {
   state.assets = [];
+  state.bin = new Map();
   state.projects = [];
   state.trashed = [];
   state.restored = [];
@@ -190,5 +199,20 @@ describe("ReviewPage bulk trash and drag-to-trash", () => {
     expect(state.trashed).toEqual(["c"]);
     expect(state.confirms[0]).toMatchObject({ title: "Move “Cut C” to the trash?", body: "It can be restored for 30 days." });
     expect(el.textContent).toContain("2 videos selected");
+  });
+
+  it("clears the Shift-click anchor when a trashed video is removed from selection", async () => {
+    state.assets = [asset("a", "Cut A"), asset("b", "Cut B"), asset("c", "Cut C")];
+    const el = await mount("/review");
+    act(() => void cardOf(el, "a").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true })));
+    const trashBtn = [...el.querySelectorAll("button")].find((b) => b.textContent?.includes("Move to trash")) as HTMLElement;
+    await act(async () => trashBtn.click());
+    await flush();
+    expect(undoLatest()).toBe(true);
+    await flush();
+
+    // A is back, nothing is selected; Shift-clicking C must pick only C, not A..C
+    act(() => void cardOf(el, "c").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })));
+    expect(el.textContent).toContain("1 video selected");
   });
 });

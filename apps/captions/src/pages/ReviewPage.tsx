@@ -120,18 +120,12 @@ const markFinished = (list: ReviewAsset[], finished: boolean): Parameters<Act> =
 
 /** Run `run` on every item without failing fast: returns the ones that worked and the errors from the rest. */
 async function settleAll<T>(items: T[], run: (item: T) => Promise<unknown>): Promise<{ ok: T[]; errors: Error[] }> {
-  const settled = await Promise.all(
-    items.map((item) =>
-      run(item).then(
-        () => ({ item, err: null as Error | null }),
-        (e: unknown) => ({ item, err: e instanceof Error ? e : new Error(String(e)) }),
-      ),
-    ),
+  const ok: T[] = [];
+  const errors: Error[] = [];
+  (await Promise.allSettled(items.map(run))).forEach((r, i) =>
+    r.status === "fulfilled" ? ok.push(items[i]) : errors.push(r.reason instanceof Error ? r.reason : new Error(String(r.reason))),
   );
-  return {
-    ok: settled.filter((r) => !r.err).map((r) => r.item),
-    errors: settled.filter((r) => r.err).map((r) => r.err!),
-  };
+  return { ok, errors };
 }
 
 /** dragleave also fires when the pointer moves onto a child: only leaving the element itself counts. */
@@ -298,15 +292,15 @@ export default function ReviewPage() {
     );
   };
 
-  const shownIds = useMemo(() => new Set((shown ?? []).map((a) => a.id)), [shown]);
-  const picked = useMemo(
-    () => (sel.at === where && sel.ids.size ? new Set([...sel.ids].filter((id) => shownIds.has(id))) : NONE),
-    [sel, where, shownIds],
-  );
+  const shownIds = new Set((shown ?? []).map((a) => a.id));
+  const picked = sel.at === where && sel.ids.size ? new Set([...sel.ids].filter((id) => shownIds.has(id))) : NONE;
   const clearPicks = () => setSel({ at: where, ids: new Set() });
   const dropPicks = (ids: Iterable<string>) => {
     const gone = new Set(ids);
-    setSel((s) => ({ ...s, ids: new Set([...s.ids].filter((id) => !gone.has(id))) }));
+    setSel((s) => {
+      const next = new Set([...s.ids].filter((id) => !gone.has(id) && shownIds.has(id)));
+      return { ...s, ids: next, anchor: s.anchor && next.has(s.anchor) ? s.anchor : undefined };
+    });
   };
   useEffect(() => {
     if (!picked.size) return;
