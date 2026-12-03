@@ -38,6 +38,7 @@ import { useCachedLoad } from "@/lib/local-cache";
 import { toNle } from "@/lib/nle/draft";
 import type { NleTimeline } from "@/lib/nle/model";
 import { localSourcesSummary } from "@/lib/nle/relink";
+import { pauseOtherPlayers } from "@/lib/one-player";
 import { usePageNote } from "@/lib/page-context";
 import { clientId, onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
@@ -297,6 +298,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   // Keeps the Mac app in step with the slot: one read per frame, sent only when it changed.
   useEffect(() => {
     if (!showNative) return;
+    pauseOtherPlayers();
     let frame = 0;
     const sync = () => {
       frame ||= requestAnimationFrame(() => {
