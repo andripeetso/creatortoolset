@@ -325,6 +325,8 @@ function CutCard({
     }
   };
 
+  // the trash takes the whole edit and Review video with every draft in it: only a first draft with none after it
+  const trashable = cut.n === 1 && (cut.latest ?? 1) === 1;
   const remove = async () => {
     const prev = state === "rejected" ? "rejected" : "active";
     setBusy(true);
@@ -418,17 +420,19 @@ function CutCard({
                 <RotateCcw className="size-3 shrink-0" aria-hidden />
                 <span>Restore</span>
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void remove()}
-                aria-label="Move to trash"
-                title="Move draft and edit to trash"
-                className={`${chipBtn} inline-flex items-center gap-1 hover:border-destructive/50 hover:text-destructive`}
-              >
-                <Trash2 className="size-3 shrink-0" aria-hidden />
-                <span>Delete</span>
-              </button>
+              {trashable && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void remove()}
+                  aria-label="Move to trash"
+                  title="Move draft and edit to trash"
+                  className={`${chipBtn} inline-flex items-center gap-1 hover:border-destructive/50 hover:text-destructive`}
+                >
+                  <Trash2 className="size-3 shrink-0" aria-hidden />
+                  <span>Delete</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -506,7 +510,7 @@ function CutCard({
           <FeedbackComments asset={cut.asset} n={cut.n} href={v.href} countHint={totalComments} />
         </div>
       )}
-      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={() => void remove()} rejecting={busy} rejectError={error} />
+      <CutButtons media={v} cut={cut} state={state} open={open} onReject={() => void reject()} onDelete={trashable ? () => void remove() : undefined} rejecting={busy} rejectError={error} />
     </li>
   );
 }

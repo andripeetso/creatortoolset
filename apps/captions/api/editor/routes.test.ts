@@ -513,12 +513,16 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect((await put({ ...nle, sources: { ...nle.sources, ver_a2: { name: "Take 2" } } })).status).toBe(409);
 
     nle.tracks.V1.items[0]!.fade_in = 5; // drawn by the renders
-    const e = await json<Edit>(put(nle));
+    // an older editor's fraction of a frame is snapped, never refused
+    const fraction = structuredClone(nle);
+    Object.assign(fraction.tracks.V1.items[1]!, { rec: fraction.tracks.V1.items[1]!.rec + 0.4, len: 19.4, in: fraction.tracks.V1.items[1]!.in + 0.3 });
+    const e = await json<Edit>(put(fraction));
     expect(queued(e)).toEqual([["post", "v1"]]);
     const d = readDraft(id, "v1")!;
     expect(d.timeline.speakers).toEqual(timeline.speakers);
     expect(d.timeline.tracks.V1.items[0]).toEqual({ ...timeline.tracks.V1.items[0], mine: "kept", fade_in: 5 });
     expect(d.timeline.tracks.V1.items[1]!.len).toBe(20);
+    expect(d.timeline.tracks.V1.items[1]).toMatchObject({ rec: timeline.tracks.V1.items[1]!.rec, in: timeline.tracks.V1.items[1]!.in });
     expect(d.notes).toEqual(["Cut by hand on the timeline: the whole timeline saved"]);
     expect(await json(put(nle))).toMatchObject({ code: "conflict", error: "This version is still being made" });
     await stopAll(id);

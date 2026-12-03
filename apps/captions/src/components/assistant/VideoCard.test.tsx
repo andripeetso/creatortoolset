@@ -34,7 +34,8 @@ describe("a ready cut in the chat", () => {
   it("never mounts a <video> player and renders compact cards with Open in Editor, next-pass, Reject, and Move to trash buttons", () => {
     const el = show([cut, { ...cut, id: "v", cut: undefined }]);
     expect(el.querySelectorAll("video")).toHaveLength(0);
-    expect(buttons()).toEqual(["Add B-roll", "Reject", "Move to trash"]);
+    // Draft 2: the trash would take Draft 1 with it, so only Reject
+    expect(buttons()).toEqual(["Add B-roll", "Reject"]);
     const links = [...el.querySelectorAll("a")].map((a) => [a.getAttribute("href"), a.textContent]);
     expect(links).toEqual([
       ["/review/a1?v=2", "0:42Tiny tumblesDraft 2Click to open in Review"],
@@ -80,7 +81,7 @@ describe("a ready cut in the chat", () => {
   });
 
   it("a cut without a next pass has no Add button, without its timeline has no Open in Editor, and keeps Reject and Move to trash", () => {
-    const el = show([{ ...cut, cut: { asset: "a1", n: 2 } }]);
+    const el = show([{ ...cut, cut: { asset: "a1", n: 1 } }]);
     expect([...el.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/review/a1?v=2", "/review/a1?v=2"]);
     expect(buttons()).toEqual(["Reject", "Move to trash"]);
   });
