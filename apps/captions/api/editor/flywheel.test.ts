@@ -272,7 +272,7 @@ describe.skipIf(rootReplaced)("the person's notes", () => {
 
   it("a note sent while the edit is being made, after its script began, makes the next version when the run ends, once", async () => {
     const id = await create(["ver_1"]);
-    await saveStep(id, "analysis", { sentences: [], notes: [] });
+    await saveStep(id, "analysis", { sentences: [], notes: [], sources: ["ver_1"] });
     const was = { script: STEPS.script!, draft: STEPS.draft! };
     // the scripts written, each with the notes it was given; the first is still being written when the note comes
     const given: string[][] = [];

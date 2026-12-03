@@ -79,6 +79,8 @@ describe("NleRendered seek guard and warm toggle", () => {
     // Error shows fallback text; changing url clears error cleanly
     await act(async () => void video.dispatchEvent(new Event("error")));
     expect(host.textContent).toContain("Render failed to load");
+    clock.play(1);
+    clock.ready(); // the video follows a running clock; a stopped clock keeps it paused
     await act(async () => root.render(createElement(NleRendered, { url: "/r/v2.mp4", clock, playing: true, visible: true })));
     expect(host.textContent).not.toContain("Render failed to load");
     expect(paused).toBe(false);

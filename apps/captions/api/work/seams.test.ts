@@ -261,7 +261,7 @@ describe("the seams' rules", () => {
       const gate = { planned: true, notes: ["from the server's gate"], ready: [] };
       cmp.turnOn(pkgOf(job, e.id, gate), paths, serverFor(job));
       await cmp.analyzeStep({ edit: cmp.readEdit(e.id)!, job, variant: "", signal });
-      expect(cmp.readStep(e.id, "analysis")).toEqual({ sentences: [], notes: ["from the server's gate"] });
+      expect(cmp.readStep(e.id, "analysis")).toMatchObject({ sentences: [], notes: ["from the server's gate"], sources: ["ver_a"] });
       cmp.onComputer.pkg!.gate = { ready: [], left: [{ id: "ver_a", title: "x", why: "from the server's gate" }] };
       expect(await cmp.indexSources(cmp.readEdit(e.id)!, signal)).toEqual({ sources: [], left: [{ id: "ver_a", title: "x", why: "from the server's gate" }] });
       // and with them off, the same copy's gate does wait
