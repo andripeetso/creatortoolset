@@ -15,8 +15,10 @@ import { finalsDirName } from "../../contracts/storage";
 import { deviceOf } from "../lib/devices";
 import { env } from "../lib/env";
 import { emitEvent } from "../lib/events";
+import { wakeEditorPolls } from "../lib/mac-claude";
 import { pluginDeviceJobs } from "../lib/plugin";
 import { rootAt } from "../lib/storage";
+import { dropTask, startTask, taskFor } from "../work/tasks";
 import { accountOf, libraryChanged } from "./access";
 import { blobs, fileBlur, libraryDb, librarySetting, libraryUpload } from "./db";
 import { enqueueJob } from "./jobs";
@@ -27,7 +29,11 @@ export const heldFile = (versionId: string): string => path.join(dir(), versionI
 /** The library save that copies it to the main computer (work/tasks/library-save.ts), by its ref. */
 const SAVE = "library-save";
 const refOf = (versionId: string) => `held:${versionId}`;
+const pullRefOf = (versionId: string) => `pull:${versionId}`;
 const db = () => libraryDb();
+
+/** The original is on the server's store (not a computer's, not a proxy standing in for it — matches copies.ts STORED). */
+export const STORED_ORIGINAL_SQL = `(v.source_key NOT LIKE 'mac:%' AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'proxy' AND d.storage_key = v.source_key))`;
 
 /** A finished upload's bytes become version `versionId`'s held file (the same disk: a rename). */
 export async function holdFile(versionId: string, staged: string): Promise<void> {
@@ -53,57 +59,79 @@ export async function pullHeld(versionId: string): Promise<void> {
   const { downloadName, foldersFor } = await import("./routes");
   const folders = await foldersFor(owner, v.lib, "media");
   if (!Object.keys(folders).length) return;
-  const { startTask } = await import("../work/tasks");
   const { libraryWorkspace } = await import("../work/server-work");
   await startTask(SAVE, refOf(versionId), owner, libraryWorkspace(v.lib), { lib: v.lib, filename: finalsDirName(downloadName(versionId)), staged: heldFile(versionId), folders, footage: true, sources: [], held: versionId });
+}
+
+/** The stored original `versionId` may be copied to the main computer for its blur now, or null if not. */
+export function storedToPull(versionId: string): { lib: string; home: string; key: string; quick: string | null } | null {
+  const f = fileBlur(versionId);
+  if (f?.blur !== "yes" || f.blurredVersionId) return null;
+  const v = db()
+    .prepare(
+      `SELECT a.library_id AS lib, l.workspace_id AS home, v.source_key AS key, v.quick
+       FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id
+       WHERE v.id = ? AND ${STORED_ORIGINAL_SQL} AND a.trashed_at IS NULL`,
+    )
+    .get(versionId) as { lib: string; home: string; key: string; quick: string | null } | undefined;
+  return v ?? null;
+}
+
+/** Stops any pending stored-original pull for `versions` (clip trashed, kept as filmed, blurred, or deleted). */
+export function dropPulls(versions: string[]): void {
+  for (const v of versions) dropTask(SAVE, pullRefOf(v));
 }
 
 /**
  * A file to blur that only this server has (a phone's or a browser's upload, kept in the library's store): its copy goes
  * to the main computer's Imports as a held file's does, so Face Blur can cover it there (storedLanded). Asked once; a
- * failed copy is asked again on the next event or start. Never moves or deletes the server's copy.
+ * failed copy, or one whose computer copy later disappeared, is asked again on the next event, start, or Retry. Never
+ * moves or deletes the server's copy.
  */
 export async function pullStored(versionId: string): Promise<void> {
-  const v = db()
-    .prepare(
-      `SELECT a.library_id AS lib, l.workspace_id AS home, v.source_key AS key, v.quick FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id
-       WHERE v.id = ? AND v.source_key NOT LIKE 'mac:%' AND a.trashed_at IS NULL`,
-    )
-    .get(versionId) as { lib: string; home: string; key: string; quick: string | null } | undefined;
+  const v = storedToPull(versionId);
   const owner = v && accountOf(v.home);
   if (!v || !owner) return;
-  const { startTask, taskFor } = await import("../work/tasks");
-  const ref = `pull:${versionId}`;
+  const ref = pullRefOf(versionId);
   const was = taskFor(SAVE, ref);
-  if (was && was.state !== "failed") return;
+  if (was && (was.state === "queued" || was.state === "running")) return;
+  // already on one of the owner's computers: never copy it again (re-pulls only if that place went gone)
+  const places = db()
+    .prepare("SELECT device FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'")
+    .all(versionId) as { device: string }[];
+  if (places.some((p) => deviceOf(p.device)?.owner === owner)) return;
+  const { downloadName, foldersFor } = await import("./routes");
+  const folders = await foldersFor(owner, v.lib, "media");
+  if (!Object.keys(folders).length) return;
   // the computer's watcher finds the copy in Imports by this (on-mac.ts), so it is this clip there, never a new one
   if (!v.quick) {
     const { quickPrint } = await import("../work/files");
     const quick = await quickPrint(await blobs.localCopy(v.key));
     if (quick) db().prepare("UPDATE asset_versions SET quick = ? WHERE id = ? AND quick IS NULL").run(quick, versionId);
   }
-  const { downloadName, foldersFor } = await import("./routes");
-  const folders = await foldersFor(owner, v.lib, "media");
-  if (!Object.keys(folders).length) return;
   const { libraryWorkspace } = await import("../work/server-work");
   await startTask(SAVE, ref, owner, libraryWorkspace(v.lib), { lib: v.lib, filename: finalsDirName(downloadName(versionId)), staged: "", folders, footage: true, sources: [], pull: versionId });
+  void wakeEditorPolls();
 }
 
 /** The main computer has a copy of stored version `versionId` (pullStored): it is the clip there too, and Face Blur is asked. */
 export async function storedLanded(versionId: string, device: string, folder: string, x: { path: string; size: number; quick: string }): Promise<void> {
   const d = db();
-  const v = d.prepare("SELECT v.bytes, a.library_id AS lib, a.created_by AS by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
-    | { bytes: number; lib: string; by: string }
-    | undefined;
+  const v = d
+    .prepare("SELECT v.bytes, v.quick, a.library_id AS lib, a.created_by AS by, a.trashed_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .get(versionId) as { bytes: number; quick: string | null; lib: string; by: string; trashed_at: number | null } | undefined;
   if (!v) return;
-  if (x.size !== v.bytes) throw new Error("Not the file this save was given");
+  if (x.size !== v.bytes || (v.quick && x.quick !== v.quick)) throw new Error("Not the file this save was given");
   const now = Date.now();
   d.prepare(
     `INSERT OR REPLACE INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', 'scan')`,
   ).run(versionId, device, folder, x.path, x.size, x.quick, now, now, now);
-  const f = fileBlur(versionId);
-  if (f?.blur === "yes" && !f.blurredVersionId) emitEvent("library.version.blur", { libraryId: v.lib, versionId, owner: v.by });
+  if (v.trashed_at === null) {
+    const f = fileBlur(versionId);
+    if (f?.blur === "yes" && !f.blurredVersionId) emitEvent("library.version.blur", { libraryId: v.lib, versionId, owner: v.by });
+  }
+  void (await import("./worker")).dropOriginal(versionId).catch((e: unknown) => console.warn("[library] dropOriginal:", e instanceof Error ? e.message : e));
   libraryChanged(v.lib);
 }
 
@@ -156,11 +184,12 @@ export async function heldLanded(
  * hold it expects, so a late or a second answer never touches a clip settled meanwhile.
  */
 export async function settleHeld(versionId: string): Promise<"deleted" | "kept" | null> {
+  const f = fileBlur(versionId);
+  if (!f || f.blur !== "yes" || f.blurredVersionId) dropPulls([versionId]);
   const d = db();
   const v = d
     .prepare("SELECT a.library_id AS lib, a.created_by AS by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND v.held = 1 AND v.mac_path IS NOT NULL")
     .get(versionId) as { lib: string; by: string } | undefined;
-  const f = v && fileBlur(versionId);
   if (!v || !f || (f.blur === "yes" && !f.blurredVersionId)) return null;
   const keep = f.blur === "no" && hostsOriginals(libraryUpload(v.lib)) && existsSync(heldFile(versionId));
   // nothing is awaited between the read above and this write: the hold is ended by the one answer that finds it
@@ -178,26 +207,44 @@ export async function settleHeld(versionId: string): Promise<"deleted" | "kept" 
 
 const heldWhere = (where: string, id: string) =>
   (db().prepare(`SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.held = 1 AND ${where} = ?`).all(id) as { id: string }[]).map((r) => r.id);
-/** Every hold of a clip that can end now: a blurred copy joined it, or it was kept as filmed. */
+const pullsWhere = (where: string, id: string): string[] => {
+  taskFor(SAVE, ""); // ensures computer_tasks exists
+  return (
+    db()
+      .prepare(`SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE ${where} = ? AND EXISTS (SELECT 1 FROM computer_tasks t WHERE t.kind = ? AND t.ref = 'pull:' || v.id)`)
+      .all(id, SAVE) as { id: string }[]
+  ).map((r) => r.id);
+};
+/** Every hold or pending stored-original pull of a clip that can end now: a blurred copy joined it, or it was kept as filmed. */
 export async function settleHeldOf(assetId: string): Promise<void> {
   for (const id of heldWhere("a.id", assetId)) await settleHeld(id);
+  for (const id of pullsWhere("a.id", assetId)) {
+    const f = fileBlur(id);
+    if (!f || f.blur !== "yes" || f.blurredVersionId) dropPulls([id]);
+  }
 }
-/** Every hold of a library that can end now: its Blur faces went off. */
+/** Every hold or pending stored-original pull of a library that can end now: its Blur faces went off. */
 export async function settleHeldIn(libraryId: string): Promise<void> {
   for (const id of heldWhere("a.library_id", libraryId)) await settleHeld(id);
+  for (const id of pullsWhere("a.library_id", libraryId)) {
+    const f = fileBlur(id);
+    if (!f || f.blur !== "yes" || f.blurredVersionId) dropPulls([id]);
+  }
 }
 
-/** A held file whose copy to the main computer failed is asked for again (the clip's Retry). */
+/** A held or stored file whose copy to the main computer failed is asked for again (the clip's Retry). */
 export async function retryHeld(assetId: string): Promise<void> {
   for (const id of heldWhere("a.id", assetId)) await pullHeld(id);
+  const cur = (db().prepare("SELECT current_version_id AS id FROM assets WHERE id = ? AND trashed_at IS NULL").get(assetId) as { id: string } | undefined)?.id;
+  if (cur) await pullStored(cur);
 }
 
-/** Versions deleted for good (their clip's trash emptied): each one's held file and its pull go with it. */
+/** Versions deleted for good (their clip's trash emptied): each one's held file and any pending pull go with it. */
 export async function dropHeld(versions: string[]): Promise<void> {
-  const held = versions.filter((v) => existsSync(heldFile(v)));
-  if (!held.length) return;
-  const { dropTask } = await import("../work/tasks");
-  for (const v of held) {
+  if (!versions.length) return;
+  dropPulls(versions);
+  for (const v of versions) {
+    if (!existsSync(heldFile(v))) continue;
     dropTask(SAVE, refOf(v));
     await rm(heldFile(v), { force: true });
   }
@@ -219,21 +266,22 @@ export async function resumeHeld(): Promise<void> {
 
 /**
  * How far each file to blur of `libraryId` is (contracts Intake): with `assets`, those clips, the done ones too; without,
- * the clips the server holds a file of now. Read from what is there each time; nothing is stored for it.
+ * the clips the server holds a file of or is copying to the main computer now. Read from what is there each time; nothing is stored for it.
  */
 export async function intakeOf(libraryId: string, assets?: string[]): Promise<Intake[]> {
+  taskFor(SAVE, ""); // ensures computer_tasks exists
   const HELD = "SELECT h.id FROM asset_versions h WHERE h.asset_id = a.id AND h.held = 1 ORDER BY h.n DESC LIMIT 1";
+  const PULLING = `EXISTS (SELECT 1 FROM computer_tasks t WHERE t.kind = '${SAVE}' AND t.ref = 'pull:' || v.id AND t.state IN ('queued', 'running', 'failed'))`;
   const rows = db()
     .prepare(
       `SELECT a.id AS assetId, v.id AS versionId, v.held, v.mac_path AS placed, a.current_version_id AS current, a.blur_note AS note
        FROM assets a JOIN asset_versions v ON v.id = COALESCE((${HELD}), a.current_version_id)
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND ${assets ? `a.id IN (${assets.map(() => "?").join(", ") || "NULL"})` : `EXISTS (${HELD})`}
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND ${assets ? `a.id IN (${assets.map(() => "?").join(", ") || "NULL"})` : `(EXISTS (${HELD}) OR ${PULLING})`}
        ORDER BY a.created_at, a.id`,
     )
     .all(libraryId, ...(assets ?? [])) as { assetId: string; versionId: string; held: number | null; placed: string | null; current: string; note: string | null }[];
   // Face Blur's own queue (lib/plugin.ts preparing): what it says of each version
   const blurs = new Map(pluginDeviceJobs().flatMap((j) => j.preparing?.(libraryId) ?? []).map((p) => [p.versionId, p]));
-  const { taskFor } = await import("../work/tasks");
   return rows.map((r): Intake => {
     const of = { assetId: r.assetId, versionId: r.versionId };
     if (r.held && !r.placed) {
@@ -243,6 +291,9 @@ export async function intakeOf(libraryId: string, assets?: string[]): Promise<In
     }
     const f = fileBlur(r.versionId);
     if (f?.blur === "yes" && !f.blurredVersionId) {
+      const p = taskFor(SAVE, pullRefOf(r.versionId));
+      if (p?.state === "failed") return { ...of, step: "failed", failed: "copy", error: p.error ?? "" };
+      if (p && (p.state === "queued" || p.state === "running")) return { ...of, step: "held", ...(p.state === "running" ? {} : { waiting: true as const }) };
       const b = blurs.get(r.versionId);
       if (b?.failed) return { ...of, step: "failed", failed: "blur", error: b.error ?? "" };
       if (b?.running) return { ...of, step: "blurring" };

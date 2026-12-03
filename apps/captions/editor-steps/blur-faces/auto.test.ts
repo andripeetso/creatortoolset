@@ -570,4 +570,33 @@ describe("background blurring after upload and deduplicating AI analysis", () =>
     ]);
     expect((db.prepare("SELECT current_version_id AS c FROM assets WHERE id = ?").get(assetId) as { c: string }).c).toBe(blurredV);
   });
+
+  it("never pulls derived_from or proxy-only server versions, and isolates per-row errors in sweep", async () => {
+    await settings({});
+    const { taskFor } = await import("../../api/work/tasks");
+    const db = libraryDb();
+    // 1. Server-only derived_from version must not trigger pullStored
+    const src = await added("mp4");
+    const derived = await added("mp4");
+    db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL WHERE id = ?").run(derived);
+    db.prepare("INSERT INTO derived_from (version_id, source_version_id) VALUES (?, ?)").run(derived, src);
+    expect(await queueVersion(event(derived))).toBe(false);
+    expect(taskFor("library-save", `pull:${derived}`)).toBeUndefined();
+
+    // 2. Proxy-only version (source_key === proxy storage_key) must be skipped by sweep
+    const proxyOnly = await added("mp4");
+    const proxyKey = (db.prepare("SELECT source_key FROM asset_versions WHERE id = ?").get(proxyOnly) as { source_key: string }).source_key;
+    db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL WHERE id = ?").run(proxyOnly);
+    db.prepare("INSERT INTO derivatives (version_id, kind, storage_key) VALUES (?, 'proxy', ?)").run(proxyOnly, proxyKey);
+
+    // 3. Broken blob on one server-only version must not stop sweep from queuing subsequent valid clips
+    const broken = await added("mp4");
+    db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL, source_key = 'libraries/lib_a/v/missing/source', quick = NULL WHERE id = ?").run(broken);
+    const valid = await added("mp4");
+    await resetAuto();
+    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    expect(await sweep()).toBeGreaterThanOrEqual(1);
+    expect(taskFor("library-save", `pull:${proxyOnly}`)).toBeUndefined();
+    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: valid });
+  });
 });

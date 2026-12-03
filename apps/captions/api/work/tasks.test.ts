@@ -97,6 +97,9 @@ describe("computer tasks", () => {
     process.env.CT_LOCAL = "1";
     try {
       expect((await startTask("test-upper", "d", "tiny", null, { word: "mac" })).state).toBe("done");
+      // onComputer tasks write into a named computer's folder, so they still queue for a real device even on This Mac
+      taskKind<null, null>("test-on-computer", { onComputer: true, run: async () => ({ result: null }), apply: () => {} });
+      expect((await startTask("test-on-computer", "local-save", "tiny", null, null)).state).toBe("queued");
     } finally {
       delete process.env.CT_LOCAL;
     }

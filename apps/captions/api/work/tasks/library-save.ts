@@ -68,9 +68,8 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     // a held file goes to the computer that pulls it, and only until its master is there (upload-gate.ts mayPull)
     if (input.held && !(await import("../../library/upload-gate")).mayPull(input.held).ok) return undefined;
     if (input.pull) {
-      const { libraryDb, blobs } = await import("../../library/db");
-      const v = libraryDb().prepare("SELECT source_key FROM asset_versions WHERE id = ?").get(input.pull) as { source_key: string } | undefined;
-      return v && !v.source_key.startsWith("mac:") ? blobs.localCopy(v.source_key) : undefined;
+      const v = (await import("../../library/held")).storedToPull(input.pull);
+      return v ? (await import("../../library/db")).blobs.localCopy(v.key) : undefined;
     }
     return input.staged;
   },

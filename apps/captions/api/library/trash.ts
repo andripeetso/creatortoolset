@@ -6,6 +6,7 @@ import { blobs, libraryDb } from "./db";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { dropMacFrames } from "./on-mac";
 import { assetsCopiesLack, copiesNotice } from "./copies";
+import { dropPulls } from "./held";
 
 /**
  * The library's trash: an asset stays in it until the library's owner empties it (Empty trash), never for its age
@@ -53,9 +54,10 @@ export const showHidden = (assetId: string) =>
 export function setTrashedAt(assetId: string, at: number | null): void {
   // into the trash or back out: no longer only hidden (report.ts, Folders left out)
   libraryDb().prepare("UPDATE assets SET trashed_at = ?, left_hidden_at = NULL, left_hidden_on = NULL, left_trashed_from = NULL WHERE id = ?").run(at, assetId);
-  // a trashed Final's playback copy goes at once (lib/play-copies.ts); a restore pushes it again on its next play
+  // a trashed Final's playback copy and any pending stored-original blur pull go at once
   if (at !== null) {
     const versions = libraryDb().prepare("SELECT id FROM asset_versions WHERE asset_id = ?").all(assetId) as { id: string }[];
+    dropPulls(versions.map((v) => v.id));
     void sweepPlayCopies(versions.map((v) => `library/${v.id}/`)).catch((e) => console.error("[library] playback copies:", e));
   }
 }

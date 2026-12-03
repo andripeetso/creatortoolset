@@ -261,18 +261,22 @@ describe("R10: what the iPhone app's upload does under each stored Upload, Blur 
 });
 
 describe("a phone's file to blur that only the server has", () => {
-  it("is copied to the main computer's Imports, recorded there, and Face Blur is asked; the server's copy stays", async () => {
+  it("is copied to the main computer's Imports, recorded there, and Face Blur is asked; re-pulls only if that copy goes gone", async () => {
     stored("originals");
     const bytes = "phone take to blur on the main computer";
     const sent = await upload("Tiny pull.mp4", bytes, PHONE);
-    expect(sent).toMatchObject({ status: 200, versionId: expect.any(String) });
+    expect(sent).toMatchObject({ status: 200, assetId: expect.any(String), versionId: expect.any(String) });
     const v = sent.versionId!;
+    const assetId = sent.assetId!;
     d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(v);
     const asked: string[] = [];
     onEvent("library.version.blur", (e) => void asked.push(e.versionId));
     const { pullStored } = await import("./held");
     await pullStored(v);
     expect(version(v).quick).toMatch(/^[0-9a-f]{64}$/);
+    // visible in intake while waiting for the computer
+    expect(await intake()).toContainEqual({ assetId, versionId: v, step: "held", waiting: true });
+    expect(await one(assetId)).toEqual({ assetId, versionId: v, step: "held", waiting: true });
     main.online();
     await main.takes();
     const at = path.join(main.imports, "Tiny pull.mp4");
@@ -281,8 +285,82 @@ describe("a phone's file to blur that only the server has", () => {
     expect(asked).toContain(v);
     expect(version(v).source_key).not.toMatch(/^mac:/);
     expect(existsSync(await blobs.localCopy(version(v).source_key))).toBe(true);
-    // asked again (a later event, the start-up sweep): no second copy
+    // asked again while the Mac copy is live: no second copy
     await pullStored(v);
     expect(await main.claim()).toBeUndefined();
+    // if that Mac copy later disappears (state = 'gone'), pullStored re-queues and restores it
+    d.prepare("UPDATE version_places SET state = 'gone' WHERE version_id = ? AND device = ?").run(v, main.id);
+    rmSync(at, { force: true });
+    await pullStored(v);
+    await main.takes();
+    expect(readFileSync(at, "utf8")).toBe(bytes);
+    expect(d.prepare("SELECT path, state FROM version_places WHERE version_id = ? AND device = ?").get(v, main.id)).toEqual({ path: at, state: "verified" });
+  });
+
+  it("never pulls a proxy-only phone upload (would fail size check and dump duplicate proxies into Imports)", async () => {
+    stored("proxies");
+    const proxyProbe = { duration: 3, width: 1280, height: 720, fps: 30, rotation: 0, format: "mov", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" };
+    const proxyBytes = "720p proxy standing in for larger original";
+    const sent = await upload("Proxy only.mp4", proxyBytes, PHONE, { quick: sha(`quick:${proxyBytes}`), proxy: { size: 5000, probe: proxyProbe, sha256: sha(proxyBytes) } });
+    expect(sent).toMatchObject({ status: 200, versionId: expect.any(String) });
+    const v = sent.versionId!;
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(v);
+    const { pullStored } = await import("./held");
+    await pullStored(v);
+    expect(taskFor("library-save", `pull:${v}`)).toBeUndefined();
+    main.online();
+    expect(await main.claim()).toBeUndefined();
+    expect(existsSync(path.join(main.imports, "Proxy only.mp4"))).toBe(false);
+    stored("originals");
+  });
+
+  it("drops pending pulls when kept as filmed or trashed, refuses to serve if already claimed, and supports intake failure + retry", async () => {
+    stored("originals");
+    const { pullStored } = await import("./held");
+    // 1. Kept as filmed cancels queued pull
+    const s1 = await upload("Cancel filmed.mp4", "cancel when kept as filmed", PHONE);
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(s1.versionId!);
+    await pullStored(s1.versionId!);
+    expect(taskFor("library-save", `pull:${s1.versionId}`)).toBeTruthy();
+    expect((await keptAsFilmed(s1.assetId!)).status).toBe(200);
+    expect(taskFor("library-save", `pull:${s1.versionId}`)).toBeUndefined();
+    expect(await intake()).not.toContainEqual(expect.objectContaining({ assetId: s1.assetId }));
+
+    // 2. Trashing cancels queued pull
+    const s2 = await upload("Cancel trash.mp4", "cancel when trashed", PHONE);
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(s2.versionId!);
+    await pullStored(s2.versionId!);
+    expect(taskFor("library-save", `pull:${s2.versionId}`)).toBeTruthy();
+    expect((await app.request(`/api/library/${LIB}/assets/${s2.assetId}`, { method: "DELETE" })).status).toBe(200);
+    expect(taskFor("library-save", `pull:${s2.versionId}`)).toBeUndefined();
+
+    // 3. Failed pull surfaces in intake and recovers via POST .../intake/retry
+    const s3 = await upload("Retry pull.mp4", "retry after failed pull", PHONE);
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(s3.versionId!);
+    await pullStored(s3.versionId!);
+    d.prepare("UPDATE computer_tasks SET state = 'failed', error = 'Disk full' WHERE kind = 'library-save' AND ref = ?").run(`pull:${s3.versionId}`);
+    expect(await one(s3.assetId!)).toEqual({ assetId: s3.assetId, versionId: s3.versionId, step: "failed", failed: "copy", error: "Disk full" });
+    expect((await app.request(`/api/library/${LIB}/assets/${s3.assetId}/intake/retry`, { method: "POST" })).status).toBe(200);
+    expect(taskFor("library-save", `pull:${s3.versionId}`)?.state).toBe("queued");
+    main.online();
+    await main.takes();
+    expect(existsSync(path.join(main.imports, "Retry pull.mp4"))).toBe(true);
+  });
+
+  it("queues onComputer pullStored even when CT_LOCAL=1 (This Mac) instead of running as held_by='server'", async () => {
+    stored("originals");
+    const s = await upload("Local mac pull.mp4", "phone take on local mac server", PHONE);
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(s.versionId!);
+    const { pullStored } = await import("./held");
+    process.env.CT_LOCAL = "1";
+    try {
+      await pullStored(s.versionId!);
+      expect(taskFor("library-save", `pull:${s.versionId}`)?.state).toBe("queued");
+    } finally {
+      delete process.env.CT_LOCAL;
+    }
+    main.online();
+    await main.takes();
+    expect(existsSync(path.join(main.imports, "Local mac pull.mp4"))).toBe(true);
   });
 });

@@ -129,13 +129,15 @@ function takers(t: TaskRow): Device[] {
   return listDevices((d) => d.owner === t.actor && isOnline(d.id) && !off.has(d.id) && works(d, t.kind) && (def?.can?.(d, t) ?? true));
 }
 
-/** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here. */
+/** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here, except tasks that write to a named computer's folder (`onComputer`). */
 export function placeTask(t: Pick<TaskRow, "kind" | "actor" | "workspace"> & Partial<TaskRow>): "server" | "computer" | "wait" {
-  if (serverKind() === "mac") return "server";
+  const def = kinds.get(t.kind);
   const row = { id: 0, ref: "", input: null, state: "queued", attempts: 0, held_by: null, claim_id: null, error: null, line: null, ...t } as TaskRow;
+  if (def?.onComputer) return takers(row).length > 0 ? "computer" : "wait";
+  if (serverKind() === "mac") return "server";
   return mayRunHere({
-    reads: kinds.get(t.kind)?.reads !== false,
-    open: () => !kinds.get(t.kind)?.onComputer && serverWorks(t.workspace, t.actor) && serverWeight(t.actor) > 0,
+    reads: def?.reads !== false,
+    open: () => serverWorks(t.workspace, t.actor) && serverWeight(t.actor) > 0,
     computer: () => takers(row).length > 0,
   });
 }
