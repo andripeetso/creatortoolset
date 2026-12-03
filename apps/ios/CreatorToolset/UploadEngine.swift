@@ -239,6 +239,10 @@ final class UploadEngine: ObservableObject {
                 guard let exported = try await copyOut(assetId, AppFiles.upload(id)) else {
                     return fail(id, "This clip is no longer in Photos")
                 }
+                guard store.item(id) != nil else {
+                    try? FileManager.default.removeItem(at: AppFiles.upload(id))
+                    return
+                }
                 store.update(id) {
                     $0.size = exported.size
                     $0.filename = exported.filename
@@ -253,7 +257,10 @@ final class UploadEngine: ObservableObject {
                 let route = try await route(for: item, api: api)
                 store.update(id) { $0.route = route }
             }
-            guard let fresh = store.item(id) else { return }
+            guard let fresh = store.item(id) else {
+                try? FileManager.default.removeItem(at: AppFiles.upload(id))
+                return
+            }
             item = fresh
             if item.route == .catalog { return await catalogPrepare(id, api) }
             guard store.move(id, to: .sending, { $0.note = nil }) else { return }

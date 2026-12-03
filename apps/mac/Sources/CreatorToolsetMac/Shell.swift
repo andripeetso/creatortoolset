@@ -752,6 +752,7 @@ final class Shell: NSObject, ObservableObject {
         Task {
             await server.stop()
             server.port = port
+            guard runsHere else { return }
             switchTo(server.url)
             startServer()
         }

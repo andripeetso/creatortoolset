@@ -682,7 +682,7 @@ final class Connections: ObservableObject {
     /// `background`: launched straight into the background (an upload finished, a refresh): no line opens until the
     /// app comes forward.
     init(saved: ServerRegistry.Saved = ServerRegistry.read(), live: Bool = true,
-         background: Bool = UIApplication.shared.applicationState == .background) {
+         background: Bool? = nil) {
         self.saved = saved
         #if DEBUG
         let demo = ConnectionDemo.on || PhoneDemo.on
@@ -693,7 +693,7 @@ final class Connections: ObservableObject {
         self.live = live
         #endif
         guard self.live else { return }
-        if background { backgroundAt = Date() }
+        if background ?? (UIApplication.shared.applicationState == .background) { backgroundAt = Date() }
         path.pathUpdateHandler = { [weak self] path in
             let shape = "\(path.status) \(path.availableInterfaces.map(\.name).sorted()) \(path.gateways.map(\.debugDescription).sorted())"
             Task { @MainActor in self?.pathChanged(online: path.status == .satisfied, shape: shape) }

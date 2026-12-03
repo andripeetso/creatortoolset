@@ -676,10 +676,10 @@ extension UploadEngine {
         kick()
     }
 
-    /// The clips the fast route has delivered: has the library fetched them yet? Per server.
+    /// The clips the fast route has delivered: has the library fetched them yet? Per server and workspace.
     func catalogConfirm() async {
         let waiting = store.items.filter { $0.state == .confirming }
-        for items in Dictionary(grouping: waiting, by: \.server).values {
+        for items in Dictionary(grouping: waiting, by: { "\($0.server)\0\($0.workspace ?? "")" }).values {
             guard let api = items.first.flatMap(api(for:)) else { continue }
             do {
                 let statuses = try await CatalogAPI(api: api).statuses(items.compactMap { $0.catalog?.ingestId })

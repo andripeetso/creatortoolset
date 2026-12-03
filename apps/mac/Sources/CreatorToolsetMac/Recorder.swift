@@ -684,6 +684,7 @@ final class Recorder: ObservableObject {
             AppLog.write("recording without the camera: access refused")
             cameraDevice = nil
         }
+        guard stillWanted() else { return }
         SourcePicker.close()
         // the device's panel goes, its session stays: the device keeps sending through the count-in
         if case .device(let id) = source { phone = PhonePreview.handOver(id) }
@@ -695,7 +696,11 @@ final class Recorder: ObservableObject {
             AppLog.write("recording without the microphone: access refused")
             micDevice = nil
         }
-        guard stillWanted() else { return }
+        guard stillWanted() else {
+            phone?.stop()
+            phone = nil
+            return
+        }
         let screen = screen(of: source) ?? screenUnderPointer()
         recorded = appKitRect(of: source)
         showBar(on: screen)
@@ -704,7 +709,11 @@ final class Recorder: ObservableObject {
             CountIn.show(n, over: recorded ?? screen.frame, inside: screen.frame)
             NSSound(named: n == 1 ? "Pop" : "Tink")?.play()   // a beat per number; capture starts after the last one
             try? await Task.sleep(for: .seconds(1))
-            if !stillWanted() { return }   // cancelled during the count-in
+            if !stillWanted() {
+                phone?.stop()
+                phone = nil
+                return
+            }   // cancelled during the count-in
         }
         var made: (capture: Capture?, project: LocalProject?, camera: CameraRecorder?) = (nil, nil, nil)
         do {
@@ -1043,8 +1052,20 @@ final class Recorder: ObservableObject {
     }
 
     private func replace(_ url: URL, with source: URL) throws {
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        try FileManager.default.copyItem(at: source, to: url)
+        if url.standardizedFileURL == source.standardizedFileURL { return }
+        let fm = FileManager.default
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try fm.copyItem(at: source, to: temp)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: temp)
+            } else {
+                try fm.moveItem(at: temp, to: url)
+            }
+        } catch {
+            try? fm.removeItem(at: temp)
+            throw error
+        }
     }
 
     /// The original file to Review, Video Notes or a new guide (a Video Notes clip the guide is made from).

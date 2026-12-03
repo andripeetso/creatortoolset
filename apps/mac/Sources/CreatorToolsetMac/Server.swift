@@ -154,6 +154,10 @@ final class LocalServer: ObservableObject {
     private var stopping = false
     /// The stop in progress: its process is still exiting.
     private var exiting: Task<Void, Never>?
+    /// The start in progress (awaiting exit or clearPort): prevents overlapping start() calls from racing on clearPort().
+    private var startingTask: Task<Void, Never>?
+    /// Pending delayed restart after a crash: cancelled on explicit stop() or start().
+    private var restartTask: Task<Void, Never>?
     private var crashes: [Date] = []
 
     /// This Mac can change it (stop first); saved phone and browser addresses carry it, so it never hops by itself.
@@ -212,8 +216,20 @@ final class LocalServer: ObservableObject {
     }
 
     func start() {
-        if let exiting { Task { await exiting.value; start() }; return }   // the old process still holds the port
-        guard process == nil, let folder = Self.folder else { return }
+        restartTask?.cancel()
+        restartTask = nil
+        if let exiting {
+            guard startingTask == nil else { return }
+            stopping = false
+            startingTask = Task {
+                await exiting.value
+                self.startingTask = nil
+                guard !Task.isCancelled, !self.stopping else { return }
+                self.start()
+            }
+            return
+        }   // the old process still holds the port
+        guard process == nil, startingTask == nil, let folder = Self.folder else { return }
         stopping = false
         if let problem = dataProblem() {
             ServerLog.note(problem)
@@ -221,13 +237,15 @@ final class LocalServer: ObservableObject {
             return
         }
         state = .starting
-        Task {
+        startingTask = Task {
+            defer { self.startingTask = nil }
             if let problem = await clearPort() {
-                guard !stopping else { return }   // stopped during the check: off, not failed
+                guard !Task.isCancelled, !stopping else { return }   // stopped during the check: off, not failed
                 ServerLog.note(problem)
                 state = .failed(problem)
                 return
             }
+            guard !Task.isCancelled, !stopping else { return }
             launch(folder)
         }
     }
@@ -240,6 +258,10 @@ final class LocalServer: ObservableObject {
     /// so the port is free; quitting awaits this too (AppDelegate.applicationShouldTerminate).
     func stop() async {
         stopping = true
+        restartTask?.cancel()
+        restartTask = nil
+        startingTask?.cancel()
+        startingTask = nil
         if let exiting { return await exiting.value }
         guard let p = process else {
             // stopped during the port check or the wait after a crash: nothing starts now, so it is off, not starting
@@ -416,9 +438,11 @@ final class LocalServer: ObservableObject {
             return
         }
         state = .starting
-        Task {
+        restartTask?.cancel()
+        restartTask = Task {
             try? await Task.sleep(for: .seconds(delay))
-            if !stopping { start() }
+            self.restartTask = nil
+            if !Task.isCancelled, !stopping { start() }
         }
     }
 

@@ -126,13 +126,17 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
             effort: opts.effort,
             onText: { chunk in
                 speech.lock.lock()
-                defer { speech.lock.unlock() }
                 speech.text += chunk
-                guard Date().timeIntervalSince(speech.lastSend) >= sendEverySeconds else { return }
-                speech.lastSend = Date()
-                if !send(speech.text) {
+                let due = Date().timeIntervalSince(speech.lastSend) >= sendEverySeconds
+                let text = due ? speech.text : nil
+                if due { speech.lastSend = Date() }
+                speech.lock.unlock()
+                if let text, !send(text) {
+                    speech.lock.lock()
                     speech.stopped = true
-                    speech.run?.cancel()
+                    let active = speech.run
+                    speech.lock.unlock()
+                    active?.cancel()
                 }
             },
             onStep: step,
@@ -143,10 +147,14 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     } catch let error as AcpError {
         throw ClaudeFailure(message: error.message)
     }
-    speech.run = run
-    defer { run.close() }
     let started = Date()
+    speech.lock.lock()
+    speech.run = run
     speech.lastSend = started
+    let alreadyStopped = speech.stopped
+    speech.lock.unlock()
+    defer { run.close() }
+    if alreadyStopped { run.cancel() }
     let alive = Thread {
         while true {
             Thread.sleep(forTimeInterval: min(1, aliveEvery / 2))
@@ -182,7 +190,10 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
         recordAntigravityModels(answer.availableModels)
     }
-    if speech.stopped {
+    speech.lock.lock()
+    let wasStopped = speech.stopped
+    speech.lock.unlock()
+    if wasStopped {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow([:]), stopped: true)
     }
     let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
