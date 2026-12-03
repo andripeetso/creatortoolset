@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Clapperboard, NotebookPen, type LucideIcon } from "lucide-react";
+import { Clapperboard, NotebookPen, Pin, type LucideIcon } from "lucide-react";
 import { canChange, canUse, useMe } from "@/lib/auth";
 import { listEdits, openOf } from "@/lib/editor";
 import { useSessionSummaries } from "@/lib/workshop-summary";
@@ -24,6 +24,43 @@ export interface WorkItem {
   at: number;
   /** Something is running in it now. */
   busy?: boolean;
+  /** Pinned in its tool (e.g. a pinned Workshop session). */
+  pinned?: boolean;
+}
+
+export interface WorkTab {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  items: WorkItem[];
+}
+
+const KIND_LABEL: Record<string, string> = { Workshop: "Workshop", Edit: "Edits" };
+
+/**
+ * The work picker's left-rail tabs: Workshop first, then Pinned (when any exist), then Edits and any other plug-in work
+ * kind. Keeping each kind on its own tab stops frequent edits from crowding out Workshop sessions.
+ */
+export function workTabs(items: WorkItem[]): WorkTab[] {
+  const byKind = new Map<string, WorkItem[]>();
+  for (const w of items) (byKind.get(w.kind) ?? byKind.set(w.kind, []).get(w.kind)!).push(w);
+  const tab = (kind: string): WorkTab => ({ id: `kind:${kind}`, label: KIND_LABEL[kind] ?? kind, icon: byKind.get(kind)![0]!.icon, items: byKind.get(kind)! });
+  const tabs: WorkTab[] = [];
+  if (byKind.has("Workshop")) tabs.push(tab("Workshop"));
+  const pinned = items.filter((w) => w.pinned);
+  if (pinned.length) tabs.push({ id: "pinned", label: "Pinned", icon: Pin, items: pinned });
+  if (byKind.has("Edit")) tabs.push(tab("Edit"));
+  for (const kind of byKind.keys()) if (kind !== "Workshop" && kind !== "Edit") tabs.push(tab(kind));
+  return tabs;
+}
+
+/** The tab that opens first: the currently picked item's kind, else Workshop when present, else the first tab. */
+export function defaultWorkTab(tabs: WorkTab[], picked?: WorkItem): string {
+  if (picked) {
+    const hit = tabs.find((t) => t.id === `kind:${picked.kind}`);
+    if (hit) return hit.id;
+  }
+  return tabs.find((t) => t.id === "kind:Workshop")?.id ?? tabs[0]?.id ?? "";
 }
 
 /** The newest of several lists, newest first; a thing with no name is left out. */
@@ -73,7 +110,7 @@ export function useRecentWork(): WorkItem[] | null {
   return useMemo(() => {
     if (!me || (fetched === null && sessions === null)) return null;
     const workshop = canUse(me, "workshop")
-      ? (sessions ?? []).map((s): WorkItem => ({ key: `session:${s.id}`, kind: "Workshop", icon: NotebookPen, title: s.title, to: `/workshop/sessions/${s.id}`, at: s.updatedAt, ...(s.working ? { busy: true } : {}) }))
+      ? (sessions ?? []).map((s): WorkItem => ({ key: `session:${s.id}`, kind: "Workshop", icon: NotebookPen, title: s.title, to: `/workshop/sessions/${s.id}`, at: s.updatedAt, ...(s.working ? { busy: true } : {}), ...(s.pinned ? { pinned: true } : {}) }))
       : [];
     return recentWork([workshop, fetched ?? []], Infinity);
     // eslint-disable-next-line react-hooks/exhaustive-deps
