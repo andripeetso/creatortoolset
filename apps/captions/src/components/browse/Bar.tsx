@@ -127,22 +127,27 @@ export function ViewSwitch({ view, onChange }: { view: BrowseView; onChange: (v:
   );
 }
 
-/** The top bar's Trash: an icon to the tool's trash. */
 /** Trash in the top bar; with `drop`, cards dragged onto it go to the trash. */
 export function TrashLink({ to, title, drop }: { to: string; title: string; drop?: FolderDrop }) {
   const { over, handlers } = useFolderDrop(drop);
   return (
     <Link
       to={to}
-      title={over ? drop!.label : title}
+      draggable={false}
+      title={title}
       aria-label="Trash"
       {...handlers}
       className={cn(
-        "rounded-md p-2 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200",
+        "relative rounded-md p-2 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200",
         over && "bg-red-500/15 text-red-400 ring-2 ring-red-500/50",
       )}
     >
       <Trash2 className="h-4 w-4" />
+      {over && drop?.label && (
+        <span className="pointer-events-none absolute right-0 top-full z-50 mt-1.5 whitespace-nowrap rounded-md border border-red-500/40 bg-zinc-950/95 px-2 py-1 text-xs font-medium text-red-300 shadow-lg">
+          {drop.label}
+        </span>
+      )}
     </Link>
   );
 }

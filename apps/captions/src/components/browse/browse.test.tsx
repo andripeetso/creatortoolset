@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BrowseBar } from "./Bar";
+import { BrowseBar, TrashLink } from "./Bar";
 import { FolderCard, FolderRow, FolderSidebar, type FolderDrop } from "./Folder";
 import { BrowseList, ListRow, type ListSection } from "./List";
 import { folderOptions, folderPath, shownItems } from "./browse";
@@ -249,5 +249,39 @@ describe("folder tree", () => {
   it("Move to: each folder under its parent, and never a folder into itself or below itself", () => {
     expect(folderOptions(folders).map((f) => `${f.depth}${f.name}`)).toEqual(["0Shoots", "12026", "2March", "0Finals", "0Lost"]);
     expect(folderOptions(folders, "b").map((f) => f.name)).toEqual(["Shoots", "Finals", "Lost"]);
+  });
+});
+
+describe("TrashLink", () => {
+  it("shows a visible label while dragging over, drops all carried ids, and cannot be dragged itself", () => {
+    const onItems = vi.fn();
+    const el = render(<TrashLink to="/review?trash=1" title="Trash" drop={{ type: ITEM, onItems, label: "Move 3 videos to trash" }} />);
+    const link = el.querySelector("a")!;
+    expect(link.getAttribute("draggable")).toBe("false");
+    expect(link.textContent).not.toContain("Move 3 videos to trash");
+    const over = dragEvent("dragover", { [ITEM]: "a,b,c" });
+    act(() => void link.dispatchEvent(over));
+    expect(over.defaultPrevented).toBe(true);
+    expect(link.textContent).toContain("Move 3 videos to trash");
+    act(() => void link.dispatchEvent(dragEvent("drop", { [ITEM]: "a,b,c" })));
+    expect(onItems).toHaveBeenCalledWith(["a", "b", "c"]);
+    expect(link.textContent).not.toContain("Move 3 videos to trash");
+  });
+
+  it("ignores drags when disabled and lets file drops pass through to the page", () => {
+    const onItems = vi.fn();
+    const off = render(<TrashLink to="/review?trash=1" title="Trash" drop={{ type: ITEM, onItems, label: "Move to trash", enabled: false }} />).querySelector("a")!;
+    const blocked = dragEvent("dragover", { [ITEM]: "a" });
+    act(() => void off.dispatchEvent(blocked));
+    expect(blocked.defaultPrevented).toBe(false);
+    act(() => void off.dispatchEvent(dragEvent("drop", { [ITEM]: "a" })));
+    expect(onItems).not.toHaveBeenCalled();
+
+    act(() => root!.unmount());
+    root = undefined;
+    const active = render(<TrashLink to="/review?trash=1" title="Trash" drop={{ type: ITEM, onItems, label: "Move to trash" }} />).querySelector("a")!;
+    const files = dragEvent("dragover", {}, [new File(["x"], "clip.mp4")]);
+    act(() => void active.dispatchEvent(files));
+    expect(files.defaultPrevented).toBe(false);
   });
 });

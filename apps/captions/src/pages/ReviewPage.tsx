@@ -118,6 +118,22 @@ const markFinished = (list: ReviewAsset[], finished: boolean): Parameters<Act> =
   ];
 };
 
+/** Run `run` on every item without failing fast: returns the ones that worked and the errors from the rest. */
+async function settleAll<T>(items: T[], run: (item: T) => Promise<unknown>): Promise<{ ok: T[]; errors: Error[] }> {
+  const settled = await Promise.all(
+    items.map((item) =>
+      run(item).then(
+        () => ({ item, err: null as Error | null }),
+        (e: unknown) => ({ item, err: e instanceof Error ? e : new Error(String(e)) }),
+      ),
+    ),
+  );
+  return {
+    ok: settled.filter((r) => !r.err).map((r) => r.item),
+    errors: settled.filter((r) => r.err).map((r) => r.err!),
+  };
+}
+
 /** dragleave also fires when the pointer moves onto a child: only leaving the element itself counts. */
 const leftFor = (e: React.DragEvent) => !e.currentTarget.contains(e.relatedTarget as Node | null);
 
@@ -282,8 +298,16 @@ export default function ReviewPage() {
     );
   };
 
-  const picked = sel.at === where ? sel.ids : NONE;
+  const shownIds = useMemo(() => new Set((shown ?? []).map((a) => a.id)), [shown]);
+  const picked = useMemo(
+    () => (sel.at === where && sel.ids.size ? new Set([...sel.ids].filter((id) => shownIds.has(id))) : NONE),
+    [sel, where, shownIds],
+  );
   const clearPicks = () => setSel({ at: where, ids: new Set() });
+  const dropPicks = (ids: Iterable<string>) => {
+    const gone = new Set(ids);
+    setSel((s) => ({ ...s, ids: new Set([...s.ids].filter((id) => !gone.has(id))) }));
+  };
   useEffect(() => {
     if (!picked.size) return;
     const esc = (e: KeyboardEvent) => e.key === "Escape" && setSel((s) => ({ ...s, ids: new Set(), anchor: undefined }));
@@ -294,11 +318,12 @@ export default function ReviewPage() {
   /** A modifier click on a card: Shift adds the range from the last pick, ⌘/Ctrl adds or drops this one. */
   const pick = (id: string, range: boolean) => {
     const order = shown?.map((a) => a.id) ?? [];
+    const visible = new Set(order);
     setSel((s) => {
       const cur = s.at === where ? s : { at: where, ids: new Set<string>() };
       const from = cur.anchor ? order.indexOf(cur.anchor) : -1;
       const to = order.indexOf(id);
-      const ids = new Set(cur.ids);
+      const ids = new Set([...cur.ids].filter((x) => visible.has(x)));
       if (range && from >= 0 && to >= 0) {
         for (const x of order.slice(Math.min(from, to), Math.max(from, to) + 1)) ids.add(x);
       } else if (!range && ids.has(id)) ids.delete(id);
@@ -325,24 +350,43 @@ export default function ReviewPage() {
     );
     clearPicks();
   };
-  /** These videos to the trash, after one confirm; ⌘Z restores them all. */
+  /** These videos to the trash, after one confirm; ⌘Z restores the ones that moved. */
   const trashMany = (ids: string[]) => {
+    if (!ids.length) return;
     const one = ids.length === 1 ? (assets ?? []).find((a) => a.id === ids[0]) : undefined;
     void confirmDialog({
       title: one ? `Move “${one.name}” to the trash?` : `Move ${ids.length} videos to the trash?`,
-      body: "They can be restored for 30 days.",
+      body: one ? "It can be restored for 30 days." : "They can be restored for 30 days.",
       ok: "Move to trash",
       danger: true,
       deleting: true,
-    }).then((yes) => {
+    }).then(async (yes) => {
       if (!yes) return;
       const set = new Set(ids);
-      act(Promise.all(ids.map(deleteReviewAsset)), (l) => l.filter((x) => !set.has(x.id)), {
-        what: "moved to trash",
-        n: ids.length,
-        back: () => [Promise.all(ids.map(restoreReviewAsset))],
-      });
-      clearPicks();
+      setError("");
+      setAssets((list) => list && list.filter((x) => !set.has(x.id)));
+      const { ok, errors } = await settleAll(ids, deleteReviewAsset);
+      if (ok.length) dropPicks(ok);
+      await load();
+      if (errors.length) {
+        setError(
+          ok.length
+            ? `Could not move ${errors.length === 1 ? "1 video" : `${errors.length} videos`} to trash: ${errors[0].message}`
+            : errors[0].message,
+        );
+      }
+      if (ok.length) {
+        undoable(
+          "moved to trash",
+          () =>
+            apply(
+              settleAll(ok, restoreReviewAsset).then((r) => {
+                if (r.errors.length) throw r.errors[0];
+              }),
+            ),
+          ok.length,
+        );
+      }
     });
   };
   /** What a card's drag or "Move to" carries: the picked videos when it's one of them. */
@@ -416,16 +460,14 @@ export default function ReviewPage() {
       }}
     >
       <AppBar tool="Review" to={project || trash ? "/review" : undefined} trail={project?.name ?? (trash ? "Trash" : undefined)}>
-          {!project && !trash && (
-            <>
-              <TrashLink
-                to="/review?trash=1"
-                title="Trash"
-                drop={{ enabled: editable, type: DRAG, onItems: trashMany, label: dragId && carried(dragId).length > 1 ? `Move ${carried(dragId).length} videos to trash` : "Move to trash" }}
-              />
-              {editable && <NewFolderButton label="New project" onClick={() => setAdding({ newProject: true })} />}
-            </>
+          {!trash && (
+            <TrashLink
+              to="/review?trash=1"
+              title="Trash"
+              drop={{ enabled: editable, type: DRAG, onItems: trashMany, label: dragId && carried(dragId).length > 1 ? `Move ${carried(dragId).length} videos to trash` : "Move to trash" }}
+            />
           )}
+          {!project && !trash && editable && <NewFolderButton label="New project" onClick={() => setAdding({ newProject: true })} />}
           {project && editable && (
             <ReviewShareButton
               share={project.share}
