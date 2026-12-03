@@ -242,14 +242,14 @@ describe("folder_list with a studio's folder (one list, the computer's id)", () 
         host: "new-studio.local",
         cpus: 12,
         memGb: 32,
-        disks: [{ path: "/Volumes/Share2", name: "Share2", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas.local", share: "media" }],
+        disks: [{ path: "/Volumes/Share2", name: "Share2", freeGb: 100, totalGb: 1000, network: true, fs: "smb", server: "nas.local", share: "media" }],
       },
     });
     keep([
       {
         host: stale.device.id,
         path: "/Volumes/Share/SHOOT",
-        mount: { fs: "smbfs", server: "nas.local", share: "media", sub: "SHOOT" },
+        mount: { fs: "smb", server: "nas.local", share: "media", sub: "SHOOT" },
       },
     ]);
     const askedShare = list({ path: "/Volumes/Share/SHOOT" });

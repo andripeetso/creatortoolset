@@ -1043,12 +1043,15 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     it.len = end - it.rec;
     it.in = Math.round(origIn);
     const src = sources[it.src];
-    if (tlFps && src && Number.isFinite(src.dur) && src.dur > 0 && src.mediaKind !== "image" && !it.freeze) {
-      const rate = ((Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps) / tlFps) * (Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1);
-      if (origIn + origLen * rate <= src.dur + 1e-3) {
+    const dur = typeof src?.dur === "number" && Number.isFinite(src.dur) ? src.dur : 0;
+    if (tlFps && src && dur > 0 && src.mediaKind !== "image" && !it.freeze) {
+      const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+      const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+      const rate = (srcFps / tlFps) * spd;
+      if (origIn + origLen * rate <= dur + 1e-3) {
         const need = (l: number) => Math.ceil(l * rate - 1e-6);
-        if (it.in + need(it.len) > src.dur) it.in = Math.floor(origIn);
-        if (it.in + need(it.len) > src.dur && it.len > Math.floor(origLen)) it.len--;
+        if (it.in + need(it.len) > dur) it.in = Math.floor(origIn);
+        if (it.in + need(it.len) > dur && it.len > Math.floor(origLen)) it.len--;
       }
     }
   }

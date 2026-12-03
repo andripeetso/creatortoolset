@@ -90,7 +90,7 @@ describe("work /:id/ai and /:id/call keepalive streaming", () => {
     const c = client({
       server: "http://example.invalid",
       token,
-      fetch: (u, init) => app.request(String(u).replace("http://example.invalid", ""), init),
+      fetch: async (u, init) => app.request(String(u).replace("http://example.invalid", ""), init),
     });
     expect(await c.post(`work/${jobId}/ai`, { system: "s", user: "u" })).toEqual({ text: "reviewed", provider: "anthropic", mac: false });
   });
