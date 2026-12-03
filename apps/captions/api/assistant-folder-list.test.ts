@@ -33,11 +33,22 @@ const shoot = path.join(dir, "Tiny Acrobatics", "SHOOT");
 mkdirSync(path.join(shoot, "FOOTAGE", "MUSIC"), { recursive: true });
 writeFileSync(path.join(shoot, "FOOTAGE", "MUSIC", "tiny-acrobatics-theme.m4a"), "abc");
 writeFileSync(path.join(shoot, "take1.mp4"), "abc");
-const keep = (folders: { host: string; path: string }[]) => {
+const keep = (folders: { host: string; path: string; reach?: Record<string, { path: string; at: number }>; mount?: { fs: string; server: string; share: string; sub: string } }[]) => {
   mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
   writeFileSync(
     path.join(process.env.DATA_DIR!, "storage", "ana.json"),
-    JSON.stringify({ folders: folders.map((origin, i) => ({ id: `f${i}`, role: "footage", name: path.basename(origin.path), origin, make: false, createdAt: 1, reach: {} })) }),
+    JSON.stringify({
+      folders: folders.map(({ host, path: p, reach, mount }, i) => ({
+        id: `f${i}`,
+        role: "footage",
+        name: path.basename(p),
+        origin: { host, path: p },
+        make: false,
+        createdAt: 1,
+        reach: reach ?? {},
+        ...(mount ? { mount } : {}),
+      })),
+    }),
   );
 };
 
@@ -193,5 +204,77 @@ describe("folder_list with a studio's folder (one list, the computer's id)", () 
       { path: "DCIM", type: "folder" },
       { path: "DCIM/C0001.MP4", type: "file", kind: "video", size: 1200 },
     ]);
+  });
+
+  it("walks on an online Mac that reaches the folder (reach or mounted share) when the folder's origin Mac is offline", async () => {
+    process.env.CT_MODE = "hosted";
+    const { saveReport } = await import("./lib/devices");
+    const stale = pairDevice("ana", "Ana's Old Studio");
+    const live = pairDevice("ana", "Ana's New Studio");
+    const as = { authorization: `Bearer ${live.token}` };
+    const claim = async () => ((await (await post("/api/devices/relay/editor/claim", { kinds: ["folder-list"] }, as)).json()) as { job: DeviceJob | null }).job;
+    expect(await claim()).toBeNull();
+
+    // Case 1: explicit reach on the live Mac (different mount path)
+    keep([
+      {
+        host: stale.device.id,
+        path: "/Volumes/Tiny/SHOOT",
+        reach: { [live.device.id]: { path: "/Volumes/Tiny-1/SHOOT", at: Date.now() } },
+      },
+    ]);
+    const askedReach = list({ path: "/Volumes/Tiny/SHOOT/FOOTAGE" });
+    let job: DeviceJob | null = null;
+    for (let i = 0; i < 50 && !job; i++) {
+      job = await claim();
+      if (!job) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Tiny-1/SHOOT/FOOTAGE", disk: "" } });
+    await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "clip.mp4", size: 10 }], deeper: 0 }, as);
+    expect(((await (await askedReach).json()) as { entries: unknown[] }).entries).toEqual([{ path: "clip.mp4", type: "file", kind: "video", size: 10 }]);
+
+    // Case 2: network share mounted on the live Mac (withMounts), no explicit reach entry
+    saveReport(live.device.id, {
+      drivers: [],
+      homes: [],
+      at: Date.now(),
+      machine: {
+        host: "new-studio.local",
+        cpus: 12,
+        memGb: 32,
+        disks: [{ path: "/Volumes/Share2", name: "Share2", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas.local", share: "media" }],
+      },
+    });
+    keep([
+      {
+        host: stale.device.id,
+        path: "/Volumes/Share/SHOOT",
+        mount: { fs: "smbfs", server: "nas.local", share: "media", sub: "SHOOT" },
+      },
+    ]);
+    const askedShare = list({ path: "/Volumes/Share/SHOOT" });
+    job = null;
+    for (let i = 0; i < 50 && !job; i++) {
+      job = await claim();
+      if (!job) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Share2/SHOOT", disk: "1" } });
+    await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "take.mp4", size: 20 }], deeper: 0 }, as);
+    expect(((await (await askedShare).json()) as { entries: unknown[] }).entries).toEqual([{ path: "take.mp4", type: "file", kind: "video", size: 20 }]);
+
+    // Case 3: duplicate workspace entries for the same path — offline Mac listed first, online Mac listed second
+    keep([
+      { host: stale.device.id, path: "/Volumes/Tiny/SHOOT" },
+      { host: live.device.id, path: "/Volumes/Tiny/SHOOT" },
+    ]);
+    const askedDup = list({ path: "/Volumes/Tiny/SHOOT/FOOTAGE" });
+    job = null;
+    for (let i = 0; i < 50 && !job; i++) {
+      job = await claim();
+      if (!job) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(job).toMatchObject({ kind: "folder-list", options: { path: "/Volumes/Tiny/SHOOT/FOOTAGE" } });
+    await post(`/api/devices/relay/job/folder-list/${job!.id}`, { entries: [{ path: "ok.mp4", size: 5 }], deeper: 0 }, as);
+    expect((await askedDup).status).toBe(200);
   });
 });

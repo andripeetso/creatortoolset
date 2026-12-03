@@ -30,7 +30,8 @@ import { inProjectOf, projectOf } from "./lib/project-of";
 import { readFile } from "node:fs/promises";
 import { deviceOf, isOnline, isThisMachine, listDevices } from "./lib/devices";
 import { storageOf } from "./devices-storage";
-import { FOLDER_LIST, folderHere, knownDurations, listing, walkFolder, walkOnMac } from "./lib/folder-list";
+import { FOLDER_LIST, folderHere, knownDurations, listing, noMacFor, walkFolder, walkOnMac } from "./lib/folder-list";
+import { withMounts } from "./lib/storage";
 import { watchAllowed } from "./library/watch";
 import { clipsHere, librariesHere, libraryChanged, libraryRole } from "./library/access";
 import { libraryDb } from "./library/db";
@@ -2372,10 +2373,38 @@ assistantApp.post("/folder-list", async (c) => {
   const turn = jobTurn(c.req.header("authorization"));
   const ws = await workspaceOfTurn(u.username, turn);
   const inWs = ws ? await inProjectOf(u, ws) : await inCurrentWorkspace(u);
-  const allStorage = (await storageOf(u.username)).folders;
+  const devices = listDevices((d) => d.owner === u.username);
+  const allStorage = withMounts(
+    (await storageOf(u.username)).folders,
+    devices.map((d) => ({ id: d.id, disks: d.report?.machine?.disks })),
+  );
   const kept = allStorage.filter((f) => folderIn(f, inWs));
   const gave = turn ? chatGave(u.username, turn) : null;
-  const own = kept.find((f) => within(asked, full(f.origin.path)));
+  const relOf = (p: string, base: string): string | null => {
+    if (p === base) return "";
+    const pre = base.endsWith("/") ? base : `${base}/`;
+    return p.startsWith(pre) ? p.slice(pre.length) : null;
+  };
+  const joinPath = (base: string, rel: string) => (rel ? `${base.replace(/\/+$/, "")}/${rel}` : base);
+  const rankOf = (h: string): { host?: string; rank: number } => {
+    if (h === THIS_COMPUTER || isThisMachine(h)) return { host: h, rank: here ? 0 : 3 };
+    // a plug-in's folder may name its computer in its own words: then any Mac of theirs that is on walks it
+    if (!deviceOf(h)) return { host: undefined, rank: 2 };
+    return { host: h, rank: noMacFor(u.username, h) === null ? 1 : 3 };
+  };
+  const picks: { host?: string; path: string; drive: boolean; rank: number }[] = [];
+  for (const f of kept) {
+    const roots = [{ host: f.origin.host, path: full(f.origin.path) }, ...Object.entries(f.reach).map(([host, r]) => ({ host, path: full(r.path) }))];
+    const hit = roots.find((r) => within(asked, r.path));
+    if (!hit) continue;
+    const rel = relOf(asked, hit.path)!;
+    for (const r of roots) {
+      const { host, rank } = rankOf(r.host);
+      picks.push({ host, path: joinPath(r.path, rel), drive: rel === "", rank });
+    }
+  }
+  picks.sort((a, b) => a.rank - b.rank);
+  const own = picks[0];
   // Connected external drives (/Volumes/...) on online Macs that hold no workspace Storage folder: allowed once this
   // workspace has Settings → Folders (e.g. a camera card plugged in for ingest), never before setup or across workspaces.
   const openDisk = kept.length ? openVolumes(u.username, allStorage).find((v) => within(asked, full(v.path))) : undefined;
@@ -2391,19 +2420,19 @@ assistantApp.post("/folder-list", async (c) => {
       400,
     );
   }
+  const walkPath = own?.path ?? asked;
   // a workspace's own Storage folder or mounted external drive may be a drive's own top folder; nothing else may
-  const drive = (!!own && full(own.origin.path) === asked) || (!!openDisk && full(openDisk.path) === asked);
-  // a plug-in's folder may name its computer in its own words: then any Mac of theirs that is on walks it
-  const host = own && (own.origin.host === THIS_COMPUTER || isThisMachine(own.origin.host) || deviceOf(own.origin.host)) ? own.origin.host : openDisk?.deviceId;
+  const drive = (own?.drive ?? false) || (!!openDisk && full(openDisk.path) === asked);
+  const host = own ? own.host : openDisk?.deviceId;
   try {
     if (here && (!host || host === THIS_COMPUTER || isThisMachine(host))) {
-      const f = await folderHere(asked, drive);
+      const f = await folderHere(walkPath, drive);
       if ("error" in f) return c.json({ error: f.error }, 400);
       const walk = await walkFolder(f.real, depth);
       return c.json(listing(f.real, walk, match, knownDurations(f.real, walk), newest));
     }
     if (host === THIS_COMPUTER) return c.json({ error: "That folder is on the computer this server runs on, which may not read it for this account." }, 400);
-    return c.json(listing(asked, await walkOnMac(u.username, asked, depth, drive, host), match, {}, newest));
+    return c.json(listing(walkPath, await walkOnMac(u.username, walkPath, depth, drive, host), match, {}, newest));
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
   }
