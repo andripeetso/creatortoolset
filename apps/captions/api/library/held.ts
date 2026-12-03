@@ -59,6 +59,55 @@ export async function pullHeld(versionId: string): Promise<void> {
 }
 
 /**
+ * A file to blur that only this server has (a phone's or a browser's upload, kept in the library's store): its copy goes
+ * to the main computer's Imports as a held file's does, so Face Blur can cover it there (storedLanded). Asked once; a
+ * failed copy is asked again on the next event or start. Never moves or deletes the server's copy.
+ */
+export async function pullStored(versionId: string): Promise<void> {
+  const v = db()
+    .prepare(
+      `SELECT a.library_id AS lib, l.workspace_id AS home, v.source_key AS key, v.quick FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id
+       WHERE v.id = ? AND v.source_key NOT LIKE 'mac:%' AND a.trashed_at IS NULL`,
+    )
+    .get(versionId) as { lib: string; home: string; key: string; quick: string | null } | undefined;
+  const owner = v && accountOf(v.home);
+  if (!v || !owner) return;
+  const { startTask, taskFor } = await import("../work/tasks");
+  const ref = `pull:${versionId}`;
+  const was = taskFor(SAVE, ref);
+  if (was && was.state !== "failed") return;
+  // the computer's watcher finds the copy in Imports by this (on-mac.ts), so it is this clip there, never a new one
+  if (!v.quick) {
+    const { quickPrint } = await import("../work/files");
+    const quick = await quickPrint(await blobs.localCopy(v.key));
+    if (quick) db().prepare("UPDATE asset_versions SET quick = ? WHERE id = ? AND quick IS NULL").run(quick, versionId);
+  }
+  const { downloadName, foldersFor } = await import("./routes");
+  const folders = await foldersFor(owner, v.lib, "media");
+  if (!Object.keys(folders).length) return;
+  const { libraryWorkspace } = await import("../work/server-work");
+  await startTask(SAVE, ref, owner, libraryWorkspace(v.lib), { lib: v.lib, filename: finalsDirName(downloadName(versionId)), staged: "", folders, footage: true, sources: [], pull: versionId });
+}
+
+/** The main computer has a copy of stored version `versionId` (pullStored): it is the clip there too, and Face Blur is asked. */
+export async function storedLanded(versionId: string, device: string, folder: string, x: { path: string; size: number; quick: string }): Promise<void> {
+  const d = db();
+  const v = d.prepare("SELECT v.bytes, a.library_id AS lib, a.created_by AS by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as
+    | { bytes: number; lib: string; by: string }
+    | undefined;
+  if (!v) return;
+  if (x.size !== v.bytes) throw new Error("Not the file this save was given");
+  const now = Date.now();
+  d.prepare(
+    `INSERT OR REPLACE INTO version_places (version_id, device, folder_id, path, bytes, quick, confirmed_at, checked_at, verified_at, state, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', 'scan')`,
+  ).run(versionId, device, folder, x.path, x.size, x.quick, now, now, now);
+  const f = fileBlur(versionId);
+  if (f?.blur === "yes" && !f.blurredVersionId) emitEvent("library.version.blur", { libraryId: v.lib, versionId, owner: v.by });
+  libraryChanged(v.lib);
+}
+
+/**
  * The main computer has the held file (its library save came back): `x` is where it is there, as that computer read it.
  * That copy is the master from here on: the version takes its place, and only now is the file processed, as any file
  * indexed there (Face Blur is asked; one with nothing to blur is settled at once). A hold that ended meanwhile takes nothing.

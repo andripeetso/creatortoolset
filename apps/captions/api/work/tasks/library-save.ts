@@ -42,6 +42,8 @@ export interface LibrarySaveInput {
   after?: SaveAfter;
   /** the version this is the held file of (library/held.ts): `staged` is that file, kept after the computer has it */
   held?: string;
+  /** the version whose stored original this copies to the main computer for its blur (library/held.ts pullStored); `staged` unused */
+  pull?: string;
 }
 
 interface Saved {
@@ -58,13 +60,18 @@ interface Saved {
 taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
   onComputer: true,
   // a held file waits for the main computer as long as it takes: nothing of it goes for its age
-  ttlMs: (t) => (t.input.held ? undefined : WAIT_DAYS * 86_400_000),
+  ttlMs: (t) => (t.input.held || t.input.pull ? undefined : WAIT_DAYS * 86_400_000),
   can: (d, t) => !!t.input.folders[d.id],
   async serve(t, name) {
     const input = t.input as LibrarySaveInput;
     if (name !== "file") return undefined;
     // a held file goes to the computer that pulls it, and only until its master is there (upload-gate.ts mayPull)
     if (input.held && !(await import("../../library/upload-gate")).mayPull(input.held).ok) return undefined;
+    if (input.pull) {
+      const { libraryDb, blobs } = await import("../../library/db");
+      const v = libraryDb().prepare("SELECT source_key FROM asset_versions WHERE id = ?").get(input.pull) as { source_key: string } | undefined;
+      return v && !v.source_key.startsWith("mac:") ? blobs.localCopy(v.source_key) : undefined;
+    }
     return input.staged;
   },
   async run(input, ctx) {
@@ -111,6 +118,8 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     if (!folder || r.folder !== folder.id) throw new Error("Not the folder this save was given");
     // a held file: its version is there already and takes this place; the server's copy stays until it is blurred or decided
     if (t.input.held) return (await import("../../library/held")).heldLanded(t.input.held, device, folder.id, x);
+    // the library's own stored file: its copy is now on that computer too; the server's stays where it is
+    if (t.input.pull) return (await import("../../library/held")).storedLanded(t.input.pull, device, folder.id, x);
     const d = libraryDb();
     const collectionId = t.input.sound ? soundFolder(d, t.input.lib, t.input.sound, t.actor) : undefined;
     const done = await indexOnMac(t.input.lib, t.actor, { ...x, device, folder: folder.id, ...(collectionId ? { collectionId } : {}), ...(t.input.blur ? { blur: t.input.blur } : {}), ...(t.input.blurredOf ? { blurredOf: t.input.blurredOf } : {}) });
@@ -123,8 +132,8 @@ taskKind<LibrarySaveInput, Saved>(LIBRARY_SAVE_TASK, {
     const { workEnded } = await import("../../assistant");
     workEnded(t.actor, `library-save:${t.ref}`, { status: "done", detail: "Saved", ...(asset ? { href: `/library?library=${t.input.lib}&asset=${asset}` } : {}) });
   },
-  // a held file is never dropped: it stays held, and its clip says why it was not copied (GET /api/library/:id/intake)
-  failed: (t, error) => (t.input.held ? undefined : void dropped(t, error).catch((e: unknown) => console.warn("[library-save] not told:", e instanceof Error ? e.message : e))),
+  // a held or stored file is never dropped (pullStored asks again): a held one stays held, and its clip says why it was not copied (GET /api/library/:id/intake)
+  failed: (t, error) => (t.input.held || t.input.pull ? undefined : void dropped(t, error).catch((e: unknown) => console.warn("[library-save] not told:", e instanceof Error ? e.message : e))),
 });
 
 /** What the save was for, once the file is there: its Finals piece, a sound effect's tags, the voice's edit. */

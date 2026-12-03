@@ -119,7 +119,7 @@ describe("local-first ratchets", () => {
     // a file held for its blur (library/held.ts) goes when its clip is blurred, decided or deleted, never for its age:
     // no time is compared there, and its wait for the main computer has no end (held.test.ts runs it a year on)
     expect(readFileSync(path.join(repo, "apps/captions/api/library/held.ts"), "utf8")).not.toMatch(/created_at\s*[<>]|Date\.now\(\)\s*-|_DAYS|expires/);
-    expect(readFileSync(path.join(repo, "apps/captions/api/work/tasks/library-save.ts"), "utf8")).toMatch(/ttlMs: \(t\) => \(t\.input\.held \? undefined :/);
+    expect(readFileSync(path.join(repo, "apps/captions/api/work/tasks/library-save.ts"), "utf8")).toMatch(/ttlMs: \(t\) => \(t\.input\.held \|\| t\.input\.pull \? undefined :/);
   });
 
   it("T7: setup never opens by itself: openSetupAt is called only from a press", () => {

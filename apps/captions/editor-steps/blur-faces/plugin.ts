@@ -19,7 +19,7 @@ import { currentWorkspaceId } from "../../api/lib/workspace-scope";
 import type { SessionUser } from "../../api/users";
 import { BLUR_SQL, fileBlur, libraryDb } from "../../api/library/db";
 import { followUpload } from "../../api/library/derived";
-import { settleHeld } from "../../api/library/held";
+import { pullStored, settleHeld } from "../../api/library/held";
 import { importTarget } from "../../contracts/storage";
 import { writeJsonAtomic } from "../../api/library/media/run";
 import { libraryAccount } from "../../api/library/routes";
@@ -333,7 +333,11 @@ export async function queueVersion(ev: { libraryId: string; versionId: string; o
     .get(e.versionId) as { kind: string; title: string } | undefined;
   if (!a || (a.kind !== "video" && a.kind !== "image")) return false;
   const at = placeOnMac(e.versionId, e.owner);
-  if (!at) return false;
+  // only the server has it (a phone's or a browser's upload): copied to the main computer first, then queued as it lands
+  if (!at) {
+    await pullStored(e.versionId);
+    return false;
+  }
   if (db.prepare("SELECT 1 FROM derived_from WHERE version_id = ?").get(e.versionId)) return false;
   const out = (await importsOn(e.owner, e.libraryId, at.device)) ?? path.join(path.dirname(at.path), "Blurred");
   if (jobs().jobs[e.versionId]) return false; // queued meanwhile, by the other event
@@ -557,7 +561,7 @@ export async function sweep(): Promise<number> {
     .prepare(
       `SELECT v.id, a.library_id, a.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
         WHERE a.trashed_at IS NULL AND a.kind IN ('video', 'image') AND v.blurred_of IS NULL AND ${BLUR_SQL} = 'yes'
-          AND (COALESCE(v.mac_device, v.from_device) IS NOT NULL
+          AND (COALESCE(v.mac_device, v.from_device) IS NOT NULL OR v.source_key NOT LIKE 'mac:%'
             OR EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.kind = 'original' AND p.state <> 'gone'))`,
     )
     .all() as { id: string; library_id: string; created_by: string }[];

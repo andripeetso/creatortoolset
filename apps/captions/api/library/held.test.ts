@@ -259,3 +259,30 @@ describe("R10: what the iPhone app's upload does under each stored Upload, Blur 
     expect((await mayServe({ id: LIB, versionId: sent.versionId! }, "proxy")).ok).toBe(value === "proxies" || value === "all");
   });
 });
+
+describe("a phone's file to blur that only the server has", () => {
+  it("is copied to the main computer's Imports, recorded there, and Face Blur is asked; the server's copy stays", async () => {
+    stored("originals");
+    const bytes = "phone take to blur on the main computer";
+    const sent = await upload("Tiny pull.mp4", bytes, PHONE);
+    expect(sent).toMatchObject({ status: 200, versionId: expect.any(String) });
+    const v = sent.versionId!;
+    d.prepare("UPDATE assets SET blur = 'yes' WHERE current_version_id = ?").run(v);
+    const asked: string[] = [];
+    onEvent("library.version.blur", (e) => void asked.push(e.versionId));
+    const { pullStored } = await import("./held");
+    await pullStored(v);
+    expect(version(v).quick).toMatch(/^[0-9a-f]{64}$/);
+    main.online();
+    await main.takes();
+    const at = path.join(main.imports, "Tiny pull.mp4");
+    expect(readFileSync(at, "utf8")).toBe(bytes);
+    expect(d.prepare("SELECT path, state FROM version_places WHERE version_id = ? AND device = ?").get(v, main.id)).toEqual({ path: at, state: "verified" });
+    expect(asked).toContain(v);
+    expect(version(v).source_key).not.toMatch(/^mac:/);
+    expect(existsSync(await blobs.localCopy(version(v).source_key))).toBe(true);
+    // asked again (a later event, the start-up sweep): no second copy
+    await pullStored(v);
+    expect(await main.claim()).toBeUndefined();
+  });
+});
