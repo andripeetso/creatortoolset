@@ -114,6 +114,7 @@ struct ActivityPanel: View {
     @ObservedObject private var recorder: Recorder
     @ObservedObject private var quick = RecordShortcut.shared
     @ObservedObject private var dictation = Dictation.shared
+    @Environment(\.openWindow) private var openWindow
     let checkForUpdates: () -> Void
 
     init(shell: Shell, checkForUpdates: @escaping () -> Void) {
@@ -148,8 +149,11 @@ struct ActivityPanel: View {
                          shortcut: dictation.earlierAppOpen ? nil : dictation.talkKeyText) { dictation.toggle() }
                 .disabled(dictation.phase == .transcribing)
             PanelMoreRow { MoreMenu(shell: shell, checkForUpdates: checkForUpdates) }
+            Divider().padding(.horizontal, 14).padding(.vertical, 5)
+            PanelMenuRow(title: "Quit Creator Toolset") { NSApp.terminate(nil) }
         }
         .onAppear {
+            shell.openWindowID = { openWindow(id: $0) }
             dictation.refreshSecureInput()
             Task { await shell.refresh() }
         }
@@ -325,8 +329,6 @@ private struct MoreMenu: View {
             Button("Open server log") { shell.openServerLog() }
         }
         UpdateMenuItem(check: checkForUpdates)
-        Divider()
-        Button("Quit Creator Toolset") { NSApp.terminate(nil) }
     }
 }
 

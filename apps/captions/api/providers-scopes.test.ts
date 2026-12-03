@@ -243,6 +243,44 @@ describe("saving settings: the device must exist and belong to the scope", () =>
     expect(r.status).toBe(200);
     expect(ownSettings("jordan")).toBeNull();
   });
+
+  it("allows turning off the only provider and removing all providers", async () => {
+    const { saveLimits } = await import("./lib/limits");
+    saveLimits(jordan.device.id, {
+      identities: [
+        { driver: "claude", home: "/Users/jordan/.claude", isDefault: true, label: "default", state: "ok", windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 84 }] },
+      ],
+    });
+    as({ username: "jordan", role: "team" });
+    const onBody = {
+      instances: [{ id: "claude_jordan", driver: "claude", name: "Claude Code", enabled: true, device: jordan.device.id }],
+      default: { instance: "claude_jordan", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: {},
+    };
+    const rOn = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(onBody) });
+    expect(rOn.status).toBe(200);
+    expect(((await rOn.json()) as { limits: unknown[] }).limits).toHaveLength(1);
+
+    // Turning off the only provider succeeds, stops routing to it, and hides its plan limits
+    const offBody = { ...onBody, instances: [{ ...onBody.instances[0]!, enabled: false }] };
+    const rOff = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(offBody) });
+    expect(rOff.status).toBe(200);
+    const vOff = (await rOff.json()) as { own: ProviderSettings; using: string; limits: unknown[] };
+    expect(vOff.own.instances[0]?.enabled).toBe(false);
+    expect(vOff.using).toBe("none");
+    expect(vOff.limits).toHaveLength(0);
+    expect(aiFor({ username: "jordan", role: "team" }, "analyzer", "Content Analyzer").off).toMatch(/No AI for your account/);
+
+    // Removing the last provider succeeds and clears Default/jobs
+    const emptyBody = { instances: [], default: { instance: "", model: "", effort: "xhigh" }, jobs: {} };
+    const rEmpty = await app.request("/api/providers/own", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(emptyBody) });
+    expect(rEmpty.status).toBe(200);
+    const vEmpty = (await rEmpty.json()) as { own: ProviderSettings; using: string; limits: unknown[] };
+    expect(vEmpty.own.instances).toEqual([]);
+    expect(vEmpty.own.default.instance).toBe("");
+    expect(vEmpty.using).toBe("none");
+    expect(vEmpty.limits).toHaveLength(0);
+  });
 });
 
 describe("the check: admins any scope, others their own", () => {

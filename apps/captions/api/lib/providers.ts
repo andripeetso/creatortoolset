@@ -384,7 +384,12 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
       ...parseExtras(i, i.driver as Driver, name),
     });
   }
-  if (!instances.some((i) => i.enabled && runs(i.driver))) throw new Error("Turn on at least one AI that a computer can run");
+  if (instances.some((i) => i.enabled) && !instances.some((i) => i.enabled && runs(i.driver))) throw new Error("Turn on at least one AI that a computer can run");
+  if (instances.length === 0) {
+    const rawDef = b.default && typeof b.default === "object" ? (b.default as Record<string, unknown>) : {};
+    const effort = isEffort(rawDef.effort) ? rawDef.effort : DEFAULT_SETTINGS.default.effort;
+    return { instances: [], default: { instance: "", model: "", effort }, jobs: {} };
+  }
   const def = parseSelection(b.default, instances, "Default");
   const jobsRaw = b.jobs && typeof b.jobs === "object" ? (b.jobs as Record<string, unknown>) : {};
   const jobs: ProviderSettings["jobs"] = {};

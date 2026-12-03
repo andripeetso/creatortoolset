@@ -5,62 +5,93 @@ import SwiftUI
 import WebKit
 
 @main
-struct CreatorToolsetMacApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var shell: Shell
+enum CreatorToolsetMacEntry {
+    static func main() {
+        if #available(macOS 15.0, *) {
+            CreatorToolsetMacApp15.main()
+        } else {
+            CreatorToolsetMacApp.main()
+        }
+    }
+}
+
+/// Shared launch state for both the macOS 15+ App (which suppresses the main window natively on quiet relaunches)
+/// and the macOS 14 fallback App.
+@MainActor
+private final class LaunchBootstrap {
+    let shell: Shell
     /// Sparkle: reads the appcast at FEED_URL every hour and installs what it finds (Info.plist keys from
     /// build-app.sh). A build without a feed (`swift run`) starts no updater.
-    private let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
-                                     userDriver: UpdateDriver(hostBundle: .main, delegate: nil),
-                                     delegate: UpdateWhenIdle.shared)
+    let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
+                             userDriver: UpdateDriver(hostBundle: .main, delegate: nil),
+                             delegate: UpdateWhenIdle.shared)
+    let quietLaunch: Bool
 
     init() {
+        let defaults = UserDefaults.standard
+        let quietAt = defaults.object(forKey: UpdateWhenIdle.quietRelaunchKey) as? Date
+        defaults.removeObject(forKey: UpdateWhenIdle.quietRelaunchKey)
+        let quiet = isQuietRelaunch(at: quietAt, now: Date())
+        quietLaunch = quiet
+        AppDelegate.quietLaunch = quiet
         let shell = Shell()
-        _shell = StateObject(wrappedValue: shell)
+        self.shell = shell
         AppDelegate.shell = shell   // links arrive at the delegate, also while the window is closed
         watchForUpdates(updater)
+    }
+}
+
+@available(macOS 15.0, *)
+struct CreatorToolsetMacApp15: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var shell: Shell
+    private let updater: SPUUpdater
+    private let quietLaunch: Bool
+
+    init() {
+        let boot = LaunchBootstrap()
+        _shell = StateObject(wrappedValue: boot.shell)
+        updater = boot.updater
+        quietLaunch = boot.quietLaunch
     }
 
     var body: some Scene {
         Window("Creator Toolset", id: "main") {
             WebWindow(shell: shell)
         }
-        // first open: most of the screen (the 960×640 minimum squeezed every page)
-        .defaultSize(roomyWindowFrame(screen: NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)).size)
-        .windowStyle(.hiddenTitleBar)
-        .commands {
-            CommandGroup(after: .appInfo) {
-                UpdateMenuItem { updater.checkForUpdates() }
-            }
-            // the one Settings: the server's own (This Mac is a section there, and in the Servers menu)
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { shell.openSettings() }.keyboardShortcut(",", modifiers: .command)
-            }
-            CommandMenu("Record") {
-                if Recorder.available {
-                    // its shortcut is global and the user's own (RecordShortcut.swift), shown in Recording Shortcut
-                    Button("New Recording…") { shell.recorder.openToolbar() }
-                    Button("Stop Recording") { shell.recorder.stop() }.keyboardShortcut(".", modifiers: [.command, .option])
-                    Divider()
-                    Button("All Recordings") { shell.showWindow(href: "/record") }
-                    RecordingMenu(recorder: shell.recorder)
-                } else {
-                    Text("Screen recording needs macOS 15")
-                }
-            }
-            CommandMenu("Servers") {
-                ServersMenu(shell: shell)
-            }
-            CommandMenu("Go") {
-                AppToolItems(shell: shell)
-                Divider()
-                Button("Back") { shell.webView.goBack() }.keyboardShortcut("[", modifiers: .command)
-                Button("Forward") { shell.webView.goForward() }.keyboardShortcut("]", modifiers: .command)
-                Button("Reload") { shell.webView.reload() }.keyboardShortcut("r", modifiers: .command)
-                PluginMenuItems(shell: shell)
-            }
-        }
+        .mainWindowChrome(shell: shell, updater: updater)
+        .defaultLaunchBehavior(quietLaunch ? .suppressed : .presented)
 
+        SecondaryScenes(shell: shell, updater: updater)
+    }
+}
+
+struct CreatorToolsetMacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var shell: Shell
+    private let updater: SPUUpdater
+
+    init() {
+        let boot = LaunchBootstrap()
+        _shell = StateObject(wrappedValue: boot.shell)
+        updater = boot.updater
+    }
+
+    var body: some Scene {
+        Window("Creator Toolset", id: "main") {
+            WebWindow(shell: shell)
+        }
+        .mainWindowChrome(shell: shell, updater: updater)
+
+        SecondaryScenes(shell: shell, updater: updater)
+    }
+}
+
+private struct SecondaryScenes: Scene {
+    @ObservedObject var shell: Shell
+    let updater: SPUUpdater
+
+    var body: some Scene {
         Window("This Mac", id: "this-mac") {
             ThisMacView(shell: shell)
         }
@@ -80,6 +111,46 @@ struct CreatorToolsetMacApp: App {
     }
 }
 
+private extension Scene {
+    func mainWindowChrome(shell: Shell, updater: SPUUpdater) -> some Scene {
+        // first open: most of the screen (the 960×640 minimum squeezed every page)
+        defaultSize(roomyWindowFrame(screen: NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)).size)
+            .windowStyle(.hiddenTitleBar)
+            .commands {
+                CommandGroup(after: .appInfo) {
+                    UpdateMenuItem { updater.checkForUpdates() }
+                }
+                // the one Settings: the server's own (This Mac is a section there, and in the Servers menu)
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { shell.openSettings() }.keyboardShortcut(",", modifiers: .command)
+                }
+                CommandMenu("Record") {
+                    if Recorder.available {
+                        // its shortcut is global and the user's own (RecordShortcut.swift), shown in Recording Shortcut
+                        Button("New Recording…") { shell.recorder.openToolbar() }
+                        Button("Stop Recording") { shell.recorder.stop() }.keyboardShortcut(".", modifiers: [.command, .option])
+                        Divider()
+                        Button("All Recordings") { shell.showWindow(href: "/record") }
+                        RecordingMenu(recorder: shell.recorder)
+                    } else {
+                        Text("Screen recording needs macOS 15")
+                    }
+                }
+                CommandMenu("Servers") {
+                    ServersMenu(shell: shell)
+                }
+                CommandMenu("Go") {
+                    AppToolItems(shell: shell)
+                    Divider()
+                    Button("Back") { shell.webView.goBack() }.keyboardShortcut("[", modifiers: .command)
+                    Button("Forward") { shell.webView.goForward() }.keyboardShortcut("]", modifiers: .command)
+                    Button("Reload") { shell.webView.reload() }.keyboardShortcut("r", modifiers: .command)
+                    PluginMenuItems(shell: shell)
+                }
+            }
+    }
+}
+
 /// Sparkle installs a downloaded update when the app quits, and this app lives in the menu bar and never quits, so
 /// updates waited forever (a build two days old while newer ones shipped). Instead: install and relaunch while the
 /// person is away (`updateMayInstall`), with no AI job on this Mac and no recording; when they press Restart to Update
@@ -88,9 +159,11 @@ final class UpdateWhenIdle: NSObject, ObservableObject, SPUUpdaterDelegate {
     static let shared = UpdateWhenIdle()
     /// The quiet update found its idle moment itself: no question then.
     private var quiet = false
-    /// When this process started, and the default where a relaunch onto an update writes its time (`chainsUpdate`).
+    /// When this process started, and the defaults where a relaunch onto an update writes its time (`chainsUpdate`)
+    /// and whether the relaunched app should stay quietly in the menu bar (`relaunchesQuietly`).
     private let launched = Date()
     static let relaunchKey = "updateRelaunchedAt"
+    static let quietRelaunchKey = "updateQuietRelaunchAt"
 
     /// The downloaded update: its version, whether its release is marked critical (release.sh CRITICAL=1), since when
     /// it waits, and whether Restart to Update was pressed and now waits for what's running (Update When Done).
@@ -175,10 +248,20 @@ final class UpdateWhenIdle: NSObject, ObservableObject, SPUUpdaterDelegate {
         }
     }
 
-    /// The relaunch opens the page the window was on, not Home.
+    /// The relaunch opens the page the window was on, not Home — and stays quietly in the menu bar if the app was
+    /// not active or had no visible window (so background updates never pop up over a show or game).
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
-        MainActor.assumeIsolated { AppDelegate.shell?.rememberPageForRelaunch() }
-        UserDefaults.standard.set(Date(), forKey: Self.relaunchKey)
+        let now = Date()
+        MainActor.assumeIsolated {
+            AppDelegate.shell?.rememberPageForRelaunch()
+            let hasVisible = NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
+            if relaunchesQuietly(appActive: NSApp.isActive, hasVisibleWindow: hasVisible) {
+                UserDefaults.standard.set(now, forKey: Self.quietRelaunchKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.quietRelaunchKey)
+            }
+        }
+        UserDefaults.standard.set(now, forKey: Self.relaunchKey)
     }
 
     /// Every install and relaunch passes here once. Something the relaunch would
@@ -257,8 +340,35 @@ func chainsUpdate(relaunchedAt: Date?, launched: Date, now: Date) -> Bool {
     return at <= launched && now.timeIntervalSince(at) < 600
 }
 
+/// Whether an update relaunch stays quietly in the menu bar instead of popping open the main window:
+/// true whenever the app was in the background or had no visible window.
+func relaunchesQuietly(appActive: Bool, hasVisibleWindow: Bool) -> Bool {
+    !appActive || !hasVisibleWindow
+}
+
+/// Whether a saved quiet-relaunch timestamp is fresh enough to suppress presenting the window on this launch.
+func isQuietRelaunch(at: Date?, now: Date) -> Bool {
+    guard let at else { return false }
+    let elapsed = now.timeIntervalSince(at)
+    return elapsed >= 0 && elapsed < 300
+}
+
+/// Whether macOS started the app as an "Open at login" item (kAEOpenApplication with keyAELaunchedAsLogInItem).
+@MainActor func launchedAsLoginItem() -> Bool {
+    guard let event = NSAppleEventManager.shared().currentAppleEvent,
+          event.eventID == kAEOpenApplication,
+          let prop = event.paramDescriptor(forKeyword: keyAEPropData) else { return false }
+    return prop.enumCodeValue == keyAELaunchedAsLogInItem
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor static var shell: Shell?
+    /// True when this process started from a quiet background update relaunch.
+    @MainActor static var quietLaunch = false
+    /// Set once the user explicitly asks to open a window this launch (prevents quiet-launch cleanup from closing it).
+    @MainActor static var windowRequested = false
+    /// Windows closed by a quiet launch: suppressed in NSWindow.willCloseNotification without a timing race.
+    @MainActor private static var quietClosed: Set<ObjectIdentifier> = []
 
     /// Set when the app starts quitting: quitting (and the relaunches that quit) closes the windows too.
     static var quitting = false
@@ -271,8 +381,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The app's icon clicked (Dock, Finder, Spotlight) while it runs: the window back, also after the red button
     /// closed it and took the app out of the Dock, when the system's own reopen did nothing.
     @MainActor func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        Self.shell?.showWindow()
-        return false
+        Self.windowRequested = true
+        if let shell = Self.shell, shell.openWindowID != nil {
+            shell.showWindow()
+            return false
+        }
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -295,19 +411,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
         QuitGuard.shared.install()
+        let stayQuiet = Self.quietLaunch || launchedAsLoginItem()
+        if stayQuiet {
+            // macOS 14 (no defaultLaunchBehavior) or Open at login: stay in the menu bar without popping a window up
+            let closeTitled = {
+                guard !Self.windowRequested else { return }
+                for w in NSApp.windows where w.styleMask.contains(.titled) {
+                    Self.quietClosed.insert(ObjectIdentifier(w))
+                    w.orderOut(nil)
+                    w.close()
+                }
+                NSApp.setActivationPolicy(.accessory)
+            }
+            closeTitled()
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    closeTitled()
+                }
+            }
+        } else {
+            // Info.plist sets LSUIElement = true so quiet relaunches never steal focus; a normal launch joins the Dock and comes forward
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         // the last window closed: out of the Dock and the app switcher, still in the menu bar (Shell.showWindow brings it back)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
             let closing = note.object as? NSWindow
             RunLoop.main.perform {   // not a main-queue block: its runModal would hold dictation back (UpdateDriver)
-                guard !NSApp.windows.contains(where: { $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) }) else { return }
-                NSApp.setActivationPolicy(.accessory)
-                let key = "keepsRunningSaid"
-                guard closeNoticeNeeded(quitting: AppDelegate.quitting, said: UserDefaults.standard.bool(forKey: key)) else { return }
-                UserDefaults.standard.set(true, forKey: key)
-                let a = NSAlert()
-                a.messageText = "Creator Toolset keeps running"
-                a.informativeText = "It stays in the menu bar. Click its icon there to open the window again, or choose Quit to stop it."
-                a.runModal()
+                MainActor.assumeIsolated {
+                    let quietClose = closing.map { AppDelegate.quietClosed.remove(ObjectIdentifier($0)) != nil } ?? false
+                    guard !NSApp.windows.contains(where: { $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) }) else { return }
+                    NSApp.setActivationPolicy(.accessory)
+                    let key = "keepsRunningSaid"
+                    guard closeNoticeNeeded(quitting: AppDelegate.quitting || quietClose, said: UserDefaults.standard.bool(forKey: key)) else { return }
+                    UserDefaults.standard.set(true, forKey: key)
+                    let a = NSAlert()
+                    a.messageText = "Creator Toolset keeps running"
+                    a.informativeText = "It stays in the menu bar. Click its icon there to open the window again, or choose Quit to stop it."
+                    a.runModal()
+                }
             }
         }
     }
@@ -456,7 +598,7 @@ struct ServersMenu: View {
         ForEach(Array(shell.listed.enumerated()), id: \.element.id) { index, s in
             Toggle(s.name, isOn: Binding(get: { shell.current == s.id }, set: { _ in
                 shell.select(s.id)
-                openWindow(id: "main")
+                open("main")
             }))
             .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.command, .option]) : nil)
         }
@@ -469,6 +611,8 @@ struct ServersMenu: View {
     }
 
     private func open(_ id: String) {
+        AppDelegate.windowRequested = true
+        NSApp.setActivationPolicy(.regular)
         openWindow(id: id)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -476,9 +620,11 @@ struct ServersMenu: View {
 
 struct MenuBarLabel: View {
     @ObservedObject var shell: Shell
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(nsImage: menuBarImage(shell.status, waiting: shell.rows.forYou.count))
             .accessibilityLabel(menuStatusLabel(shell.status, waiting: shell.rows.forYou.count))
+            .onAppear { shell.openWindowID = { openWindow(id: $0) } }
     }
 }

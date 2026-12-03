@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addInstanceTo, driverFields, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
+import { addInstanceTo, driverFields, removeInstanceFrom, type ProviderInstance, type ProviderSettings, type ProvidersView } from "@contracts/providers";
 import { autoTestDue, effectiveSelection, modelChoices, modelsOf, shortSelectionLabel } from "./providers";
 
 const ready = { enabled: true, runs: true, online: true, reportAt: 100, installed: true };
@@ -90,6 +90,40 @@ describe("addInstanceTo", () => {
     expect(second.default.instance).toBe("claude");
     const again = addInstanceTo(second, claude("claude", { name: "Renamed" }));
     expect(again.instances.map((i) => i.name)).toEqual(["Renamed", "claude_work"]);
+  });
+});
+
+describe("removeInstanceFrom", () => {
+  it("moves Default to the first enabled remaining AI and drops job picks pointing at the removed AI", () => {
+    const base: ProviderSettings = {
+      instances: [
+        claude("claude"),
+        claude("off_one", { enabled: false }),
+        { id: "codex", driver: "codex", name: "Codex", enabled: true, device: "d1", model: "gpt-6-luna", effort: "high" },
+      ],
+      default: { instance: "claude", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: {
+        analyzer: { instance: "claude", model: "claude-sonnet-5-5", effort: "high" },
+        captions: { instance: "codex", model: "gpt-6-luna", effort: "low" },
+      },
+    };
+    const next = removeInstanceFrom(base, "claude");
+    expect(next.instances.map((i) => i.id)).toEqual(["off_one", "codex"]);
+    expect(next.default).toEqual({ instance: "codex", model: "gpt-6-luna", effort: "high" });
+    expect(next.jobs).toEqual({ captions: { instance: "codex", model: "gpt-6-luna", effort: "low" } });
+  });
+
+  it("clears Default and jobs when removing the last AI", () => {
+    const base: ProviderSettings = {
+      instances: [claude("claude")],
+      default: { instance: "claude", model: "claude-opus-5-5", effort: "high" },
+      jobs: { analyzer: { instance: "claude", model: "claude-opus-5-5", effort: "high" } },
+    };
+    expect(removeInstanceFrom(base, "claude")).toEqual({
+      instances: [],
+      default: { instance: "", model: "", effort: "high" },
+      jobs: {},
+    });
   });
 });
 

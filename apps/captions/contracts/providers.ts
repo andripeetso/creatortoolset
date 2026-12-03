@@ -409,6 +409,24 @@ export function addInstanceTo(set: ProviderSettings | null, inst: ProviderInstan
   return { ...cur, instances, default: def };
 }
 
+/**
+ * Removes a provider from a set. If it was the Default, the first enabled remaining provider (else the first remaining)
+ * takes its place; if none remain, Default is cleared. Any job pick pointing at it goes back to Default.
+ */
+export function removeInstanceFrom(set: ProviderSettings, id: string): ProviderSettings {
+  const instances = set.instances.filter((i) => i.id !== id);
+  const jobs: ProviderSettings["jobs"] = {};
+  for (const [k, v] of Object.entries(set.jobs)) if (v && v.instance !== id) jobs[k as JobId] = v;
+  let def = set.default;
+  if (def.instance === id || !instances.some((i) => i.id === def.instance)) {
+    const next = instances.find((i) => i.enabled) ?? instances[0];
+    def = next
+      ? { instance: next.id, model: next.model ?? DRIVER_MODELS[next.driver]?.[0] ?? "", effort: next.effort ?? def.effort }
+      : { instance: "", model: "", effort: def.effort };
+  }
+  return { ...set, instances, default: def, jobs };
+}
+
 /** Whose providers a set is: the workspace's, or one account's own. Instance ids are unique within a scope. */
 export type Scope = "workspace" | string;
 

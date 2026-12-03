@@ -911,12 +911,20 @@ final class Shell: NSObject, ObservableObject {
 
     func showWindow(href: String? = nil) {
         if let href { open(href) }
+        AppDelegate.windowRequested = true
         NSApp.setActivationPolicy(.regular)   // back in the Dock (closing the last window takes it out)
-        openWindowID?("main")
+        if let openWindowID {
+            openWindowID("main")
+        } else if let existing = NSApp.windows.first(where: { $0.styleMask.contains(.titled) && $0.title == "Creator Toolset" }) {
+            existing.makeKeyAndOrderFront(nil)
+        } else if let item = NSApp.windowsMenu?.items.first(where: { $0.title == "Creator Toolset" }), let action = item.action {
+            NSApp.sendAction(action, to: item.target, from: item)
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func openThisMac() {
+        AppDelegate.windowRequested = true
         NSApp.setActivationPolicy(.regular)
         openWindowID?("this-mac")
         NSApp.activate(ignoringOtherApps: true)

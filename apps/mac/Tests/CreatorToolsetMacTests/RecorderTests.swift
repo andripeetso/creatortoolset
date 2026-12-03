@@ -266,6 +266,20 @@ final class RecorderTests: XCTestCase {
         XCTAssertFalse(chainsUpdate(relaunchedAt: launched + 5, launched: launched, now: launched + 60))    // written by this process
     }
 
+    /// Background updates (or updates while the window is closed) relaunch quietly in the menu bar instead of popping open.
+    func testBackgroundUpdateRelaunchesQuietly() {
+        XCTAssertTrue(relaunchesQuietly(appActive: false, hasVisibleWindow: true))    // window behind a show or game
+        XCTAssertTrue(relaunchesQuietly(appActive: false, hasVisibleWindow: false))   // window already closed
+        XCTAssertTrue(relaunchesQuietly(appActive: true, hasVisibleWindow: false))    // Restart to Update from menu bar
+        XCTAssertFalse(relaunchesQuietly(appActive: true, hasVisibleWindow: true))    // actively using the window
+
+        let now = Date()
+        XCTAssertTrue(isQuietRelaunch(at: now - 10, now: now))
+        XCTAssertFalse(isQuietRelaunch(at: nil, now: now))
+        XCTAssertFalse(isQuietRelaunch(at: now - 400, now: now))                      // stale flag from an old launch
+        XCTAssertFalse(isQuietRelaunch(at: now + 10, now: now))                       // clock in the future
+    }
+
     /// The recorder's panels take a press the first time, also when another window has the keyboard.
     @MainActor func testTheRecordersPanelsTakeTheFirstPress() {
         XCTAssertTrue(FirstClickHostingView(rootView: Text("Stop")).acceptsFirstMouse(for: nil))

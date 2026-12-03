@@ -74,7 +74,6 @@ const detail = (inst: ProviderInstance, extra: Partial<Parameters<typeof Provide
         status={status}
         checking={false}
         canTest
-        used={[]}
         models={[]}
         selection={{ model: "", effort: "xhigh" }}
         onChange={() => {}}

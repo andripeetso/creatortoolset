@@ -97,7 +97,7 @@ $default_server
 $url_types
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-  <key>LSUIElement</key><false/>
+  <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>So you can dictate into any app, talk to the assistant instead of typing, and have your voice in your screen recordings.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>So the Media Library knows which of your videos are on the drives you added in Settings → Folders. Only the folders you allowed are read.</string>

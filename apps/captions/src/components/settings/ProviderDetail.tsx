@@ -13,8 +13,7 @@ import { Advanced, RowMenu, Row, SettingsSelect, Status, TextField, saveFailed, 
 /**
  * One AI provider's settings: the right half of the Providers panel from `lg`, its own page below it. Rows with a line
  * between them, no cards of their own: Status, Name, Model, Thinking, and Advanced with only the fields the Mac reads
- * for this tool (driverFields). Remove is in the header's menu and asks first; a provider that a job uses can't be
- * removed until that job has another.
+ * for this tool (driverFields). Remove is in the header's menu and asks first.
  */
 export function ProviderDetail({
   inst,
@@ -22,7 +21,6 @@ export function ProviderDetail({
   check,
   checking,
   canTest,
-  used,
   models,
   selection,
   computers,
@@ -43,8 +41,6 @@ export function ProviderDetail({
   checking: boolean;
   /** a test can run now: the computer is online and no test is running */
   canTest: boolean;
-  /** what uses this provider ("Default", job names) */
-  used: string[];
   /** the models this AI offers; empty = the tool's own default */
   models: string[];
   /** the model and thinking level it really runs with (effectiveSelection): the same values the Default row shows */
@@ -87,9 +83,12 @@ export function ProviderDetail({
     ...(onDeleteProgram
       ? [{ label: "Delete program", destructive: true, onSelect: onDeleteProgram, confirm: { title: "Delete the Antigravity program?", body: "The downloaded program is deleted from this computer; the sign-in stays.", ok: "Delete" } }]
       : []),
-    used.length
-      ? { label: "Remove", destructive: true, onSelect: () => { throw new Error(`${inst.name} is in use by ${used.join(", ")}.`); } }
-      : { label: "Remove", destructive: true, onSelect: onRemove, confirm: { title: `Remove ${inst.name}?`, body: "Its settings are removed.", ok: "Remove" } },
+    {
+      label: "Remove",
+      destructive: true,
+      onSelect: onRemove,
+      confirm: { title: `Remove ${inst.name}?`, body: "Its settings are removed from Creator Toolset; its sign-in on the computer stays.", ok: "Remove" },
+    },
   ];
   // one line, always there, so nothing under it moves: what needs the person in its colour, else what is true. Laid out
   // as a flex row: set in a line of text, the status with its dot is a pixel taller than words alone, and a test

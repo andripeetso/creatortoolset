@@ -88,10 +88,10 @@ export async function viewFor(u: SessionUser): Promise<ProvidersView> {
 
   const devices = visibleDevices(u).map((d) => ({ ...d, online: isOnline(d.id) }));
 
-  // plan limits: the identities behind this account's own providers; the workspace's for admins only
+  // plan limits: the identities behind this account's enabled providers; the workspace's for admins only
   const refs: LimitRef[] = [
-    ...(own?.instances ?? []).map((i) => ({ scope: u.username, i })),
-    ...(admin ? ws.instances.map((i) => ({ scope: "workspace", i })) : []),
+    ...(own?.instances ?? []).filter((i) => i.enabled).map((i) => ({ scope: u.username, i })),
+    ...(admin ? ws.instances.filter((i) => i.enabled).map((i) => ({ scope: "workspace", i })) : []),
   ]
     .map(({ scope, i }) => ({ key: `${scope}:${i.id}`, driver: i.driver, device: deviceIdOf(i), home: i.home }));
   const limits = limitsFor(refs, isOnline);

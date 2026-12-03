@@ -20,7 +20,9 @@ final class PanelShotsTests: XCTestCase {
                 PanelMenuRow(title: "Open Creator Toolset") {}
                 PanelMenuRow(title: recording ? "Stop Recording" : "Record Screen", shortcut: "⌥⇧R", highlighted: lit) {}
                 PanelMenuRow(title: "Dictate", shortcut: Dictation.shared.talkKeyText) {}
-                PanelMoreRow { Button("Quit") {} }
+                PanelMoreRow { Button("Settings…") {} }
+                Divider().padding(.horizontal, 14).padding(.vertical, 5)
+                PanelMenuRow(title: "Quit Creator Toolset") {}
             }
         }
         let shots: [(String, AnyView)] = [

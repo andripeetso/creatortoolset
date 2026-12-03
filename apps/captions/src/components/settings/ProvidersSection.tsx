@@ -7,6 +7,7 @@ import {
   DRIVERS,
   EFFORTS,
   JOBS,
+  removeInstanceFrom,
   runsOn,
   type Driver,
   type ProviderCheck,
@@ -301,9 +302,6 @@ export function ProvidersSection({ sub }: { sub?: string }) {
       check: view.checks[`${scope}:${i.id}`],
     });
   };
-  const usedBy = (id: string): string[] =>
-    shown ? [shown.default.instance === id ? "Default" : null, ...JOBS.filter((j) => shown.jobs[j.id]?.instance === id).map((j) => j.label)].filter((x): x is string => !!x) : [];
-
   if (saves.current === 0) editingRef.current = editing;
 
   // Saves the whole set and shows the change at once. Throws a sentence when it can't save; reverts first.
@@ -338,9 +336,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   patchLatest.current = patch;
 
   const remove = (inst: ProviderInstance) => {
-    if (!editing) return;
+    const base = editingRef.current;
+    if (!base) return;
     navigate("/settings/providers");
-    void save({ ...editing, instances: editing.instances.filter((i) => i.id !== inst.id) });
+    void save(removeInstanceFrom(base, inst.id));
   };
 
   const runCheck = (inst: ProviderInstance) => testOne(scope, inst.id);
@@ -608,7 +607,6 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   check={view.checks[`${scope}:${detailInst.id}`]}
                   checking={checking === `${scope}:${detailInst.id}`}
                   canTest={(devices.find((d) => d.id === deviceOf(detailInst))?.online ?? true) && checking === null}
-                  used={usedBy(detailInst.id)}
                   models={modelsOf(view, detailInst)}
                   selection={effectiveSelection(editing, detailInst, modelsOf(view, detailInst))}
                   computers={!onDevice(detailInst) ? devices.map((d) => ({ id: d.id, name: d.name })) : undefined}
@@ -647,7 +645,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         </div>
       )}
 
-      {shown && (
+      {shown && shown.instances.length > 0 && (
         <div className={cn("mt-8", sub && "hidden lg:block")}>
           <Section id="tool-ai" title="AI by job">
             <Card>
