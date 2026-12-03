@@ -418,7 +418,11 @@ export default function ReviewPage() {
       <AppBar tool="Review" to={project || trash ? "/review" : undefined} trail={project?.name ?? (trash ? "Trash" : undefined)}>
           {!project && !trash && (
             <>
-              <TrashLink to="/review?trash=1" title="Trash" />
+              <TrashLink
+                to="/review?trash=1"
+                title="Trash"
+                drop={{ enabled: editable, type: DRAG, onItems: trashMany, label: dragId && carried(dragId).length > 1 ? `Move ${carried(dragId).length} videos to trash` : "Move to trash" }}
+              />
               {editable && <NewFolderButton label="New project" onClick={() => setAdding({ newProject: true })} />}
             </>
           )}

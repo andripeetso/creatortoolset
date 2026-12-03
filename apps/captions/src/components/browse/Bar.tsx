@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { FolderPlus, LayoutGrid, List, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { type FolderDrop, useFolderDrop } from "@/components/browse/Folder";
 
 /**
  * The row above every list and folders view: search, the type chips, sort and the list / cards switch on the left,
@@ -127,9 +128,20 @@ export function ViewSwitch({ view, onChange }: { view: BrowseView; onChange: (v:
 }
 
 /** The top bar's Trash: an icon to the tool's trash. */
-export function TrashLink({ to, title }: { to: string; title: string }) {
+/** Trash in the top bar; with `drop`, cards dragged onto it go to the trash. */
+export function TrashLink({ to, title, drop }: { to: string; title: string; drop?: FolderDrop }) {
+  const { over, handlers } = useFolderDrop(drop);
   return (
-    <Link to={to} title={title} aria-label="Trash" className="rounded-md p-2 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200">
+    <Link
+      to={to}
+      title={over ? drop!.label : title}
+      aria-label="Trash"
+      {...handlers}
+      className={cn(
+        "rounded-md p-2 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200",
+        over && "bg-red-500/15 text-red-400 ring-2 ring-red-500/50",
+      )}
+    >
       <Trash2 className="h-4 w-4" />
     </Link>
   );

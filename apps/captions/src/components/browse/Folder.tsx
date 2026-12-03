@@ -54,7 +54,7 @@ export interface FolderDrop {
 const leftFor = (e: React.DragEvent) => !e.currentTarget.contains(e.relatedTarget as Node | null);
 
 /** A drop target's handlers and whether something is held above it. */
-function useFolderDrop(drop?: FolderDrop) {
+export function useFolderDrop(drop?: FolderDrop) {
   const [over, setOver] = useState(false);
   if (!drop || drop.enabled === false) return { over: false, handlers: {} };
   // every drag but files it can't take (those fall through to the page): a browser may not list a page's own drag type
