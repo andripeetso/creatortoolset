@@ -325,6 +325,26 @@ export default function ReviewPage() {
     );
     clearPicks();
   };
+  /** These videos to the trash, after one confirm; ⌘Z restores them all. */
+  const trashMany = (ids: string[]) => {
+    const one = ids.length === 1 ? (assets ?? []).find((a) => a.id === ids[0]) : undefined;
+    void confirmDialog({
+      title: one ? `Move “${one.name}” to the trash?` : `Move ${ids.length} videos to the trash?`,
+      body: "They can be restored for 30 days.",
+      ok: "Move to trash",
+      danger: true,
+      deleting: true,
+    }).then((yes) => {
+      if (!yes) return;
+      const set = new Set(ids);
+      act(Promise.all(ids.map(deleteReviewAsset)), (l) => l.filter((x) => !set.has(x.id)), {
+        what: "moved to trash",
+        n: ids.length,
+        back: () => [Promise.all(ids.map(restoreReviewAsset))],
+      });
+      clearPicks();
+    });
+  };
   /** What a card's drag or "Move to" carries: the picked videos when it's one of them. */
   const carried = (id: string) => (picked.has(id) && picked.size > 1 ? [...picked] : [id]);
 
@@ -556,6 +576,7 @@ export default function ReviewPage() {
                 onPick={(range) => pick(a.id, range)}
                 carried={() => carried(a.id)}
                 onMove={(projectId) => moveMany(carried(a.id), projectId)}
+                onTrash={() => trashMany(carried(a.id))}
                 act={act}
                 onDropVersion={(files) => dropped(files, { assetId: a.id })}
                 onCaption={() => caption(a)}
@@ -590,6 +611,9 @@ export default function ReviewPage() {
                   ))}
               </DropdownMenuContent>
             </DropdownMenu>
+            <Button size="sm" variant="ghost" className="text-red-400 hover:text-red-300" onClick={() => trashMany([...picked])}>
+              <Trash2 /> Move to trash
+            </Button>
             <button
               onClick={clearPicks}
               title="Clear selection (Esc)"
@@ -794,6 +818,7 @@ function AssetCard({
   onPick,
   carried,
   onMove,
+  onTrash,
   act,
   onDropVersion,
   onCaption,
@@ -816,6 +841,7 @@ function AssetCard({
   /** the videos a drag or "Move to" from this card takes: the picked ones when it's one of them */
   carried: () => string[];
   onMove: (projectId: string | null) => void;
+  onTrash: () => void;
   act: Act;
   onDropVersion: (files: File[]) => void;
   onCaption?: () => void;
@@ -1096,14 +1122,9 @@ function AssetCard({
         {editable && (
         <ContextMenuItem
           className="text-red-400"
-          onClick={() => {
-            void confirmDialog({ title: `Move “${a.name}” to the trash?`, body: "It can be restored for 30 days.", ok: "Move to trash", danger: true, deleting: true })
-              .then((yes) => {
-                if (yes) act(deleteReviewAsset(a.id), (l) => l.filter((x) => x.id !== a.id), { what: "moved to trash", back: () => [restoreReviewAsset(a.id)] });
-              });
-          }}
+          onClick={onTrash}
         >
-          <Trash2 /> Move to trash
+          <Trash2 /> {many > 1 ? `Move ${many} videos to trash` : "Move to trash"}
         </ContextMenuItem>
         )}
       </ContextMenuContent>
