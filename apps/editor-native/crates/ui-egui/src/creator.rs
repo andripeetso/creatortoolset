@@ -437,13 +437,7 @@ pub fn commit_edj_undo_step(
     Ok(())
 }
 
-fn apply_sequence_marks(
-    next_project: &mut Project,
-    next_seq_id: ItemId,
-    session: &Session,
-    marks: Option<(Option<i64>, Option<i64>)>,
-    fps: f64,
-) {
+fn apply_sequence_marks(next_project: &mut Project, next_seq_id: ItemId, session: &Session, marks: Option<(Option<i64>, Option<i64>)>, fps: f64) {
     let Some(next_seq) = next_project.sequence_mut(next_seq_id) else {
         return;
     };
@@ -499,13 +493,7 @@ pub fn keep_try_preview(session: &mut Session, creator: &mut CreatorState) -> Re
     }
     let (kept_edj, label) = try_state.keep();
     let playhead = current_playhead_frame(session, kept_edj.fps());
-    commit_edj_undo_step(
-        session,
-        creator,
-        &kept_edj,
-        &label,
-        CommitOptions { playhead_frame: Some(playhead), ..CommitOptions::default() },
-    )?;
+    commit_edj_undo_step(session, creator, &kept_edj, &label, CommitOptions { playhead_frame: Some(playhead), ..CommitOptions::default() })?;
     Ok(Some(label))
 }
 
@@ -564,14 +552,7 @@ pub fn selected_edj_keys(session: &Session, edj: &EdjTimeline) -> Vec<String> {
     keys
 }
 
-fn find_key_in_tracks(
-    tracks: &[Track],
-    prefix: &str,
-    track_ids: &BTreeMap<TrackId, String>,
-    sel: ClipId,
-    edj: &EdjTimeline,
-    fps: f64,
-) -> Option<String> {
+fn find_key_in_tracks(tracks: &[Track], prefix: &str, track_ids: &BTreeMap<TrackId, String>, sel: ClipId, edj: &EdjTimeline, fps: f64) -> Option<String> {
     for (idx, track) in tracks.iter().enumerate() {
         if let Some(item) = track.items.iter().find(|i| i.id == sel) {
             let tid = track_ids.get(&track.id).cloned().unwrap_or_else(|| format!("{prefix}{}", idx + 1));
@@ -698,10 +679,7 @@ mod tests {
 
     #[test]
     fn thumb_decoder_cools_down_missing_file_and_clears() {
-        let missing = std::env::temp_dir()
-            .join(format!("filmcraft_missing_thumb_{}.png", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
+        let missing = std::env::temp_dir().join(format!("filmcraft_missing_thumb_{}.png", std::process::id())).to_string_lossy().into_owned();
         let decoder = LibraryThumbDecoder::default();
         let ctx = egui::Context::default();
         decoder.request(&ctx, &missing);

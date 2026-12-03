@@ -171,20 +171,8 @@ fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<Panel
     Node::split(Axis::Y, size, a, b)
 }
 
-pub const WORKSPACES: [&str; 12] = [
-    "Creator Toolset",
-    "Editing",
-    "Assembly",
-    "Color",
-    "Effects",
-    "Audio",
-    "Captions and Graphics",
-    "Vertical",
-    "Script",
-    "Learning",
-    "Review",
-    "All Panels",
-];
+pub const WORKSPACES: [&str; 12] =
+    ["Creator Toolset", "Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Script", "Learning", "Review", "All Panels"];
 
 /// The user's workspaces file, beside `preferences.json` in the data directory.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
@@ -632,11 +620,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             Ratio(0.56),
             hsplit(
                 Ratio(0.74),
-                hsplit(
-                    Ratio(0.5),
-                    tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0),
-                    tabs(&[Program, LumetriScopes, ReferenceMonitor], 0),
-                ),
+                hsplit(Ratio(0.5), tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0), tabs(&[Program, LumetriScopes, ReferenceMonitor], 0)),
                 tabs(&[TakePicker, Properties, LumetriColor, Text, EssentialSound], 0),
             ),
             hsplit(Ratio(0.24), tabs(&[CreatorLibrary, Project, MediaBrowser, Markers, History], 0), bottom_editing()),

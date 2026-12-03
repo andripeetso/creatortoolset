@@ -75,10 +75,7 @@ fn draw_search_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) -> Opt
         let edit_w = (ui.available_width() - 62.0).max(80.0);
         let resp = ui.add_sized(
             vec2(edit_w, 24.0),
-            egui::TextEdit::singleline(&mut app.creator.library_query)
-                .id_salt("creator-library-search")
-                .hint_text("Search media library…")
-                .text_color(t.text),
+            egui::TextEdit::singleline(&mut app.creator.library_query).id_salt("creator-library-search").hint_text("Search media library…").text_color(t.text),
         );
         app.auto.add("creator_library.search", resp.rect, "Search media library");
 
@@ -141,11 +138,7 @@ fn draw_local_ingest_banner(app: &mut FilmcraftApp, ui: &mut egui::Ui, local_cou
     let border = Color32::from_rgb(0xd9, 0x77, 0x06);
     let amber = Color32::from_rgb(0xfb, 0xbf, 0x24);
 
-    let frame = egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 6));
+    let frame = egui::Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(5)).inner_margin(Margin::symmetric(8, 6));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -298,9 +291,8 @@ fn draw_item_tile(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: us
     let mut add_clicked = false;
     let pointer_over_tile = resp.hovered() || ui.rect_contains_pointer(rect);
     if !app.creator.read_only && pointer_over_tile {
-        let add_resp = ui
-            .interact(add_rect, ui.make_persistent_id(("creator-lib-tile-add", &item.version_id, idx)), Sense::click())
-            .on_hover_text("Add to timeline");
+        let add_resp =
+            ui.interact(add_rect, ui.make_persistent_id(("creator-lib-tile-add", &item.version_id, idx)), Sense::click()).on_hover_text("Add to timeline");
         painter.rect_filled(add_rect, 3.0, if add_resp.hovered() { t.accent } else { Color32::from_black_alpha(185) });
         let plus = painter.layout_no_wrap("+".to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
         painter.galley(add_rect.center() - plus.size() * 0.5, plus, Color32::WHITE);
@@ -396,11 +388,7 @@ fn draw_item_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, idx: usi
 }
 
 fn normalized_kind(item: &LibraryClipMeta) -> &'static str {
-    let raw = item
-        .media_kind
-        .as_deref()
-        .or_else(|| item.extra.get("kind").and_then(Value::as_str))
-        .unwrap_or("video");
+    let raw = item.media_kind.as_deref().or_else(|| item.extra.get("kind").and_then(Value::as_str)).unwrap_or("video");
     match raw.to_ascii_lowercase().as_str() {
         "audio" => "audio",
         "image" | "still" => "image",
@@ -424,13 +412,7 @@ fn format_item_meta(item: &LibraryClipMeta, kind: &str) -> String {
 }
 
 fn item_duration_seconds(item: &LibraryClipMeta) -> Option<f64> {
-    if let Some(secs) = item
-        .extra
-        .get("durationS")
-        .or_else(|| item.extra.get("duration"))
-        .and_then(Value::as_f64)
-        .filter(|s| s.is_finite() && *s > 0.0)
-    {
+    if let Some(secs) = item.extra.get("durationS").or_else(|| item.extra.get("duration")).and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0) {
         return Some(secs);
     }
     let dur = item.dur.filter(|&d| d > 0)? as f64;
@@ -526,11 +508,7 @@ mod tests {
     }
 
     fn run_frame(ctx: &egui::Context, app: &mut FilmcraftApp, rect: Rect, events: Vec<egui::Event>) {
-        let raw = egui::RawInput {
-            screen_rect: Some(rect),
-            events,
-            ..Default::default()
-        };
+        let raw = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| {
             app.auto.begin_frame();
             show(app, ui, rect);

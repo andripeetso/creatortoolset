@@ -101,8 +101,7 @@ impl FilmcraftApp {
             }
             return true;
         }
-        let esc = crate::framework::take_window_cancel(ctx)
-            || ctx.input_mut(|i| consume_chord(i, egui::Modifiers::NONE, egui::Key::Escape, false));
+        let esc = crate::framework::take_window_cancel(ctx) || ctx.input_mut(|i| consume_chord(i, egui::Modifiers::NONE, egui::Key::Escape, false));
         if esc {
             if crate::creator::drop_try_preview(&mut self.session, &mut self.creator) {
                 self.creator.take_notice = None;

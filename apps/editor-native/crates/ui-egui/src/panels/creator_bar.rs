@@ -96,13 +96,8 @@ fn edit_display_name(app: &FilmcraftApp) -> String {
 
 fn draw_version_pills(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: &Tokens, mut x: f32) -> f32 {
     let active_draft = app.creator.session.as_ref().map(|s| s.draft_name.clone()).unwrap_or_default();
-    let versions: Vec<VersionInfo> = app
-        .creator
-        .versions()
-        .iter()
-        .filter(|v| v.trashed_at.is_none() || v.name == active_draft || v.active == Some(true))
-        .cloned()
-        .collect();
+    let versions: Vec<VersionInfo> =
+        app.creator.versions().iter().filter(|v| v.trashed_at.is_none() || v.name == active_draft || v.active == Some(true)).cloned().collect();
     if versions.is_empty() {
         return x;
     }
@@ -154,12 +149,7 @@ fn draw_version_pills(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
 }
 
 fn version_pill_label(ver: &VersionInfo) -> String {
-    let raw = ver
-        .label
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| ver.title.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or(&ver.name);
+    let raw = ver.label.as_deref().filter(|s| !s.is_empty()).or_else(|| ver.title.as_deref().filter(|s| !s.is_empty())).unwrap_or(&ver.name);
     let mut chars = raw.chars();
     let short: String = chars.by_ref().take(14).collect();
     if chars.next().is_some() { format!("{short}…") } else { short }
@@ -202,13 +192,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     let filed = app.creator.filed.clone();
 
     if filed.is_some() && !dirty && !trying && !app.creator.read_only {
-        let approve_spec = PillSpec {
-            id: "approve",
-            label: "Approve",
-            fill: Color32::from_rgb(0x16, 0xa3, 0x4a),
-            fg: Color32::WHITE,
-            bordered: false,
-        };
+        let approve_spec = PillSpec { id: "approve", label: "Approve", fill: Color32::from_rgb(0x16, 0xa3, 0x4a), fg: Color32::WHITE, bordered: false };
         if paint_pill_button(app, ui, t, &mut rx, cy, &approve_spec).1 {
             app.creator.push_event(CreatorUiEvent::Approve);
             app.ui.status = "Approving cut…".to_string();
@@ -240,13 +224,7 @@ fn draw_right_cluster(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
     let local_count = creator::cached_local_source_count(&app.session, &mut app.creator);
     if local_count > 0 && !app.creator.read_only {
         let label = format!("Ingest ({local_count})");
-        let ingest_spec = PillSpec {
-            id: "ingest",
-            label: &label,
-            fill: Color32::from_rgb(0xd9, 0x77, 0x06),
-            fg: Color32::BLACK,
-            bordered: false,
-        };
+        let ingest_spec = PillSpec { id: "ingest", label: &label, fill: Color32::from_rgb(0xd9, 0x77, 0x06), fg: Color32::BLACK, bordered: false };
         if paint_pill_button(app, ui, t, &mut rx, cy, &ingest_spec).1 {
             app.creator.push_event(CreatorUiEvent::IngestLocal { reason: "manual".to_string() });
             app.ui.status = "Starting local clip ingest…".to_string();
@@ -315,12 +293,7 @@ fn paint_pill_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, rx: 
 }
 
 fn brighten(c: Color32, delta: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        c.r().saturating_add(delta),
-        c.g().saturating_add(delta),
-        c.b().saturating_add(delta),
-        c.a(),
-    )
+    Color32::from_rgba_unmultiplied(c.r().saturating_add(delta), c.g().saturating_add(delta), c.b().saturating_add(delta), c.a())
 }
 
 fn trigger_save(app: &mut FilmcraftApp) {
@@ -356,11 +329,7 @@ fn draw_center_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, t: 
         return;
     }
     let dirty = app.session.is_dirty();
-    let (dot_col, text) = if dirty {
-        (Color32::from_rgb(0xf5, 0x9e, 0x0b), "Unsaved")
-    } else {
-        (Color32::from_rgb(0x22, 0xc5, 0x5e), "Saved")
-    };
+    let (dot_col, text) = if dirty { (Color32::from_rgb(0xf5, 0x9e, 0x0b), "Unsaved") } else { (Color32::from_rgb(0x22, 0xc5, 0x5e), "Saved") };
     let p = ui.painter().clone();
     let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.5), t.text_dim);
     let total_w = 12.0 + galley.size().x;

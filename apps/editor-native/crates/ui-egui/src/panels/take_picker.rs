@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, vec2};
 use filmcraft_creator_toolset::{
-    ClipHit, EdjItem, EdjSource, EdjTimeline, LineTakes, TakeLineMeta, TakeRow, TakeTryState, clip_for, frame_to_tick, line_of, line_span,
-    next_line_clip, ripple_tail_trim, take_rows,
+    ClipHit, EdjItem, EdjSource, EdjTimeline, LineTakes, TakeLineMeta, TakeRow, TakeTryState, clip_for, frame_to_tick, line_of, line_span, next_line_clip,
+    ripple_tail_trim, take_rows,
 };
 use serde_json::Value;
 
@@ -151,11 +151,7 @@ fn collect_line_ids(app: &FilmcraftApp) -> Vec<String> {
 }
 
 fn line_text_for(app: &FilmcraftApp, line_id: &str) -> String {
-    line_meta_list(app)
-        .iter()
-        .find(|m| line_meta_id(m).as_deref() == Some(line_id))
-        .map(|m| m.text.clone())
-        .unwrap_or_default()
+    line_meta_list(app).iter().find(|m| line_meta_id(m).as_deref() == Some(line_id)).map(|m| m.text.clone()).unwrap_or_default()
 }
 
 fn line_take_count(meta: &TakeLineMeta) -> usize {
@@ -180,9 +176,7 @@ fn draw_no_lines_state(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(10.0);
         ui.label(RichText::new("No script lines in this draft").size(12.5).strong().color(t.text));
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Shot Picker activates when editing a scripted Creator Toolset draft with ranked takes.").size(11.5).color(t.text_dim),
-        );
+        ui.label(RichText::new("Shot Picker activates when editing a scripted Creator Toolset draft with ranked takes.").size(11.5).color(t.text_dim));
     });
     app.auto.add("take_picker.empty", resp.response.rect, "No script lines");
 }
@@ -191,11 +185,7 @@ fn draw_notice_banner(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, not
     let mut dismiss = false;
     let bg = Color32::from_rgb(0x3a, 0x26, 0x12);
     let border = Color32::from_rgb(0xb4, 0x69, 0x1e);
-    let frame = egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 5));
+    let frame = egui::Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(8, 5));
     let out = frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(notice).size(11.5).color(Color32::from_rgb(0xfb, 0xbf, 0x24)));
@@ -212,41 +202,21 @@ fn draw_notice_banner(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, not
     dismiss
 }
 
-fn draw_pick_clip_prompt(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    ctx: &PickerContext,
-    action: &mut Option<PickerAction>,
-) {
+fn draw_pick_clip_prompt(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, ctx: &PickerContext, action: &mut Option<PickerAction>) {
     let r = ui.label(RichText::new("Pick a spoken clip on the timeline to see its takes.").size(12.0).color(t.text_dim));
     app.auto.add("take_picker.empty", r.rect, "Pick a spoken clip");
     ui.add_space(8.0);
     draw_line_index_jump_list(app, ui, t, ctx, action);
 }
 
-fn draw_non_spoken_clip(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    ctx: &PickerContext,
-    action: &mut Option<PickerAction>,
-) {
-    let r = ui.label(
-        RichText::new("This clip isn't a spoken line (B-roll or graphic), so it has no takes to pick from.").size(12.0).color(t.text_dim),
-    );
+fn draw_non_spoken_clip(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, ctx: &PickerContext, action: &mut Option<PickerAction>) {
+    let r = ui.label(RichText::new("This clip isn't a spoken line (B-roll or graphic), so it has no takes to pick from.").size(12.0).color(t.text_dim));
     app.auto.add("take_picker.non_spoken", r.rect, "Non-spoken clip");
     ui.add_space(8.0);
     draw_line_index_jump_list(app, ui, t, ctx, action);
 }
 
-fn draw_line_index_jump_list(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    ctx: &PickerContext,
-    action: &mut Option<PickerAction>,
-) {
+fn draw_line_index_jump_list(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, ctx: &PickerContext, action: &mut Option<PickerAction>) {
     let items: Vec<(String, String, usize)> = line_meta_list(app)
         .iter()
         .filter_map(|m| {
@@ -290,14 +260,7 @@ fn draw_line_index_jump_list(
     }
 }
 
-fn draw_line_takes(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    ctx: &PickerContext,
-    line_id: &str,
-    clip_item: &EdjItem,
-) -> Option<PickerAction> {
+fn draw_line_takes(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, ctx: &PickerContext, line_id: &str, clip_item: &EdjItem) -> Option<PickerAction> {
     let cached = app.creator.takes_cache.get(line_id).cloned();
     let Some(lt) = cached else {
         if let Some(err_msg) = app.creator.takes_errors.get(line_id).cloned() {
@@ -396,11 +359,7 @@ fn draw_take_card(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, card: &
     };
     let fill = if is_tried { Color32::from_rgb(0x16, 0x26, 0x33) } else { t.control_surface };
 
-    let frame = egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 6));
+    let frame = egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(5)).inner_margin(Margin::symmetric(8, 6));
 
     let duration_s = take_duration_seconds(row, card.lt, card.fps);
     let mut action = None;
@@ -448,8 +407,7 @@ fn draw_take_card_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens,
     let mut action = None;
     ui.horizontal(|ui| {
         if card.is_tried {
-            let keep_btn = egui::Button::new(RichText::new("Keep · Enter").size(11.5).strong().color(Color32::BLACK))
-                .fill(Color32::from_rgb(0x38, 0xbd, 0xf8));
+            let keep_btn = egui::Button::new(RichText::new("Keep · Enter").size(11.5).strong().color(Color32::BLACK)).fill(Color32::from_rgb(0x38, 0xbd, 0xf8));
             let kr = ui.add(keep_btn);
             app.auto.add("take_picker.keep", kr.rect, "Keep · Enter");
             if kr.clicked() {
@@ -462,8 +420,8 @@ fn draw_take_card_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens,
                 action = Some(PickerAction::DropTry);
             }
         } else if row.here {
-            let in_btn = egui::Button::new(RichText::new("In timeline").size(11.5).color(Color32::from_rgb(0x11, 0x11, 0x11)))
-                .fill(Color32::from_rgb(0xe5, 0xe7, 0xeb));
+            let in_btn =
+                egui::Button::new(RichText::new("In timeline").size(11.5).color(Color32::from_rgb(0x11, 0x11, 0x11))).fill(Color32::from_rgb(0xe5, 0xe7, 0xeb));
             let ir = ui.add(in_btn);
             app.auto.add(&format!("take_picker.try.{}", row.n), ir.rect, "In timeline");
             if ir.clicked() {
@@ -482,13 +440,9 @@ fn draw_take_card_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens,
 }
 
 fn paint_badge(ui: &mut egui::Ui, label: &str, fill: Color32, fg: Color32) {
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.0).color(fg));
-        });
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(3)).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
+        ui.label(RichText::new(label).size(10.0).color(fg));
+    });
 }
 
 fn take_duration_seconds(row: &TakeRow, lt: &LineTakes, tl_fps: f64) -> f64 {
@@ -500,13 +454,7 @@ fn take_duration_seconds(row: &TakeRow, lt: &LineTakes, tl_fps: f64) -> f64 {
     (row.take.e - row.take.s).max(0.0)
 }
 
-fn draw_footer(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    ctx: &PickerContext,
-    hit: &ClipHit,
-) -> Option<PickerAction> {
+fn draw_footer(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, ctx: &PickerContext, hit: &ClipHit) -> Option<PickerAction> {
     let mut action = None;
     let trying = ctx.tried.is_some();
     let trim_col = if trying || app.creator.read_only { t.text_faint } else { t.text };
@@ -527,9 +475,8 @@ fn draw_footer(
         if let Some(ref cur_line) = ctx.line_id
             && let Some((next_line_id, _)) = next_line_clip(&ctx.base_edj, cur_line, &ctx.line_ids)
         {
-            let next_btn = ui.add(
-                egui::Button::new(RichText::new("Next line ▸").size(11.0).color(if trying { t.text_faint } else { t.text })).fill(t.control_surface),
-            );
+            let next_btn =
+                ui.add(egui::Button::new(RichText::new("Next line ▸").size(11.0).color(if trying { t.text_faint } else { t.text })).fill(t.control_surface));
             app.auto.add("take_picker.next_line", next_btn.rect, "Next line");
             if next_btn.clicked() {
                 action = Some(PickerAction::JumpToLine { line_id: next_line_id });
@@ -669,30 +616,15 @@ fn apply_try_take(app: &mut FilmcraftApp, ctx: &PickerContext, line_id: &str, ta
 }
 
 fn register_take_source_media(app: &mut FilmcraftApp, src_key: &str, src: &EdjSource) {
-    let file_path = src
-        .extra
-        .get("file_path")
-        .or_else(|| src.extra.get("filePath"))
-        .and_then(Value::as_str)
-        .or(src.local_path.as_deref());
-    let proxy_path = src
-        .extra
-        .get("proxy_path")
-        .or_else(|| src.extra.get("proxyPath"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let file_path = src.extra.get("file_path").or_else(|| src.extra.get("filePath")).and_then(Value::as_str).or(src.local_path.as_deref());
+    let proxy_path = src.extra.get("proxy_path").or_else(|| src.extra.get("proxyPath")).and_then(Value::as_str).map(str::to_string);
     if let Some(path) = file_path {
         creator::bind_source_media(&mut app.creator, src_key.to_string(), path.to_string(), proxy_path, Some(src));
     }
 }
 
 fn new_v1_keys(base: &EdjTimeline, preview: &EdjTimeline) -> Vec<String> {
-    let kept: std::collections::BTreeSet<String> = base
-        .tracks
-        .get("V1")
-        .into_iter()
-        .flat_map(|t| t.items.iter().filter_map(|i| i.handle.clone()))
-        .collect();
+    let kept: std::collections::BTreeSet<String> = base.tracks.get("V1").into_iter().flat_map(|t| t.items.iter().filter_map(|i| i.handle.clone())).collect();
     let mut added: Vec<(i64, String)> = preview
         .tracks
         .get("V1")

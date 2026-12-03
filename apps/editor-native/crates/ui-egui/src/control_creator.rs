@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 
 use filmcraft_creator_toolset::{
-    CreatorSessionMeta, DraftTimeline, EdjItem, EdjLink, EdjSource, EdjTimeline, LibraryClipMeta, LineTakes, MediaBinding,
-    NleAudioContext, NleRunCommand, Renders, TakeLineMeta, TakeTryState, VersionInfo, VersionPlan, clip_for, draft_to_edj, line_of, line_span,
-    local_sources_summary, relink_timeline_source, remove_unused_sources, run_commands_with_context, state_view,
+    CreatorSessionMeta, DraftTimeline, EdjItem, EdjLink, EdjSource, EdjTimeline, LibraryClipMeta, LineTakes, MediaBinding, NleAudioContext, NleRunCommand,
+    Renders, TakeLineMeta, TakeTryState, VersionInfo, VersionPlan, clip_for, draft_to_edj, line_of, line_span, local_sources_summary, relink_timeline_source,
+    remove_unused_sources, run_commands_with_context, state_view,
 };
 use serde_json::{Value, json};
 
@@ -73,11 +73,8 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     };
 
     let edit_name = str_field(p, "editName").map(str::to_string);
-    let title = str_field(p, "title")
-        .map(str::to_string)
-        .or_else(|| edit_name.clone())
-        .or_else(|| edj.timeline.name.clone())
-        .unwrap_or_else(|| draft_name.to_string());
+    let title =
+        str_field(p, "title").map(str::to_string).or_else(|| edit_name.clone()).or_else(|| edj.timeline.name.clone()).unwrap_or_else(|| draft_name.to_string());
     let read_only = p.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
     let filed = p.get("filed").or_else(|| p.get("draft").and_then(|d| d.get("filed"))).and_then(parse_filed_review);
 
@@ -89,10 +86,7 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     let takes_index = parse_takes_index(p);
     let plans = parse_vec::<VersionPlan>(p.get("plans"));
     let library_items = parse_library_items(p);
-    let renders = p
-        .get("renders")
-        .or_else(|| p.get("draft").and_then(|d| d.get("renders")))
-        .and_then(|v| serde_json::from_value::<Renders>(v.clone()).ok());
+    let renders = p.get("renders").or_else(|| p.get("draft").and_then(|d| d.get("renders"))).and_then(|v| serde_json::from_value::<Renders>(v.clone()).ok());
 
     let mut extra = BTreeMap::new();
     if let Some(chat_id) = p.get("chatId").filter(|v| !v.is_null()) {
@@ -238,9 +232,7 @@ fn handle_session_status(app: &mut FilmcraftApp) -> Outcome {
     let playhead_frame = current_playhead_frame(&app.session, fps);
     let selected_clip_keys = edj_opt.as_ref().map(|e| selected_edj_keys(&app.session, e)).unwrap_or_default();
     let line_ids = app.creator.line_ids();
-    let selected_line_id = edj_opt
-        .as_ref()
-        .and_then(|edj| clip_for(edj, &selected_clip_keys).and_then(|hit| line_of(edj, &hit.item, &line_ids)));
+    let selected_line_id = edj_opt.as_ref().and_then(|edj| clip_for(edj, &selected_clip_keys).and_then(|hit| line_of(edj, &hit.item, &line_ids)));
     let local_count = edj_opt.as_ref().map(|e| local_sources_summary(e).all.len()).unwrap_or(0);
 
     let edit_id = app.creator.session.as_ref().map(|s| s.edit_id.as_str());
@@ -269,10 +261,8 @@ fn handle_session_status(app: &mut FilmcraftApp) -> Outcome {
 // -------------------------------------------------------------------------------------------------
 
 fn handle_takes_set(app: &mut FilmcraftApp, p: &Value) -> Outcome {
-    let req_line = str_field(p, "lineId")
-        .or_else(|| str_field(p, "line"))
-        .or_else(|| p.get("lineTakes").and_then(|lt| str_field(lt, "line")))
-        .map(str::to_string);
+    let req_line =
+        str_field(p, "lineId").or_else(|| str_field(p, "line")).or_else(|| p.get("lineTakes").and_then(|lt| str_field(lt, "line"))).map(str::to_string);
     if let Some(ref line) = req_line {
         app.creator.takes_loading.retain(|l| l != line);
     }
@@ -528,11 +518,7 @@ fn handle_library_insert(app: &mut FilmcraftApp, p: &Value) -> Outcome {
         Ok(s) => s,
         Err(e) => return err(format!("invalid `source`: {e}")),
     };
-    let Some(version_id) = str_field(p, "versionId")
-        .or_else(|| str_field(p, "sourceKey"))
-        .map(str::to_string)
-        .or_else(|| source.version_id.clone())
-    else {
+    let Some(version_id) = str_field(p, "versionId").or_else(|| str_field(p, "sourceKey")).map(str::to_string).or_else(|| source.version_id.clone()) else {
         return err("missing `versionId`");
     };
     if source.version_id.is_none() {
@@ -584,14 +570,7 @@ fn library_clip_length_frames(source: &EdjSource, tl_fps: f64) -> i64 {
     ((src_dur as f64 / sfps) * tl_fps).round().max(1.0) as i64
 }
 
-fn insert_library_items(
-    edj: &mut EdjTimeline,
-    src_key: &str,
-    source: &EdjSource,
-    has_audio: Option<bool>,
-    playhead: i64,
-    clip_len: i64,
-) -> Vec<String> {
+fn insert_library_items(edj: &mut EdjTimeline, src_key: &str, source: &EdjSource, has_audio: Option<bool>, playhead: i64, clip_len: i64) -> Vec<String> {
     let kind = source.media_kind.as_deref().or(source.kind.as_deref()).unwrap_or("video").to_ascii_lowercase();
     let is_audio_only = kind == "audio";
     let is_image = kind == "image" || kind == "still";
@@ -611,14 +590,7 @@ fn insert_library_items(
     keys
 }
 
-fn push_inserted_item(
-    edj: &mut EdjTimeline,
-    track_id: &str,
-    src_key: &str,
-    rec: i64,
-    len: i64,
-    link: Option<EdjLink>,
-) -> String {
+fn push_inserted_item(edj: &mut EdjTimeline, track_id: &str, src_key: &str, rec: i64, len: i64, link: Option<EdjLink>) -> String {
     let end = rec.saturating_add(len);
     clear_range_for_insert(edj, track_id, rec, end);
     let key = edj.next_handle();
@@ -813,9 +785,9 @@ fn extract_open_edj(p: &Value) -> Result<EdjTimeline, String> {
 fn parse_edj_value(raw: &Value) -> Result<EdjTimeline, String> {
     match serde_json::from_value::<EdjTimeline>(raw.clone()) {
         Ok(edj) => Ok(edj),
-        Err(edj_err) => serde_json::from_value::<DraftTimeline>(raw.clone())
-            .map(|draft| draft_to_edj(&draft))
-            .map_err(|_| format!("invalid `edj` timeline: {edj_err}")),
+        Err(edj_err) => {
+            serde_json::from_value::<DraftTimeline>(raw.clone()).map(|draft| draft_to_edj(&draft)).map_err(|_| format!("invalid `edj` timeline: {edj_err}"))
+        }
     }
 }
 
@@ -1255,7 +1227,8 @@ mod tests {
         let project = app.session.project.clone();
         // Populate both the CPU frame cache (`done`) and the GPU plan cache (`plans`) so the test
         // actually proves `ct.session.close` frees both.
-        let cpu_key = crate::frames::FrameKey { target: crate::frames::Target::Sequence(seq), frame: 0, size: 100, revision: app.session.revision, draft: false };
+        let cpu_key =
+            crate::frames::FrameKey { target: crate::frames::Target::Sequence(seq), frame: 0, size: 100, revision: app.session.revision, draft: false };
         let gpu_key = crate::frames::FrameKey {
             target: crate::frames::Target::SequencePlan(seq, filmcraft_render::plan::DeviceCaps::NONE),
             frame: 0,
@@ -1434,11 +1407,7 @@ mod tests {
 
         // Read-only blocks ct.library.insert
         app.creator.read_only = true;
-        let blocked = call(
-            &mut app,
-            "ct.library.insert",
-            json!({ "versionId": "v_x", "source": { "name": "x.mp4" } }),
-        );
+        let blocked = call(&mut app, "ct.library.insert", json!({ "versionId": "v_x", "source": { "name": "x.mp4" } }));
         assert_eq!(blocked["ok"], false);
         assert!(blocked["error"].as_str().unwrap().contains("read-only"));
     }
@@ -1451,11 +1420,7 @@ mod tests {
         edj["sources"]["src_a"]["file_path"] = json!("/Users/alice/take1.mp4");
         edj["sources"]["src_a"]["proxy_path"] = json!("/Users/alice/take1_proxy.mp4");
         edj["sources"]["src_a"]["thumb_path"] = json!("/Users/alice/take1.jpg");
-        let opened = call(
-            &mut app,
-            "ct.session.open",
-            json!({ "editId": "e1", "draftName": "v1", "edj": edj }),
-        );
+        let opened = call(&mut app, "ct.session.open", json!({ "editId": "e1", "draftName": "v1", "edj": edj }));
         assert_eq!(opened["ok"], true, "{opened}");
         assert_eq!(app.creator.media_map.get("src_a").map(|m| m.file_path.as_str()), Some("/Users/alice/take1.mp4"));
 
@@ -1598,14 +1563,7 @@ mod tests {
         // Read-only guards on ct.takes.try, ct.relink, and ct.sources.prune_unused
         app.creator.read_only = true;
         assert_eq!(call(&mut app, "ct.takes.try", json!({ "lineId": "L1", "take": 2 }))["ok"], false);
-        assert_eq!(
-            call(
-                &mut app,
-                "ct.relink",
-                json!({ "localKey": "local_1", "versionId": "v2", "source": { "name": "broll.mp4" } })
-            )["ok"],
-            false
-        );
+        assert_eq!(call(&mut app, "ct.relink", json!({ "localKey": "local_1", "versionId": "v2", "source": { "name": "broll.mp4" } }))["ok"], false);
         assert_eq!(call(&mut app, "ct.sources.prune_unused", json!({}))["ok"], false);
     }
 
