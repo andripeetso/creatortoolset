@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router";
 import { Check, ChevronDown, ChevronRight, MessageSquareText } from "lucide-react";
 import type { AssistantMessage, CutState } from "@contracts/assistant";
+import { useChatMode, washTo } from "@/lib/chat-mode";
 import { useFeedback, type CurrentFeedback } from "@/lib/review-feedback";
 import { FeedbackComments } from "./FeedbackComments";
 
@@ -98,6 +100,9 @@ function statusText(v: FeedbackVideoItem): string | undefined {
  * line until it is unrolled or feedback mode is on, then all feedbacked/active videos with live statuses, inline
  * timecoded comments to jump/resolve/delete. Switches the box into workspace-tinted feedback mode and back.
  *
+ * In feedback mode the box writes on the video on the right, so the one picked here is always that video: its pill is
+ * the lit one, its comments the list, and another video's pill opens that video on the right.
+ *
  * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
  * classes grey (tailwind.config.js), and this mode has to stand out.
  */
@@ -109,6 +114,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const [pickedKey, setPickedKey] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const [unrolled, setUnrolled] = useState(false);
+  const navigate = useNavigate();
 
   const videos = chatFeedbackVideos(messages, current);
   const withFeedback = videos.filter((v) => v.comments > 0);
@@ -150,9 +156,9 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
 
   if (count === null && totalComments === 0) return null;
 
-  const expandedKey =
-    (pickedKey && videos.some((v) => v.key === pickedKey) ? pickedKey : null) ??
-    (active && !dismissed && currentItem && currentItem.comments > 0 ? currentItem.key : null);
+  const expandedKey = active
+    ? currentItem && !dismissed && (pickedKey === currentItem.key || currentItem.comments > 0) ? currentItem.key : null
+    : pickedKey && videos.some((v) => v.key === pickedKey) ? pickedKey : null;
   const hasStrip = videos.length > 1 || totalComments > 0;
   // out of feedback mode the videos and their comments stay folded away until the line is unrolled
   const showStrip = hasStrip && (active || unrolled);
@@ -169,11 +175,16 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
     setUnrolled(!unrolled);
   };
 
-  const toggleVideo = (key: string) => {
-    if (key === expandedKey) {
+  const toggleVideo = (v: FeedbackVideoItem) => {
+    if (active && !v.isCurrent) {
+      // as a video card's click: the page beside the chats shows, then that video on it
+      const cm = useChatMode.getState();
+      if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
+      navigate(v.href);
+    } else if (v.key === expandedKey) {
       collapse();
     } else {
-      setPickedKey(key);
+      setPickedKey(v.key);
       setDismissed(false);
     }
   };
@@ -242,12 +253,12 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
             const hasOpen = v.openComments > 0;
             const allDone = v.comments > 0 && v.openComments === 0;
             const justAdded = !!added && added.asset === v.asset && added.n === v.n;
+            // on the tint: every pill in feedback mode but the lit one (the video on the right)
+            const onTint = active && !v.isCurrent;
             const pillClass = active
-              ? isOpen
+              ? v.isCurrent
                 ? "bg-white text-black shadow-xs"
-                : v.isCurrent
-                  ? "bg-white/25 text-white ring-1 ring-white/60 hover:bg-white/30"
-                  : "bg-black/20 text-white/95 hover:bg-black/30"
+                : "bg-black/20 text-white/95 hover:bg-black/30"
               : isOpen
                 ? "border-[var(--workspace-tint)] bg-[color-mix(in_srgb,var(--workspace-tint)_14%,hsl(var(--background)))] text-foreground"
                 : v.isCurrent
@@ -260,26 +271,27 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
                 key={v.key}
                 type="button"
                 role="listitem"
-                aria-expanded={isOpen}
-                title={`${v.title} · ${statusText(v)}`}
-                onClick={() => toggleVideo(v.key)}
+                aria-expanded={onTint ? undefined : isOpen}
+                aria-current={active && v.isCurrent ? "true" : undefined}
+                title={`${onTint ? "Open " : ""}${v.title} · ${statusText(v)}`}
+                onClick={() => toggleVideo(v)}
                 className={`inline-flex max-w-full items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${active ? "" : "border"} ${pillClass}`}
               >
-                {isOpen ? (
+                {onTint ? null : isOpen ? (
                   <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden />
                 ) : (
                   <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />
                 )}
                 {v.state === "approved" || allDone ? (
-                  <Check className={`size-3 shrink-0 ${active && !isOpen ? "text-white" : "text-emerald-600 dark:text-emerald-400"}`} aria-hidden />
+                  <Check className={`size-3 shrink-0 ${onTint ? "text-white" : "text-emerald-600 dark:text-emerald-400"}`} aria-hidden />
                 ) : v.state === "changes" ? (
                   <span className="size-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden />
                 ) : v.state === "rejected" ? (
                   <span className="size-1.5 shrink-0 rounded-full bg-rose-500" aria-hidden />
                 ) : hasOpen ? (
-                  <span className={`size-1.5 shrink-0 rounded-full ${active && !isOpen ? "bg-white" : "bg-[var(--workspace-tint)]"}`} aria-hidden />
+                  <span className={`size-1.5 shrink-0 rounded-full ${onTint ? "bg-white" : "bg-[var(--workspace-tint)]"}`} aria-hidden />
                 ) : (
-                  <span className={`size-1.5 shrink-0 rounded-full border ${active && !isOpen ? "border-white/70" : "border-muted-foreground/60"}`} aria-hidden />
+                  <span className={`size-1.5 shrink-0 rounded-full border ${onTint ? "border-white/70" : "border-muted-foreground/60"}`} aria-hidden />
                 )}
                 <span className="max-w-[11rem] truncate">{v.shortTitle}</span>
                 {hasOpen ? (
@@ -288,7 +300,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
                     className={`shrink-0 rounded-full px-1.5 text-[10px] font-semibold tabular-nums ${
                       justAdded ? "ct-feedback-pop" : ""
                     } ${
-                      active && !isOpen
+                      onTint
                         ? "bg-white text-black"
                         : "bg-[var(--workspace-tint)] text-white"
                     }`}
@@ -296,19 +308,19 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
                     {v.openComments}
                   </span>
                 ) : allDone ? (
-                  <span className={`shrink-0 text-[10px] ${active && !isOpen ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
+                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
                     Done
                   </span>
                 ) : v.state === "approved" ? (
-                  <span className={`shrink-0 text-[10px] ${active && !isOpen ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
+                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-emerald-600 dark:text-emerald-400"}`}>
                     Approved
                   </span>
                 ) : v.state === "changes" ? (
-                  <span className={`shrink-0 text-[10px] ${active && !isOpen ? "text-white/85" : "text-orange-600 dark:text-orange-400"}`}>
+                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-orange-600 dark:text-orange-400"}`}>
                     Changes
                   </span>
                 ) : v.state === "rejected" ? (
-                  <span className={`shrink-0 text-[10px] ${active && !isOpen ? "text-white/85" : "text-rose-600 dark:text-rose-400"}`}>
+                  <span className={`shrink-0 text-[10px] ${onTint ? "text-white/85" : "text-rose-600 dark:text-rose-400"}`}>
                     Rejected
                   </span>
                 ) : null}

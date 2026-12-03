@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssistantMessage } from "@contracts/assistant";
 import { useChatMode } from "@/lib/chat-mode";
@@ -17,10 +17,16 @@ import { FeedbackBar, chatFeedbackVideos, shortenTitles } from "./FeedbackBar";
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
 
+/** Where the app is, for a pill that opens its video. */
+function Where() {
+  const at = useLocation();
+  return <output hidden>{at.pathname + at.search}</output>;
+}
+
 const renderBar = (messages?: AssistantMessage[]) => {
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(<MemoryRouter><FeedbackBar messages={messages} /></MemoryRouter>));
+  act(() => root!.render(<MemoryRouter><FeedbackBar messages={messages} /><Where /></MemoryRouter>));
   return host;
 };
 
@@ -118,6 +124,27 @@ describe("FeedbackBar multi-video feedback strip", () => {
     const firstPill = el.querySelectorAll<HTMLButtonElement>('[role="listitem"]')[0]!;
     await act(async () => firstPill.click());
     expect(el.textContent).not.toContain("Cut tighter here");
+  });
+
+  it("in feedback mode lights only the video on the right, and another video's pill opens that video there", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    useChatMode.setState({ on: true, page: false, bare: false });
+    useFeedback.setState({
+      count: 0,
+      on: true,
+      current: { asset: "a1", n: 2, title: "Campaign – Video 2 · Draft 2 · Version A", href: "/review/a1?v=2", comments: [], focus: vi.fn(), patch: vi.fn() },
+    });
+    const el = renderBar(msgWithCuts);
+    const pills = [...el.querySelectorAll<HTMLButtonElement>('[role="listitem"]')];
+    expect(pills.map((p) => p.getAttribute("aria-current"))).toEqual(["true", null, null]);
+
+    await act(async () => pills[1]!.click());
+    // no second selection beside the video being commented on: Version B opens on the right, and the page shows
+    expect(el.querySelector("output")!.textContent).toBe("/review/a2?v=2");
+    expect(useChatMode.getState().page).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(el.textContent).not.toContain("Loading feedback");
   });
 
   it("re-opens and animates a newly added comment even if the list was collapsed, and folds back on Back to chat", async () => {
