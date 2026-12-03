@@ -122,6 +122,21 @@ function CardThumb({ poster, duration, wide = false, muted = false }: { poster?:
   );
 }
 
+/**
+ * A cut's title with its draft ("Draft 2 · Version A", contracts draftName) set apart as a tag: drafts tell apart at a
+ * glance, and a narrow chat cuts the name short, never the draft.
+ */
+function CutTitle({ title }: { title: string }) {
+  const at = title.lastIndexOf(" · Draft ");
+  if (at < 0) return <span className="min-w-0 truncate">{title}</span>;
+  return (
+    <>
+      <span className="min-w-0 truncate">{title.slice(0, at)}</span>
+      <span className="shrink-0 rounded-md bg-foreground/10 px-1.5 py-px text-[11px] font-semibold tabular-nums">{title.slice(at + 3)}</span>
+    </>
+  );
+}
+
 /** Live indicator showing this card is currently loaded on the right stage (Review or Editor). */
 function StageBadge({ stage }: { stage: Stage }) {
   if (stage === "review") {
@@ -337,9 +352,8 @@ function CutCard({
         className={`overflow-hidden rounded-xl border transition-colors motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200 ${stageCardClass(activeCollapsed, "border-border/70 bg-muted/35")}`}
       >
         <div className="flex items-center gap-2.5 px-2.5 py-2">
-          {state === "removed" ? (
-            v.poster && <img src={v.poster} alt="" className="h-10 w-8 shrink-0 rounded-md bg-black/80 object-cover opacity-55" />
-          ) : (
+          {/* a draft in the trash is one thin line: nothing on it opens */}
+          {state !== "removed" && (
             <a href={v.href} onClick={(e) => open(e, v.href)} className="shrink-0" title="Open in Review">
               {v.poster ? (
                 <img src={v.poster} alt="" className="h-10 w-8 shrink-0 rounded-md bg-black/80 object-cover opacity-70 transition-opacity hover:opacity-100" />
@@ -353,10 +367,15 @@ function CutCard({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               {state === "removed" ? (
-                <p className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground line-through" title={v.title}>{v.title}</p>
+                <>
+                  <p className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground line-through" title={v.title}>
+                    <CutTitle title={v.title} />
+                  </p>
+                  <span className="shrink-0 text-xs text-muted-foreground">In trash</span>
+                </>
               ) : (
-                <a href={v.href} onClick={(e) => open(e, v.href)} className={`min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground hover:text-foreground hover:underline ${struck ? "line-through" : ""}`} title={v.title}>
-                  {v.title}
+                <a href={v.href} onClick={(e) => open(e, v.href)} className={`flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:underline ${struck ? "line-through" : ""}`} title={v.title}>
+                  <CutTitle title={v.title} />
                 </a>
               )}
               {activeCollapsed && <StageBadge stage={activeCollapsed} />}
@@ -391,7 +410,6 @@ function CutCard({
                   Rejected
                 </span>
               )}
-              {state === "removed" && <span className="text-muted-foreground">In trash</span>}
             </div>
           </div>
           {state === "rejected" && (
@@ -435,8 +453,8 @@ function CutCard({
         <CardThumb poster={v.poster} duration={v.duration} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground" title={v.title}>
-              {v.title}
+            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-foreground" title={v.title}>
+              <CutTitle title={v.title} />
             </span>
             <StageBadge stage={stage} />
           </span>

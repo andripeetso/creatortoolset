@@ -37,7 +37,7 @@ describe("a ready cut in the chat", () => {
     expect(buttons()).toEqual(["Add B-roll", "Reject", "Move to trash"]);
     const links = [...el.querySelectorAll("a")].map((a) => [a.getAttribute("href"), a.textContent]);
     expect(links).toEqual([
-      ["/review/a1?v=2", "0:42Tiny tumbles · Draft 2Click to open in Review"],
+      ["/review/a1?v=2", "0:42Tiny tumblesDraft 2Click to open in Review"],
       ["/review/a1?v=2", "Open in Review"],
       ["/editor/e1/v1", "Open in Editor"],
       ["/review/a1?v=2", "0:42Tiny tumbles · Draft 2Click to open"],
@@ -154,7 +154,7 @@ describe("a ready cut in the chat", () => {
     const links = [...el.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
     expect(links).toEqual([
       ["", "/review/a1?v=2"],
-      ["Tiny tumbles · Draft 2", "/review/a1?v=2"],
+      ["Tiny tumblesDraft 2", "/review/a1?v=2"],
       ["Replaced by Draft 2", "/review/a1?v=2"],
     ]);
     expect(buttons()).toEqual([]);
@@ -184,7 +184,9 @@ describe("a ready cut in the chat", () => {
     expect([...items[0]!.querySelectorAll("button")].map((b) => b.textContent || b.getAttribute("aria-label"))).toEqual(["Reject", "Move to trash"]);
     expect(items[1]!.textContent).toContain("Approved");
     expect([...items[1]!.querySelectorAll("button")]).toHaveLength(0);
-    expect(items[2]!.textContent).toContain("In trash");
+    // a draft in the trash is one thin line: its name, its draft tag, no thumbnail
+    expect(items[2]!.textContent).toBe("Tiny tumblesDraft 2In trash");
+    expect(items[2]!.querySelector("img")).toBeNull();
     expect(items[2]!.querySelector("video")).toBeNull();
     expect([...items[2]!.querySelectorAll("button")]).toHaveLength(0);
   });
