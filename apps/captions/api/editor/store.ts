@@ -17,7 +17,7 @@ import { availableSteps, chosenSteps, cleanSteps } from "./steps";
 import { lineOf } from "./progress";
 import { progressOf } from "../work/place";
 import { deviceName } from "../lib/devices";
-import { findStyle, rememberStyle, styleCopy } from "./styles";
+import { findStyle, read as readStyles, rememberStyle, styleCopy } from "./styles";
 import type { Cdl } from "./grade";
 import { accountOf, givenLibrary, homeOf, libraryRole } from "../library/access";
 import { readerOf } from "../library/reader";
@@ -602,8 +602,12 @@ async function collectionOk(username: string, ws: string, id: string): Promise<b
 const text = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
 const num = (v: unknown, lo: number, hi: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : undefined);
 
-/** The brief fields of a body, cleaned; a field that is absent or of the wrong type is left out. Throws on a B-roll collection the user can't read. */
-export async function cleanBrief(body: Record<string, unknown>, username: string, ws: string): Promise<Partial<EditBrief>> {
+/** The edit's effective animation style id: its own override (`null` explicitly clears it), else its editing style's. */
+export const animationOf = (e: Pick<EditMeta, "animation" | "style">): string | undefined =>
+  e.animation === null ? undefined : (e.animation || e.style?.animation || undefined);
+
+/** The brief fields of a body, cleaned; a field that is absent or of the wrong type is left out. Throws on a B-roll collection or animation style the user can't read. */
+export async function cleanBrief(body: Record<string, unknown>, username: string, ws: string, owner = username): Promise<Partial<EditBrief>> {
   const out: Partial<EditBrief> = {};
   const name = text(body.name, 120);
   if (name) out.name = name;
@@ -623,6 +627,12 @@ export async function cleanBrief(body: Record<string, unknown>, username: string
   else if (typeof body.brollCollectionId === "string") {
     if (!(await collectionOk(username, ws, body.brollCollectionId))) throw new NoCollection("B-roll folder not found");
     out.brollCollectionId = body.brollCollectionId;
+  }
+  if (body.animation === null) out.animation = null;
+  else if (typeof body.animation === "string" && body.animation.trim()) {
+    const id = body.animation.trim();
+    if (!readStyles(owner).animation?.some((a) => a.id === id)) throw new NoStyle("Animation style not found");
+    out.animation = id;
   }
   // null or [] = its workspace's language again (none there: the person's own list); anything not a list of codes is ignored
   if (body.languages === null) out.languages = [];
@@ -777,7 +787,7 @@ export async function createEdit(username: string, body: Record<string, unknown>
   // a member's edit is in the given workspace it was asked in, so it shows there and nowhere else
   if (!account || (account !== username && !(projectId && (await sharedTo({ username } as SessionUser, account, projectId))))) return null;
   const now = Date.now();
-  const brief = await cleanBrief(body, username, ws);
+  const brief = await cleanBrief(body, username, ws, account);
   // `style` names an editing style: its choices go under the request's own. No `style` key at all: none, as before.
   const styled = typeof body.style === "string" ? await styleFields(account, ws, body.style, undefined, projectId) : {};
   const e: EditMeta = {

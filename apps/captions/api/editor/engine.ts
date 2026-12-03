@@ -17,7 +17,7 @@ import { scriptStep } from "./script";
 import { speakersFile } from "./speakers";
 import { draftStep, reframeSpan } from "./timeline";
 import { soundDue, soundStep } from "./voice-mix";
-import { readEdit, readStep, type EditMeta } from "./store";
+import { animationOf, readEdit, readStep, type EditMeta } from "./store";
 
 /**
  * The AI Editor's step registry: one entry per step kind, with where it runs. A `core` kind runs on the server's
@@ -162,14 +162,14 @@ export function nextKinds(): Record<string, string[]> {
  * its look (`due`, critique.ts) goes to the look, which files it. Post goes to the sound step for an edit with a bed, sound
  * effects or a voice to make (soundDue), else straight to its preview.
  */
-export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments"> & Partial<EditMeta>, next: Record<string, string[]>, done: string[] = [], due = false): string[] =>
+export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" | "animation"> & Partial<EditMeta>, next: Record<string, string[]>, done: string[] = [], due = false): string[] =>
   kind === "preview" && due
     ? ["critique"]
     : kind === "post" && soundDue(edit)
     ? ["sound"]
     : edit.style?.passes && ((kind === "draft" && !done.includes("broll")) || (kind === "broll" && !done.includes("cards")))
     ? ["post"]
-    : kind === "broll" && edit.style?.animation && !edit.moments ? ["cards"] : (next[kind] ?? []);
+    : kind === "broll" && animationOf(edit) && !edit.moments ? ["cards"] : (next[kind] ?? []);
 
 const deviceKinds = (): string[] => Object.keys(KINDS).filter((k) => KINDS[k]!.source === "device");
 

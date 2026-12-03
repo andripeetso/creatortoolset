@@ -1,7 +1,7 @@
 import type { Edit } from "../../contracts/editor";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
-import { readStep, saveStep, type EditMeta } from "./store";
+import { animationOf, readStep, saveStep, type EditMeta } from "./store";
 
 /**
  * Edit in passes (EditStyleCopy.passes): each version's first cut goes to Review and waits; approving that cut in Review
@@ -15,10 +15,10 @@ export type Pass = "broll" | "cards";
 /** A pass in the Review version's words (its `next`: the Approve button reads "Approve · add B-roll"). */
 export const PASS_WORD: Record<Pass, string> = { broll: "B-roll", cards: "cards" };
 
-/** The passes after the first cut, in order: B-roll when the edit has a folder, cards when its style names an animation style. */
+/** The passes after the first cut, in order: B-roll when the edit has a folder, cards when the edit or its style names an animation style. */
 const passesOf = (e: EditMeta): Pass[] =>
   // an edit of moments has no pass after its first cut: a one-line cut takes no cutaway and no card (broll.ts, cards/place.ts)
-  e.style?.passes && !e.moments ? [...(e.brollCollectionId ? (["broll"] as const) : []), ...(e.style.animation ? (["cards"] as const) : [])] : [];
+  e.style?.passes && !e.moments ? [...(e.brollCollectionId ? (["broll"] as const) : []), ...(animationOf(e) ? (["cards"] as const) : [])] : [];
 
 export const passesDone = (id: string, variant: string): string[] => readStep(id, "passes")?.[variant] ?? [];
 

@@ -55,7 +55,7 @@ import type { Coverage, Focus, PlanEffect, PlanFrame, PlanText } from "./edit-pl
 import type { TimelineView } from "./edit-timeline";
 import type { Grade } from "./grade";
 
-export const EDIT_STEPS = ["analyze", "script", "draft", "broll"] as const;
+export const EDIT_STEPS = ["analyze", "script", "draft", "broll", "cards"] as const;
 export type EditStep = (typeof EDIT_STEPS)[number];
 
 export const MAX_VERSIONS = 5;
@@ -92,6 +92,8 @@ export interface EditBrief {
   shape?: MomentShape;
   /** a library collection to take B-roll from, or none */
   brollCollectionId: string | null;
+  /** an animation style id attached directly to this edit (overrides or supplements style.animation), or null for none */
+  animation?: string | null;
   /** punch-in zoom on jump cuts */
   framing: { punch: number };
   /** the per-edit flags a plug-in declared (EditFlag), by id: on or off. A new edit records every declared flag. */

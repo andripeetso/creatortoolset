@@ -63,7 +63,7 @@ export interface BrollResult {
 }
 
 /** A cutaway's place on the timeline, in timeline frames. */
-interface Window {
+export interface Window {
   rec: number;
   len: number;
 }
@@ -116,7 +116,7 @@ export function windowsOf(tl: Timeline): Window[] {
 }
 
 /** Regular cutaway windows, deferring mid-shot filler windows that overlap a look-away so `coverAways` divides that look-away into even shots. */
-function baseWindows(tl: Timeline, aways: [number, number][]): Window[] {
+export function baseWindows(tl: Timeline, aways: [number, number][]): Window[] {
   const wins = windowsOf(tl);
   if (!aways.length) return wins;
   const picture = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
@@ -144,7 +144,7 @@ export interface BrollMatchOpts {
 }
 
 /** The script line spoken at timeline frame `rec`, from the latest marker at or before it. */
-const lineAt = (tl: Timeline, rec: number): string =>
+export const lineAt = (tl: Timeline, rec: number): string =>
   tl.markers
     .filter((m) => m.rec <= rec)
     .sort((a, b) => b.rec - a.rec)[0]?.note ?? "";
@@ -160,7 +160,7 @@ function overlapsBad(start: number, frames: number, fps: number, bad: [number, n
 }
 
 /** First free stretch of `frames` in `src`, preferring `sec` (if clean), then clean measured stretches (advancing forward first), then advancing forward after already-used stretches before wrapping to frame 0. */
-function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number, quality?: ClipQuality): number | null {
+export function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number, quality?: ClipQuality): number | null {
   if (sec && sec > 0) {
     const from = Math.min(Math.round(sec * src.fps), Math.max(0, src.dur - frames));
     const at = freeStart(used, frames, src.dur, from);
@@ -195,14 +195,14 @@ function freeMoment(used: [number, number][], frames: number, src: TimelineSourc
 }
 
 /** Zoom that crops a B-roll clip to fill the timeline frame without black bars (omitted when the aspect already matches). */
-function coverZoom(src: TimelineSource, tl: Pick<Timeline, "width" | "height">): { zoom?: number } {
+export function coverZoom(src: TimelineSource, tl: Pick<Timeline, "width" | "height">): { zoom?: number } {
   if (!src.w || !src.h || !tl.width || !tl.height) return {};
   const z = fillZoom(src, tl.width, tl.height);
   return z > 1.001 ? { zoom: Math.ceil(z * 1e4) / 1e4 } : {};
 }
 
 /** Deduplicates clips with picture into O(1) lookup tables so large B-roll pools stay linear. */
-function uniqueClips(pool: TimelineSource[]): { clips: TimelineSource[]; byId: Map<string, TimelineSource>; indexById: Map<string, number> } {
+export function uniqueClips(pool: TimelineSource[]): { clips: TimelineSource[]; byId: Map<string, TimelineSource>; indexById: Map<string, number> } {
   const byId = new Map<string, TimelineSource>();
   const indexById = new Map<string, number>();
   const clips: TimelineSource[] = [];
@@ -356,10 +356,10 @@ export function placeBroll(
   return { timeline: out, notes };
 }
 
-const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
+export const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
 
 /** Shared look-away setup for `coverAways` and `brollStep`: hook/CTA exclusions, speaker cuts, and uncovered spans. */
-function awayPlan(tl: Timeline, aways: [number, number][]) {
+export function awayPlan(tl: Timeline, aways: [number, number][]) {
   const r = rulesAt(tl.fps);
   const v1 = tl.tracks.V1.items;
   const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
@@ -372,7 +372,7 @@ function awayPlan(tl: Timeline, aways: [number, number][]) {
 }
 
 /** Splits one uncovered look-away `[a0, b0)` into snapped MIN..MAX cutaway windows clear of `occupied`, the hook, and the CTA. */
-function snapAway(tl: Timeline, occupied: [number, number][], cuts: number[], cta: number, end: number, a0: number, b0: number): Window[] {
+export function snapAway(tl: Timeline, occupied: [number, number][], cuts: number[], cta: number, end: number, a0: number, b0: number): Window[] {
   const r = rulesAt(tl.fps);
   const lo = Math.max(0, ...occupied.map(([, e]) => e).filter((e) => e <= a0));
   const hi = Math.min(end, ...occupied.map(([s]) => s).filter((s) => s >= b0));
@@ -563,7 +563,7 @@ export function saidUnder(tl: Timeline, words: Record<string, { w: string; s: nu
 }
 
 /** A clip's whole length in timeline frames. */
-const roomOf = (s: TimelineSource, fps: number) => Math.floor((s.dur * fps) / s.fps + 1e-6);
+export const roomOf = (s: TimelineSource, fps: number) => Math.floor((s.dur * fps) / s.fps + 1e-6);
 
 interface CollectionRow {
   id: string;
@@ -1051,7 +1051,10 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
   const opts: BrollMatchOpts = { startAt, topic: topic || undefined, ...(quality.size ? { quality } : {}) };
-  const placed = cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts);
+  const { directBroll } = await import("./broll-ai");
+  const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover, rank, said, opts, signal });
+  if (signal.aborted) return;
+  const placed = directed ?? (cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts));
   const timeline = introAgain(draft.timeline, placed.timeline);
   const notes = [...look.notes, ...placed.notes];
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);

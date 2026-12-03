@@ -18,7 +18,7 @@ import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, tilePictures } from "../animation-styles";
 import type { StepContext } from "../engine";
 import { previewSize } from "../preview";
-import { AI_NOTE, ownerOf, plainWhy, readDraft, readStep, saveDraft } from "../store";
+import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readStep, saveDraft } from "../store";
 import { sourceOf } from "../timeline";
 import { cardWindow, placeCards, type CardClip } from "./place";
 import { scriptThrew } from "./device";
@@ -290,7 +290,7 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     const line = lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null;
     clips.push({ key, text: c.text, line, source: { ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
   }
-  const had = Object.values(draft.timeline.sources).some((s) => s.file);
+  const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
   if (clips.length || had) {
     const laid = placeCards(draft.timeline, clips);
     left.push(...laid.notes);
@@ -329,9 +329,18 @@ async function lookSheetWait(editId: string, variant: string, owner: string, st:
 
 export async function cardsStep(ctx: StepContext): Promise<void> {
   const { edit, variant, signal } = ctx;
-  const styleId = edit.style?.animation;
-  if (!variant || !styleId) return; // only a version of an edit whose style names an animation style
+  if (!variant) return;
+  const styleId = animationOf(edit);
   const draft = readDraft(edit.id, variant);
+  if (!styleId) {
+    if (draft && Object.values(draft.timeline?.sources ?? {}).some((s) => s.file)) {
+      const laid = placeCards(draft.timeline, []);
+      const ai = `${AI_NOTE} (cards)`;
+      await saveDraft(edit.id, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], due: 1 });
+      await clearCards(edit.id, variant);
+    }
+    return;
+  }
   if (!draft) throw new Error(`No draft ${variant} to put cards on`);
   if (draft.timeline.plan) return; // a planned edit's texts are its plan's (plan.ts)
   try {

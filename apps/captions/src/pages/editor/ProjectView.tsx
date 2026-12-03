@@ -445,7 +445,7 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
       !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing || hasLocals, on: () => void review(), title: hasLocals ? localWhy : undefined },
       // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here
       !!d?.handCut && editable && { label: "Restore your cut", icon: RotateCcw, off: !!job, on: () => void run(async () => onEdit(await restoreCut(e.id, n))), title: "The cut made by hand, in place of this one made after it" },
-      !!e.style?.animation && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
+      e.animation !== null && !!(e.animation || e.style?.animation) && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
     ),
     acts(
       !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || hasLocals || !d || opening, on: openIn, title: hasLocals ? localWhy : undefined },

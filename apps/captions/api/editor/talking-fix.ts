@@ -1,0 +1,485 @@
+import type { Critique } from "../../contracts/edit-plan";
+import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import type { ProbeSummary } from "../library/media/probe";
+import { aiFor, completeWithFallback } from "../ai-complete";
+import { parseJsonObject } from "../lib/instagram/vision";
+import { libraryDb } from "../library/db";
+import { whoFor } from "../library/describe";
+import { wordSlips } from "./checks";
+import { brollRows, coverZoom, freeMoment, loadBrollQuality, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
+import { pictureShots, type PictureShot } from "./critique";
+import { sourceOf } from "./timeline";
+import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
+
+/**
+ * Round-1 pre-Review self-fix for speech-led / talking-head cuts (critique.ts).
+ * Mirrors plan-fix.ts for planned cuts: when round-1 critique or render checks catch fixable
+ * issues (contradictory/irrelevant/letterboxed V2 B-roll cutaways, tiny flash slivers, or a
+ * duplicated word across a V1/A1 cut), fixes the timeline in place and lets critiqueStep
+ * re-render once (round 2) before filing a single clean version in Review.
+ * Never mutates drawn animated cards (sources with `.file`) and returns null when nothing
+ * fixable changed so unfixable cuts are filed immediately without wasting a re-render.
+ */
+
+const LABEL = "Editor B-roll fix";
+const MIN_CUTAWAY_S = 0.8;
+const TINY_SLIVER_S = 0.8;
+const MAX_CANDIDATES = 30;
+const FILLERS = new Set(["uh", "um", "uhm", "mm", "mhm", "hmm", "ah", "er", "erm"]);
+
+const token = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
+const isCard = (tl: Timeline, item: Item): boolean => !!tl.sources[item.src]?.file;
+const isCoverMode = (tl: Timeline): boolean => tl.tracks.V1.items.length > 0 && tl.tracks.V1.items.every((i) => (tl.sources[i.src]?.w ?? 0) === 0);
+
+const FRAMING_ONLY_RE = /\b(letterbox|pillarbox|black bar|bars|uncropped|aspect|crop|zoom|border|frame)\b/i;
+const CONTENT_BAD_RE = /\b(contradict|mismatch|irrelevant|off[- ]?topic|unrelated|wrong|doesn'?t match|does not match|blur|shaky|dark|junk|menu|black screen|frozen|repeat|duplicate|older|wrong age|wrong subject)\b/i;
+const SLIVER_RE = /\b(flash|brief|sliver|blink|flicker|split[- ]?second|tiny|too short|micro)\b/i;
+
+export interface TalkingFixResult {
+  timeline: Timeline;
+  notes: string[];
+  summary: string[];
+}
+
+interface ReplaceRequest {
+  itemIndex: number;
+  shot: PictureShot;
+  said: string;
+  why: string;
+  want?: string;
+  oldSrc: string;
+  oldTitle: string;
+}
+
+interface CandidateClip {
+  tag: string;
+  src: TimelineSource;
+  desc: string;
+  clean: boolean;
+}
+
+const REPLACE_SYSTEM = `You fix failed B-roll cutaways in a video cut before it goes to Review.
+For each failed cutaway, you get what is being said under it, why the previous clip failed, what the reviewer wanted (if any), and the available unused B-roll clips.
+- Pick a replacement clip tag ("C1", "C2", ...) ONLY when that clip genuinely matches the meaning of what is being said (never contradict a negation like "doesn't happen").
+- When the edit has a visible speaker (talking-head mode) and no candidate clip genuinely fits, return null so the cut returns cleanly to the speaker.
+- When cover mode is active (voice-only, no speaker video), you MUST pick the best clean candidate clip so the screen is never black.
+Answer with JSON only: {"picks": [{"n": 1, "clip": "C2" | null}]}`;
+
+/** Loads candidate replacement clips from the edit's B-roll collection, excluding failed and already-used clips. */
+function loadReplacementPool(edit: EditMeta, excludeIds: Set<string>): { pool: TimelineSource[]; quality: Map<string, ClipQuality>; descs: Map<string, string> } {
+  if (!edit.brollCollectionId) return { pool: [], quality: new Map(), descs: new Map() };
+  const rows = brollRows(edit.brollCollectionId).filter((r) => !edit.sources.includes(r.id) && !excludeIds.has(r.id));
+  if (!rows.length) return { pool: [], quality: new Map(), descs: new Map() };
+  const quality = loadBrollQuality(rows);
+  const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));
+  const d = libraryDb();
+  const ids = pool.map((p) => p.versionId);
+  const descs = new Map<string, string>();
+  if (ids.length) {
+    const ph = ids.map(() => "?").join(",");
+    const meta = d
+      .prepare(`SELECT v.id, s.tags, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
+      .all(...ids) as { id: string; tags: string | null; description: string | null }[];
+    for (const m of meta) {
+      const parts = [m.tags?.trim(), m.description?.trim()].filter(Boolean).join(" · ");
+      if (parts) descs.set(m.id, parts.slice(0, 140));
+    }
+  }
+  return { pool, quality, descs };
+}
+
+/** Asks the creator's AI to choose replacement clips (or null to return to speaker) for failed V2 cutaways. */
+async function chooseReplacements(
+  edit: EditMeta,
+  actor: string,
+  tl: Timeline,
+  cover: boolean,
+  requests: ReplaceRequest[],
+  pool: TimelineSource[],
+  quality: Map<string, ClipQuality>,
+  descs: Map<string, string>,
+  signal?: AbortSignal,
+): Promise<Map<number, TimelineSource | null>> {
+  const out = new Map<number, TimelineSource | null>();
+  if (!requests.length || !pool.length) return out;
+
+  const vertical = tl.height > tl.width;
+  const sorted = [...pool]
+    .sort((a, b) => {
+      const ac = quality.get(a.versionId)?.clean ?? true;
+      const bc = quality.get(b.versionId)?.clean ?? true;
+      if (ac !== bc) return ac ? -1 : 1;
+      const aMatch = vertical ? a.h >= a.w : a.w >= a.h;
+      const bMatch = vertical ? b.h >= b.w : b.w >= b.h;
+      if (aMatch !== bMatch) return aMatch ? -1 : 1;
+      return 0;
+    })
+    .slice(0, MAX_CANDIDATES);
+
+  const candidates: CandidateClip[] = sorted.map((src, i) => ({
+    tag: `C${i + 1}`,
+    src,
+    desc: descs.get(src.versionId) ?? "",
+    clean: quality.get(src.versionId)?.clean ?? true,
+  }));
+  const byTag = new Map(candidates.map((c) => [c.tag, c.src]));
+
+  const route = actor ? aiFor(whoFor(actor), "editor", LABEL) : { off: "no actor" };
+  if (!route.off) {
+    const reqLines = requests.map((r, i) => {
+      const want = r.want ? ` · reviewer wants: ${JSON.stringify(r.want)}` : "";
+      const said = r.said ? ` · says: ${JSON.stringify(r.said)}` : "";
+      return `${i + 1}. ${r.shot.at.toFixed(2)}–${(r.shot.at + r.shot.dur).toFixed(2)} s · failed clip: ${JSON.stringify(r.oldTitle)} · why it failed: ${JSON.stringify(r.why)}${want}${said}`;
+    });
+    const clipLines = candidates.map((c) => {
+      const orient = c.src.w > 0 && c.src.h > 0 ? `${c.src.w}x${c.src.h}` : "unknown";
+      const dur = c.src.fps > 0 ? `${(c.src.dur / c.src.fps).toFixed(1)}s` : "?s";
+      return `${c.tag} [${orient}, ${dur}${c.clean ? "" : ", flaws"}] ${JSON.stringify(c.src.name)}${c.desc ? ` — ${c.desc}` : ""}`;
+    });
+    const user = [
+      `Mode: ${cover ? "voice-only cover (must pick a clip, never null)" : "talking-head (return null to stay on speaker if no clip genuinely fits)"}`,
+      edit.brief?.trim() ? `Brief:\n${edit.brief.trim()}` : "",
+      `Failed cutaways:\n${reqLines.join("\n")}`,
+      `Available unused clips:\n${clipLines.join("\n")}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    try {
+      const parsed = await completeWithFallback(
+        REPLACE_SYSTEM,
+        user,
+        signal,
+        (text) => {
+          const obj = parseJsonObject(text);
+          const map = new Map<number, TimelineSource | null>();
+          for (const row of Array.isArray(obj.picks) ? (obj.picks as Record<string, unknown>[]) : []) {
+            const n = Math.round(Number(row?.n));
+            if (!(n >= 1 && n <= requests.length)) continue;
+            const clip = typeof row?.clip === "string" ? byTag.get(row.clip.trim().toUpperCase()) ?? null : null;
+            map.set(n, clip);
+          }
+          return map;
+        },
+        { ...route, retries: 1 },
+      );
+      const used = new Set<string>();
+      for (let i = 0; i < requests.length; i++) {
+        const req = requests[i]!;
+        const picked = parsed.get(i + 1);
+        if (picked && !used.has(picked.versionId)) {
+          out.set(req.itemIndex, picked);
+          used.add(picked.versionId);
+        } else if (!cover) {
+          out.set(req.itemIndex, null);
+        }
+      }
+      if (!cover || requests.every((r) => out.get(r.itemIndex))) return out;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      // fall through: deterministic fallback for cover mode, drop to speaker for talking-head
+    }
+  }
+
+  // Deterministic fallback: cover mode must fill with the best unused clean clip; talking-head drops to speaker
+  if (cover) {
+    const rank = rankByWords(sorted.map((s) => ({ id: s.versionId })));
+    const used = new Set<string>([...out.values()].filter((s): s is TimelineSource => !!s).map((s) => s.versionId));
+    for (const req of requests) {
+      if (out.get(req.itemIndex)) continue;
+      const ranked = rank(`${req.want ?? ""} ${req.said}`.trim());
+      const pick =
+        ranked.map((id) => sorted.find((s) => s.versionId === id)).find((s) => s && !used.has(s.versionId)) ??
+        sorted.find((s) => !used.has(s.versionId));
+      if (pick) {
+        out.set(req.itemIndex, pick);
+        used.add(pick.versionId);
+      }
+    }
+  } else {
+    for (const req of requests) {
+      if (!out.has(req.itemIndex)) out.set(req.itemIndex, null);
+    }
+  }
+  return out;
+}
+
+/** Finds the V2 item index that renders a given cutaway PictureShot. */
+function findV2ItemIndex(tl: Timeline, shot: PictureShot): number {
+  const startF = Math.round(shot.at * tl.fps);
+  const midF = Math.round((shot.at + shot.dur / 2) * tl.fps);
+  return tl.tracks.V2.items.findIndex(
+    (item) => item.src === shot.src && ((item.rec <= midF && midF < item.rec + item.len) || Math.abs(item.rec - startF) <= 1),
+  );
+}
+
+/**
+ * Attempts to trim a duplicated leading word across a V1/A1 speech cut (`said twice across a cut`).
+ * Self-verifies with `wordSlips` so a trim is kept only if it strictly reduces word slips without creating new ones.
+ */
+function fixDuplicateWordSlips(
+  tl: Timeline,
+  words: Record<string, { w: string; s: number; e: number }[]>,
+  summary: string[],
+): Timeline {
+  const initialSlips = wordSlips(tl, words);
+  const dupSlips = initialSlips.filter((s) => s.why.startsWith("said twice across a cut"));
+  if (!dupSlips.length) return tl;
+
+  let cur = tl;
+  // Process from right to left so earlier frame positions stay stable
+  const recs = [...new Set(dupSlips.map((s) => s.rec))].sort((a, b) => b - a);
+  for (const cutRec of recs) {
+    const aItems = [...cur.tracks.A1.items].sort((a, b) => a.rec - b.rec);
+    const aIdx = aItems.findIndex((i) => i.rec === cutRec);
+    if (aIdx <= 0) continue;
+    const aItem = aItems[aIdx]!;
+    const vItem = cur.tracks.V1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && i.src === aItem.src);
+    const src = cur.sources[aItem.src];
+    if (!vItem || !src) continue;
+
+    const aInS = aItem.in / src.fps;
+    const aEndS = aInS + aItem.len / cur.fps;
+    const mine = (words[aItem.src] ?? []).filter((w) => (w.s + w.e) / 2 >= aInS && (w.s + w.e) / 2 < aEndS && !FILLERS.has(token(w.w)) && token(w.w));
+    const [w0, w1] = mine;
+    if (!w0 || !w1) continue;
+
+    const nextInS = Math.max(w0.e, w1.s - 0.03);
+    const trimF = Math.round((nextInS - aInS) * cur.fps);
+    if (trimF < 2 || aItem.len - trimF < Math.round(0.4 * cur.fps)) continue;
+    const srcTrimF = Math.round((trimF * src.fps) / cur.fps);
+
+    const cand = structuredClone(cur);
+    const cA = cand.tracks.A1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && i.src === aItem.src);
+    const cV = cand.tracks.V1.items.find((i) => i.rec === vItem.rec && i.len === vItem.len && i.src === vItem.src);
+    if (!cA || !cV) continue;
+    cA.in += srcTrimF;
+    cA.len -= trimF;
+    cV.in += srcTrimF;
+    cV.len -= trimF;
+
+    for (const item of cand.tracks.A1.items) if (item !== cA && item.rec > cutRec) item.rec -= trimF;
+    for (const item of cand.tracks.V1.items) if (item !== cV && item.rec > cutRec) item.rec -= trimF;
+
+    // Keep V2/A2 aligned without damaging drawn cards
+    const minCutF = Math.round(MIN_CUTAWAY_S * cand.fps);
+    const shiftOverlay = (items: Item[]): Item[] => {
+      const next: Item[] = [];
+      for (const item of items) {
+        if (item.rec >= cutRec + trimF) {
+          item.rec -= trimF;
+          next.push(item);
+        } else if (item.rec >= cutRec) {
+          // Starts inside the trimmed region
+          const overlap = cutRec + trimF - item.rec;
+          if (isCard(cand, item)) {
+            item.rec = cutRec;
+            next.push(item);
+          } else if (item.len - overlap >= minCutF) {
+            item.rec = cutRec;
+            item.len -= overlap;
+            next.push(item);
+          }
+        } else if (item.rec + item.len > cutRec) {
+          // Straddles the cut
+          const shrink = Math.min(trimF, item.rec + item.len - cutRec);
+          if (isCard(cand, item) || item.len - shrink >= minCutF) {
+            item.len = Math.max(1, item.len - shrink);
+            next.push(item);
+          }
+        } else {
+          next.push(item);
+        }
+      }
+      return next;
+    };
+    cand.tracks.V2.items = shiftOverlay(cand.tracks.V2.items);
+    if (cand.tracks.A2?.items.length) cand.tracks.A2.items = shiftOverlay(cand.tracks.A2.items);
+    for (const m of cand.markers) if (m.rec > cutRec) m.rec = Math.max(cutRec, m.rec - trimF);
+
+    const afterSlips = wordSlips(cand, words);
+    if (afterSlips.length < wordSlips(cur, words).length) {
+      cur = cand;
+      summary.push(`trimmed duplicate word "${w0.w}" at ${(cutRec / cur.fps).toFixed(1)}s`);
+    }
+  }
+  return cur;
+}
+
+/** Removes sources no longer referenced by any track item. */
+function pruneUnusedSources(tl: Timeline): void {
+  const used = new Set<string>();
+  for (const track of Object.values(tl.tracks)) {
+    for (const item of track.items) used.add(item.src);
+  }
+  for (const id of Object.keys(tl.sources)) {
+    if (!used.has(id)) delete tl.sources[id];
+  }
+}
+
+/**
+ * Fixes fixable round-1 critique failures on a talking-head / speech-led draft.
+ * Returns null if no fixable change could be made (so critiqueStep files the cut immediately).
+ */
+export async function fixTalkingCut(
+  edit: EditMeta,
+  actor: string,
+  draft: DraftFile,
+  verdict: Critique,
+  words: Record<string, { w: string; s: number; e: number }[]>,
+  signal?: AbortSignal,
+): Promise<TalkingFixResult | null> {
+  if (verdict.ok || !verdict.fails.length) return null;
+
+  const tl = structuredClone(draft.timeline);
+  const shots = pictureShots(tl);
+  const cover = isCoverMode(tl);
+  const said = saidUnder(tl, words);
+  const summary: string[] = [];
+
+  const toDrop = new Set<number>();
+  const toReplace: ReplaceRequest[] = [];
+  const failedSrcIds = new Set<string>();
+  let zoomFixed = 0;
+
+  for (const fail of verdict.fails) {
+    const shot = shots[fail.n - 1];
+    if (!shot) continue;
+
+    if (shot.cutaway) {
+      const idx = findV2ItemIndex(tl, shot);
+      if (idx < 0) continue;
+      const item = tl.tracks.V2.items[idx]!;
+      if (isCard(tl, item)) continue; // never drop/mutate drawn animated cards
+
+      const src = tl.sources[item.src];
+      const neededZoom = src ? coverZoom(src, tl).zoom : undefined;
+      const framingOnly =
+        !!neededZoom &&
+        (item.zoom ?? 1) < neededZoom - 0.01 &&
+        fail.fix !== "drop" &&
+        FRAMING_ONLY_RE.test(fail.why) &&
+        !CONTENT_BAD_RE.test(fail.why);
+
+      if (framingOnly) {
+        item.zoom = neededZoom;
+        zoomFixed++;
+        continue;
+      }
+
+      failedSrcIds.add(item.src);
+      if (cover || fail.fix === "replace") {
+        if (!toReplace.some((r) => r.itemIndex === idx)) {
+          toReplace.push({
+            itemIndex: idx,
+            shot,
+            said: said(Math.round(shot.at * tl.fps), Math.round(shot.dur * tl.fps)),
+            why: fail.why,
+            want: fail.want,
+            oldSrc: item.src,
+            oldTitle: src?.name ?? item.src,
+          });
+        }
+      } else {
+        toDrop.add(idx);
+      }
+    }
+  }
+
+  if (zoomFixed > 0) {
+    summary.push(`cropped ${zoomFixed} letterboxed B-roll ${zoomFixed === 1 ? "cutaway" : "cutaways"} to fill frame`);
+  }
+
+  // Handle requested replacements (cover mode or explicit fix: "replace")
+  if (toReplace.length) {
+    const exclude = new Set<string>([...failedSrcIds, ...tl.tracks.V2.items.map((i) => i.src)]);
+    const { pool, quality, descs } = loadReplacementPool(edit, exclude);
+    const picks = await chooseReplacements(edit, actor, tl, cover, toReplace, pool, quality, descs, signal);
+    const taken = new Map<string, [number, number][]>();
+
+    for (const req of toReplace) {
+      const item = tl.tracks.V2.items[req.itemIndex]!;
+      const rep = picks.get(req.itemIndex);
+      if (rep) {
+        const frames = Math.round((item.len * rep.fps) / tl.fps);
+        const start = freeMoment(taken.get(rep.versionId) ?? [], frames, rep, undefined, quality.get(rep.versionId)) ?? 0;
+        const maxLen = Math.min(item.len, roomOf(rep, tl.fps));
+        if (maxLen >= Math.round(MIN_CUTAWAY_S * tl.fps) || cover) {
+          tl.sources[rep.versionId] = rep;
+          item.src = rep.versionId;
+          item.in = start;
+          item.len = Math.max(1, maxLen);
+          const z = coverZoom(rep, tl);
+          if (z.zoom) item.zoom = z.zoom;
+          else delete item.zoom;
+          taken.set(rep.versionId, [...(taken.get(rep.versionId) ?? []), [start, start + frames]]);
+          summary.push(`replaced failed cutaway at ${req.shot.at.toFixed(1)}s with "${rep.name}"`);
+          continue;
+        }
+      }
+      if (!cover) toDrop.add(req.itemIndex);
+    }
+  }
+
+  // Drop failed V2 cutaways in talking-head mode (returning cleanly to speaker)
+  if (toDrop.size && !cover) {
+    tl.tracks.V2.items = tl.tracks.V2.items.filter((_, idx) => !toDrop.has(idx));
+    summary.push(`dropped ${toDrop.size} mismatched B-roll ${toDrop.size === 1 ? "cutaway" : "cutaways"} back to speaker`);
+  }
+
+  // Close flagged tiny speaker slivers (< 0.8s) squeezed between two non-card V2 cutaways
+  if (!cover) {
+    for (const fail of verdict.fails) {
+      const shot = shots[fail.n - 1];
+      if (!shot || shot.cutaway || shot.dur >= TINY_SLIVER_S || !SLIVER_RE.test(fail.why)) continue;
+      const gapStart = Math.round(shot.at * tl.fps);
+      const gapEnd = Math.round((shot.at + shot.dur) * tl.fps);
+      const v2Sorted = [...tl.tracks.V2.items].sort((a, b) => a.rec - b.rec);
+      const prev = v2Sorted.find((i) => !isCard(tl, i) && Math.abs(i.rec + i.len - gapStart) <= 2);
+      const next = v2Sorted.find((i) => !isCard(tl, i) && Math.abs(i.rec - gapEnd) <= 2);
+      if (!prev || !next) continue;
+      const gapLen = next.rec - (prev.rec + prev.len);
+      if (gapLen <= 0) continue;
+      const prevSrc = tl.sources[prev.src];
+      const prevEndIn = prev.in + Math.round(((prev.len + gapLen) * (prevSrc?.fps ?? tl.fps)) / tl.fps);
+      if (prevSrc && prevEndIn <= prevSrc.dur) {
+        prev.len += gapLen;
+        summary.push(`closed ${shot.dur.toFixed(2)}s speaker flash at ${shot.at.toFixed(1)}s`);
+      } else {
+        const nextSrc = tl.sources[next.src];
+        const pullIn = Math.round((gapLen * (nextSrc?.fps ?? tl.fps)) / tl.fps);
+        if (nextSrc && next.in >= pullIn) {
+          next.in -= pullIn;
+          next.rec -= gapLen;
+          next.len += gapLen;
+          summary.push(`closed ${shot.dur.toFixed(2)}s speaker flash at ${shot.at.toFixed(1)}s`);
+        }
+      }
+    }
+
+    // Remove any sub-second non-card V2 flashes if we already touched V2
+    if (summary.length) {
+      const minF = Math.round(MIN_CUTAWAY_S * tl.fps);
+      const before = tl.tracks.V2.items.length;
+      tl.tracks.V2.items = tl.tracks.V2.items.filter((i) => isCard(tl, i) || i.len >= minF);
+      const pruned = before - tl.tracks.V2.items.length;
+      if (pruned > 0) summary.push(`removed ${pruned} sub-second B-roll ${pruned === 1 ? "flash" : "flashes"}`);
+    }
+  }
+
+  // Fix duplicated-word speech slips across V1/A1 cuts
+  const fixedTl = verdict.fails.some((f) => f.why.includes("said twice across a cut"))
+    ? fixDuplicateWordSlips(tl, words, summary)
+    : tl;
+
+  if (!summary.length) return null;
+
+  pruneUnusedSources(fixedTl);
+  const note = `Self-fix before Review: ${summary.join("; ")}`;
+  const keptNotes = draft.notes.filter((n) => !n.startsWith("Self-fix before Review:") && n !== `${AI_NOTE} (self-fix)`);
+  return {
+    timeline: fixedTl,
+    notes: [...keptNotes, note, `${AI_NOTE} (self-fix)`],
+    summary,
+  };
+}

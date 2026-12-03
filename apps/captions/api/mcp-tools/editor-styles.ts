@@ -27,7 +27,7 @@ export const hasStyle = (username: string): boolean => stylesView(username).styl
 const FIELDS = { name: "name", versions: "versions", target_s: "targetS", pace: "pace", punch: "punch", passes: "passes" } as const;
 
 const styles = async (ctx: ToolContext) => (await ctx.json<EditingStylesView>("/api/editor/styles")).styles;
-const out = (s: EditingStyle) => ({ id: s.id, name: s.name, versions: s.versions, target_s: s.targetS, pace: s.pace, punch: s.punch, size: s.size ? `${s.size.w}x${s.size.h}` : "footage", has_notes: !!s.notes, has_playbook: !!s.playbook });
+const out = (s: EditingStyle) => ({ id: s.id, name: s.name, versions: s.versions, target_s: s.targetS, pace: s.pace, punch: s.punch, size: s.size ? `${s.size.w}x${s.size.h}` : "footage", ...(s.animation ? { animation_style: s.animation } : {}), has_notes: !!s.notes, has_playbook: !!s.playbook });
 /** The tool's size, "1080x1920" or "footage" (the footage's own) → the route's. */
 const sizeOf = (v: unknown) => (v === "footage" ? null : { w: Number(String(v).split("x")[0]), h: Number(String(v).split("x")[1]) });
 const sheet = (ctx: ToolContext) => `${ctx.origin}/editor?tab=styles`;
@@ -48,6 +48,14 @@ export function one<S extends { id: string; name: string }>(all: S[], key: unkno
   if (found.length === 1) return found[0]!;
   if (!all.length) throw new ToolError(`The user has no ${kind} style yet: ${maker} makes one.`);
   throw new ToolError(`${found.length ? "Several styles have that name: give the id" : "No style has that id or name"}. The user's styles: ${all.map((s) => `${s.name} (${s.id})`).join(", ")}.`);
+}
+
+/** Resolves an animation_style tool arg (id, name, or "none") to its id or null. */
+export async function resolveAnimation(ctx: ToolContext, raw: unknown): Promise<string | null> {
+  const v = String(raw ?? "").trim();
+  if (!v || /^none$/i.test(v)) return null;
+  const all = (await ctx.json<AnimationStylesView>("/api/editor/animation-styles")).styles;
+  return one(all, v, "animation", "animation_style_save").id;
 }
 
 /** animation_style_save, and the Designer's carousel_style_save (designs.ts): a style of that kind made or changed, its sheet opened. */
@@ -96,6 +104,7 @@ export const saveStyle = (kind: StyleKind) => async (a: Args, ctx: ToolContext) 
     fromVideo?.waiting ? `Stills of the video are still being made (${fromVideo.waiting}): call again with the same from_video later to add the rest.` : "",
     fromVideo?.full ? "The style holds all the pictures it keeps: not every still of the video went in." : "",
     ctx.open ? "Its sheet is open for the user." : "",
+    kind === "animation" ? "To use this animation style on an edit, pass its id or name to editor_update (animation_style), editor_create (animation_style), or attach it to an editing style with editor_style_save (animation_style)." : "",
   ].filter(Boolean);
   return {
     id: s.id,
@@ -114,7 +123,7 @@ export const editorStyleTools: ToolModule = {
   defs: [
     {
       name: "editor_style_save",
-      description: "Make or change an Editor editing style (id: change one; from_edit: copy an edit). notes: only words the user typed in this chat. playbook: what you researched about this kind of edit.",
+      description: "Make or change an Editor editing style (id: change one; from_edit: copy an edit). notes: only words the user typed in this chat. animation_style: an animation style's id or name (or \"none\") for animated cards. playbook: what you researched about this kind of edit.",
       inputSchema: {
         type: "object",
         properties: {
@@ -127,6 +136,7 @@ export const editorStyleTools: ToolModule = {
           punch: { enum: [1, 1.15, 1.3] },
           size: { enum: ["1080x1920", "2160x3840", "footage"] },
           passes: { type: "boolean" },
+          animation_style: str,
           from_edit: str,
           playbook: { type: "object", properties: { text: str, sources: { type: "array", items: { type: "object", properties: { title: str, url: str } } } } },
         },
@@ -152,6 +162,7 @@ export const editorStyleTools: ToolModule = {
     editor_style_save: async (a, ctx) => {
       const body: Args = Object.fromEntries((Object.keys(FIELDS) as (keyof typeof FIELDS)[]).filter((k) => a[k] != null).map((k) => [FIELDS[k], a[k]]));
       if (a.size != null) body.size = sizeOf(a.size);
+      if (a.animation_style != null) body.animation = await resolveAnimation(ctx, a.animation_style);
       const notes = typeof a.notes === "string" ? a.notes.trim() : "";
       // the researched playbook: kept apart from the notes and marked as the AI's by the route. Saved alone, it opens nothing: the edit goes on
       if (a.playbook != null) body.playbook = a.playbook;
@@ -163,7 +174,7 @@ export const editorStyleTools: ToolModule = {
         return { ...out(made), made: true, ...(pasted ? { note: FROM_PASTE("The notes were") } : {}), link: `${ctx.origin}${sheetOf("styles", made.id)}` };
       }
       if (a.from_edit != null) throw new ToolError("from_edit makes a new style: leave id out.");
-      if (!Object.keys(body).length && !notes) throw new ToolError(`Nothing to change: give ${Object.keys(FIELDS).join(", ")}, size, notes or playbook.`);
+      if (!Object.keys(body).length && !notes) throw new ToolError(`Nothing to change: give ${Object.keys(FIELDS).join(", ")}, size, animation_style, notes or playbook.`);
       const s = one(await styles(ctx), a.id);
       const { style: now, pasted } = await saved<EditingStyle>(ctx, `/api/editor/styles/${s.id}`, "PUT", { ...body, ...(notes ? { addNotes: notes } : {}) });
       if (!quiet) await ctx.open?.(sheetOf("styles", now.id));

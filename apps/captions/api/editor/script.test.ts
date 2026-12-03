@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -20,8 +20,9 @@ const { aiFor, completeWithFallback } = await import("../ai-complete");
 const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { whoFor } = await import("../library/describe");
+const { gazeFile } = await import("./lookaway");
 const { createEdit, readEdit, saveEdit, saveStep, viewOf } = await import("./store");
-const { allocate, heardOf, lastVersions, parseScript, scriptPrompt, takeMap } = await import("./script");
+const { allocate, deliveryCues, heardOf, lastVersions, parseScript, scriptPrompt, takeMap } = await import("./script");
 const { tick } = await import("./worker");
 
 /** Sentences 1-3 in file A, 4-6 in file B: two takes of the same two lines. */
@@ -241,5 +242,59 @@ describe("AI Editor script: the step", () => {
     vi.mocked(completeWithFallback).mockRejectedValueOnce(new Error("The model returned an empty answer"));
     expect((await runScript()).state).toBe("queued"); // a failure retries after a backoff, as every job does
     expect(scriptJob().error).toBe("The model returned an empty answer");
+  });
+
+  it("surfaces cached gaze look-aways and measured visual flaws in scriptPrompt and prioritizes clean on-camera takes", () => {
+    // Source ver_phone: 4s @ 20fps (step 5 = 4 samples/s), all samples pitched down reading a phone
+    const gf = gazeFile("ver_phone");
+    mkdirSync(path.dirname(gf), { recursive: true });
+    writeFileSync(
+      gf,
+      JSON.stringify({
+        fps: 20,
+        step: 5,
+        samples: Array.from({ length: 16 }, () => [0, -30, 0.5]),
+      }),
+    );
+    // Source ver_cam: blurry stretch on 2..4s in stretches table
+    libraryDb().exec(`
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES
+        ('ast_phone', 'lib_a', 'video', 'Phone read', 'mem-a', 0),
+        ('ast_cam', 'lib_a', 'video', 'Camera take', 'mem-a', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES
+        ('ver_phone', 'ast_phone', 1, 'kp', 1, 'xp', 'ready', 'mem-a', 0),
+        ('ver_cam', 'ast_cam', 1, 'kc', 1, 'xc', 'ready', 'mem-a', 0);
+      INSERT INTO stretches (version_id, seg, source, a, b, motion, text, action, quality, flaws, created_at) VALUES
+        ('ver_cam', 0, 'ai', 2, 4, 0.5, 'speaker talks', 1, 0.3, '["blurry"]', 0);
+    `);
+
+    const sents: Sentence[] = [
+      { n: 1, src: "ver_phone", text: "Read exact script off phone.", s: 0.5, e: 2.5, w0: 0, w1: 4 },
+      { n: 2, src: "ver_cam", text: "Clean eye contact take.", s: 0.2, e: 1.8, w0: 0, w1: 3 },
+      { n: 3, src: "ver_cam", text: "Blurry second half.", s: 2.2, e: 3.8, w0: 4, w1: 6 },
+    ];
+    const { sourceCues, cues } = deliveryCues(sents);
+    expect(sourceCues.ver_phone).toMatch(/looking away ~\d+% \(reading off-camera\)/);
+    expect(sourceCues.ver_cam).toBeUndefined();
+    expect(cues[1]).toBe("looking away");
+    expect(cues[2]).toBeUndefined();
+    expect(cues[3]).toBe("blurry");
+
+    const prompt = scriptPrompt({
+      sentences: sents,
+      titles: { ver_phone: "Phone read", ver_cam: "Camera take" },
+      brief: "Tiny Acrobatics promo",
+      script: "Read exact script off phone.",
+      versions: 1,
+      targetS: 30,
+      sourceCues,
+      cues,
+    });
+    expect(prompt.system).toMatch(/direct eye contact/i);
+    expect(prompt.system).toMatch(/\[looking away\]/);
+    expect(prompt.user).toContain('S1 = "Phone read" [looking away');
+    expect(prompt.user).toContain("1 S1 0.5-2.5 [looking away] Read exact script off phone.");
+    expect(prompt.user).toContain("2 S2 0.2-1.8 Clean eye contact take.");
+    expect(prompt.user).toContain("3 S2 2.2-3.8 [blurry] Blurry second half.");
   });
 });

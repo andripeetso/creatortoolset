@@ -4,7 +4,7 @@ import type { AuthVars } from "../../auth";
 import { libraryDb } from "../../library/db";
 import { enqueueJob } from "../../library/jobs";
 import { addPicture } from "../animation-styles";
-import { editRole, ownerOf, readDraft, readEdit, seesEdit, viewOf } from "../store";
+import { animationOf, editRole, ownerOf, readDraft, readEdit, seesEdit, viewOf } from "../store";
 import { cardFile, clearCards, readCards, saveCards } from "./state";
 import { withdraw } from "./step";
 
@@ -56,7 +56,7 @@ cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
 cardsApp.post("/:id/cards/:variant/again", async (c) => {
   const { id, variant } = c.req.param();
   const e = readEdit(id);
-  if (!e || !(await editRole(c.get("user").username, e)) || !(await seesEdit(c.get("user").username, e)) || !e.style?.animation || !readDraft(id, variant)) return c.json(notFound, 404);
+  if (!e || !(await editRole(c.get("user").username, e)) || !(await seesEdit(c.get("user").username, e)) || !animationOf(e) || !readDraft(id, variant)) return c.json(notFound, 404);
   const db = libraryDb();
   const vid = `${id}:${variant}`;
   if (db.prepare("SELECT 1 FROM edit_jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(vid)) {

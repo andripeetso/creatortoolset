@@ -81,7 +81,7 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // what every turn of every person now carries: say so in the commit when a number moves
     const def = dock.find((t) => t.name === "editor_style_save")!;
     expect(Buffer.byteLength(def.description)).toBeLessThanOrEqual(300);
-    expect(Buffer.byteLength(def.description)).toBe(183);
+    expect(Buffer.byteLength(def.description)).toBe(264);
     // the description, the name and ten typed fields (those alone are 387 bytes; size is 52, passes 28), and the comma before it in the
     // list: 534; upload_file adds 345 (its 182-byte description, path and size); channel_posts 426 (the connected
     // social accounts' numbers and posts, read again first when over an hour old; its 279-byte description, platform and refresh)
@@ -122,8 +122,9 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // person keeps: its description, from_video, pictures and from_finished)
     // editor_timeline adds 378 (make a timeline directly with optional sources laid end to end on v1, no AI cut: its
     // 203-byte description, name and sources); upload_file moved to OUTSIDE_ADDED (dock drops 240 bytes)
-    expect(bytes(dock) - bytes(main(dock))).toBe(10815);
+    // editor_style_save's animation_style adds 119 (81 bytes of description + escaped quotes + the field)
+    expect(bytes(dock) - bytes(main(dock))).toBe(10934);
     // an outside key gets those and use_file (1427, as the dock lists it, with its sound for a song or a sound effect): a file its AI sent with upload_file goes on from there
-    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(10953);
+    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(11072);
   });
 });

@@ -380,6 +380,31 @@ describe("the look at a cut around speech before Review", () => {
       { at: 1.333, dur: 1.667, src: "a", inS: 1.333, cutaway: false },
     ]);
   });
+
+  it("round 1 failure on a talking-head cutaway self-fixes before Review and files ONE clean v1 on round 2", async () => {
+    const e = (await createEdit("mem-a", { name: "Tiny Acrobatics talk fix", sources: ["ver_a"] }))!;
+    const aSrc = { versionId: "ver_a", name: "Speaker", fps: 30, tc: 0, dur: 300, w: 320, h: 180 };
+    const bSrc = { versionId: "ver_b", name: "Wrong B-roll", fps: 30, tc: 0, dur: 300, w: 320, h: 180 };
+    const t: Timeline = { name: "Talk v1", fps: 30, width: 320, height: 180, sources: { ver_a: aSrc, ver_b: bSrc }, tracks: emptyTracks(), markers: [] };
+    t.tracks.V1.items = [{ src: "ver_a", in: 0, len: 90, rec: 0, link: "c1" }];
+    t.tracks.A1.items = [{ src: "ver_a", in: 0, len: 90, rec: 0, link: "c1" }];
+    // 1.0s cutaway at 1.0–2.0s -> pictureShots: 1=speaker(0-1), 2=cutaway(1-2), 3=speaker(2-3)
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 30, rec: 30 }];
+    await saveDraft(e.id, "v1", { timeline: t, notes: [], due: 1 });
+    answers = [
+      { ok: false, fails: [{ n: 2, why: "contradicts what is being said", fix: "drop" }] },
+      { ok: true, fails: [] },
+    ];
+    expect(await run(e, "preview")).toEqual(doneAll(["preview", "critique", "post", "file"]));
+    expect(looks).toHaveLength(2);
+    const saved = readDraft(e.id, "v1")!;
+    expect(saved.timeline.tracks.V2.items).toHaveLength(0);
+    expect(saved.due).toBeUndefined();
+    expect(saved.critique).toEqual({ ok: true, fails: [], round: 2 });
+    const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(v.map((x) => x.n)).toEqual([1]);
+    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a" });
+  }, 120_000);
 });
 
 describe("the look's parts", () => {

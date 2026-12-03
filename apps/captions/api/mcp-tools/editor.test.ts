@@ -316,15 +316,27 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     expect((await editOf(id)).brollCollectionId).toBeNull();
     // a folder that is someone else's, and a call that changes nothing
     expect(await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_n" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
-    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, intro, flags, steps or add_sources." });
+    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, animation_style, intro, flags, steps or add_sources." });
 
-    // once drafts are cut, a new brief says how it gets used
+    // once drafts are cut, a new brief says how it gets used, and broll_folder recommends from broll (preserving V1)
     standIn();
     await site(`/api/editor/${id}/run`, "POST", {});
     await drain();
     expect((await tool(anaKey, "editor_update", { edit: id, brief: "Calm and slow" })).value.note).toBe("The drafts are as they were: editor_run from script cuts them again with this.");
-    expect((await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_a" })).value.note).toBe("The drafts are as they were: editor_run from draft cuts them again with this.");
+    expect((await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_a" })).value.note).toBe("The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact.");
     expect((await tool(anaKey, "editor_update", { edit: id, name: "Tiny tumbles" })).value.note).toBeUndefined();
+
+    // attaching an animation style directly to the edit queues cards on existing drafts
+    const anim = (await tool(anaKey, "animation_style_save", { name: "Tiny pop" })).value;
+    const withAnim = (await tool(anaKey, "editor_update", { edit: id, animation_style: "Tiny pop" })).value;
+    expect(withAnim).toMatchObject({ changed: ["animation_style"], animation_style: anim.id, note: "Animated cards are queued for the existing drafts and will update Review once finished." });
+    expect((await editOf(id)).jobs.some((j) => j.kind === "cards" && j.variant === "v1")).toBe(true);
+    await drain();
+
+    // editor_run from broll fans out to live drafts (preserving V1) instead of queueing an empty-variant no-op
+    expect((await tool(anaKey, "editor_run", { edit: id, kind: "broll" })).value).toMatchObject({ status: "queued", from: "broll" });
+    expect((await editOf(id)).jobs.some((j) => j.kind === "broll" && j.variant === "v1" && j.state === "queued")).toBe(true);
+    await drain();
   });
 
   it("editor_update adds footage sent later to the same edit, and refuses a clip it can't read", async () => {

@@ -25,7 +25,7 @@ import { fixPlannedCut } from "./plan-fix";
 import { fileInReview, previewFile, saidOf } from "./preview";
 import { saidUnder } from "./broll";
 import { macAway } from "./script";
-import { editDir, markDraft, plainWhy, readDraft, readStep, saveStep, type DraftFile, type EditMeta } from "./store";
+import { editDir, markDraft, plainWhy, readDraft, readStep, saveDraft, saveStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
 
 /**
@@ -216,6 +216,7 @@ Evaluate BOTH individual shot quality AND narrative flow as a viewer watches fro
 - Causal & chronological flow: does the story progress naturally, or jump around confusingly (effect before cause, jarring time jumps)?
 - Visual variety: flag adjacent jump cuts, duplicate framings of the same beat or action, or jarring camera-movement clashes across cuts (e.g. a dolly-out cutting into a closer dolly-out).
 - Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
+- B-roll fit & framing (when cutaways play over speech): flag cutaways that contradict or fail to match what is being said (including showing an activity the speaker says does not happen, or wrong subject/age), black letterbox/pillarbox bars from uncropped landscape footage in a vertical frame, or jarring sub-second flashes. Use "fix": "drop" when returning to the speaker is better than forcing bad B-roll, or "fix": "replace" with a specific "want" when a different clip is needed.
 - Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
 
 Name only the shots that fail, by number, each with:
@@ -423,6 +424,22 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (fixed) {
       await saveStep(edit.id, "shots", { ...(readStep(edit.id, "shots") ?? {}), [variant]: { plan: fixed.plan, notes: fixed.notes, round: 2 } });
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "draft", job.actor, true, "edit_jobs");
+      return;
+    }
+  } else if (round === 1 && verdict && !verdict.ok && !saved) {
+    let fixed: { timeline: Timeline; notes: string[] } | null;
+    try {
+      const { fixTalkingCut } = await import("./talking-fix");
+      fixed = await fixTalkingCut(edit, job.actor!, d, verdict, words, signal);
+    } catch (e) {
+      const why = await cant(e);
+      if (why) return file(verdict, why.replace(/^Not checked/, "Not fixed"));
+      throw e;
+    }
+    if (signal.aborted) return;
+    if (fixed) {
+      await saveDraft(edit.id, variant, { ...looked, timeline: fixed.timeline, notes: fixed.notes, due: 2 });
+      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "post", job.actor, true, "edit_jobs");
       return;
     }
   }

@@ -25,7 +25,7 @@ import { pluginReplaces, type ServerPlugin } from "./lib/plugin";
 import { offHere } from "./lib/plugin-workspaces";
 import { editorTools, hasStyle } from "./mcp-tools/editor";
 import { one } from "./mcp-tools/editor-styles";
-import type { EditingStylesView } from "../contracts/editor-styles";
+import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { finalsTools } from "./mcp-tools/finals";
 import { NLE_TOOLS } from "./mcp-tools/nle";
 import { nleHere } from "./editor/nle-bridge";
@@ -262,17 +262,16 @@ export const TOOLS = [
   { name: "editor_get", description: "One Editor edit: its brief, drafts, notes and jobs.", inputSchema: { type: "object", properties: { edit: str }, required: ["edit"] } },
   {
     name: "editor_run",
-    description: "Run an Editor edit from a step on (analyze, script, draft); the run ends with each draft's preview filed in Review. now=true: cut from the footage the Media Library has ready instead of waiting for the rest (it is named as left out). send_to_review renders one draft's preview again and files it as the next version of its Review video (needs draft): only after the draft changed, never to show one that is already there.",
-    // a whole edit cannot run from broll (it belongs to one draft): the page never offers it either
-    inputSchema: { type: "object", properties: { edit: str, kind: { type: "string", enum: [...EDIT_STEPS.filter((s) => s !== "broll"), "send_to_review"] }, draft: str, now: { type: "boolean" } }, required: ["edit", "kind"] },
+    description: "Run an Editor edit from a step on (analyze, script, draft, broll, cards); the run ends with each draft's preview filed in Review. Use broll or cards to update B-roll or animated cards on existing drafts without recutting the V1 speaker takes (optional draft limits to one draft). now=true: cut from the footage the Media Library has ready instead of waiting for the rest (it is named as left out). send_to_review renders one draft's preview again and files it as the next version of its Review video (needs draft): only after the draft changed, never to show one that is already there.",
+    inputSchema: { type: "object", properties: { edit: str, kind: { type: "string", enum: [...EDIT_STEPS, "send_to_review"] }, draft: str, now: { type: "boolean" } }, required: ["edit", "kind"] },
   },
   {
     name: "editor_create",
     description:
-      "Make a new Editor edit and start it (analyze → script or plan → draft → B-roll → a preview of each version, filed in Review). Only for a video that has no edit yet: footage the user sends for an edit already started goes into that edit with editor_update add_sources. It cuts any footage into the kind of edit asked for: around what is said when someone talks, else as shots to a song or the brief. sources = the footage, as version_id from media_search or media_import_folder (up to 50): talking takes, any other clips, a song. script = what is said, when the user has one (a script file's text from media_import_folder); brief = what the edit is for and how it should feel, in the user's words: the kind of edit, its length ('max 25 s'; a hard or social edit with none is 15-25 s), what to open with (a clip or a moment: 'start with the boss fight'), the look (pace, effects, sizes: not every shot has to fill the frame), words on screen. plan=true = planned as shots even though someone talks (a montage, a music edit); footage where nobody speaks is planned without it. song = the version_id of a song to cut to (media_search kind audio). broll_folder = a Media Library folder id (media_folders) to cut B-roll from, only when the user asks for B-roll: a first cut or a cut of talking takes has none unless asked. languages = the codes of what is spoken (et) when not their usual. versions = how many different versions (1-5), target_s = length in seconds (0 = as long as it needs). moments = from a long recording (a podcast, a talk), cut up to that many stand-alone parts (1-20) as short videos of their own: target_s is then about how long each, brief what to look for. style = the editing style for this kind of edit, its id or name (editor_style_save makes one). start=false only makes it. Takes still being transcribed are waited for. Returns the edit's id and link: editor_get follows it.",
+      "Make a new Editor edit and start it (analyze → script or plan → draft → B-roll → a preview of each version, filed in Review). Only for a video that has no edit yet: footage the user sends for an edit already started goes into that edit with editor_update add_sources. It cuts any footage into the kind of edit asked for: around what is said when someone talks, else as shots to a song or the brief. sources = the footage, as version_id from media_search or media_import_folder (up to 50): talking takes, any other clips, a song. script = what is said, when the user has one (a script file's text from media_import_folder); brief = what the edit is for and how it should feel, in the user's words: the kind of edit, its length ('max 25 s'; a hard or social edit with none is 15-25 s), what to open with (a clip or a moment: 'start with the boss fight'), the look (pace, effects, sizes: not every shot has to fill the frame), words on screen. plan=true = planned as shots even though someone talks (a montage, a music edit); footage where nobody speaks is planned without it. song = the version_id of a song to cut to (media_search kind audio). broll_folder = a Media Library folder id (media_folders) to cut B-roll from, only when the user asks for B-roll: a first cut or a cut of talking takes has none unless asked. animation_style = an animation style's id or name for animated cards (animation_style_save makes one). languages = the codes of what is spoken (et) when not their usual. versions = how many different versions (1-5), target_s = length in seconds (0 = as long as it needs). moments = from a long recording (a podcast, a talk), cut up to that many stand-alone parts (1-20) as short videos of their own: target_s is then about how long each, brief what to look for. style = the editing style for this kind of edit, its id or name (editor_style_save makes one). start=false only makes it. Takes still being transcribed are waited for. Returns the edit's id and link: editor_get follows it.",
     inputSchema: {
       type: "object",
-      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
+      properties: { sources: { type: "array", items: str }, name: str, brief: str, script: str, versions: { type: "integer" }, target_s: { type: "integer" }, moments: { type: "integer" }, plan: { type: "boolean" }, song: str, broll_folder: str, animation_style: str, languages: { type: "array", items: str }, style: str, start: { type: "boolean" } },
       required: ["sources"],
     },
   },
@@ -983,8 +982,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       // a moment of a long recording is one line: what is said in it, for the AI to write a script or a post from
       const words = new Map(((e.lines as Args[] | undefined) ?? []).map((l) => [String(l.id), String(l.text ?? "")]));
       const saidIn = (plan: Args | undefined) => (e.moments && plan ? (words.get(String(((plan.lines as Args[] | undefined) ?? [])[0]?.line)) ?? "") : "");
+      const anim = e.animation === null ? undefined : (e.animation ?? (e.style as Args | undefined)?.animation);
       return {
         ...pick(e, ["id", "name", "brief", "script", "versions", "notes"]),
+        ...(anim ? { animation_style: anim } : {}),
         // each draft with where its preview is: "in Review" plays with show_video (edit + draft) and opens at review
         drafts: ((e.drafts as string[] | undefined) ?? []).map((name) => {
           const own = jobs.filter((j) => j.variant === name);
@@ -1019,8 +1020,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         await json(`/api/editor/${edit}/drafts/${encodeURIComponent(String(a.draft))}/review`, "POST", {});
         return { status: "queued", draft: a.draft };
       }
-      const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.now === true ? { now: true } : {}) });
-      return { status: "queued", from: a.kind, ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}) };
+      const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.draft ? { draft: String(a.draft) } : {}), ...(a.now === true ? { now: true } : {}) });
+      return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}) };
     },
     editor_create: async (a) => {
       const gate = await libraryGate(user, jobTurn(auth.get("authorization") ?? undefined));
@@ -1032,6 +1033,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       if (a.broll_folder) body.brollCollectionId = a.broll_folder;
       // the style by its id or name, as editor_style_use takes it
       if (a.style != null && String(a.style).trim()) body.style = one((await json<EditingStylesView>("/api/editor/styles")).styles, a.style).id;
+      if (a.animation_style != null && String(a.animation_style).trim() && !/^none$/i.test(String(a.animation_style).trim())) {
+        body.animation = one((await json<AnimationStylesView>("/api/editor/animation-styles")).styles, a.animation_style, "animation", "animation_style_save").id;
+      }
       const { id } = await json<{ id: string }>("/api/editor", "POST", body);
       if (a.start !== false) {
         await json(`/api/editor/${encodeURIComponent(id)}/run`, "POST", { from: "analyze" });

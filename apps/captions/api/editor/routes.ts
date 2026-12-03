@@ -16,7 +16,7 @@ import { LINK_TTL_S, mediaPaths } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, redactLocalPaths, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, redactLocalPaths, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
@@ -573,7 +573,7 @@ editorApp.patch("/:id", async (c) => {
   let styled: Partial<EditMeta> = {};
   const b = await body(c);
   try {
-    patch = await cleanBrief(b, r.user, r.e.workspaceId);
+    patch = await cleanBrief(b, r.user, r.e.workspaceId, ownerOf(r.e));
     // `style` puts an editing style's choices on the edit, under what this patch sets itself; null takes the style off
     if (typeof b.style === "string") styled = await styleFields(ownerOf(r.e), r.e.workspaceId, b.style, r.e);
   } catch (e) {
@@ -596,7 +596,10 @@ editorApp.patch("/:id", async (c) => {
     if (b.style === null) {
       delete e.style;
       delete e.size; // an edit with no style is cut at the footage's size, as before
+    } else if (styled.style?.animation && patch.animation === undefined && now.animation === null) {
+      delete e.animation;
     }
+    if (e.animation === null && !e.style?.animation) delete e.animation;
     // whose words the name and the brief are now: an AI's tool's, or the person's own (finished.ts keeps only theirs)
     const byTool = byToolAfter(now.byTool, patch, viaTool(c)).byTool;
     if (byTool) e.byTool = byTool;
@@ -626,10 +629,20 @@ editorApp.patch("/:id", async (c) => {
     }
     // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
     else if (!recutsCut && voiceChanged) await recutSound(e, liveDrafts, r.user);
+    // another animation style on an edit with drafts (when the cut itself wasn't changed): queue cards directly on live drafts
+    else if (!recutsCut && patch.animation !== undefined && animationOf(e) !== animationOf(now)) recutCards(e, liveDrafts, r.user);
     return e;
   });
   return e ? c.json(viewFor(r, readEdit(e.id)!)) : notFound(c);
 });
+
+/** Each named version's cards run again (cards → post → sound/preview → Review), keeping V1 and V2 as they are. */
+function recutCards(e: EditMeta, names: string[], user: string) {
+  for (const n of names) {
+    if (hasLocalSources(readDraft(e.id, n)?.timeline)) continue;
+    enqueueJob(libraryDb(), e.workspaceId, `${e.id}:${n}`, "cards", user, true, "edit_jobs");
+  }
+}
 
 /** Each named version's post-processing run again (post → sound/preview → Review), its cut as it is. */
 function recutPost(e: EditMeta, names: string[], user: string) {
@@ -691,7 +704,19 @@ editorApp.post("/:id/run", async (c) => {
     const { now: _, ...rest } = r.e;
     await saveEdit({ ...(b.now === true ? { ...rest, now: true } : rest), ...(turnAi ? { ai: turnAi } : {}) });
   }
-  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:`, from as string, r.user, true, "edit_jobs");
+  const db = libraryDb();
+  if (from === "broll" || from === "cards") {
+    const allLive = draftNames(r.e.id).filter((n) => !r.e.marks?.[n]?.trashedAt);
+    const targets = typeof b.draft === "string" && allLive.includes(b.draft) ? [b.draft] : allLive;
+    const ready = targets.filter((n) => !hasLocalSources(readDraft(r.e.id, n)?.timeline));
+    if (ready.length) {
+      for (const n of ready) enqueueJob(db, r.e.workspaceId, `${r.e.id}:${n}`, from, r.user, true, "edit_jobs");
+    } else if (!targets.length) {
+      enqueueJob(db, r.e.workspaceId, `${r.e.id}:`, from, r.user, true, "edit_jobs");
+    }
+  } else {
+    enqueueJob(db, r.e.workspaceId, `${r.e.id}:`, from as string, r.user, true, "edit_jobs");
+  }
   return c.json(viewFor(r, readEdit(r.e.id)!));
 });
 

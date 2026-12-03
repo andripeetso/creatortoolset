@@ -1,6 +1,6 @@
 import { cleanEdits, type ItemEdit, type TimelineView } from "../../contracts/edit-timeline";
 import type { Draft } from "../../contracts/editor";
-import { editorStyleTools } from "./editor-styles";
+import { editorStyleTools, resolveAnimation } from "./editor-styles";
 import { ToolError, clock, pick, str, type Args, type ToolContext, type ToolModule } from "./types";
 
 // The AI Editor's page buttons for the assistant: Stop, Retry, a change to what the edit was asked for, the trash.
@@ -35,7 +35,7 @@ const HOW_TO_CUT = [
 ].join(" ");
 
 /** What the tool calls a field → the route's name for it. */
-const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", intro: "intro", flags: "flags", steps: "steps", add_sources: "addSources" } as const;
+const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", animation_style: "animation", intro: "intro", flags: "flags", steps: "steps", add_sources: "addSources" } as const;
 
 export const editorTools: ToolModule = {
   defs: [
@@ -48,7 +48,7 @@ export const editorTools: ToolModule = {
     {
       name: "editor_update",
       description:
-        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts) and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
+        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts) and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
       inputSchema: {
         type: "object",
         properties: {
@@ -59,6 +59,7 @@ export const editorTools: ToolModule = {
           versions: { type: "integer" },
           target_s: { type: "integer" },
           broll_folder: str,
+          animation_style: str,
           intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] },
           flags: { type: "object", additionalProperties: { type: "boolean" } },
           steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
@@ -123,6 +124,7 @@ export const editorTools: ToolModule = {
       const before = await ctx.json(path);
       const body: Args = Object.fromEntries(sent.map((k) => [FIELDS[k], a[k]]));
       if (a.broll_folder != null && /^(none)?$/i.test(String(a.broll_folder).trim())) body.brollCollectionId = null;
+      if (a.animation_style != null) body.animation = await resolveAnimation(ctx, a.animation_style);
       if (typeof a.intro === "string") body.intro = /^(none)?$/i.test(a.intro.trim()) ? null : { source: a.intro.trim() };
       const stepDefs = (before.stepDefs as Args[] | undefined) ?? [];
       if (a.flags != null) {
@@ -175,31 +177,44 @@ export const editorTools: ToolModule = {
       }
       const e = await ctx.json(path, "PATCH", body);
       // what the route kept, not what was sent: it clamps versions and leaves out an empty name or a wrong type
+      const animOf = (o: Args) => (o.animation === null ? null : (o.animation ?? (o.style as Args | undefined)?.animation ?? null));
       const field = (k: keyof typeof FIELDS) => (k === "add_sources" ? "sources" : FIELDS[k]);
-      const valOf = (o: Args, k: keyof typeof FIELDS) => (k === "steps" ? (o.steps ?? []) : o[field(k)]);
+      const valOf = (o: Args, k: keyof typeof FIELDS) => (k === "steps" ? (o.steps ?? []) : k === "animation_style" ? animOf(o) : o[field(k)]);
       const changed = sent.filter((k) => JSON.stringify(valOf(before, k)) !== JSON.stringify(valOf(e, k)));
       const cut = ((e.drafts as unknown[] | undefined) ?? []).length > 0;
       // new footage is read by analyze: in a run that already read the edit's footage it is not, so that run is followed by one from analyze
-      const from = changed.includes("add_sources") ? "analyze" : changed.some((k) => ["brief", "script", "versions", "target_s"].includes(k)) ? "script" : changed.some((k) => k === "broll_folder" || k === "intro") ? "draft" : "";
+      const from = changed.includes("add_sources")
+        ? "analyze"
+        : changed.some((k) => ["brief", "script", "versions", "target_s"].includes(k))
+          ? "script"
+          : changed.includes("intro")
+            ? "draft"
+            : changed.includes("broll_folder")
+              ? "broll"
+              : "";
       const readWithout = !cut && from === "analyze" && jobsOf(e).some((j) => j.kind === "analyze" && j.state !== "queued");
       const postQueued = changed.includes("steps") && !from && jobsOf(e).some((j) => j.kind === "post" && going(j));
+      const cardsQueued = changed.includes("animation_style") && !from && !postQueued && jobsOf(e).some((j) => j.kind === "cards" && going(j));
       return {
         ...pick(e, ["id", "name"]),
         changed,
         ...(sent.includes("versions") ? { versions: e.versions } : {}),
         ...(sent.includes("target_s") ? { target_s: e.targetS } : {}),
         ...(sent.includes("broll_folder") ? { broll_folder: e.brollCollectionId ?? "none" } : {}),
+        ...(sent.includes("animation_style") ? { animation_style: animOf(e) ?? "none" } : {}),
         ...(sent.includes("flags") ? { flags: e.flags } : {}),
         ...(sent.includes("steps") ? { steps: e.steps } : {}),
         ...(!changed.length
           ? { note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." }
           : cut && from
-            ? { note: `The drafts are as they were: editor_run from ${from} cuts them again with this.` }
+            ? { note: from === "broll" ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact." : `The drafts are as they were: editor_run from ${from} cuts them again with this.` }
             : postQueued
               ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
-              : readWithout
-                ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
-                : {}),
+              : cardsQueued
+                ? { note: "Animated cards are queued for the existing drafts and will update Review once finished." }
+                : readWithout
+                  ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
+                  : {}),
         link: linkOf(ctx, e),
       };
     },

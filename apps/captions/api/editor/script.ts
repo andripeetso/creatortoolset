@@ -9,6 +9,7 @@ import { NeedsKey } from "../library/transcribe";
 import { packInstructions } from "../lib/packs";
 import { skillText } from "../lib/skills";
 import { finishedBlock } from "./finished";
+import { readGaze, stretches as gazeStretches } from "./lookaway";
 import { momentMap, momentsPrompt, parseMoments, type RawMoment } from "./moments";
 import { CONTEXT_MAX } from "../lib/workshop/context";
 import { isPlanned, notesPrompt, planStep, workspaceSetup } from "./plan";
@@ -33,7 +34,7 @@ const SYSTEM = `You plan the edit of a video from its raw footage. The footage i
 
 Group the sentences into lines: a line is one thing the finished video says. A line's text is the words its best take speaks, not a summary: the cut keeps the words of each take that match it. For each line, list every take of it in the footage. A take is a run of consecutive sentences, first..last, from one source file, with a score from 0 to 1 for how usable it is. Sentences the video does not need belong to no line.
 
-When a script is given, cover every line of it that has a take in the footage in script order unless the brief asks to cut it, and score takes that match the script's wording higher than older or different readings. Include takes read off a phone or notes too: B-roll covers look-aways later.
+When scoring takes for a line, strongly prefer clean, confident, stumble-free on-camera takes with direct eye contact over takes read off a phone or notes (marked [looking away]) or visually flawed takes, even if the on-camera take paraphrases slightly. Among equally clean on-camera takes of the same line, prefer a later confident reading over an early warmup or false start. Only score an off-camera / [looking away] take highest when no clean on-camera take covers that line (list it as a lower-scored fallback otherwise, since B-roll only covers occasional look-aways). When a script is given, cover every line of it that has a take in the footage in script order unless the brief asks to cut it; among equally clean on-camera takes, prefer the one closest to the script's wording.
 
 Then plan the versions asked for: each version is an order of line ids that makes a whole video. Versions may use different lines and orders. Follow the user's brief.
 
@@ -56,6 +57,10 @@ export interface ScriptInput {
   notes?: EditFeedback[];
   /** with notes: each version as it is now, line by line with the take it has (lastOf), so the next one starts from it; read only with notes */
   last?: { name: string; title: string; lines: { id: string; text: string; take: Pick<Take, "first" | "last">; at?: number }[] }[];
+  /** measured per-source delivery cues (e.g. heavy off-camera / look-away ratio); omitted when none measured */
+  sourceCues?: Record<string, string>;
+  /** measured per-sentence delivery/visual cues (e.g. "looking away", "blurry"); omitted when none measured */
+  cues?: Record<number, string>;
 }
 
 /** A revise's ask, as the shot-list revise says it (plan.ts revisePrompt): what the notes don't speak to stays. */
@@ -73,9 +78,9 @@ export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
   if (i.targetS) parts.push(`Target length: about ${i.targetS} seconds`);
   if (i.examples) parts.push(i.examples);
   if (i.notes?.length) parts.push(notesPrompt(i.notes));
-  parts.push(`Sources:\n${ids.map((id) => `${tag(id)} = ${JSON.stringify(i.titles[id])}`).join("\n")}`);
+  parts.push(`Sources:\n${ids.map((id) => `${tag(id)} = ${JSON.stringify(i.titles[id])}${i.sourceCues?.[id] ? ` [${i.sourceCues[id]}]` : ""}`).join("\n")}`);
   parts.push(
-    `Sentences (number, source, seconds, text):\n${i.sentences.map((s) => `${s.n} ${tag(s.src)} ${s.s.toFixed(1)}-${s.e.toFixed(1)} ${s.text}`).join("\n")}`,
+    `Sentences (number, source, seconds, text):\n${i.sentences.map((s) => `${s.n} ${tag(s.src)} ${s.s.toFixed(1)}-${s.e.toFixed(1)}${i.cues?.[s.n] ? ` [${i.cues[s.n]}]` : ""} ${s.text}`).join("\n")}`,
   );
   // a revise: the last version line by line, after the sentences its takes are numbered by
   if (i.notes?.length && i.last?.length)
@@ -254,6 +259,76 @@ function titlesOf(edit: EditMeta, sentences: Sentence[]): Record<string, string>
   return titles;
 }
 
+/**
+ * Reads measured delivery & visual cues for the sources in `sentences`:
+ * - Gaze look-away stretches (lookaway.ts readGaze) when a source has cached gaze data.
+ * - Visual flaws (blurry, too dark, shaky, etc.) from the library's `stretches` table.
+ * Returns empty objects when nothing is measured so unmeasured edits keep identical prompts.
+ */
+export function deliveryCues(sentences: Sentence[]): { sourceCues: Record<string, string>; cues: Record<number, string> } {
+  const sourceCues: Record<string, string> = {};
+  const perSentence = new Map<number, Set<string>>();
+  const add = (n: number, label: string) => {
+    let set = perSentence.get(n);
+    if (!set) perSentence.set(n, (set = new Set()));
+    set.add(label);
+  };
+
+  const srcs = [...new Set(sentences.map((s) => s.src))];
+  for (const src of srcs) {
+    const g = readGaze(src);
+    if (!g || !g.fps || !g.samples.length) continue;
+    const spans = gazeStretches(g).map(([a, b]): [number, number] => [a / g.fps, b / g.fps]);
+    if (!spans.length) continue;
+    const totalS = (g.samples.length * g.step) / g.fps;
+    const awayS = spans.reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0);
+    if (totalS > 0 && awayS / totalS >= 0.5) {
+      sourceCues[src] = `looking away ~${Math.round((awayS / totalS) * 100)}% (reading off-camera)`;
+    }
+    for (const s of sentences) {
+      if (s.src !== src) continue;
+      const len = Math.max(0.1, s.e - s.s);
+      const ov = spans.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(s.e, b) - Math.max(s.s, a)), 0);
+      if (ov / len >= 0.45) add(s.n, "looking away");
+    }
+  }
+
+  if (srcs.length) {
+    try {
+      const ph = srcs.map(() => "?").join(",");
+      const rows = libraryDb()
+        .prepare(`SELECT version_id, seg, a, b, flaws FROM stretches WHERE version_id IN (${ph}) AND flaws IS NOT NULL AND flaws != '' ORDER BY version_id, seg, source = 'user' DESC`)
+        .all(...srcs) as { version_id: string; seg: number; a: number; b: number; flaws: string }[];
+      let lastKey = "";
+      for (const r of rows) {
+        const key = `${r.version_id}:${r.seg}`;
+        if (key === lastKey) continue;
+        lastKey = key;
+        let flaws: string[] = [];
+        try {
+          const parsed = JSON.parse(r.flaws) as unknown;
+          if (Array.isArray(parsed)) flaws = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+        } catch {
+          // ignore malformed JSON
+        }
+        if (!flaws.length) continue;
+        for (const s of sentences) {
+          if (s.src !== r.version_id) continue;
+          if (r.a < s.e && r.b > s.s) {
+            for (const f of flaws) add(s.n, f);
+          }
+        }
+      }
+    } catch {
+      // minimal DBs without stretches table: skip visual flaws silently
+    }
+  }
+
+  const cues: Record<number, string> = {};
+  for (const [n, set] of perSentence) cues[n] = [...set].join(", ");
+  return { sourceCues, cues };
+}
+
 export async function scriptStep({ edit, job, signal }: StepContext): Promise<void> {
   const analysis = readStep(edit.id, "analysis");
   if (!analysis) throw new Error("Analyze the footage first");
@@ -292,6 +367,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     return;
   }
   const last = edit.feedback?.length ? lastVersions(readStep(edit.id, "plan"), analysis.sentences, (name) => readDraft(edit.id, name)?.timeline) : null;
+  const { sourceCues, cues } = deliveryCues(analysis.sentences);
   const { system, user } = scriptPrompt({
     sentences: analysis.sentences,
     titles: titlesOf(edit, analysis.sentences),
@@ -299,6 +375,8 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     script: edit.script,
     versions: edit.versions,
     targetS: edit.targetS,
+    ...(Object.keys(sourceCues).length ? { sourceCues } : {}),
+    ...(Object.keys(cues).length ? { cues } : {}),
     // an edit made with an editing style: the person's own notes, after the packs' text (styles.ts), then the one skill
     // the style names (api/lib/skills.ts, cut there); no style adds nothing
     packText: [workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n"),

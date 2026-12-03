@@ -1,0 +1,233 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Critique } from "../../contracts/edit-plan";
+import type { Timeline, TimelineSource } from "../../contracts/editor";
+import type { DraftFile } from "./store";
+
+process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "talking-fix-"));
+process.env.APP_SECRET = "talking-fix-secret";
+
+vi.mock("../ai-complete", async () => {
+  const m = await vi.importActual<typeof import("../ai-complete")>("../ai-complete");
+  return { ...m, aiFor: vi.fn(m.aiFor), completeWithFallback: vi.fn(m.completeWithFallback) };
+});
+
+const { aiFor, completeWithFallback } = await import("../ai-complete");
+const { libraryDb } = await import("../library/db");
+const { createUser } = await import("../users");
+const { wordSlips } = await import("./checks");
+const { emptyTracks } = await import("./timeline");
+const { createEdit } = await import("./store");
+const { fixTalkingCut } = await import("./talking-fix");
+
+const src = (id: string, name: string, w = 1080, h = 1920, dur = 300, fps = 25, file?: string): TimelineSource => ({
+  versionId: id,
+  name,
+  fps,
+  tc: 0,
+  dur,
+  w,
+  h,
+  ...(file ? { file } : {}),
+});
+
+function baseTimeline(): Timeline {
+  const tracks = emptyTracks();
+  tracks.V1.items = [{ src: "spk", in: 0, len: 250, rec: 0, link: "c1" }];
+  tracks.V2.items = [
+    { src: "bad_broll", in: 0, len: 75, rec: 50 },
+    { src: "card_1", in: 0, len: 50, rec: 175 },
+  ];
+  tracks.A1.items = [{ src: "spk", in: 0, len: 250, rec: 0, link: "c1" }];
+  return {
+    name: "Talk v1",
+    fps: 25,
+    width: 1080,
+    height: 1920,
+    sources: {
+      spk: src("spk", "Speaker", 1080, 1920, 600, 25),
+      bad_broll: src("bad_broll", "Hound Plank Drills", 1080, 1920, 300, 25),
+      card_1: src("card_1", "Offer Card", 1080, 1920, 100, 25, "/tmp/card_1.mov"),
+    },
+    tracks,
+    markers: [],
+  };
+}
+
+describe("talking-head pre-Review self-fix (talking-fix)", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("drops contradictory V2 B-roll cutaways back to speaker while leaving V1, A1, and drawn cards untouched", async () => {
+    createUser("fix_u1", "pw123456");
+    const edit = (await createEdit("fix_u1", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const draft: DraftFile = { timeline: baseTimeline(), notes: [] };
+    // pictureShots: 1=speaker(0-2s), 2=bad_broll(2-5s), 3=speaker(5-7s), 4=card_1(7-9s), 5=speaker(9-10s)
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [
+        { n: 2, why: "hound doing drills contradicts the line", fix: "drop", at: 2, dur: 3 },
+        { n: 4, why: "card looks bright", fix: "drop", at: 7, dur: 2 },
+      ],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u1", draft, verdict, {});
+    expect(fixed).not.toBeNull();
+    // bad_broll is dropped, drawn card_1 is NEVER dropped, V1/A1 stay intact
+    expect(fixed!.timeline.tracks.V2.items.map((i) => i.src)).toEqual(["card_1"]);
+    expect(fixed!.timeline.tracks.V1.items).toEqual(draft.timeline.tracks.V1.items);
+    expect(fixed!.timeline.tracks.A1.items).toEqual(draft.timeline.tracks.A1.items);
+    expect(fixed!.timeline.sources.bad_broll).toBeUndefined();
+    expect(fixed!.notes.some((n) => n.startsWith("Self-fix before Review:"))).toBe(true);
+  });
+
+  it("fixes letterboxed landscape B-roll in place via coverZoom when failure is framing-only", async () => {
+    createUser("fix_u2", "pw123456");
+    const edit = (await createEdit("fix_u2", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const tl = baseTimeline();
+    tl.sources.bad_broll = src("bad_broll", "Puppy Floor Wide", 1920, 1080, 300, 25);
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "black letterbox bars above and below uncropped landscape clip", at: 2, dur: 3 }],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u2", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    expect(fixed!.timeline.tracks.V2.items[0]?.src).toBe("bad_broll");
+    expect(fixed!.timeline.tracks.V2.items[0]?.zoom).toBeGreaterThan(3);
+  });
+
+  it("replaces a failed cutaway using AI pick + coverZoom when fix is replace and a clean unused clip exists", async () => {
+    createUser("fix_u3", "pw123456");
+    const db = libraryDb();
+    const landProbe = JSON.stringify({ duration: 10, fps: 25, width: 1920, height: 1080, hasAudio: false });
+    const spkProbe = JSON.stringify({ duration: 20, fps: 25, width: 1080, height: 1920, hasAudio: true });
+    db.exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_tf', 'fix_u3', 'Lib', 'local', 0);
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_tf', 'lib_tf', NULL, 'B-roll', 'manual', NULL, 0, 'fix_u3');
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES
+        ('ast_tf_spk', 'lib_tf', 'video', 'Speaker', 'fix_u3', 0),
+        ('ast_tf_good', 'lib_tf', 'video', 'Puppy Mat Rolling', 'fix_u3', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES
+        ('ver_tf_spk', 'ast_tf_spk', 1, 'k0', 1, 'x0', 'ready', '${spkProbe}', 'fix_u3', 0),
+        ('ver_tf_good', 'ast_tf_good', 1, 'k1', 1, 'x1', 'ready', '${landProbe}', 'fix_u3', 0);
+      UPDATE assets SET current_version_id = 'ver_tf_spk' WHERE id = 'ast_tf_spk';
+      UPDATE assets SET current_version_id = 'ver_tf_good' WHERE id = 'ast_tf_good';
+      INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_tf', 'ast_tf_good', 0, 'fix_u3');
+    `);
+
+    const edit = (await createEdit("fix_u3", { sources: ["ver_tf_spk"], brollCollectionId: "col_tf", brief: "Tiny Acrobatics promo" }))!;
+    const tl = baseTimeline();
+    tl.sources.spk = src("ver_tf_spk", "Speaker", 1080, 1920, 600, 25);
+    tl.tracks.V1.items[0]!.src = "ver_tf_spk";
+    tl.tracks.A1.items[0]!.src = "ver_tf_spk";
+
+    vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "Editor B-roll fix" } });
+    vi.mocked(completeWithFallback).mockImplementationOnce(async (_s, _u, _sig, parse) =>
+      parse(JSON.stringify({ picks: [{ n: 1, clip: "C1" }] })),
+    );
+
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "wrong subject hound", fix: "replace", want: "puppy rolling on mat", at: 2, dur: 3 }],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u3", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    expect(fixed!.timeline.tracks.V2.items[0]?.src).toBe("ver_tf_good");
+    // Landscape replacement in 1080x1920 vertical timeline gets coverZoom
+    expect(fixed!.timeline.tracks.V2.items[0]?.zoom).toBeGreaterThan(3);
+  });
+
+  it("closes a flagged sub-second speaker flash squeezed between two V2 cutaways", async () => {
+    createUser("fix_u4", "pw123456");
+    const edit = (await createEdit("fix_u4", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const tl = baseTimeline();
+    tl.sources.b2 = src("b2", "Puppy Smile", 1080, 1920, 300, 25);
+    tl.tracks.V2.items = [
+      { src: "bad_broll", in: 0, len: 50, rec: 25 }, // 1.0-3.0s
+      // 0.4s speaker flash at 3.0-3.4s (frames 75..85)
+      { src: "b2", in: 25, len: 50, rec: 85 }, // 3.4-5.4s
+    ];
+    // pictureShots: 1=spk(0-1), 2=bad_broll(1-3), 3=spk(3-3.4), 4=b2(3.4-5.4), 5=spk(5.4-10)
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 3, why: "brief 0.4s speaker flash between cutaways", at: 3, dur: 0.4 }],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u4", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    expect(fixed!.timeline.tracks.V2.items[0]?.len).toBe(60); // extended across 10-frame gap
+  });
+
+  it("trims a duplicated word across a V1/A1 speech cut and verifies the slip is gone", async () => {
+    createUser("fix_u5", "pw123456");
+    const edit = (await createEdit("fix_u5", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const tracks = emptyTracks();
+    tracks.V1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" }, // 0..2s
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" }, // 4..7s
+    ];
+    tracks.A1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    const tl: Timeline = {
+      name: "Talk v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: { spk: src("spk", "Speaker", 1080, 1920, 500, 25) },
+      tracks,
+      markers: [],
+    };
+    const words = {
+      spk: [
+        { w: "Owners", s: 0.1, e: 0.6 },
+        { w: "buy", s: 0.7, e: 1.0 },
+        { w: "toys", s: 1.2, e: 1.7 },
+        // second take starts at 4.0s repeating "toys"
+        { w: "toys", s: 4.05, e: 4.45 },
+        { w: "every", s: 4.6, e: 5.0 },
+        { w: "year", s: 5.2, e: 5.8 },
+      ],
+    };
+    expect(wordSlips(tl, words)).toHaveLength(1);
+
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "said twice across a cut: “toys | toys”", at: 2, dur: 3 }],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u5", { timeline: tl, notes: [] }, verdict, words);
+    expect(fixed).not.toBeNull();
+    expect(wordSlips(fixed!.timeline, words)).toHaveLength(0);
+    // V1 and A1 stayed strictly in sync
+    expect(fixed!.timeline.tracks.V1.items[1]).toMatchObject({
+      in: fixed!.timeline.tracks.A1.items[1]!.in,
+      len: fixed!.timeline.tracks.A1.items[1]!.len,
+      rec: fixed!.timeline.tracks.A1.items[1]!.rec,
+    });
+  });
+
+  it("returns null when no fixable issue exists so unfixable cuts are filed immediately", async () => {
+    createUser("fix_u6", "pw123456");
+    const edit = (await createEdit("fix_u6", { sources: ["spk"], brief: "Tiny Acrobatics promo" }))!;
+    const tl = baseTimeline();
+    tl.tracks.V2.items = [];
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 1, why: "the video ends on black", at: 0, dur: 10 }],
+    };
+    expect(await fixTalkingCut(edit, "fix_u6", { timeline: tl, notes: [] }, verdict, {})).toBeNull();
+  });
+});
