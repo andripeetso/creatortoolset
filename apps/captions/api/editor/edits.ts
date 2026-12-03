@@ -1,8 +1,8 @@
-import { isStillSource, TRACKS, type Item, type Timeline, type TrackId } from "../../contracts/editor";
+import { DEFAULT_EYELINE, isStillSource, TRACKS, type Item, type Timeline, type TrackId } from "../../contracts/editor";
 import { editedSpan, playPlan, splitView, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import type { PathKey } from "./framing";
-import { centreOn, fillZoom, pathIn, pickKey, windowOf } from "./framing";
+import { centreOn, fillZoom, pathIn, pickKey, tiltFor, windowOf } from "./framing";
 
 /**
  * A draft on Review's timeline, and the hand edits made there cut into the draft's next version with no AI.
@@ -71,6 +71,9 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
       label: text ?? name,
       ...(text ? { detail: name } : {}),
       src: i.src,
+      ...(track === "V1" && i.zoom ? { zoom: i.zoom } : {}),
+      ...(track === "V1" && i.pan ? { pan: i.pan } : {}),
+      ...(track === "V1" && i.tilt ? { tilt: i.tilt } : {}),
       ins: Math.round((i.in / sfps) * 1000) / 1000,
       // a voice has no room of its own: it runs for as long as its shot does
       before: track === "A1" ? 0 : recFrames(i.in, sfps, tl.fps),
@@ -105,7 +108,7 @@ function refusals(items: TimelineItem[], edits: ItemEdit[]): string[] {
     if (!it) why.push(`${e.label} is not on this version's timeline`);
     else if (!(TRACKS as readonly string[]).includes(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || e.track === "V1" || e.track === "A1")))
       why.push(`${e.label}: this editor has no layer ${e.track ?? it.track}`);
-    else if (e.zoom !== undefined) why.push(`${e.label}: a reframe can't be made into a version here`);
+    else if (e.zoom !== undefined && (it.track !== "V1" || pieceOf(e)?.window)) why.push(`${e.label}: a reframe can't be made into a version here`);
     // the draft's render plays no speed (preview.ts rendersOf): said, never dropped
     else if (e.speed) why.push(`${e.label}: a speed change can't be made into a version here; change its speed in the editor`);
     else if (e.grade) why.push(`${e.label}: a colour change can't be made into a version here`);
@@ -168,6 +171,20 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     const silent = (k: number) => !voice || muted(Math.min(bodyB - 1, Math.max(bodyA, start + k)));
     const rec = at(p.rec);
     const { link: _link, crop: _crop, ...shot } = orig;
+    if (e?.zoom !== undefined) {
+      delete shot.zoom;
+      delete shot.pan;
+      delete shot.tilt;
+      if (e.zoom > 1) {
+        shot.zoom = e.zoom;
+        if (e.pan) shot.pan = e.pan;
+        if (e.tilt) shot.tilt = e.tilt;
+        else if (!e.pan && src?.w) {
+          const autoTilt = tiltFor(src, tl.width, tl.height, e.zoom, DEFAULT_EYELINE);
+          if (autoTilt) shot.tilt = autoTilt;
+        }
+      }
+    }
     // a reframed shot's window: the one set by hand (held, or another source path), else its own; `from`: the path's 0 in its take's seconds
     const crop = e?.crop ?? orig.crop;
     const set = e?.crop;

@@ -307,4 +307,26 @@ describe("timeline edits made into a cut", () => {
     expect(at(next, "V1")).toEqual([[0, 90, 0]]);
     expect(at(next, "V2")).toEqual([[15, 40, 0]]);
   });
+
+  it("applies V1 zoom/punch-in edits (including mid-shot split + zoom), computes eye-line tilt, resets on zoom 1, and still refuses zoom on reframed shots", () => {
+    const t = make(three(), { key: "V1:0", split: [15] }, { key: "V1:15", zoom: 1.25 }, { key: "V1:60", zoom: 1.3, pan: 20, tilt: -40 });
+    const [a, b, c, d] = t.tracks.V1.items;
+    expect(a!.zoom).toBeUndefined();
+    expect(b!.zoom).toBe(1.25);
+    expect(b!.tilt).toBeLessThan(0); // auto eye-line tilt keeps eyes at eye-line
+    expect(c!.zoom).toBeUndefined();
+    expect(d).toMatchObject({ zoom: 1.3, pan: 20, tilt: -40 });
+    // draftView exposes V1 framing
+    const v = draftView(t);
+    expect(v.tracks[0]!.items[1]).toMatchObject({ key: "V1:15", zoom: 1.25, tilt: b!.tilt });
+    // zoom: 1 returns the shot to wide
+    const reset = make(t, { key: "V1:15", zoom: 1 });
+    expect(reset.tracks.V1.items[1]!.zoom).toBeUndefined();
+    expect(reset.tracks.V1.items[1]!.tilt).toBeUndefined();
+    // reframed shots (with moving crop window) still refuse zoom
+    const reframed = three();
+    reframed.sources.A = { ...reframed.sources.A!, w: 1920, h: 1080 };
+    reframed.tracks.V1.items[0]!.path = [{ t: 0, x: 0.5 }];
+    expect(() => make(reframed, { key: "V1:0", zoom: 1.5 })).toThrow("a reframe can't be made into a version here");
+  });
 });

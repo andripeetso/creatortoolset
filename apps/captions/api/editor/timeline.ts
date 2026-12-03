@@ -122,6 +122,51 @@ export interface BuildInput {
 
 /** Minimum time (s) a framing holds before an internal pause cut inside the same line toggles punch-in. */
 export const PUNCH_HOLD_S = 4;
+/** Longest uncut speaker segment (s) before buildTimeline splits at a natural word boundary to toggle punch-in. */
+export const PUNCH_SPLIT_S = 6.5;
+const MIN_SPLIT_PIECE_S = 2.5;
+
+/**
+ * Splits a long uncut speaker segment `[s, e]` (in `srcFps` frames) at natural word boundaries (sentence end, clause
+ * punctuation, or breath pause) so long continuous takes still get punch-ins without cutting mid-word or breaking audio.
+ */
+function splitLongSegment(s: number, e: number, words: TimedWord[], srcFps: number, tlFps: number): [number, number][] {
+  if ((e - s) / srcFps < PUNCH_SPLIT_S || words.length < 2) return [[s, e]];
+  const out: [number, number][] = [];
+  let cur = s;
+  const endS = e / srcFps;
+  while (endS - cur / srcFps >= PUNCH_SPLIT_S) {
+    const curS = cur / srcFps;
+    const rem = endS - curS;
+    const loS = curS + PUNCH_HOLD_S;
+    const hiS = Math.min(endS - MIN_SPLIT_PIECE_S, curS + PUNCH_SPLIT_S);
+    if (hiS < loS) break;
+    const target = Math.max(loS, Math.min(hiS, curS + rem / Math.max(2, Math.ceil(rem / PUNCH_SPLIT_S))));
+    let bestMid = -1;
+    let bestScore = -Infinity;
+    for (let j = 0; j < words.length - 1; j++) {
+      const a = words[j]!;
+      const b = words[j + 1]!;
+      const mid = (a.e + b.s) / 2;
+      if (mid < loS || mid > hiS) continue;
+      const gap = Math.max(0, b.s - a.e);
+      const punct = /[.!?]["')\]]*$/.test(a.w) ? 3 : /[,;:—–-]["')\]]*$/.test(a.w) ? 1.5 : 0;
+      const score = punct + Math.min(gap, 0.4) * 5 - Math.abs(mid - target) * 0.25;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMid = mid;
+      }
+    }
+    if (bestMid < 0) break;
+    const tlFrames = Math.max(Math.ceil(PUNCH_HOLD_S * tlFps), Math.round((bestMid - curS) * tlFps));
+    const midFrame = cur + Math.round((tlFrames * srcFps) / tlFps);
+    if (midFrame <= cur || midFrame >= e || (e - midFrame) / srcFps < MIN_SPLIT_PIECE_S - 0.15) break;
+    out.push([cur, midFrame]);
+    cur = midFrame;
+  }
+  out.push([cur, e]);
+  return out;
+}
 
 /** Builds one version's timeline; the notes say what each line's cut removed or could not find. */
 export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: string[] } {
@@ -147,7 +192,8 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
       notes.push(`Line ${line}: its take is not in the footage`);
       continue;
     }
-    const cut = cutTake(i.words[a.src] ?? [], a.w0, b.w1 + 1, text.get(line) ?? "", i.energy[a.src] ?? new Float32Array(), src.fps, i.cut);
+    const takeWords = i.words[a.src] ?? [];
+    const cut = cutTake(takeWords, a.w0, b.w1 + 1, text.get(line) ?? "", i.energy[a.src] ?? new Float32Array(), src.fps, i.cut);
     notes.push(...cut.removed.map((r) => `Line ${line}: cut ${r}`));
     if (!cut.segments.length) {
       notes.push(`Line ${line}: no speech found in take ${take.first}-${take.last}`);
@@ -157,43 +203,48 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
     tl.markers.push({ rec, name: line, color: "BLUE", note: text.get(line) ?? "" });
     const roll = i.rolls?.[a.src];
     let firstInLine = true;
-    for (const [rawS, e] of cut.segments) {
-      const rawLen = Math.round(((e - rawS) * fps) / src.fps);
+    for (const [rawS, rawE] of cut.segments) {
+      const rawLen = Math.round(((rawE - rawS) * fps) / src.fps);
       if (rawLen <= 0) continue;
       // every other line on the second camera (a new line, a new angle; inside a line punch-ins hide longer cuts), its
       // separate mic under the picture: each where it holds this stretch
       const rawAngle = k % 2 ? along(roll?.angles?.[0], rawS, rawLen, src, fps, i.sources) : null;
       const rawMic = along(roll?.mic, rawS, rawLen, src, fps, i.sources);
       const last: { picSrc: string; picEnd: number; audioSrc: string } | null = prev;
-      const continuous: boolean =
+      const segContinuous: boolean =
         firstInLine &&
         last !== null &&
         !rawAngle &&
         a.src === last.picSrc &&
         (rawMic?.src ?? a.src) === last.audioSrc &&
         Math.abs(rawS - last.picEnd) <= Math.round(0.25 * src.fps);
-      const s: number = continuous && last ? last.picEnd : rawS;
-      const len = Math.round(((e - s) * fps) / src.fps);
-      if (len <= 0) continue;
-      // toggle punch-in on a new script line (unless continuing the same take seamlessly), or on an internal pause cut once the current framing has held for PUNCH_HOLD_S
-      if (shot > 0 && (firstInLine ? !continuous : (rec - heldSince) / fps >= PUNCH_HOLD_S)) {
-        punchState ^= 1;
-        heldSince = rec;
+      const segStart: number = segContinuous && last ? last.picEnd : rawS;
+      const pieces = i.punch > 1 && src.w > 0 ? splitLongSegment(segStart, rawE, takeWords, src.fps, fps) : ([[segStart, rawE]] as [number, number][]);
+      for (let pi = 0; pi < pieces.length; pi++) {
+        const [s, e] = pieces[pi]!;
+        const len = Math.round(((e - s) * fps) / src.fps);
+        if (len <= 0) continue;
+        const continuous = pi === 0 && segContinuous;
+        // toggle punch-in on a new script line (unless continuing the same take seamlessly before PUNCH_HOLD_S), or on any cut once the current framing has held for PUNCH_HOLD_S
+        if (shot > 0 && ((firstInLine && !continuous) || (rec - heldSince) / fps >= PUNCH_HOLD_S)) {
+          punchState ^= 1;
+          heldSince = rec;
+        }
+        firstInLine = false;
+        const link = `c${shot + 1}`;
+        const angle = segContinuous ? null : k % 2 ? along(roll?.angles?.[0], s, len, src, fps, i.sources) : null;
+        const mic: { src: string; in: number } | null = along(roll?.mic, s, len, src, fps, i.sources);
+        const pic: { src: string; in: number } = angle ?? { src: a.src, in: s };
+        const ps = i.sources[pic.src]!;
+        tl.sources[pic.src] = ps;
+        if (mic) tl.sources[mic.src] = i.sources[mic.src]!;
+        // a take with no picture (a voice recording) has nothing to punch in on
+        tl.tracks.V1.items.push({ ...pic, len, rec, link, ...(ps.w ? framingOf(punchState, ps, W, H, i.punch, i.eyeline[pic.src] ?? DEFAULT_EYELINE) : {}) });
+        tl.tracks.A1.items.push({ ...(mic ?? { src: a.src, in: s }), len, rec, link });
+        prev = { picSrc: pic.src, picEnd: pic.src === a.src ? e : pic.in + Math.round((len / fps) * ps.fps), audioSrc: (mic ?? { src: a.src }).src };
+        rec += len;
+        shot++;
       }
-      firstInLine = false;
-      const link = `c${shot + 1}`;
-      const angle = continuous ? null : rawAngle;
-      const mic: { src: string; in: number } | null = continuous ? along(roll?.mic, s, len, src, fps, i.sources) : rawMic;
-      const pic: { src: string; in: number } = angle ?? { src: a.src, in: s };
-      const ps = i.sources[pic.src]!;
-      tl.sources[pic.src] = ps;
-      if (mic) tl.sources[mic.src] = i.sources[mic.src]!;
-      // a take with no picture (a voice recording) has nothing to punch in on
-      tl.tracks.V1.items.push({ ...pic, len, rec, link, ...(ps.w ? framingOf(punchState, ps, W, H, i.punch, i.eyeline[pic.src] ?? DEFAULT_EYELINE) : {}) });
-      tl.tracks.A1.items.push({ ...(mic ?? { src: a.src, in: s }), len, rec, link });
-      prev = { picSrc: pic.src, picEnd: pic.src === a.src ? e : pic.in + Math.round((len / fps) * ps.fps), audioSrc: (mic ?? { src: a.src }).src };
-      rec += len;
-      shot++;
     }
   }
   return { timeline: tl, notes };

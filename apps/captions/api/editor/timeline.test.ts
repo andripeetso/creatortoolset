@@ -312,4 +312,80 @@ describe("AI Editor timeline", () => {
     expect(v1!.in).toBe(v0!.in + v0!.len); // exact frame handoff, no audio overlap or gap
     expect(v2!.zoom).toBe(1.15); // genuine cut to another take still punches in
   });
+
+  it("punches in across continuous lines once PUNCH_HOLD_S elapses and splits long uncut speaker shots at natural word boundaries", () => {
+    // 1. Continuous Line 1 (5 s) -> Line 2 (2 s) from the same take: Line 2 starts >= 4 s after wide hold, so it punches in
+    const twoLinesWords: TimedWord[] = [];
+    for (let k = 0; k < 10; k++) twoLinesWords.push({ w: k === 9 ? "one." : `a${k}`, s: 0.5 + k * 0.5, e: 0.95 + k * 0.5 });
+    for (let k = 0; k < 4; k++) twoLinesWords.push({ w: k === 3 ? "two." : `b${k}`, s: 5.55 + k * 0.5, e: 6.0 + k * 0.5 });
+    const e1 = new Float32Array(10 * ENERGY_PER_SECOND);
+    for (const w of twoLinesWords) e1.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    const srcA = sourceOf("ver_a", "Take A", { ...probe, duration: 20, fps: 25 });
+    const contLong = buildTimeline({
+      name: "ContLong",
+      plan: { name: "v1", title: "CL", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }, { line: "L2", take: { first: 2, last: 2, score: 1 } }] },
+      lines: [
+        { id: "L1", text: twoLinesWords.slice(0, 10).map((w) => w.w).join(" "), takes: [{ first: 1, last: 1, score: 1 }] },
+        { id: "L2", text: twoLinesWords.slice(10).map((w) => w.w).join(" "), takes: [{ first: 2, last: 2, score: 1 }] },
+      ],
+      sentences: [
+        { n: 1, src: "ver_a", text: "l1", s: 0.5, e: 5.45, w0: 0, w1: 9 },
+        { n: 2, src: "ver_a", text: "l2", s: 5.55, e: 7.5, w0: 10, w1: 13 },
+      ],
+      sources: { ver_a: srcA },
+      words: { ver_a: twoLinesWords },
+      energy: { ver_a: e1 },
+      punch: 1.15,
+      eyeline: {},
+    }).timeline;
+    expect(contLong.tracks.V1.items.map((x) => x.zoom ?? 1)).toEqual([1, 1.15]);
+    expect(contLong.tracks.V1.items[1]!.in).toBe(contLong.tracks.V1.items[0]!.in + contLong.tracks.V1.items[0]!.len);
+
+    // 2. One continuous 12 s uncut segment (no silences >= 0.28 s) splits on sentence boundaries and toggles punch-in seamlessly
+    const longWords: TimedWord[] = [];
+    for (let k = 0; k < 24; k++) {
+      const endPunct = k === 7 || k === 15 || k === 23 ? "." : "";
+      longWords.push({ w: `word${k}${endPunct}`, s: 0.5 + k * 0.5, e: 0.95 + k * 0.5 });
+    }
+    const e2 = new Float32Array(15 * ENERGY_PER_SECOND);
+    for (const w of longWords) e2.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    const singlePlan: VersionPlan = { name: "v1", title: "Long", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }] };
+    const singleSents: Sentence[] = [{ n: 1, src: "ver_a", text: longWords.map((w) => w.w).join(" "), s: 0.5, e: 12.45, w0: 0, w1: 23 }];
+    const singleLines: Line[] = [{ id: "L1", text: singleSents[0]!.text, takes: [{ first: 1, last: 1, score: 1 }] }];
+    const splitTl = buildTimeline({
+      name: "SplitLong",
+      plan: singlePlan,
+      lines: singleLines,
+      sentences: singleSents,
+      sources: { ver_a: srcA },
+      words: { ver_a: longWords },
+      energy: { ver_a: e2 },
+      punch: 1.15,
+      eyeline: {},
+    }).timeline;
+    expect(splitTl.tracks.V1.items.length).toBeGreaterThanOrEqual(3);
+    expect(splitTl.tracks.V1.items.map((x) => x.zoom ?? 1)).toEqual([1, 1.15, 1]);
+    // Exact frame handoff across all pieces on both V1 and A1
+    for (let k = 1; k < splitTl.tracks.V1.items.length; k++) {
+      const prev = splitTl.tracks.V1.items[k - 1]!;
+      const cur = splitTl.tracks.V1.items[k]!;
+      expect(cur.rec).toBe(prev.rec + prev.len);
+      expect(cur.in).toBe(prev.in + prev.len);
+      expect(splitTl.tracks.A1.items[k]!.in).toBe(splitTl.tracks.A1.items[k - 1]!.in + splitTl.tracks.A1.items[k - 1]!.len);
+    }
+
+    // When punch <= 1 (punch-in disabled), the 12 s shot stays unsplit
+    const flatTl = buildTimeline({
+      name: "NoPunch",
+      plan: singlePlan,
+      lines: singleLines,
+      sentences: singleSents,
+      sources: { ver_a: srcA },
+      words: { ver_a: longWords },
+      energy: { ver_a: e2 },
+      punch: 1,
+      eyeline: {},
+    }).timeline;
+    expect(flatTl.tracks.V1.items).toHaveLength(1);
+  });
 });

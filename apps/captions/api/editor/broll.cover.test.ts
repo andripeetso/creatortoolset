@@ -359,4 +359,50 @@ describe("AI Editor: an edit of a voice with no picture", () => {
       expect(v2Srcs).not.toContain(leaked);
     }
   });
+
+  it("reads measured stretches quality/flaws from SQLite and avoids dark/blurry/shaky clips and stretches", async () => {
+    const { loadBrollQuality, placeBroll } = await import("./broll");
+    const d = libraryDb();
+    // ver_mat: all stretches flawed (too dark, blurry); ver_ramp: 0..6 s shaky, 6..20 s clean; ver_park: clean
+    d.prepare("DELETE FROM stretches WHERE version_id IN ('ver_mat', 'ver_ramp', 'ver_park')").run();
+    const put = d.prepare(
+      "INSERT INTO stretches (version_id, seg, a, b, motion, action, clear, tags, text, quality, flaws, source, created_at) VALUES (?, ?, ?, ?, 0.2, ?, 1, '[]', ?, ?, ?, 'ai', 0)",
+    );
+    put.run("ver_mat", 0, 0, 10, 2, "blue mat in dark room", 0.2, JSON.stringify(["too dark", "blurry"]));
+    put.run("ver_mat", 1, 10, 20, 0, "junk: black frame", 0.1, null);
+    put.run("ver_ramp", 0, 0, 6, 2, "shaky setup", 0.3, JSON.stringify(["shaky"]));
+    put.run("ver_ramp", 1, 6, 20, 3, "clean foam ramp", 0.92, null);
+    put.run("ver_park", 0, 0, 20, 3, "sunny park", 0.88, null);
+
+    const q = loadBrollQuality([{ id: "ver_mat" }, { id: "ver_ramp" }, { id: "ver_park" }]);
+    expect(q.get("ver_mat")).toMatchObject({ clean: false, good: [] });
+    expect(q.get("ver_ramp")).toMatchObject({ clean: true, good: [[6, 20]], bad: [[0, 6]] });
+    expect(q.get("ver_park")).toMatchObject({ clean: true, score: 0.88 });
+
+    const tl = {
+      name: "qual",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: { talk: { versionId: "talk", name: "talk", fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 } },
+      tracks: {
+        V1: { name: "V1", items: [{ src: "talk", in: 0, len: 120, rec: 0 }, { src: "talk", in: 120, len: 120, rec: 120 }, { src: "talk", in: 240, len: 60, rec: 240 }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [] },
+      },
+      markers: [
+        { rec: 0, name: "L1", color: "BLUE", note: "blue mat" },
+        { rec: 120, name: "L2", color: "BLUE", note: "foam ramp" },
+        { rec: 240, name: "L3", color: "BLUE", note: "end" },
+      ],
+    };
+    const pool = ["ver_mat", "ver_ramp", "ver_park"].map((id) => ({ versionId: id, name: id, fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 }));
+    const rank = rankByWords([{ id: "ver_mat" }, { id: "ver_ramp" }, { id: "ver_park" }]);
+    const placed = placeBroll(tl, pool, [], rank, undefined, { quality: q }).timeline.tracks.V2.items;
+    expect(placed.map((i) => i.src)).not.toContain("ver_mat");
+    const ramp = placed.find((i) => i.src === "ver_ramp");
+    expect(ramp?.in).toBeGreaterThanOrEqual(180);
+  });
 });

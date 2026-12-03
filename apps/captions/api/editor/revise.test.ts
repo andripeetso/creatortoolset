@@ -140,6 +140,17 @@ describe("revise from Review comments", () => {
     expect(text).toContain("- c2 general: too long");
   });
 
+  it("applies a mid-shot punch-in (split + zoom) from a Review comment and shows existing V1 zoom in reviseText", () => {
+    const tl = cut();
+    const plan = planRevision(tl, draftView(tl), [{ ...base, id: "c1", t: 0.5, text: "punch in on the second half" }], [
+      { comment: "c1", reply: "Punched in at 0.5 s.", edits: [{ key: "V1:0", label: "First shot", split: [15] }, { key: "V1:15", label: "First shot punch", zoom: 1.25 }] },
+    ]);
+    expect(plan.replies).toEqual([{ id: "c1", reply: "Punched in at 0.5 s. In the next version.", resolve: true }]);
+    expect(plan.timeline!.tracks.V1.items[0]!.zoom).toBeUndefined();
+    expect(plan.timeline!.tracks.V1.items[1]).toMatchObject({ rec: 15, len: 15, zoom: 1.25 });
+    expect(reviseText(draftView(plan.timeline!), [])).toContain("[zoom 1.25x]");
+  });
+
   it("the step: the AI's answer cut in as the draft's next version, post queued, every comment answered", async () => {
     w.timeline = cut();
     w.comments = [

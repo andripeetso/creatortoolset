@@ -84,9 +84,10 @@ Items are keyed "<track>:<record frame>": V1 the speaker's shots (each with its 
 - "move" (V2, A2, A3 only): frames later (< 0 earlier).
 - "slip" (V2, A2, A3 only): plays that many frames later in its clip (< 0 earlier), where it is.
 - "split": [record frames] cuts the item there first. Each piece after the first is a new item "<track>:<frame>" that can get its own edit in the same answer. To take words out of the middle of a shot: split it at the first unwanted word's start and at the next kept word's start, then remove the piece "<track>:<first unwanted word's frame>".
+- "zoom" (V1 only, 1 to 3): punch-in scale (1 = wide, e.g. 1.15–1.35 = punch-in; optional "pan"/"tilt" in px). Combine with "split" to punch in mid-shot on a specific word or beat.
 - "gain" (A tracks): dB louder (< 0 quieter). "off" (V2, A2, A3): switched off.
 - "track": an A2 clip to "A3" or back.
-Not possible here: zoom or punch-ins, speed, colour, another take, a new clip, new versions. For those answer with no edits and say in the reply what would do it (swap the take in the take list, the editor's timeline, a note for a new version); that comment stays open.
+Not possible here: speed, colour, animations/motion graphics, another take, a new clip, new versions. For those answer with no edits and say in the reply what would do it (swap the take in the take list, the editor's timeline, a note for a new version); that comment stays open.
 
 Rules: touch only the items the comment is about (the clips it is pinned to, or what plays at its moment); a general comment may touch any. A comment's own timeline edits are made already: never redo them, answer only what its words ask beyond them. Use the words lane (word@frame) to find where words start. One answer per comment; "reply" is one short, plain sentence to the reviewer saying what changed, or why not.
 
@@ -102,7 +103,8 @@ export function reviseText(view: TimelineView, comments: ReviseComment[]): strin
   for (const t of view.tracks) {
     for (const i of t.items) {
       const room = t.id === "A1" ? "" : ` (room: ${i.before ?? "?"} frames before, ${i.after ?? "?"} after)`;
-      rows.push(`${i.key} frames ${i.rec}-${i.rec + i.len} (${s2(i.rec, fps)}-${s2(i.rec + i.len, fps)} s) ${i.detail ? `${i.detail}: "${i.label}…"` : i.label}${room}`);
+      const zoom = t.id === "V1" && i.zoom && i.zoom > 1 ? ` [zoom ${i.zoom}x]` : "";
+      rows.push(`${i.key} frames ${i.rec}-${i.rec + i.len} (${s2(i.rec, fps)}-${s2(i.rec + i.len, fps)} s) ${i.detail ? `${i.detail}: "${i.label}…"` : i.label}${zoom}${room}`);
     }
   }
   if (view.words.length) rows.push("", `Words (word@frame): ${view.words.slice(0, MAX_WORDS).map((w) => `${w.t}@${w.rs}`).join(" ")}`);

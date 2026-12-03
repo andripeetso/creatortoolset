@@ -152,6 +152,54 @@ describe("B-roll placement (code rules, no model)", () => {
     expect(items).toHaveLength(4);
     expect(new Set(items.map((i) => i.src))).toEqual(new Set(["c0", "c1", "c2", "c3"]));
   });
+
+  it("places multiple cutaways across a long speaker shot and covers a long closing line before its final 4 s CTA", () => {
+    // 12 s opening shot (0..360) + 10 s closing shot (360..660), CTA marker at 360 (10 s before end)
+    const tl = fixture(
+      [
+        { src: "talk", in: 0, len: 360, rec: 0 },
+        { src: "talk", in: 360, len: 300, rec: 360 },
+      ],
+      [0, 360],
+    );
+    const r = rulesAt(30);
+    const wins = windowsOf(tl);
+    // 12 s opening shot gets 3 cutaways ending on frame 360, all after the hook
+    const firstShot = wins.filter((w) => w.rec + w.len <= 360);
+    expect(firstShot).toHaveLength(3);
+    expect(firstShot[0]!.rec).toBeGreaterThanOrEqual(r.hook);
+    expect(firstShot.at(-1)!.rec + firstShot.at(-1)!.len).toBe(360);
+    // 10 s closing line (360..660) reserves only the final 4 s (540..660) for CTA and puts B-roll in 360..540
+    const closing = wins.filter((w) => w.rec >= 360);
+    expect(closing.length).toBeGreaterThanOrEqual(2);
+    expect(closing.at(-1)!.rec + closing.at(-1)!.len).toBe(540);
+    for (let k = 1; k < wins.length; k++) expect(wins[k]!.rec - (wins[k - 1]!.rec + wins[k - 1]!.len)).toBeGreaterThanOrEqual(r.gap);
+  });
+
+  it("demotes all-flawed clips below clean B-roll and skips flawed stretches inside partially clean clips", () => {
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    tl.markers[0]!.note = "Roll out the blue mat";
+    tl.markers[1]!.note = "Balance on the foam ramp";
+    tl.markers[2]!.note = "Stacking wooden blocks";
+    const pool = [src("blurry_mat", 900), src("partial_ramp", 900), src("clean_a", 900), src("clean_b", 900)];
+    const rank = (t: string) => (/mat/.test(t) ? ["blurry_mat"] : /ramp/.test(t) ? ["partial_ramp"] : []);
+    const quality = new Map([
+      ["blurry_mat", { clean: false, score: 0.2, good: [] as [number, number][], bad: [[0, 30]] as [number, number][] }],
+      ["partial_ramp", { clean: true, score: 0.9, good: [[6, 20]] as [number, number][], bad: [[0, 6]] as [number, number][] }],
+      ["clean_a", { clean: true, score: 0.95, good: [[0, 30]] as [number, number][], bad: [] as [number, number][] }],
+      ["clean_b", { clean: true, score: 0.85, good: [[0, 30]] as [number, number][], bad: [] as [number, number][] }],
+    ]);
+    // Even though startAt points at 2 s (inside partial_ramp's flawed 0..6 s opening) and blurry_mat matches "mat":
+    // blurry_mat is never picked while clean clips exist, and partial_ramp starts inside its clean 6..20 s stretch (>= frame 180)
+    const items = placeBroll(tl, pool, [], rank, undefined, {
+      startAt: (_t, id) => (id === "partial_ramp" ? 2 : undefined),
+      quality,
+    }).timeline.tracks.V2.items;
+    expect(items.map((i) => i.src)).not.toContain("blurry_mat");
+    const ramp = items.find((i) => i.src === "partial_ramp");
+    expect(ramp).toBeDefined();
+    expect(ramp!.in).toBeGreaterThanOrEqual(180);
+  });
 });
 
 /** A voice with no picture, 30 fps: one take on V1 and A1, a marker where each line starts (its note: what is said). */

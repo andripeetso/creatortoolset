@@ -44,6 +44,10 @@ export const HOOK_FRAMES = 37;
 export const MAX_SHOT_FRAMES = 60;
 /** His face between two cutaways is at least this long, else the later cutaway is dropped. */
 export const FACE_GAP_FRAMES = 20;
+/** Breather on his face between consecutive cutaways inside one long speaker shot (1.6 s at 25 fps). */
+export const FACE_HOLD_FRAMES = 40;
+/** Maximum face-hold reserved for the closing CTA (4 s at 25 fps), so a long final line still gets B-roll before its CTA. */
+export const CTA_MAX_FRAMES = 100;
 /** A cover of a look-away moves its edge onto a speaker cut this near (frames at 25 fps). */
 export const SNAP_FRAMES = 12;
 
@@ -74,37 +78,69 @@ export function freeStart(taken: [number, number][], frames: number, dur: number
   return s + frames <= dur ? s : null;
 }
 
-/**
- * One cutaway over each speaker shot long enough to keep his face at its head: from the shot's head (after the face
- * gap, and never in the hook) to its cut, and never past the CTA's start. A shot too long for MAX_SHOT_FRAMES keeps
- * its cut at the end and starts later.
- */
-/** Where the CTA starts: the last line's marker, else the end of the picture. */
-const ctaOf = (tl: Timeline, picture: number) => (tl.markers.length ? Math.max(...tl.markers.map((m) => m.rec)) : picture);
+/** Where the CTA starts: the last line's marker, capped to the final CTA_MAX_FRAMES so a long closing line still gets B-roll before its CTA. */
+const ctaOf = (tl: Timeline, picture: number) => {
+  if (!tl.markers.length) return picture;
+  const last = Math.max(...tl.markers.map((m) => m.rec));
+  const maxHold = Math.round((CTA_MAX_FRAMES * tl.fps) / 25);
+  return Math.max(last, picture - maxHold);
+};
 
+/**
+ * Cutaways over each speaker shot long enough to keep his face at its head: anchored on the shot's cut (or CTA start)
+ * and never in the hook or CTA. A long speaker shot gets additional cutaways spaced by FACE_HOLD_FRAMES so long uncut
+ * takes never sit static without B-roll.
+ */
 export function windowsOf(tl: Timeline): Window[] {
   const speaker = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
   const picture = Math.max(0, ...speaker.map((i) => i.rec + i.len));
-  // the CTA is the last line: from its marker to the end of the picture
   const ctaFrom = ctaOf(tl, picture);
   const r = rulesAt(tl.fps);
+  const faceHold = Math.round((FACE_HOLD_FRAMES * tl.fps) / 25);
   const wins: Window[] = [];
   for (const i of speaker) {
     const b = Math.min(i.rec + i.len, ctaFrom);
-    let a = Math.max(i.rec + r.gap, r.hook);
-    if (b - a > r.max) a = b - r.max;
-    if (b - a < r.min) continue;
     const prev = wins[wins.length - 1];
-    if (prev && a - (prev.rec + prev.len) < r.gap) continue;
-    wins.push({ rec: a, len: b - a });
+    const lo = Math.max(i.rec + r.gap, r.hook, prev ? prev.rec + prev.len + r.gap : 0);
+    if (b - lo < r.min) continue;
+    const local: Window[] = [];
+    for (let end = b; end - lo >= r.min; ) {
+      const start = Math.max(lo, end - r.max);
+      local.push({ rec: start, len: end - start });
+      end = start - faceHold;
+    }
+    local.reverse();
+    wins.push(...local);
   }
   return wins;
 }
 
-/** Extra matching hooks for B-roll placement: preferred start second inside a clip, and whole-cut topic fallback when a window's own words match nothing. */
+/** Regular cutaway windows, deferring mid-shot filler windows that overlap a look-away so `coverAways` divides that look-away into even shots. */
+function baseWindows(tl: Timeline, aways: [number, number][]): Window[] {
+  const wins = windowsOf(tl);
+  if (!aways.length) return wins;
+  const picture = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
+  const anchors = new Set([ctaOf(tl, picture), ...tl.tracks.V1.items.map((i) => i.rec + i.len)]);
+  return wins.filter((w) => anchors.has(w.rec + w.len) || !aways.some(([a, b]) => w.rec < b && a < w.rec + w.len));
+}
+
+/** Visual quality profile of a B-roll clip from its `stretches` rows (look.ts qualityOf / rated lines). */
+export interface ClipQuality {
+  /** False when every measured stretch of the clip is flawed (blurry, too dark, shaky) or junk. */
+  clean: boolean;
+  /** Best stretch quality 0..1 (1 = well taken); defaults to 1 when unmeasured. */
+  score: number;
+  /** Clean (non-flawed, non-junk) stretches `[a, b)` in seconds, best quality first. */
+  good: [number, number][];
+  /** Flawed or junk stretches `[a, b)` in seconds. */
+  bad: [number, number][];
+}
+
+/** Extra matching hooks for B-roll placement: preferred start second inside a clip, whole-cut topic fallback, and per-clip visual quality from `stretches`. */
 export interface BrollMatchOpts {
   startAt?: (text: string, versionId: string) => number | undefined;
   topic?: string;
+  quality?: ReadonlyMap<string, ClipQuality>;
 }
 
 /** The script line spoken at timeline frame `rec`, from the latest marker at or before it. */
@@ -113,12 +149,42 @@ const lineAt = (tl: Timeline, rec: number): string =>
     .filter((m) => m.rec <= rec)
     .sort((a, b) => b.rec - a.rec)[0]?.note ?? "";
 
-/** First free stretch of `frames` in `src`, preferring `sec` (matched moment), then advancing forward after already-used stretches before wrapping to frame 0. */
-function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number): number | null {
+/** True when `[start, start + frames)` overlaps a flawed or junk stretch by at least 20% of its length. */
+function overlapsBad(start: number, frames: number, fps: number, bad: [number, number][]): boolean {
+  if (!bad.length) return false;
+  const s0 = start / fps;
+  const span = frames / fps;
+  const s1 = s0 + span;
+  const minOverlap = Math.max(0.2 * span, 1e-3);
+  return bad.some(([a, b]) => Math.min(s1, b) - Math.max(s0, a) >= minOverlap);
+}
+
+/** First free stretch of `frames` in `src`, preferring `sec` (if clean), then clean measured stretches (advancing forward first), then advancing forward after already-used stretches before wrapping to frame 0. */
+function freeMoment(used: [number, number][], frames: number, src: TimelineSource, sec?: number, quality?: ClipQuality): number | null {
   if (sec && sec > 0) {
     const from = Math.min(Math.round(sec * src.fps), Math.max(0, src.dur - frames));
     const at = freeStart(used, frames, src.dur, from);
-    if (at !== null) return at;
+    if (at !== null && (!quality || !overlapsBad(at, frames, src.fps, quality.bad))) return at;
+  }
+  if (quality?.good.length) {
+    const after = used.length ? Math.max(...used.map(([, b]) => b)) : 0;
+    const tryGood = (minFrame: number): number | null => {
+      for (const [a, b] of quality.good) {
+        const ga = Math.max(minFrame, Math.round(a * src.fps));
+        const gb = Math.min(src.dur, Math.round(b * src.fps));
+        if (gb - ga < frames) continue;
+        const hit = freeStart(used, frames, gb, ga);
+        if (hit !== null) return hit;
+      }
+      return null;
+    };
+    if (after > 0) {
+      const fwdGood = tryGood(after);
+      if (fwdGood !== null) return fwdGood;
+    }
+    const anyGood = tryGood(0);
+    if (anyGood !== null) return anyGood;
+    if (quality.bad.length) return null;
   }
   if (used.length) {
     const after = Math.max(...used.map(([, b]) => b));
@@ -157,16 +223,17 @@ function firstFree(
   tlFps: number,
   matchedText: string,
   startAt?: (text: string, versionId: string) => number | undefined,
+  quality?: ReadonlyMap<string, ClipQuality>,
 ): { src: TimelineSource; start: number; frames: number } | null {
   for (const src of order) {
     const frames = Math.round((len * src.fps) / tlFps);
-    const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, startAt?.(matchedText, src.versionId));
+    const start = freeMoment(taken.get(src.versionId) ?? [], frames, src, startAt?.(matchedText, src.versionId), quality?.get(src.versionId));
     if (start !== null) return { src, start, frames };
   }
   return null;
 }
 
-/** Candidates for one shot: unshown matches first, then unshown rest (preferring clips not reserved for upcoming direct matches, then same orientation) so one matched clip is never looped while unused B-roll exists; only after every clip is shown once do already-shown matches come back. */
+/** Candidates for one shot: clean clips always precede all-flawed/junk clips; within clean clips, unshown matches go first, then unshown rest (preferring clips not reserved for upcoming direct matches, same orientation, then higher measured quality), then already-shown matches/rest. */
 function pickOrder(
   tl: Timeline,
   clips: TimelineSource[],
@@ -177,9 +244,12 @@ function pickOrder(
   text: string,
   topic?: string,
   reserved?: ReadonlySet<string>,
+  quality?: ReadonlyMap<string, ClipQuality>,
 ): { order: TimelineSource[]; matchedText: string } {
   const shown = (s: TimelineSource) => taken.get(s.versionId)?.length ?? 0;
   const sameSide = (s: TimelineSource) => (tl.width >= tl.height) === (s.w >= s.h);
+  const isClean = (s: TimelineSource) => quality?.get(s.versionId)?.clean ?? true;
+  const qScore = (s: TimelineSource) => quality?.get(s.versionId)?.score ?? 1;
   const direct = text ? rank(text) : [];
   const matchedText = direct.length ? text : (topic ?? "");
   const ids = direct.length ? direct : (topic ? rank(topic) : []);
@@ -200,12 +270,17 @@ function pickOrder(
     if (!fitSet.has(c.versionId)) (shown(c) === 0 ? unshownRest : shownRest).push(c);
   }
   const orient = (a: TimelineSource, b: TimelineSource) => Number(sameSide(b)) - Number(sameSide(a));
+  const byQuality = (a: TimelineSource, b: TimelineSource) => qScore(b) - qScore(a);
   const keepForLater = (a: TimelineSource, b: TimelineSource) => Number(!!reserved?.has(a.versionId)) - Number(!!reserved?.has(b.versionId));
-  const order = unshownFits
-    .concat(unshownRest.sort((a, b) => keepForLater(a, b) || orient(a, b)))
+  const raw = unshownFits
+    .concat(unshownRest.sort((a, b) => keepForLater(a, b) || orient(a, b) || byQuality(a, b)))
     .concat(shownFits.sort((a, b) => shown(a) - shown(b)))
-    .concat(shownRest.sort((a, b) => shown(a) - shown(b) || orient(a, b)));
-  return { order, matchedText };
+    .concat(shownRest.sort((a, b) => shown(a) - shown(b) || orient(a, b) || byQuality(a, b)));
+  if (!quality?.size) return { order: raw, matchedText };
+  const clean: TimelineSource[] = [];
+  const flawed: TimelineSource[] = [];
+  for (const c of raw) (isClean(c) ? clean : flawed).push(c);
+  return { order: clean.concat(flawed), matchedText };
 }
 
 /** Memoizes `rank` per placement run so lookahead reservations never re-rank the same window text O(W^2) times. */
@@ -223,11 +298,12 @@ function memoRank(rank: (text: string) => string[]): (text: string) => string[] 
 }
 
 /** Collects the top direct-match clip id for each text so fallback shots avoid stealing clips directly matched by upcoming windows. */
-function reservedIds(texts: string[], rank: (text: string) => string[]): Set<string> {
+function reservedIds(texts: string[], rank: (text: string) => string[], quality?: ReadonlyMap<string, ClipQuality>): Set<string> {
   const out = new Set<string>();
+  const ok = quality?.size ? (id: string) => quality.get(id)?.clean ?? true : null;
   for (const t of texts) {
     if (!t) continue;
-    const hit = rank(t)[0];
+    const hit = ok ? rank(t).find(ok) : rank(t)[0];
     if (hit) out.add(hit);
   }
   return out;
@@ -259,13 +335,13 @@ export function placeBroll(
   const taken = new Map<string, [number, number][]>();
   const placed: Item[] = [];
   let turn = 0;
-  const wins = windowsOf(tl);
+  const wins = baseWindows(tl, aways);
   const winTexts = wins.map((w) => said?.(w.rec, w.len) || lineAt(tl, w.rec));
   for (let i = 0; i < wins.length; i++) {
     const w = wins[i]!;
-    const reserved = reservedIds(winTexts.slice(i + 1), cachedRank);
-    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, winTexts[i]!, opts.topic, reserved);
-    const pick = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt);
+    const reserved = reservedIds(winTexts.slice(i + 1), cachedRank, opts.quality);
+    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, winTexts[i]!, opts.topic, reserved, opts.quality);
+    const pick = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt, opts.quality);
     if (!pick) {
       notes.push(`${BROLL_NOTE}no clip has a free moment long enough for the cut at ${w.rec}`);
       continue;
@@ -343,8 +419,8 @@ export function coverAways(
     const wins = snapAway(out, v2.map((i): [number, number] => [i.rec, i.rec + i.len]), cuts, cta, end, a0, b0);
     const spanEnd = wins[wins.length - 1] ? wins[wins.length - 1]!.rec + wins[wins.length - 1]!.len : b0;
     for (const w of wins) {
-      const { order, matchedText } = pickOrder(out, clips, byId, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic);
-      const pick = firstFree(order, taken, w.len, out.fps, matchedText, opts.startAt);
+      const { order, matchedText } = pickOrder(out, clips, byId, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic, undefined, opts.quality);
+      const pick = firstFree(order, taken, w.len, out.fps, matchedText, opts.startAt, opts.quality);
       if (!pick) {
         left.push([w.rec, spanEnd]);
         break;
@@ -436,10 +512,10 @@ export function placeCover(
   const queue = coverWindows(tl);
   for (let n = 0; n < queue.length; n++) {
     const w = queue[n]!;
-    const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank);
+    const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank, opts.quality);
     // matched on the words said under this shot when they are known (finer than its whole line), else on its line
-    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, said?.(w.rec, w.len) || w.text, opts.topic, reserved);
-    const free = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt);
+    const { order, matchedText } = pickOrder(tl, clips, byId, taken, turn, cachedRank, said?.(w.rec, w.len) || w.text, opts.topic, reserved, opts.quality);
+    const free = firstFree(order, taken, w.len, tl.fps, matchedText, opts.startAt, opts.quality);
     if (free) {
       take(free.src, free.start, w);
       continue;
@@ -835,6 +911,64 @@ export function lookAways(edit: Pick<EditMeta, "id" | "workspaceId">, actor: str
 /** Said beside the B-roll step while it waits for the look-aways. */
 export const LOOK_LINE = "Waiting for a Mac to find where the eyes leave the lens";
 
+/** Reads measured visual quality and flaws from `stretches` for candidate B-roll clips (unindexed clips are omitted and stay eligible). */
+export function loadBrollQuality(rows: { id: string }[]): Map<string, ClipQuality> {
+  const out = new Map<string, ClipQuality>();
+  if (!rows.length) return out;
+  const d = libraryDb();
+  const grouped = new Map<string, { good: { a: number; b: number; q: number }[]; bad: [number, number][]; badScores: number[] }>();
+  for (let i = 0; i < rows.length; i += 500) {
+    const slice = rows.slice(i, i + 500).map((r) => r.id);
+    const ph = slice.map(() => "?").join(",");
+    const found = d
+      .prepare(`SELECT version_id, seg, a, b, action, text, quality, flaws FROM stretches WHERE version_id IN (${ph}) ORDER BY version_id, seg, source = 'user' DESC`)
+      .all(...slice) as {
+      version_id: string;
+      seg: number;
+      a: number;
+      b: number;
+      action: number | null;
+      text: string;
+      quality: number | null;
+      flaws: string | null;
+    }[];
+    let lastKey = "";
+    for (const r of found) {
+      const k = `${r.version_id}:${r.seg}`;
+      if (k === lastKey) continue;
+      lastKey = k;
+      let flaws: string[] = [];
+      if (r.flaws) {
+        try {
+          const parsed = JSON.parse(r.flaws) as unknown;
+          if (Array.isArray(parsed)) flaws = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+        } catch {
+          /* ignore malformed JSON */
+        }
+      }
+      const isBad = flaws.length > 0 || r.action === 0 || /^junk\b/i.test(r.text ?? "") || (r.quality !== null && r.quality < 0.5);
+      let entry = grouped.get(r.version_id);
+      if (!entry) {
+        entry = { good: [], bad: [], badScores: [] };
+        grouped.set(r.version_id, entry);
+      }
+      if (isBad) {
+        entry.bad.push([r.a, r.b]);
+        entry.badScores.push(r.quality ?? 0);
+      } else {
+        entry.good.push({ a: r.a, b: r.b, q: r.quality ?? 1 });
+      }
+    }
+  }
+  for (const [id, g] of grouped) {
+    g.good.sort((x, y) => y.q - x.q || x.a - y.a);
+    const clean = g.good.length > 0;
+    const score = clean ? g.good[0]!.q : Math.max(0, ...g.badScores);
+    out.set(id, { clean, score, good: g.good.map((s) => [s.a, s.b]), bad: g.bad });
+  }
+  return out;
+}
+
 /** The B-roll step for one version's draft: its cutaways from the edit's collection (a cut with no picture: its whole picture), saved over the draft. */
 export async function brollStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   if (!variant) return; // a whole-edit step is not a draft: each version's draft queues its own
@@ -881,7 +1015,7 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   if (cover) {
     for (const w of coverWindows(own)) queryTexts.push(said(w.rec, w.len) || w.text);
   } else {
-    const baseWins = windowsOf(own);
+    const baseWins = baseWindows(own, look.spans);
     for (const w of baseWins) queryTexts.push(said(w.rec, w.len) || lineAt(own, w.rec));
     if (look.spans.length) {
       const { end, cta, need, cuts } = awayPlan(own, look.spans);
@@ -895,9 +1029,9 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
       }
     }
   }
-  const { rank, startAt } = await buildBrollRanker(rows, job.actor ?? "", queryTexts);
+  const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
-  const opts: BrollMatchOpts = { startAt, topic: topic || undefined };
+  const opts: BrollMatchOpts = { startAt, topic: topic || undefined, ...(quality.size ? { quality } : {}) };
   const placed = cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts);
   const timeline = introAgain(draft.timeline, placed.timeline);
   const notes = [...look.notes, ...placed.notes];
