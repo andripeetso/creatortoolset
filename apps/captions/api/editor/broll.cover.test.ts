@@ -242,10 +242,11 @@ describe("AI Editor: an edit of a voice with no picture", () => {
         height: 1920,
         sources: { talk: { versionId: "talk", name: "talk", fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 } },
         tracks: {
-          V1: { items: [{ src: "talk", in: 0, len: 120, rec: 0 }, { src: "talk", in: 120, len: 60, rec: 120 }] },
-          V2: { items: [] },
-          A1: { items: [] },
-          A2: { items: [] },
+          V1: { name: "V1", items: [{ src: "talk", in: 0, len: 120, rec: 0 }, { src: "talk", in: 120, len: 60, rec: 120 }] },
+          V2: { name: "V2", items: [] },
+          A1: { name: "A1", items: [] },
+          A2: { name: "A2", items: [] },
+          A3: { name: "A3", items: [] },
         },
         markers: [{ rec: 0, name: "L1", color: "BLUE", note: query }, { rec: 120, name: "L2", color: "BLUE", note: "End" }],
       };

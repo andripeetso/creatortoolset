@@ -92,7 +92,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
         n: 2,
         title: "Campaign – Video 2 · Draft 2 · Version A",
         href: "/review/a1?v=2",
-        comments: [{ id: "c1", version: 2, t: 14, text: "Cut tighter here", author: "ana", createdAt: 1000 }],
+        comments: [{ id: "c1", version: 2, t: 14, text: "Cut tighter here", author: "ana", createdAt: 1000, mine: false }],
         focus,
         patch: vi.fn(),
       },
@@ -130,7 +130,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
       on: true,
       current: {
         ...base,
-        comments: [{ id: "c1", version: 2, t: 14, text: "First note", author: "ana", createdAt: 1000 }],
+        comments: [{ id: "c1", version: 2, t: 14, text: "First note", author: "ana", createdAt: 1000, mine: false }],
       },
     });
 
@@ -147,8 +147,8 @@ describe("FeedbackBar multi-video feedback strip", () => {
         current: {
           ...base,
           comments: [
-            { id: "c1", version: 2, t: 14, text: "First note", author: "ana", createdAt: 1000 },
-            { id: "c2", version: 2, t: 22, text: "Fresh feedback", author: "ana", createdAt: 2000 },
+            { id: "c1", version: 2, t: 14, text: "First note", author: "ana", createdAt: 1000, mine: false },
+            { id: "c2", version: 2, t: 22, text: "Fresh feedback", author: "ana", createdAt: 2000, mine: false },
           ],
         },
         added: { asset: "a1", n: 2, id: "c2", at: 2000 },
@@ -170,7 +170,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
 
   it("clears previous video comments on switch, reveals hidden chat pane on jump, and confirms before delete", async () => {
     let resolveB!: (r: Response) => void;
-    let a1Comments = [{ id: "c1", version: 2, t: 10, text: "Note on A", author: "ana", createdAt: 1000 }];
+    let a1Comments = [{ id: "c1", version: 2, t: 10, text: "Note on A", author: "ana", createdAt: 1000, mine: false }];
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
       if (url.includes("/api/review/assets/a1?quiet")) {
         return Promise.resolve(
@@ -233,7 +233,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(el.textContent).not.toContain("Note on A");
 
     // Put a comment back on A, reload A, then switch to B while B is still loading: A's comment must not linger under B
-    a1Comments = [{ id: "c1b", version: 2, t: 12, text: "Second note on A", author: "ana", createdAt: 1500 }];
+    a1Comments = [{ id: "c1b", version: 2, t: 12, text: "Second note on A", author: "ana", createdAt: 1500, mine: false }];
     await act(async () => pills[0]!.click());
     await act(async () => {
       pills[0]!.click();
@@ -250,7 +250,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
         new Response(
           JSON.stringify({
             asset: { id: "a2", name: "B", versions: [{ n: 2 }] },
-            comments: [{ id: "c2", version: 2, t: 30, text: "Note on B", author: "ana", createdAt: 2000 }],
+            comments: [{ id: "c2", version: 2, t: 30, text: "Note on B", author: "ana", createdAt: 2000, mine: false }],
           }),
         ),
       );
