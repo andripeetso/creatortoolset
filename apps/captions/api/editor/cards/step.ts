@@ -20,10 +20,10 @@ import type { StepContext } from "../engine";
 import { previewSize } from "../preview";
 import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readStep, saveDraft } from "../store";
 import { sourceOf } from "../timeline";
-import { cardWindow, placeCards, type CardClip } from "./place";
+import { cardWindow, placeAt, placeCards, type CardClip } from "./place";
 import { scriptThrew } from "./device";
 import { fixPrompt, lookPrompt, makePrompt, parseLook, parsePlan, parseScript, planPrompt, type FrameInput, type PlanLine } from "./prompts";
-import { cardFile, cardsDir, cardsFolder, clearCards, MAX_CALLS, MAX_DRAWS, readCards, saveCards, scriptFile, sheetFile, STILLS, type CardsState, type PlannedCard } from "./state";
+import { cardFile, cardsDir, cardsFolder, clearCards, emptyCards, MAX_CALLS, MAX_DRAWS, readCards, saveCards, scriptFile, sheetFile, STILLS, type CardsState, type PlannedCard } from "./state";
 
 /**
  * The AI Editor's card step, for one version of an edit whose style names an animation style (engine.ts queues it
@@ -293,7 +293,7 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     }
     const key = `card-${c.id}`;
     const line = c.at ? null : (lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null);
-    clips.push({ key, text: c.text, line, ...(c.at ? { at: c.at } : {}), ...(c.whole ? { whole: true } : {}), source:{ ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
+    clips.push({ key, text: c.text, line, ...(c.at ? { at: placeAt(draft.timeline, c.at, c.anchor) } : {}), ...(c.whole ? { whole: true } : {}), source:{ ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
   }
   const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
   if (clips.length || had) {
@@ -357,7 +357,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
       await clearCards(edit.id, variant);
       st = null;
     }
-    if (!st) st = { style: styleId, calls: 0, draws: 0, drawn: [], liked: [] };
+    if (!st) st = emptyCards(styleId);
     if (!st.done) st = await make(ctx, draft.timeline, st);
     if (signal.aborted) return;
     // an edit in passes: the drawn cards wait on a look sheet for the person's go or note (todo.ts, POST …/jobs/:job/go)
@@ -367,7 +367,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     if (e instanceof Waiting || signal.aborted) throw e;
     // whatever went wrong, the version goes on to its preview: cards never hold an edit up
     console.error("[editor] cards:", e);
-    const st = readCards(edit.id, variant) ?? { style: styleId, calls: 0, draws: 0, drawn: [], liked: [] };
+    const st = readCards(edit.id, variant) ?? emptyCards(styleId);
     withdraw(libraryDb(), `${edit.id}:${variant}`);
     await saveCards(edit.id, variant, { ...st, askedAt: undefined, note: reason(e), done: st.calls > 0 }).catch(() => {});
   }

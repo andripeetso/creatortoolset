@@ -1092,6 +1092,14 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     expect(readCards(rangeId, "v1")).toMatchObject({ calls: 2, draws: 1, drawn: ["c1"], done: true, cards: [{ id: "c1", seconds: 4, at: { from: 0.5, to: 4.5 } }] });
   }, 120_000);
 
+  it("two requests for cards at once: one is kept, the other answers 409", async () => {
+    const id = await askedEdit();
+    const body = { cards: [{ text: "Tuck your chin", from: 0.5, to: 4.5 }] };
+    const [a, b] = await Promise.all([askCards(id, body), askCards(id, body)]);
+    expect([a!.status, b!.status].sort()).toEqual([200, 409]);
+    settle(id);
+  });
+
   it("a version cut again places the range with no AI call, and leaves it out with a note when the cut is too short", async () => {
     await saveDraft(rangeId, "v1", { timeline: timeline(["L3"]), notes: [] }); // 2 s
     settle(rangeId);

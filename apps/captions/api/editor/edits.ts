@@ -102,7 +102,7 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
 const ADD_TRACKS = ["V2", "A2", "A3"];
 
 /** A clip added by hand: where it can't go, why; undefined when it can. */
-function addWhy(tl: Timeline, e: ItemEdit): string | undefined {
+function addWhy(tl: Timeline, e: ItemEdit, cutEnd: number): string | undefined {
   const a = e.add!;
   const src = tl.sources[a.src];
   const sfps = src?.fps || tl.fps;
@@ -111,6 +111,8 @@ function addWhy(tl: Timeline, e: ItemEdit): string | undefined {
   if (![a.in, a.rec, a.len].every(Number.isInteger) || a.rec < 0) return `${e.label} starts before the timeline or has no valid frames`;
   if (a.in < 0 || a.len < 1 || (!isStillSource(src) && a.in + a.len > src.dur)) return `${e.label}: no more footage there`;
   if (recFrames(a.len, sfps, tl.fps) < 1) return `${e.label} is too short to show`;
+  // the same end a card's range is kept to (cards/place.ts rangeWindow)
+  if (a.rec + recFrames(a.len, sfps, tl.fps) > cutEnd) return `${e.label} runs past the end of the cut`;
   return undefined;
 }
 
@@ -121,8 +123,10 @@ function takeWhy(tl: Timeline, items: TimelineItem[], edits: ItemEdit[], e: Item
   const src = tl.sources[t.src];
   if (it.track !== "V1") return `${e.label}: a new take can only replace a speaker shot`;
   if (!src) return `${e.label}: no source ${t.src} on this timeline`;
-  if (t.in < 0 || t.len < 1 || (!isStillSource(src) && t.in + t.len > src.dur)) return `${e.label}: no more footage there`;
+  if (isStillSource(src)) return `${e.label}: a still can't be a new take`;
+  if (t.in < 0 || t.len < 1 || t.in + t.len > src.dur) return `${e.label}: no more footage there`;
   if (e.remove) return `${e.label} is taken out, so it can't get a new take`;
+  if (e.split?.length) return `${e.label}: a new take replaces the whole shot, so it can't also be cut`;
   if (e.head || e.tail) return `${e.label}: a new take replaces the whole shot, so it can't also be trimmed`;
   if (items.some((v) => v.track === "A1" && v.rec < it.rec + it.len && it.rec < v.rec + v.len && edits.some((x) => x.key === v.key)))
     return `${e.label}: its voice is cut, so it can't get a new take`;
@@ -133,9 +137,10 @@ function takeWhy(tl: Timeline, items: TimelineItem[], edits: ItemEdit[], e: Item
 function refusals(tl: Timeline, items: TimelineItem[], edits: ItemEdit[]): string[] {
   const pieceOf = (e: ItemEdit) => items.find((i) => i.key === e.key);
   const why: string[] = [];
+  const cutEnd = Math.max(0, ...items.filter((i) => i.track === "V1").map(end));
   for (const e of edits) {
     if (e.add) {
-      const w = addWhy(tl, e);
+      const w = addWhy(tl, e, cutEnd);
       if (w) why.push(w);
       continue;
     }

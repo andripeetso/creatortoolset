@@ -41,6 +41,27 @@ export interface CardClip {
   whole?: boolean;
 }
 
+/** The source frame a range's start sits on, on the V1 shot it starts in (undefined over a gap): kept with the request. */
+export function anchorOf(tl: Timeline, sec: number): { src: string; in: number } | undefined {
+  const rec = Math.round(sec * tl.fps);
+  const shot = tl.tracks.V1.items.find((i) => i.rec <= rec && rec < i.rec + i.len);
+  if (!shot) return undefined;
+  const sfps = tl.sources[shot.src]?.fps || tl.fps;
+  return { src: shot.src, in: Math.round(shot.in + ((rec - shot.rec) * sfps) / tl.fps) };
+}
+
+/** A card asked for over seconds, moved to where its footage now sits on `tl` (anchorOf); the seconds as they are when that footage is gone. */
+export function placeAt(tl: Timeline, at: { from: number; to: number }, anchor?: { src: string; in: number }): { from: number; to: number } {
+  if (!anchor) return at;
+  for (const i of tl.tracks.V1.items) {
+    const sfps = tl.sources[i.src]?.fps || tl.fps;
+    if (i.src !== anchor.src || anchor.in < i.in || anchor.in >= i.in + (i.len * sfps) / tl.fps) continue;
+    const rec = i.rec + Math.round(((anchor.in - i.in) * tl.fps) / sfps);
+    return { from: rec / tl.fps, to: rec / tl.fps + (at.to - at.from) };
+  }
+  return at;
+}
+
 /** A range in seconds on the cut, in timeline frames; null when it starts before the cut or runs past its end. */
 function rangeWindow(tl: Timeline, at: { from: number; to: number }): Window | null {
   const rec = Math.round(at.from * tl.fps);

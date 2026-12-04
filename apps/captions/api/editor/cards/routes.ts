@@ -7,7 +7,8 @@ import { enqueueJob } from "../../library/jobs";
 import { addPicture } from "../animation-styles";
 import { rulesAt } from "../broll";
 import { previewSize } from "../preview";
-import { animationOf, editRole, ownerOf, readDraft, readEdit, seesEdit, viewOf } from "../store";
+import { animationOf, editRole, jobsOf, ownerOf, readDraft, readEdit, seesEdit, viewOf } from "../store";
+import { anchorOf } from "./place";
 import { CARD_TEXT_MAX, cardFile, clearCards, MAX_CARD_SECONDS, MAX_CARDS, readCards, saveCards, type PlannedCard } from "./state";
 import { MAX_FPS, withdraw } from "./step";
 
@@ -20,6 +21,9 @@ import { MAX_FPS, withdraw } from "./step";
 export const cardsApp = new Hono<{ Variables: AuthVars }>();
 
 const notFound = { error: "Not found", code: "not_found" };
+/** A version whose cards are being asked for right now (POST cards): one request at a time, so none reads what another is saving. */
+const writing = new Set<string>();
+const busy = (id: string, variant: string) => jobsOf(id).some((j) => j.variant === variant && (j.state === "queued" || j.state === "running"));
 /** The edit, when the caller sees it, and the version's card state, or null. */
 async function load(user: string, id: string, variant: string) {
   const e = readEdit(id);
@@ -76,7 +80,6 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
   if (tl.plan) return bad("This version's texts come from its plan: its cards are made from the plan", "conflict");
   const db = libraryDb();
   const vid = `${id}:${variant}`;
-  if (db.prepare("SELECT 1 FROM edit_jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(vid)) return bad("This version is still being made", "conflict");
 
   const raw = ((await c.req.json().catch(() => null)) ?? {}) as { cards?: unknown; replace?: unknown };
   if (!Array.isArray(raw.cards) || !raw.cards.length || raw.cards.length > MAX_CARDS) return bad(`Send from 1 to ${MAX_CARDS} cards`);
@@ -96,31 +99,38 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     asked.push({ text, from, to });
   }
 
-  // what is drawn stays, in the same style, unless `replace`; the ids the new cards take are the ones it leaves free
-  const prev = raw.replace === true ? null : readCards(id, variant);
-  const same = prev?.style === style ? prev : null;
-  const keep = (same?.cards ?? []).filter((x) => same?.drawn.includes(x.id));
-  if (keep.length + asked.length > MAX_CARDS) return bad(`A version has ${MAX_CARDS} cards at most: ${keep.length} drawn already`);
-  if (!same) await clearCards(id, variant);
-  const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((x) => !keep.some((y) => y.id === x));
-  const fresh: PlannedCard[] = asked.map((x, k) => ({ id: free[k]!, text: x.text, seconds: Math.round((x.to - x.from) * 1000) / 1000, at: { from: x.from, to: x.to } }));
-  const { w, h } = previewSize(tl);
-  withdraw(db, vid);
-  await saveCards(id, variant, {
-    style,
-    calls: 0,
-    draws: 0,
-    cards: [...keep, ...fresh],
-    kept: keep.map((x) => x.id),
-    drawn: keep.map((x) => x.id),
-    liked: same?.liked ?? [],
-    notes: e.feedback?.length ?? 0,
-    width: w,
-    height: h,
-    fps: Math.min(tl.fps, MAX_FPS),
-  });
-  enqueueJob(db, e.workspaceId, vid, "cards", user, true, "edit_jobs");
-  return c.json(viewOf(e));
+  if (writing.has(vid)) return bad("This version is still being made", "conflict");
+  writing.add(vid);
+  try {
+    if (busy(id, variant)) return bad("This version is still being made", "conflict");
+    // what is drawn stays, in the same style, unless `replace`; the ids the new cards take are the ones it leaves free
+    const prev = raw.replace === true ? null : readCards(id, variant);
+    const same = prev?.style === style ? prev : null;
+    const keep = (same?.cards ?? []).filter((x) => same?.drawn.includes(x.id));
+    if (keep.length + asked.length > MAX_CARDS) return bad(`A version has ${MAX_CARDS} cards at most: ${keep.length} drawn already`);
+    if (!same) await clearCards(id, variant);
+    const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((x) => !keep.some((y) => y.id === x));
+    const fresh: PlannedCard[] = asked.map((x, k) => ({ id: free[k]!, text: x.text, seconds: Math.round((x.to - x.from) * 1000) / 1000, at: { from: x.from, to: x.to }, anchor: anchorOf(tl, x.from) }));
+    const { w, h } = previewSize(tl);
+    withdraw(db, vid);
+    await saveCards(id, variant, {
+      style,
+      calls: 0,
+      draws: 0,
+      cards: [...keep, ...fresh],
+      kept: keep.map((x) => x.id),
+      drawn: keep.map((x) => x.id),
+      liked: same?.liked ?? [],
+      notes: e.feedback?.length ?? 0,
+      width: w,
+      height: h,
+      fps: Math.min(tl.fps, MAX_FPS),
+    });
+    enqueueJob(db, e.workspaceId, vid, "cards", user, true, "edit_jobs");
+    return c.json(viewOf(e));
+  } finally {
+    writing.delete(vid);
+  }
 });
 
 /** Make cards again: what the version had goes, the B-roll is laid again (a cutaway a card had covered comes back) and the cards are made from nothing. */
@@ -130,7 +140,7 @@ cardsApp.post("/:id/cards/:variant/again", async (c) => {
   if (!e || !(await editRole(c.get("user").username, e)) || !(await seesEdit(c.get("user").username, e)) || !animationOf(e) || !readDraft(id, variant)) return c.json(notFound, 404);
   const db = libraryDb();
   const vid = `${id}:${variant}`;
-  if (db.prepare("SELECT 1 FROM edit_jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(vid)) {
+  if (busy(id, variant)) {
     return c.json({ error: "This version is still being made", code: "conflict" }, 409);
   }
   withdraw(db, vid);

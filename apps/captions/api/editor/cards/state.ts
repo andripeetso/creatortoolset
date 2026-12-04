@@ -49,6 +49,8 @@ export interface PlannedCard {
   whole?: true;
   /** placed over these seconds of the cut (a request, routes.ts), not over a line */
   at?: { from: number; to: number };
+  /** the source frame `at` started on when it was asked for (place.ts anchorOf): a later cut places it on that footage */
+  anchor?: { src: string; in: number };
 }
 
 export interface CardsState {
@@ -95,6 +97,9 @@ export interface CardsState {
   /** how many notes these cards were made again for (each a new plan, script and draw): MAX_SHEET_NOTES at most */
   sheetNotes?: number;
 }
+
+/** A version's card state before anything is made for it. */
+export const emptyCards = (style: string): CardsState => ({ style, calls: 0, draws: 0, drawn: [], liked: [] });
 
 const VARIANT = /^(v[1-9]|m[1-9]\d?)$/; // a draft's name, as store.ts has it
 const CARD = /^c[1-9]$/;

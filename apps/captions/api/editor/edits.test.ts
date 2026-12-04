@@ -367,8 +367,8 @@ describe("clips added and takes swapped by hand", () => {
     expect(at(applyEdits(three(), [addRoll(50, 30)]), "V2")).toEqual([[40, 10, 0], [50, 30, 0]]);
     // over 30..50: the B-roll's rest starts 20 frames into its clip
     expect(at(applyEdits(three(), [addRoll(30, 20)]), "V2")).toEqual([[30, 20, 0], [50, 30, 10]]);
-    // over all of it: gone
-    expect(at(applyEdits(three(), [addRoll(30, 100)]), "V2")).toEqual([[30, 100, 0]]);
+    // over all of it: gone (the cut ends at frame 90)
+    expect(at(applyEdits(three(), [addRoll(30, 60)]), "V2")).toEqual([[30, 60, 0]]);
   });
 
   it("refuses an add it can't make, naming the clip", () => {
@@ -385,6 +385,7 @@ describe("clips added and takes swapped by hand", () => {
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "Z", in: 0, rec: 0, len: 30 } }))).toBe("Logo: no source Z on this timeline");
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "R", in: 890, rec: 0, len: 20 } }))).toBe("Logo: no more footage there");
     expect(refused(addRoll(-5, 30))).toBe("Logo starts before the timeline or has no valid frames");
+    expect(refused(addRoll(80, 30))).toBe("Logo runs past the end of the cut");
   });
 
   it("swaps a shot's take: the voice follows, and what comes after moves by the length difference", () => {
@@ -415,6 +416,11 @@ describe("clips added and takes swapped by hand", () => {
     expect(refused(edit({ key: "V1:30", label: "Take A", take, head: -5 }))).toBe("Take A: a new take replaces the whole shot, so it can't also be trimmed");
     expect(refused(edit({ key: "V1:30", label: "Take A", take, remove: true }))).toBe("Take A is taken out, so it can't get a new take");
     expect(refused(edit({ key: "V1:30", label: "Take A", take }), edit({ key: "A1:30", label: "Voice", remove: true }))).toBe("Take A: its voice is cut, so it can't get a new take");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take, split: [15] }))).toBe("Take A: a new take replaces the whole shot, so it can't also be cut");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 0, len: 9001 } }))).toBe("Take A: no more footage there");
+    const t = three();
+    t.sources.IMG = { versionId: "IMG", name: "Card", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, mediaKind: "image" };
+    expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "IMG", in: 0, len: 30 } })])).toThrow("Take A: a still can't be a new take");
   });
 
   it("keeps added clips and takes through cleanEdits, and describes them", () => {
