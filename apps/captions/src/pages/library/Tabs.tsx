@@ -2,6 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
+import { LIBRARY_REFS } from "@/lib/chat-clips";
 import { DRAG } from "./moves";
 
 /**
@@ -160,8 +161,13 @@ function TabButton({ tab: t, moving, move, line }: { tab: Tab; moving: React.Ref
           move.over(afterHalf(e));
           return;
         }
-        // a page's own drag type may only be listed at the drop (some browsers): files are the page's, the rest are ours
-        if (!t.onItems || (e.dataTransfer.types.includes("Files") && !e.dataTransfer.types.includes(DRAG))) return;
+        // a page's own drag type may only be listed at the drop (some browsers): files and chat folder drags are not clips
+        if (
+          !t.onItems ||
+          (e.dataTransfer.types.includes(LIBRARY_REFS) && !e.dataTransfer.types.includes(DRAG)) ||
+          (e.dataTransfer.types.includes("Files") && !e.dataTransfer.types.includes(DRAG))
+        )
+          return;
         e.preventDefault();
         e.stopPropagation();
         setOver(true);

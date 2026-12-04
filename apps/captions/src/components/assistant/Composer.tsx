@@ -58,6 +58,7 @@ export function Composer({
 }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const pick = useRef<HTMLInputElement>(null);
+  const menuWrap = useRef<HTMLDivElement>(null);
   const mentionRef = useRef<MentionMenuHandle>(null);
   const [openPaste, setOpenPaste] = useState<number | null>(null);
   const [bigPicture, setBigPicture] = useState<string | null>(null);
@@ -80,6 +81,17 @@ export function Composer({
   useEffect(() => {
     if (dismissed && dismissed !== triggerKey) setDismissed(null);
   }, [dismissed, triggerKey]);
+
+  // Clicking outside the composer or menu dismisses the floating picker
+  useEffect(() => {
+    if (!menuOpen || !triggerKey) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuWrap.current?.contains(e.target as Node)) return;
+      setDismissed(triggerKey);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [menuOpen, triggerKey]);
 
   const restoreCaret = (pos: number) => {
     setCaret(pos);
@@ -306,7 +318,7 @@ export function Composer({
         <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/60 p-2 font-sans text-[11px] whitespace-pre-wrap text-muted-foreground">{draft.pasted[openPaste].text}</pre>
       )}
 
-      <div className="relative">
+      <div ref={menuWrap} className="relative">
         {menuOpen && trigger && (
           <MentionMenu
             ref={mentionRef}

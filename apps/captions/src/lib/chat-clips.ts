@@ -1,4 +1,6 @@
-import { ASSISTANT_REF_KINDS, MAX_REFS, type AssistantRef, type AssistantRefInput, type AssistantRefKind } from "@contracts/assistant";
+import { ASSISTANT_REF_KINDS, MAX_REFS, refKey, type AssistantRef, type AssistantRefKind } from "@contracts/assistant";
+
+export { refKey };
 
 /**
  * Library clips carried by a drag, as the chat shows them: the Media Library's cards (LibraryPage) set this beside their
@@ -17,10 +19,6 @@ export type DraggedClip = { id: string; versionId: string; title: string; thumbU
 export const MAX_CLIPS = 50;
 
 const REF_KINDS = new Set<string>(ASSISTANT_REF_KINDS);
-
-/** Stable key for deduplicating tagged workspace references. */
-export const refKey = (r: Pick<AssistantRefInput, "kind" | "id" | "subId">): string =>
-  `${r.kind}:${r.id}:${r.subId ?? ""}`;
 
 /** The clips a drop carries, or none when it isn't the library's (a broken or foreign payload is none too). */
 export function readClips(dt: Pick<DataTransfer, "getData">): DraggedClip[] {

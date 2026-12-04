@@ -71,7 +71,9 @@ describe("Composer @ and / MentionMenu", () => {
         return mockJson({
           collections: [
             { id: "col_aroll", name: "A-roll", parentId: null, kind: "smart", count: 42, createdBy: "ada" },
+            { id: "col_broll", name: "B-roll", parentId: null, kind: "manual", count: 18, createdBy: "ada" },
             { id: "col_winter", name: "WinterPromo", parentId: "col_aroll", kind: "manual", count: 12, createdBy: "ada" },
+            { id: "col_spring", name: "SpringPromo", parentId: "col_aroll", kind: "manual", count: 7, createdBy: "ada" },
           ],
         });
       }
@@ -202,10 +204,21 @@ describe("Composer @ and / MentionMenu", () => {
     expect(getDraft().refs).toEqual([]);
   });
 
-  it("opens two-column @ browser, switches categories, drills into projects and folders, and searches flat across everything", async () => {
+  it("opens two-column @ browser, switches categories lazily, drills into projects and nested folders, and searches flat across everything", async () => {
     const { textarea, getDraft } = mountBox();
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const calledUrls = () =>
+      fetchMock.mock.calls.map(([input]) => (typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url));
+
     typeIn(textarea, "@");
     await flush();
+
+    // Only the active category (Media Library) should be fetched on open — not Edits/Review/Projects yet
+    expect(calledUrls()).toContain("/api/library");
+    expect(calledUrls()).toContain("/api/library/lib_1/collections");
+    expect(calledUrls().some((u) => u.startsWith("/api/review"))).toBe(false);
+    expect(calledUrls().some((u) => u.startsWith("/api/editor"))).toBe(false);
+    expect(calledUrls().some((u) => u.startsWith("/api/workshop/sessions"))).toBe(false);
 
     const listbox = host!.querySelector('[role="listbox"]')!;
     expect(listbox).not.toBeNull();
@@ -217,23 +230,37 @@ describe("Composer @ and / MentionMenu", () => {
     expect(listbox.textContent).toContain("Knowledge");
     expect(listbox.textContent).toContain("A-roll");
 
-    // Drill into A-roll folder
+    // Drill into A-roll folder, then deeper into WinterPromo subfolder
     act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Open A-roll"]')!.click());
     await flush();
     expect(listbox.textContent).toContain("Use all of A-roll");
     expect(listbox.textContent).toContain("WinterPromo");
     expect(listbox.textContent).toContain("Tiny Acrobatics Intro");
 
-    // Escape steps back to types instead of closing
+    act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Open WinterPromo"]')!.click());
+    await flush();
+    const leftRail = listbox.querySelector(".border-r")!;
+    // At depth 2, left rail shows true sibling subfolders of A-roll (WinterPromo & SpringPromo), not top-level B-roll
+    expect(leftRail.textContent).toContain("A-roll"); // back button label
+    expect(leftRail.textContent).toContain("WinterPromo");
+    expect(leftRail.textContent).toContain("SpringPromo");
+    expect(leftRail.textContent).not.toContain("B-roll");
+
+    // Two Escapes step back to A-roll then back to top-level Types instead of closing
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
     act(() => {
       textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(host!.querySelector('[role="listbox"]')).not.toBeNull();
     expect(listbox.textContent).toContain("Projects");
 
-    // Switch to Projects and drill into WinterPromoLaunch
+    // Switch to Projects (lazy-loads /api/workshop/sessions) and drill into WinterPromoLaunch
     const projectsBtn = Array.from(listbox.querySelectorAll("button")).find((b) => b.textContent?.includes("Projects"))!;
     act(() => projectsBtn.click());
+    await flush();
+    expect(calledUrls().some((u) => u.startsWith("/api/workshop/sessions"))).toBe(true);
     expect(listbox.textContent).toContain("WinterPromoLaunch");
 
     act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Open WinterPromoLaunch"]')!.click());
@@ -248,7 +275,7 @@ describe("Composer @ and / MentionMenu", () => {
       { kind: "workshopPiece", id: "ses_1", subId: "doc_ad", title: "Ad copy", detail: "WinterPromoLaunch" },
     ]);
 
-    // Typing @winter collapses into a flat cross-category search list
+    // Typing @winter collapses into a flat cross-category search list and loads remaining categories
     typeIn(textarea, "@winter");
     await flush();
     const searchBox = host!.querySelector('[role="listbox"]')!;
@@ -256,5 +283,19 @@ describe("Composer @ and / MentionMenu", () => {
     expect(searchBox.textContent).toContain("WinterPromoLaunch");
     expect(searchBox.textContent).toContain("Library");
     expect(searchBox.textContent).toContain("Project");
+    expect(calledUrls().some((u) => u.startsWith("/api/review"))).toBe(true);
+  });
+
+  it("closes the open @ or / menu when clicking outside the composer", async () => {
+    const { textarea } = mountBox();
+    typeIn(textarea, "@");
+    await flush();
+    expect(host!.querySelector('[role="listbox"]')).not.toBeNull();
+
+    // Pointer down outside the composer closes the menu
+    act(() => {
+      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(host!.querySelector('[role="listbox"]')).toBeNull();
   });
 });

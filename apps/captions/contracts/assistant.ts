@@ -291,6 +291,10 @@ export interface AssistantRef extends AssistantRefInput {
   detail?: string;
 }
 
+/** Stable key for deduplicating tagged workspace references. */
+export const refKey = (r: Pick<AssistantRefInput, "kind" | "id" | "subId">): string =>
+  `${r.kind}:${r.id}:${r.subId ?? ""}`;
+
 /**
  * A file sent with a user message as a Media Library add: `id` is its upload there. `assetId` once the upload is in the
  * library: the clip it became, or the one the library had already. How far that clip is (held for the main computer,

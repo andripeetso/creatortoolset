@@ -1131,7 +1131,10 @@ export function AssistantDock() {
     if (store.activeDraftId) {
       const cur = store.drafts.find((d) => d.id === store.activeDraftId);
       const switched = cur?.workspaceId !== id;
-      store.updateDraft(store.activeDraftId, { workspaceId: id, ...(switched ? { pagePath: null } : {}) });
+      store.updateDraft(store.activeDraftId, {
+        workspaceId: id,
+        ...(switched ? { pagePath: null, draft: (d) => ({ ...d, refs: [], clips: [] }) } : {}),
+      });
       if (switched && useChatMode.getState().on && !useChatMode.getState().bare) washTo({ bare: true });
     }
     if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);

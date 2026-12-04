@@ -382,7 +382,7 @@ const ownsProject = async (owner: string, pid: unknown) =>
   typeof pid === "string" && (await readProjects()).some((p) => p.id === pid && p.owner === owner);
 
 /** The workspace a video is in, read now (videoWorkspace). */
-const workspaceOfVideo = async (m: Meta) => videoWorkspace(m, new Map((await readProjects()).map((p) => [p.id, p.workspace])));
+export const workspaceOfVideo = async (m: Meta) => videoWorkspace(m, new Map((await readProjects()).map((p) => [p.id, p.workspace])));
 /** A video filed in a folder is in the folder's workspace, and stays in it when taken out again. */
 const folderWorkspace = async (pid: string | undefined) => (pid ? (await readProjects()).find((p) => p.id === pid)?.workspace : undefined);
 const setWorkspace = (m: Meta, ws: string | undefined) => (ws ? (m.workspace = ws) : delete m.workspace);

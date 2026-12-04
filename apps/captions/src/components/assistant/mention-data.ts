@@ -181,24 +181,53 @@ const EMPTY_ITEMS = (): Record<MentionCategoryId, MentionChoice[]> => ({
   knowledge: [],
 });
 
-const EMPTY_CATALOG: MentionCatalog = {
-  items: EMPTY_ITEMS(),
-  libraryIds: [],
-  subfolders: {},
-};
+interface CategorySlice {
+  items: MentionChoice[];
+  libraryIds?: string[];
+  subfolders?: Record<string, MentionChoice[]>;
+}
 
-const CACHE_TTL_MS = 20_000;
-const refCache = new Map<string, { at: number; data: MentionCatalog }>();
-const skillCache = new Map<string, { at: number; data: SkillChoice[] }>();
-const folderClipsCache = new Map<string, { at: number; data: MentionChoice[] }>();
-const projectPiecesCache = new Map<string, { at: number; data: MentionChoice[] }>();
+const CACHE_TTL_MS = 90_000;
+const CACHE_MAX = 60;
+
+function makeCache<T>(ttl = CACHE_TTL_MS, max = CACHE_MAX) {
+  const map = new Map<string, { at: number; data: T }>();
+  return {
+    get(key: string): T | undefined {
+      const hit = map.get(key);
+      if (!hit) return undefined;
+      if (Date.now() - hit.at >= ttl) {
+        map.delete(key);
+        return undefined;
+      }
+      return hit.data;
+    },
+    set(key: string, data: T): void {
+      if (map.has(key)) map.delete(key);
+      map.set(key, { at: Date.now(), data });
+      while (map.size > max) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    },
+    clear(): void {
+      map.clear();
+    },
+  };
+}
+
+const catCache = makeCache<CategorySlice>();
+const skillCache = makeCache<SkillChoice[]>();
+const drillCache = makeCache<MentionChoice[]>();
+const inFlight = new Map<string, Promise<CategorySlice>>();
 
 /** Clears cached mention lists (used in tests). */
 export function clearMentionCache(): void {
-  refCache.clear();
+  catCache.clear();
   skillCache.clear();
-  folderClipsCache.clear();
-  projectPiecesCache.clear();
+  drillCache.clear();
+  inFlight.clear();
 }
 
 const wsHeaders = (workspaceId?: string | null): HeadersInit | undefined =>
@@ -254,55 +283,63 @@ function folderChoice(libraryId: string, c: Collection, parentName?: string): Me
   };
 }
 
-async function fetchRefCatalog(
-  workspaceId: string | null | undefined,
-  perms: { media: boolean; workshop: boolean; editor: boolean; design: boolean; review: boolean },
-): Promise<MentionCatalog> {
-  const items = EMPTY_ITEMS();
-  const subfolders: Record<string, MentionChoice[]> = {};
-  const libraryIds: string[] = [];
+type MentionPerms = { media: boolean; workshop: boolean; editor: boolean; design: boolean; review: boolean };
 
-  const tasks: Promise<void>[] = [];
+function categoryAllowed(cat: MentionCategoryId, perms: MentionPerms): boolean {
+  switch (cat) {
+    case "library":
+      return perms.media;
+    case "projects":
+    case "knowledge":
+      return perms.workshop;
+    case "editingStyles":
+      return perms.editor;
+    case "visualStyles":
+      return perms.editor || perms.design;
+    case "editsReview":
+      return perms.editor || perms.review;
+  }
+}
 
-  if (perms.media) {
-    tasks.push(
-      (async () => {
-        const libs = await listLibraries(workspaceId ?? undefined).catch(() => []);
-        const perLib = await Promise.all(
-          libs.map(async (lib) => ({
-            lib,
-            collections: await listCollections(lib.id).catch(() => [] as Collection[]),
-          })),
-        );
-        const top: MentionChoice[] = [];
-        const nested: MentionChoice[] = [];
-        for (const { lib, collections } of perLib) {
-          libraryIds.push(lib.id);
-          const byId = new Map(collections.map((c) => [c.id, c]));
-          for (const c of collections) {
-            const parent = c.parentId ? byId.get(c.parentId) : undefined;
-            const choice = folderChoice(lib.id, c, parent?.name);
-            if (c.parentId) {
-              nested.push(choice);
-              const k = `${lib.id}:${c.parentId}`;
-              (subfolders[k] ??= []).push(choice);
-            } else {
-              top.push(choice);
-            }
+async function fetchCategory(cat: MentionCategoryId, workspaceId: string | null | undefined, perms: MentionPerms): Promise<CategorySlice> {
+  switch (cat) {
+    case "library": {
+      if (!perms.media) return { items: [], libraryIds: [], subfolders: {} };
+      const libs = await listLibraries(workspaceId ?? undefined).catch(() => []);
+      const perLib = await Promise.all(
+        libs.map(async (lib) => ({
+          lib,
+          collections: await listCollections(lib.id).catch(() => [] as Collection[]),
+        })),
+      );
+      const top: MentionChoice[] = [];
+      const nested: MentionChoice[] = [];
+      const subfolders: Record<string, MentionChoice[]> = {};
+      const libraryIds: string[] = [];
+      for (const { lib, collections } of perLib) {
+        libraryIds.push(lib.id);
+        const byId = new Map(collections.map((c) => [c.id, c]));
+        for (const c of collections) {
+          const parent = c.parentId ? byId.get(c.parentId) : undefined;
+          const choice = folderChoice(lib.id, c, parent?.name);
+          if (c.parentId) {
+            nested.push(choice);
+            const k = `${lib.id}:${c.parentId}`;
+            (subfolders[k] ??= []).push(choice);
+          } else {
+            top.push(choice);
           }
         }
-        items.library = [...top, ...nested];
-      })(),
-    );
-  }
-
-  if (perms.workshop) {
-    tasks.push(
-      (async () => {
-        const qs = workspaceId ? `?projectId=${encodeURIComponent(workspaceId)}` : "";
-        const rows = await fetchJson<SessionRow[]>(`/api/workshop/sessions${qs}`, workspaceId);
-        if (!Array.isArray(rows)) return;
-        items.projects = rows.slice(0, 60).map((s) => {
+      }
+      return { items: [...top, ...nested], libraryIds, subfolders };
+    }
+    case "projects": {
+      if (!perms.workshop) return { items: [] };
+      const qs = workspaceId ? `?projectId=${encodeURIComponent(workspaceId)}` : "";
+      const rows = await fetchJson<SessionRow[]>(`/api/workshop/sessions${qs}`, workspaceId);
+      if (!Array.isArray(rows)) return { items: [] };
+      return {
+        items: rows.slice(0, 60).map((s) => {
           const title = s.title || "Untitled project";
           const ref: AssistantRef = { kind: "workshop", id: s.id, title, detail: "Project" };
           return {
@@ -313,94 +350,97 @@ async function fetchRefCatalog(
             title,
             drill: { kind: "workshop", sessionId: s.id, title, ref },
           };
-        });
-      })(),
-    );
-    tasks.push(
-      (async () => {
-        const files = await fetchJson<Array<{ id: string; title?: string; name?: string }>>("/api/workshop/context-files", workspaceId);
-        if (!Array.isArray(files)) return;
-        items.knowledge = files.slice(0, 60).map((f) => {
+        }),
+      };
+    }
+    case "knowledge": {
+      if (!perms.workshop) return { items: [] };
+      const files = await fetchJson<Array<{ id: string; title?: string; name?: string }>>("/api/workshop/context-files", workspaceId);
+      if (!Array.isArray(files)) return { items: [] };
+      return {
+        items: files.slice(0, 60).map((f) => {
           const title = f.title || f.name || "File";
           const ref: AssistantRef = { kind: "knowledge", id: f.id, title, detail: "Knowledge" };
           return { key: refKey(ref), kind: "ref", ref, category: "knowledge", title };
-        });
-      })(),
-    );
-  }
-
-  if (perms.editor) {
-    tasks.push(
-      (async () => {
-        const view = await fetchJson<EditingStylesView>("/api/editor/styles", workspaceId);
-        if (!view?.styles) return;
-        items.editingStyles = view.styles.map((s) => {
+        }),
+      };
+    }
+    case "editingStyles": {
+      if (!perms.editor) return { items: [] };
+      const view = await fetchJson<EditingStylesView>("/api/editor/styles", workspaceId);
+      return {
+        items: (view?.styles ?? []).map((s) => {
           const ref: AssistantRef = { kind: "editingStyle", id: s.id, title: s.name, detail: "Editing style" };
           return { key: refKey(ref), kind: "ref", ref, category: "editingStyles", title: s.name };
+        }),
+      };
+    }
+    case "visualStyles": {
+      const [anim, carousel] = await Promise.all([
+        perms.editor ? fetchJson<AnimationStylesView>("/api/editor/animation-styles", workspaceId) : Promise.resolve(null),
+        perms.design ? fetchJson<AnimationStylesView>("/api/designs/styles", workspaceId) : Promise.resolve(null),
+      ]);
+      const list: MentionChoice[] = [];
+      for (const s of anim?.styles ?? []) {
+        const ref: AssistantRef = { kind: "animationStyle", id: s.id, title: s.name, detail: "Animation style" };
+        list.push({ key: refKey(ref), kind: "ref", ref, category: "visualStyles", title: s.name, subtitle: "Animation" });
+      }
+      for (const s of carousel?.styles ?? []) {
+        const ref: AssistantRef = { kind: "carouselStyle", id: s.id, title: s.name, detail: "Carousel style" };
+        list.push({ key: refKey(ref), kind: "ref", ref, category: "visualStyles", title: s.name, subtitle: "Carousel" });
+      }
+      return { items: list };
+    }
+    case "editsReview": {
+      const [edits, reviews] = await Promise.all([
+        perms.editor ? listEdits(workspaceId).catch(() => []) : Promise.resolve([]),
+        perms.review ? fetchJson<ReviewAsset[]>("/api/review", workspaceId) : Promise.resolve(null),
+      ]);
+      const combined: Array<{ at: number; choice: MentionChoice }> = [];
+      for (const e of edits.slice(0, 30)) {
+        const ref: AssistantRef = { kind: "edit", id: e.id, title: e.name, detail: "Edit" };
+        combined.push({
+          at: e.updatedAt ?? e.createdAt ?? 0,
+          choice: { key: refKey(ref), kind: "ref", ref, category: "editsReview", title: e.name, subtitle: "Edit" },
         });
-      })(),
-    );
+      }
+      for (const a of (reviews ?? []).slice(0, 30)) {
+        const title = assetTitle(a.name);
+        const ref: AssistantRef = { kind: "review", id: a.id, title, detail: "Review" };
+        combined.push({
+          at: a.createdAt ?? 0,
+          choice: { key: refKey(ref), kind: "ref", ref, category: "editsReview", title, subtitle: "Review" },
+        });
+      }
+      combined.sort((a, b) => b.at - a.at);
+      return { items: combined.map((x) => x.choice) };
+    }
   }
+}
 
-  if (perms.editor || perms.design) {
-    tasks.push(
-      (async () => {
-        const [anim, carousel] = await Promise.all([
-          perms.editor ? fetchJson<AnimationStylesView>("/api/editor/animation-styles", workspaceId) : Promise.resolve(null),
-          perms.design ? fetchJson<AnimationStylesView>("/api/designs/styles", workspaceId) : Promise.resolve(null),
-        ]);
-        const list: MentionChoice[] = [];
-        for (const s of anim?.styles ?? []) {
-          const ref: AssistantRef = { kind: "animationStyle", id: s.id, title: s.name, detail: "Animation style" };
-          list.push({ key: refKey(ref), kind: "ref", ref, category: "visualStyles", title: s.name, subtitle: "Animation" });
-        }
-        for (const s of carousel?.styles ?? []) {
-          const ref: AssistantRef = { kind: "carouselStyle", id: s.id, title: s.name, detail: "Carousel style" };
-          list.push({ key: refKey(ref), kind: "ref", ref, category: "visualStyles", title: s.name, subtitle: "Carousel" });
-        }
-        items.visualStyles = list;
-      })(),
-    );
+function readCachedCatalog(cacheKey: string): { catalog: MentionCatalog; loaded: Partial<Record<MentionCategoryId, true>> } {
+  const items = EMPTY_ITEMS();
+  let libraryIds: string[] = [];
+  let subfolders: Record<string, MentionChoice[]> = {};
+  const loaded: Partial<Record<MentionCategoryId, true>> = {};
+  for (const cat of MENTION_CATEGORIES) {
+    const hit = catCache.get(`${cacheKey}:${cat.id}`);
+    if (!hit) continue;
+    loaded[cat.id] = true;
+    items[cat.id] = hit.items;
+    if (cat.id === "library") {
+      libraryIds = hit.libraryIds ?? [];
+      subfolders = hit.subfolders ?? {};
+    }
   }
-
-  if (perms.editor || perms.review) {
-    tasks.push(
-      (async () => {
-        const [edits, reviews] = await Promise.all([
-          perms.editor ? listEdits(workspaceId).catch(() => []) : Promise.resolve([]),
-          perms.review ? fetchJson<ReviewAsset[]>("/api/review", workspaceId) : Promise.resolve(null),
-        ]);
-        const combined: Array<{ at: number; choice: MentionChoice }> = [];
-        for (const e of edits.slice(0, 30)) {
-          const ref: AssistantRef = { kind: "edit", id: e.id, title: e.name, detail: "Edit" };
-          combined.push({
-            at: e.updatedAt ?? e.createdAt ?? 0,
-            choice: { key: refKey(ref), kind: "ref", ref, category: "editsReview", title: e.name, subtitle: "Edit" },
-          });
-        }
-        for (const a of (reviews ?? []).slice(0, 30)) {
-          const title = assetTitle(a.name);
-          const ref: AssistantRef = { kind: "review", id: a.id, title, detail: "Review" };
-          combined.push({
-            at: a.createdAt ?? 0,
-            choice: { key: refKey(ref), kind: "ref", ref, category: "editsReview", title, subtitle: "Review" },
-          });
-        }
-        combined.sort((a, b) => b.at - a.at);
-        items.editsReview = combined.map((x) => x.choice);
-      })(),
-    );
-  }
-
-  await Promise.allSettled(tasks);
-  return { items, libraryIds, subfolders };
+  return { catalog: { items, libraryIds, subfolders }, loaded };
 }
 
 async function fetchSkillChoices(workspaceId: string | null | undefined): Promise<SkillChoice[]> {
   try {
     const { skills } = await listSkills();
     return skills
-      .filter((s: Skill) => s.on && placeOf(s) === "assistant" && (!workspaceId || !s.projectIds?.length || s.projectIds.includes(workspaceId)))
+      .filter((s: Skill) => s.on && placeOf(s) === "assistant" && (!s.projectIds?.length || (!!workspaceId && s.projectIds.includes(workspaceId))))
       .map((s) => ({
         key: refKey({ kind: "skill", id: s.id }),
         ref: { kind: "skill" as const, id: s.id, title: s.name, detail: "Skill" },
@@ -412,9 +452,15 @@ async function fetchSkillChoices(workspaceId: string | null | undefined): Promis
   }
 }
 
-export function useMentionCatalog(open: boolean, mode: MentionMode | null, workspaceId: string | null | undefined, query: string) {
+export function useMentionCatalog(
+  open: boolean,
+  mode: MentionMode | null,
+  workspaceId: string | null | undefined,
+  activeCategory: MentionCategoryId,
+  query: string,
+) {
   const me = useMe();
-  const perms = {
+  const perms: MentionPerms = {
     media: canUse(me, "media"),
     workshop: canUse(me, "workshop"),
     editor: canUse(me, "editor"),
@@ -423,15 +469,10 @@ export function useMentionCatalog(open: boolean, mode: MentionMode | null, works
   };
   const permsKey = `${Number(perms.media)}${Number(perms.workshop)}${Number(perms.editor)}${Number(perms.design)}${Number(perms.review)}`;
   const cacheKey = `${me?.username ?? ""}:${workspaceId ?? ""}:${permsKey}`;
+  const allowedCategories = MENTION_CATEGORIES.filter((c) => categoryAllowed(c.id, perms));
 
-  const [catalog, setCatalog] = useState<MentionCatalog>(() => {
-    const hit = refCache.get(cacheKey);
-    return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.data : EMPTY_CATALOG;
-  });
-  const [skills, setSkills] = useState<SkillChoice[]>(() => {
-    const hit = skillCache.get(cacheKey);
-    return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.data : [];
-  });
+  const [state, setState] = useState(() => readCachedCatalog(cacheKey));
+  const [skills, setSkills] = useState<SkillChoice[]>(() => skillCache.get(cacheKey) ?? []);
   const [loading, setLoading] = useState(false);
 
   // Drill-in items for the currently open folder or project
@@ -442,41 +483,78 @@ export function useMentionCatalog(open: boolean, mode: MentionMode | null, works
   const [clipHits, setClipHits] = useState<MentionChoice[]>([]);
   const [searchingClips, setSearchingClips] = useState(false);
 
+  const wantSearch = query.trim().length > 0;
+
   useEffect(() => {
     if (!open || mode !== "ref") return;
-    const hit = refCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-      setCatalog(hit.data);
+    const snap = readCachedCatalog(cacheKey);
+    setState(snap);
+
+    // Browse mode loads only the active category on demand; typing a query loads the rest for cross-category search
+    const targets = wantSearch
+      ? allowedCategories.map((c) => c.id)
+      : categoryAllowed(activeCategory, perms)
+        ? [activeCategory]
+        : allowedCategories[0]
+          ? [allowedCategories[0].id]
+          : [];
+    const missing = targets.filter((id) => !snap.loaded[id]);
+    if (!missing.length) {
       setLoading(false);
       return;
     }
+
     let alive = true;
     setLoading(true);
-    void fetchRefCatalog(workspaceId, perms).then((data) => {
-      refCache.set(cacheKey, { at: Date.now(), data });
-      if (!alive) return;
-      setCatalog(data);
-      setLoading(false);
+    void Promise.all(
+      missing.map((id) => {
+        const key = `${cacheKey}:${id}`;
+        let p = inFlight.get(key);
+        if (!p) {
+          p = fetchCategory(id, workspaceId, perms)
+            .then((slice) => {
+              catCache.set(key, slice);
+              return slice;
+            })
+            .finally(() => {
+              inFlight.delete(key);
+            });
+          inFlight.set(key, p);
+        }
+        return p.then((slice) => {
+          if (!alive) return;
+          setState((prev) => ({
+            loaded: { ...prev.loaded, [id]: true },
+            catalog: {
+              items: { ...prev.catalog.items, [id]: slice.items },
+              libraryIds: id === "library" ? (slice.libraryIds ?? []) : prev.catalog.libraryIds,
+              subfolders: id === "library" ? (slice.subfolders ?? {}) : prev.catalog.subfolders,
+            },
+          }));
+        });
+      }),
+    ).finally(() => {
+      if (alive) setLoading(false);
     });
     return () => {
       alive = false;
     };
     // permsKey captures all permission booleans
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mode, cacheKey, workspaceId]);
+  }, [open, mode, cacheKey, workspaceId, activeCategory, wantSearch]);
 
   useEffect(() => {
     if (!open || mode !== "skill") return;
     const hit = skillCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-      setSkills(hit.data);
+    if (hit) {
+      setSkills(hit);
       setLoading(false);
       return;
     }
     let alive = true;
     setLoading(true);
     void fetchSkillChoices(workspaceId).then((data) => {
-      skillCache.set(cacheKey, { at: Date.now(), data });
+      skillCache.set(cacheKey, data);
       if (!alive) return;
       setSkills(data);
       setLoading(false);
@@ -487,11 +565,11 @@ export function useMentionCatalog(open: boolean, mode: MentionMode | null, works
   }, [open, mode, cacheKey, workspaceId]);
 
   // Debounced clip search when typing after `@`
-  const libIdsRef = useRef(catalog.libraryIds);
-  libIdsRef.current = catalog.libraryIds;
+  const libIdsRef = useRef(state.catalog.libraryIds);
+  libIdsRef.current = state.catalog.libraryIds;
   useEffect(() => {
     const q = query.trim();
-    if (!open || mode !== "ref" || q.length < 2 || !catalog.libraryIds.length) {
+    if (!open || mode !== "ref" || q.length < 2 || !state.catalog.libraryIds.length) {
       setClipHits([]);
       setSearchingClips(false);
       return;
@@ -524,63 +602,56 @@ export function useMentionCatalog(open: boolean, mode: MentionMode | null, works
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [open, mode, query, catalog.libraryIds]);
+  }, [open, mode, query, state.catalog.libraryIds]);
 
   const loadDrill = useCallback(
     async (drill: MentionDrill) => {
       const id = drill.kind === "libraryFolder" ? `folder:${drill.libraryId}:${drill.folderId}` : `workshop:${drill.sessionId}`;
+      const hit = drillCache.get(id);
+      if (hit) {
+        setDrillItems((m) => ({ ...m, [id]: hit }));
+        return;
+      }
+      setDrillLoading(id);
+      let loaded: MentionChoice[];
       if (drill.kind === "libraryFolder") {
-        const hit = folderClipsCache.get(id);
-        if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-          setDrillItems((m) => ({ ...m, [id]: hit.data }));
-          return;
-        }
-        setDrillLoading(id);
         const page = await listAssets(drill.libraryId, { collectionId: drill.folderId, limit: 30 }).catch(() => null);
-        const clips = (page?.items ?? []).flatMap((a) => {
+        loaded = (page?.items ?? []).flatMap((a) => {
           const ch = assetToChoice(a);
           return ch ? [ch] : [];
         });
-        folderClipsCache.set(id, { at: Date.now(), data: clips });
-        setDrillItems((m) => ({ ...m, [id]: clips }));
-        setDrillLoading((cur) => (cur === id ? null : cur));
       } else {
-        const hit = projectPiecesCache.get(id);
-        if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-          setDrillItems((m) => ({ ...m, [id]: hit.data }));
-          return;
-        }
-        setDrillLoading(id);
         const docs = await fetchJson<WorkshopDocument[]>(`/api/workshop/sessions/${encodeURIComponent(drill.sessionId)}/docs`, workspaceId);
-        const pieces: MentionChoice[] = (Array.isArray(docs) ? docs : [])
-          .map((doc) => {
-            const title = docTabLabel(doc);
-            const ref: AssistantRef = {
-              kind: "workshopPiece",
-              id: drill.sessionId,
-              subId: doc.id,
-              title,
-              detail: drill.title,
-            };
-            return {
-              key: refKey(ref),
-              kind: "ref",
-              ref,
-              category: "projects",
-              title,
-              subtitle: docKindLabel(doc.kind),
-            };
-          });
-        projectPiecesCache.set(id, { at: Date.now(), data: pieces });
-        setDrillItems((m) => ({ ...m, [id]: pieces }));
-        setDrillLoading((cur) => (cur === id ? null : cur));
+        loaded = (Array.isArray(docs) ? docs : []).map((doc) => {
+          const title = docTabLabel(doc);
+          const ref: AssistantRef = {
+            kind: "workshopPiece",
+            id: drill.sessionId,
+            subId: doc.id,
+            title,
+            detail: drill.title,
+          };
+          return {
+            key: refKey(ref),
+            kind: "ref",
+            ref,
+            category: "projects",
+            title,
+            subtitle: docKindLabel(doc.kind),
+          };
+        });
       }
+      drillCache.set(id, loaded);
+      setDrillItems((m) => ({ ...m, [id]: loaded }));
+      setDrillLoading((cur) => (cur === id ? null : cur));
     },
     [workspaceId],
   );
 
   return {
-    catalog,
+    catalog: state.catalog,
+    loadedCats: state.loaded,
+    allowedCategories,
     skills,
     loading,
     drillItems,

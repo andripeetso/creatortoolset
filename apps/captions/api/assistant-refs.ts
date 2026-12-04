@@ -1,28 +1,29 @@
 import {
   ASSISTANT_REF_KINDS,
   MAX_REFS,
+  refKey,
   type AssistantRef,
   type AssistantRefInput,
   type AssistantRefKind,
 } from "../contracts/assistant";
-import type { SessionUser } from "./users";
+import { mayUse, type SessionUser } from "./users";
 import { librariesHere } from "./library/access";
 import { libraryDb } from "./library/db";
 import { contextFiles, ownedSession, readDoc } from "./workshop";
+import { sharedHere } from "./lib/workshop/workspace";
+import { inProjectOf } from "./lib/project-of";
 import { findStyle, listedIn } from "./editor/styles";
 import { carouselStyles, findAnimation } from "./editor/animation-styles";
 import { editRole, readEdit, seesEdit } from "./editor/store";
-import { readMeta } from "./review";
+import { readMeta, workspaceOfVideo } from "./review";
 import { dockSkills } from "./lib/skills";
+
+export { refKey };
 
 const KINDS = new Set<string>(ASSISTANT_REF_KINDS);
 const MAX_ID_LEN = 120;
 
 export const REF_NOT_HERE = "One of those tagged items is not in this workspace or no longer exists: remove it and add it again";
-
-/** Stable key for deduplicating tagged workspace references. */
-export const refKey = (r: Pick<AssistantRefInput, "kind" | "id" | "subId">): string =>
-  `${r.kind}:${r.id}:${r.subId ?? ""}`;
 
 /** Check and deduplicate `refs` from POST /turn's body. Throws a user-facing Error on invalid shape. */
 export function parseRefs(raw: unknown): AssistantRefInput[] {
@@ -60,7 +61,8 @@ export function parseRefs(raw: unknown): AssistantRefInput[] {
 
 /**
  * Verify every tagged item belongs to `user` in the chat's workspace (workspaceScope must be active when `ws` is set),
- * filling in server-verified titles and details. Returns null if any item is missing or belongs to another account/workspace.
+ * filling in server-verified titles and details. Returns null if any item is missing, belongs to another account/workspace,
+ * or belongs to a tool switched off for this account.
  */
 export async function resolveRefs(
   user: SessionUser,
@@ -73,29 +75,32 @@ export async function resolveRefs(
   let libraryIds: Set<string> | null = null;
   let knowledgeList: Awaited<ReturnType<typeof contextFiles>> | null = null;
   let skillsList: Awaited<ReturnType<typeof dockSkills>> | null = null;
+  let styleOwner: string | null = null;
   const inWs = listedIn(ws);
 
   const out: AssistantRef[] = [];
   for (const ref of refs) {
     switch (ref.kind) {
       case "libraryFolder": {
+        if (!mayUse(user, "media")) return null;
         if (!libraryIds) {
           libraryIds = new Set((await librariesHere(user.username, ws)).map((l) => l.id));
         }
         const row = libraryDb()
-          .prepare("SELECT id, library_id, name, kind FROM collections WHERE id = ?")
-          .get(ref.id) as { id: string; library_id: string; name: string; kind: string } | undefined;
+          .prepare("SELECT id, library_id, name, kind, rule FROM collections WHERE id = ?")
+          .get(ref.id) as { id: string; library_id: string; name: string; kind: string; rule: string | null } | undefined;
         if (!row || !libraryIds.has(row.library_id)) return null;
         out.push({
           kind: "libraryFolder",
           id: row.id,
           subId: row.library_id,
           title: row.name,
-          detail: row.kind === "smart" ? "Smart folder" : "Media Library",
+          detail: row.kind === "smart" || row.rule ? "Smart folder" : "Media Library",
         });
         break;
       }
       case "workshop": {
+        if (!mayUse(user, "workshop")) return null;
         const s = await ownedSession(ref.id, user);
         if (!s || (ws && s.projectId && s.projectId !== ws)) return null;
         out.push({
@@ -107,6 +112,7 @@ export async function resolveRefs(
         break;
       }
       case "workshopPiece": {
+        if (!mayUse(user, "workshop")) return null;
         if (!ref.subId) return null;
         const s = await ownedSession(ref.id, user);
         if (!s || (ws && s.projectId && s.projectId !== ws)) return null;
@@ -122,7 +128,10 @@ export async function resolveRefs(
         break;
       }
       case "editingStyle": {
-        const s = findStyle(user.username, ref.id);
+        if (!mayUse(user, "editor")) return null;
+        // in a workspace given to a team member, GET /api/editor/styles lists the team owner's styles (editor/routes.ts settingsOf)
+        if (styleOwner === null) styleOwner = (await sharedHere(user))?.owner ?? user.username;
+        const s = findStyle(styleOwner, ref.id);
         if (!s || !inWs(s)) return null;
         out.push({
           kind: "editingStyle",
@@ -133,6 +142,7 @@ export async function resolveRefs(
         break;
       }
       case "animationStyle": {
+        if (!mayUse(user, "editor")) return null;
         const s = findAnimation(user.username, ref.id);
         if (!s || !inWs(s)) return null;
         out.push({
@@ -144,6 +154,7 @@ export async function resolveRefs(
         break;
       }
       case "carouselStyle": {
+        if (!mayUse(user, "design")) return null;
         const s = carouselStyles(user.username).find((x) => x.id === ref.id);
         if (!s || !inWs(s)) return null;
         out.push({
@@ -155,6 +166,7 @@ export async function resolveRefs(
         break;
       }
       case "edit": {
+        if (!mayUse(user, "editor")) return null;
         const e = readEdit(ref.id);
         if (!e || e.trashedAt) return null;
         if (!(await editRole(user.username, e)) || !(await seesEdit(user.username, e))) return null;
@@ -168,6 +180,7 @@ export async function resolveRefs(
         break;
       }
       case "review": {
+        if (!mayUse(user, "review")) return null;
         const meta = await readMeta(ref.id);
         if (!meta || meta.deletedAt) return null;
         let allowed = meta.owner === user.username || user.role === "admin";
@@ -179,6 +192,15 @@ export async function resolveRefs(
           }
         }
         if (!allowed) return null;
+        if (ws) {
+          const videoWs = await workspaceOfVideo(meta);
+          if (videoWs) {
+            if (videoWs !== ws) return null;
+          } else {
+            const ownerKeep = await inProjectOf({ username: meta.owner } as SessionUser, ws);
+            if (ownerKeep ? !ownerKeep(undefined) : meta.owner !== user.username) return null;
+          }
+        }
         out.push({
           kind: "review",
           id: meta.id,
@@ -188,6 +210,7 @@ export async function resolveRefs(
         break;
       }
       case "knowledge": {
+        if (!mayUse(user, "workshop")) return null;
         if (!knowledgeList) knowledgeList = await contextFiles(user);
         const s = knowledgeList.find((x) => x.id === ref.id);
         if (!s) return null;
@@ -233,7 +256,7 @@ export function refsSaid(refs: AssistantRef[]): string {
         case "workshopPiece":
           return `Workshop piece ${quote(r.title)} in project ${quote(r.detail ?? "")} (session id ${r.id}, doc id ${r.subId}; read with workshop_session)`;
         case "editingStyle":
-          return `Editing style ${quote(r.title)} (style id ${r.id}; pass to editor_create / editor_update as style or use editor_style_use)`;
+          return `Editing style ${quote(r.title)} (style id ${r.id}; pass to editor_create as style, or use editor_style_use for an existing edit)`;
         case "animationStyle":
           return `Animation style ${quote(r.title)} (animation_style id ${r.id}; pass to editor_create / editor_update as animation_style)`;
         case "carouselStyle":

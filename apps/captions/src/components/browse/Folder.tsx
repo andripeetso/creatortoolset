@@ -10,6 +10,7 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
+import { LIBRARY_REFS } from "@/lib/chat-clips";
 
 /**
  * A folder, the same in every tool: a card in the folders view (a mosaic of up to four pictures from inside it) or a
@@ -59,9 +60,11 @@ const leftFor = (e: React.DragEvent) => !e.currentTarget.contains(e.relatedTarge
 export function useFolderDrop(drop?: FolderDrop) {
   const [over, setOver] = useState(false);
   if (!drop || drop.enabled === false) return { over: false, handlers: {} };
-  // every drag but files it can't take (those fall through to the page): a browser may not list a page's own drag type
-  // until the drop, so the type is read there
-  const ours = (e: React.DragEvent) => !!drop.onFiles || !e.dataTransfer.types.includes("Files") || e.dataTransfer.types.includes(drop.type);
+  // every drag but files it can't take (those fall through to the page) or a folder being dragged to chat:
+  // a browser may not list a page's own drag type until the drop, so the type is read there
+  const ours = (e: React.DragEvent) =>
+    !(e.dataTransfer.types.includes(LIBRARY_REFS) && !e.dataTransfer.types.includes(drop.type)) &&
+    (!!drop.onFiles || !e.dataTransfer.types.includes("Files") || e.dataTransfer.types.includes(drop.type));
   return {
     over,
     handlers: {

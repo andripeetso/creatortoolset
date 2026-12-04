@@ -53,22 +53,17 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
   { mode, query, workspaceId, selectedRefs, selectedClips, onPickRef, onPickClip, onClose },
   ref,
 ) {
-  const { catalog, skills, loading, drillItems, drillLoading, loadDrill, clipHits, searchingClips } = useMentionCatalog(true, mode, workspaceId, query);
-
-  const selectedRefKeys = useMemo(() => new Set(selectedRefs.map(refKey)), [selectedRefs]);
-  const selectedClipIds = useMemo(() => new Set(selectedClips.map((c) => c.versionId)), [selectedClips]);
-
-  // Visible categories (only those with items in this workspace)
-  const categories = useMemo(
-    () => MENTION_CATEGORIES.filter((c) => catalog.items[c.id].length > 0),
-    [catalog.items],
-  );
-
   const [activeCat, setActiveCat] = useState<MentionCategoryId>("library");
   const [drillStack, setDrillStack] = useState<MentionDrill[]>([]);
   const [pane, setPane] = useState<"left" | "right">("right");
   const [rightIdx, setRightIdx] = useState(0);
   const [leftIdx, setLeftIdx] = useState(0);
+
+  const { catalog, loadedCats, allowedCategories: categories, skills, loading, drillItems, drillLoading, loadDrill, clipHits, searchingClips } =
+    useMentionCatalog(true, mode, workspaceId, activeCat, query);
+
+  const selectedRefKeys = useMemo(() => new Set(selectedRefs.map(refKey)), [selectedRefs]);
+  const selectedClipIds = useMemo(() => new Set(selectedClips.map((c) => c.versionId)), [selectedClips]);
 
   const q = query.trim();
   const isSearch = mode === "ref" && q.length > 0 && drillStack.length === 0;
@@ -154,12 +149,22 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
     return catalog.items[activeCat] ?? [];
   }, [mode, isSearch, searchChoices, currentDrill, drillKey, catalog.items, catalog.subfolders, drillItems, activeCat]);
 
-  // Siblings shown on the left rail when drilled in
+  // True siblings shown on the left rail when drilled in (top-level at depth 1, parent's subfolders when nested)
   const drillSiblings: MentionChoice[] = useMemo(() => {
     if (!currentDrill) return [];
-    const cat: MentionCategoryId = currentDrill.kind === "libraryFolder" ? "library" : "projects";
-    return catalog.items[cat].filter((x) => x.kind === "ref" && !!x.drill);
-  }, [currentDrill, catalog.items]);
+    if (currentDrill.kind === "libraryFolder") {
+      if (drillStack.length > 1) {
+        const parent = drillStack[drillStack.length - 2]!;
+        if (parent.kind === "libraryFolder") {
+          return (catalog.subfolders[`${parent.libraryId}:${parent.folderId}`] ?? []).filter(
+            (x) => x.kind === "ref" && !!x.drill,
+          );
+        }
+      }
+      return catalog.items.library.filter((x) => x.kind === "ref" && !x.parentId && !!x.drill);
+    }
+    return catalog.items.projects.filter((x) => x.kind === "ref" && !!x.drill);
+  }, [currentDrill, drillStack, catalog.items, catalog.subfolders]);
 
   // Clamp indices when lists shrink
   const activeListLen = mode === "skill" ? filteredSkills.length : rightChoices.length;
@@ -215,51 +220,46 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
           return true;
         }
 
-        // `/` flat skills mode
-        if (mode === "skill") {
-          if (e.key === "ArrowDown") {
+        const inLeftRail = mode === "ref" && !isSearch && pane === "left" && !currentDrill;
+        const listLen = mode === "skill" ? filteredSkills.length : rightChoices.length;
+
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const step = e.key === "ArrowDown" ? 1 : -1;
+          if (inLeftRail && categories.length) {
+            const next = (leftIdx + step + categories.length) % categories.length;
+            switchCategory(categories[next]!.id, next);
+          } else if (listLen) {
+            setRightIdx((i) => (i + step + listLen) % listLen);
+          }
+          return true;
+        }
+
+        if (e.key === "Enter" || e.key === "Tab") {
+          if (inLeftRail) {
             e.preventDefault();
-            if (filteredSkills.length) setRightIdx((i) => (i + 1) % filteredSkills.length);
+            setPane("right");
+            setRightIdx(0);
             return true;
           }
-          if (e.key === "ArrowUp") {
-            e.preventDefault();
-            if (filteredSkills.length) setRightIdx((i) => (i - 1 + filteredSkills.length) % filteredSkills.length);
-            return true;
-          }
-          if (e.key === "Enter" || e.key === "Tab") {
+          if (mode === "skill") {
             const pick = filteredSkills[rightIdx];
             if (!pick) return false;
             e.preventDefault();
             onPickRef(pick.ref);
             return true;
           }
-          return false;
+          const cur = rightChoices[rightIdx];
+          if (!cur) return false;
+          e.preventDefault();
+          pickChoice(cur);
+          return true;
         }
 
-        // `@` mode: browse (two-column) or flat search
-        if (e.key === "ArrowDown") {
-          e.preventDefault();
-          if (!isSearch && pane === "left" && !currentDrill && categories.length) {
-            const next = (leftIdx + 1) % categories.length;
-            switchCategory(categories[next]!.id, next);
-          } else if (rightChoices.length) {
-            setRightIdx((i) => (i + 1) % rightChoices.length);
-          }
-          return true;
-        }
-        if (e.key === "ArrowUp") {
-          e.preventDefault();
-          if (!isSearch && pane === "left" && !currentDrill && categories.length) {
-            const next = (leftIdx - 1 + categories.length) % categories.length;
-            switchCategory(categories[next]!.id, next);
-          } else if (rightChoices.length) {
-            setRightIdx((i) => (i - 1 + rightChoices.length) % rightChoices.length);
-          }
-          return true;
-        }
+        if (mode !== "ref") return false;
+
         if (e.key === "ArrowRight") {
-          if (!isSearch && pane === "left") {
+          if (inLeftRail) {
             e.preventDefault();
             setPane("right");
             setRightIdx(0);
@@ -287,19 +287,6 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
             return true;
           }
           return false;
-        }
-        if (e.key === "Enter" || e.key === "Tab") {
-          if (!isSearch && pane === "left") {
-            e.preventDefault();
-            setPane("right");
-            setRightIdx(0);
-            return true;
-          }
-          const cur = rightChoices[rightIdx];
-          if (!cur) return false;
-          e.preventDefault();
-          pickChoice(cur);
-          return true;
         }
         return false;
       },
@@ -493,6 +480,7 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
               <div className="space-y-0.5">
                 {categories.map((cat, idx) => {
                   const active = cat.id === activeCat;
+                  const loaded = !!loadedCats[cat.id];
                   const count = catalog.items[cat.id].length;
                   return (
                     <button
@@ -517,7 +505,7 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
                     >
                       <cat.icon className={cn("size-3.5 shrink-0", active && "text-[var(--tint)]")} aria-hidden />
                       <span className="min-w-0 flex-1 truncate">{cat.label}</span>
-                      <span className="shrink-0 text-[10px] tabular-nums opacity-65">{count}</span>
+                      {loaded && <span className="shrink-0 text-[10px] tabular-nums opacity-65">{count}</span>}
                     </button>
                   );
                 })}
@@ -527,10 +515,10 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
 
           {/* Right column: items in the selected category, or contents of the drilled-in folder/project */}
           <div ref={listRef} className="min-w-0 flex-1 overflow-y-auto p-1">
-            {loading && !categories.length ? (
+            {!currentDrill && !loadedCats[activeCat] && loading ? (
               <div className="flex items-center gap-2 px-2.5 py-3 text-xs text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                <span>Loading workspace…</span>
+                <span>Loading…</span>
               </div>
             ) : rightChoices.length > 0 ? (
               <>
@@ -553,7 +541,7 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
                 )}
               </>
             ) : (
-              <p className="px-2.5 py-3 text-xs text-muted-foreground">Nothing to tag in this workspace yet</p>
+              <p className="px-2.5 py-3 text-xs text-muted-foreground">Nothing here yet</p>
             )}
           </div>
         </div>
