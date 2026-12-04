@@ -1,9 +1,9 @@
 import type { TimelineView } from "../../contracts/edit-timeline";
-import type { Draft, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
+import type { Draft, DraftHistoryEntry, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
 import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import { cutEditsOf } from "./editor";
-import { clock, pick, str, ToolError, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
+import { clock, pick, str, ToolError, when, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
 
 // The chat as the editor: it reads an edit (editor_view), patches the last version instead of making it again
 // (editor_patch, card_make, sfx_add), looks at the result (editor_look, editor_critique), and starts over only when asked
@@ -14,6 +14,7 @@ const SFX_BUDGET_MS = 40_000;
 
 const edit = { type: "string", description: "the edit's id" };
 const version = { type: "string", description: "the version's name as editor_view lists it (v1, v2)" };
+const renderOpt = { type: "boolean", description: "default true; false stages the change without rendering yet so you can combine calls before editor_render" };
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const obj = (v: unknown): Args => (v && typeof v === "object" && !Array.isArray(v) ? (v as Args) : {});
 const going = (j: Args) => j.state === "queued" || j.state === "running";
@@ -36,11 +37,34 @@ function previewOf(e: Edit, draft: string): { assetId: string; n: number } {
 }
 const sourceIds = (v: unknown): string[] => [...new Set(Array.isArray(v) ? v.map(String).filter(Boolean) : [])];
 
-/** The cut as the chat changes it: its edits made on the version's Review cut, and what the timeline now says (timelineDiff). */
-async function patch(ctx: ToolContext, path: string, e: Edit, draft: string, edits: unknown[], sources: string[]): Promise<Args> {
+/** True only when an SFX call failed due to abort/timeout rather than a real API or billing error (401/402/500). */
+function isSfxTimeout(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; status?: number; message?: string };
+  if (e.name === "AbortError" || e.name === "TimeoutError" || e.status === 408) return true;
+  const msg = typeof e.message === "string" ? e.message : String(err);
+  return /ran out of time|timed?\s*out|aborted|\b408\b/i.test(msg);
+}
+
+/** The cut as the chat changes it: its edits made on the version's Review cut (or staged timeline), and what the timeline now says (timelineDiff). */
+async function patch(
+  ctx: ToolContext,
+  path: string,
+  e: Edit,
+  draft: string,
+  edits: unknown[],
+  sources: string[],
+  opts: { beforeDraft?: Draft; stagedSource?: boolean; render?: boolean } = {},
+): Promise<Args> {
   const p = previewOf(e, draft);
-  const before = (await ctx.json<Draft>(draftOf(path, draft))).timeline;
-  const made = await ctx.json(`${draftOf(path, draft)}/cut`, "POST", { asset: p.assetId, n: p.n, edits, ...(sources.length ? { sources } : {}) });
+  const before = (opts.beforeDraft ?? (await ctx.json<Draft>(draftOf(path, draft)))).timeline;
+  const render = opts.render !== false;
+  const made = await ctx.json(`${draftOf(path, draft)}/cut`, "POST", {
+    ...(!opts.stagedSource ? { asset: p.assetId, n: p.n } : {}),
+    edits,
+    ...(sources.length ? { sources } : {}),
+    ...(!render ? { render: false } : {}),
+  });
   const after = (await ctx.json<Draft>(draftOf(path, draft))).timeline;
   const changed = timelineDiff(before, after);
   return {
@@ -51,14 +75,17 @@ async function patch(ctx: ToolContext, path: string, e: Edit, draft: string, edi
     // a new library clip's key is its version id (the add edit's src and key prefix use it)
     sources: sources.map((id) => ({ key: id, name: after.sources[id]?.name ?? id })),
     changed,
-    note: changed.length
-      ? "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved."
-      : "Nothing changed on the cut: the edits made no difference. Read the timeline (editor_view) before trying again.",
+    ...(!render ? { staged: true } : {}),
+    note: !changed.length
+      ? "Nothing changed on the cut: the edits made no difference. Read the timeline (editor_view) before trying again."
+      : !render
+        ? "Changes staged without rendering; call editor_render when ready."
+        : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved.",
     link: `${ctx.origin}/review/${p.assetId}`,
   };
 }
 
-/** The view a fresh chat turn reads first: brief, notes, the version's timeline and words, cards, critique, steps, lines. */
+/** The view a fresh chat turn reads first: brief, notes, the version's timeline and words, cards, open Review comments, critique, steps, lines. */
 async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const path = pathOf(a.edit);
   const e = await ctx.json<Edit>(path);
@@ -68,10 +95,13 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const out: string[] = [];
   out.push(`Edit "${e.name}" (${e.id}). Versions: ${e.drafts.join(", ") || "none yet"}. Showing ${draft}${d ? "" : " (not made yet)"}.`);
   out.push(`Brief: ${e.brief || "none"}`);
-  if (e.script) out.push(`Script: ${e.script.slice(0, 4000)}`);
+  if (e.script) {
+    const truncated = e.script.length > 4000 ? ` … (showing first 4000 of ${e.script.length} chars)` : "";
+    out.push(`Script: ${e.script.slice(0, 4000)}${truncated}`);
+  }
   // the route's view carries the notes, which the shared Edit type leaves out
   const notes = (e as Edit & { feedback?: EditFeedback[] }).feedback ?? [];
-  out.push(notes.length ? `Notes (${notes.length}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
+  out.push(notes.length ? `Notes (${notes.length}${notes.length > 20 ? ", showing last 20" : ""}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
   notes.slice(-20).forEach((f, i, all) => out.push(`- "${f.text}"${i === all.length - 1 ? "   <- newest" : ""}`));
   const last = (d?.notes as string[] | undefined)?.at(-1);
   if (last) out.push(`Last change to ${draft}: ${last}`);
@@ -79,10 +109,35 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   if (v) {
     out.push(`Timeline ${draft} (${v.fps} fps, ${v.duration} frames). Keys are track:frame; "at" is the time on the cut:`);
     for (const t of v.tracks) out.push(`${t.id}: ${t.items.map((i) => `${i.key} ${clock(i.rec / v.fps)} ${i.len}f ${i.detail ? `${i.detail}: ` : ""}"${i.label}"`).join(" | ") || "(empty)"}`);
-    if (v.words.length) out.push(`Words (word@frame): ${v.words.slice(0, 160).map((w) => `${w.t}@${w.rs}`).join(" ")}`);
+    if (v.words.length) {
+      const shown = v.words.slice(0, 400);
+      const more = v.words.length > shown.length ? ` … (showing first ${shown.length} of ${v.words.length} words)` : "";
+      out.push(`Words (word@frame): ${shown.map((w) => `${w.t}@${w.rs}`).join(" ")}${more}`);
+    }
   }
-  const cards = e.cards?.[draft]?.cards ?? [];
+  const cardState = e.cards?.[draft];
+  const cards = cardState?.cards ?? [];
   out.push(cards.length ? `Cards on ${draft}: ${cards.map((c) => `"${c.text}"${c.liked ? " (liked)" : ""}`).join("; ")}` : `Cards on ${draft}: none.`);
+  if (cardState?.note) out.push(`Card note: ${cardState.note}`);
+  const p = e.previews?.[draft];
+  if (p) {
+    const rev = await ctx
+      .json<{ comments?: { id: string; version?: number; parentId?: string | null; t?: number | null; text?: string; author?: string; resolved?: boolean }[] }>(
+        `/api/review/assets/${encodeURIComponent(p.assetId)}?quiet=1`,
+      )
+      .catch(() => null);
+    if (Array.isArray(rev?.comments)) {
+      const open = rev.comments.filter((c) => c.version === p.n && !c.parentId && !c.resolved && typeof c.text === "string" && c.text.trim());
+      if (open.length) {
+        out.push(`Open Review comments on ${draft} v${p.n} (notes from a reviewer; reply with editor_answer using each id):`);
+        for (const c of open) {
+          const at = typeof c.t === "number" && Number.isFinite(c.t) ? ` at ${clock(c.t)}` : "";
+          const by = c.author ? ` (${c.author})` : "";
+          out.push(`- ${c.id}${at}${by}: ${JSON.stringify(c.text!.trim())}`);
+        }
+      }
+    }
+  }
   const crit = d?.critique as { ok: boolean; fails: { at?: number; why: string }[] } | undefined;
   if (crit) out.push(`Look at ${draft} (critique): ${crit.ok ? "passed" : "found"}${crit.fails.map((f) => `\n- ${f.at != null ? `${clock(f.at)}: ` : ""}${f.why}`).join("")}`);
   out.push(d?.filed ? `${draft} is in Review.` : `${draft} is not in Review yet.`);
@@ -92,7 +147,12 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const flags = (e.flagDefs ?? []).map((f) => `${f.id} ${(e.flags as Record<string, boolean> | undefined)?.[f.id] ? "on" : "off"}`);
   if (flags.length) out.push(`Flags: ${flags.join(", ")}.`);
   const lines = e.lines ?? [];
-  if (lines.length) out.push(`Script lines (take counts; editor_takes lists a line's takes):`, ...lines.slice(0, 40).map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`));
+  if (lines.length) {
+    out.push(
+      `Script lines (${lines.length}${lines.length > 40 ? ", showing first 40" : ""}; take counts; editor_takes lists a line's takes):`,
+      ...lines.slice(0, 40).map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`),
+    );
+  }
   out.push(HOUSE_RULES);
   return { view: out.join("\n") };
 }
@@ -102,13 +162,13 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_view",
       description:
-        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline by track with keys, times and words, its cards, critique, post steps and lines with take counts, and the house defaults. Read it first, every time. Make a checklist from the note (one line per thing asked, never dropped), then patch the last version.",
+        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline by track with keys, times and words, its cards, open Review comments, critique, post steps and lines with take counts, and the house defaults. Read it first, every time. Make a checklist from the note (one line per thing asked, never dropped), then patch the last version.",
       inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
     },
     {
       name: "editor_takes",
       description:
-        "A script line's takes, best first, with each one's seconds, score and the swap that puts it on a V1 shot (editor_patch take). Use it when a note asks for another take of a line.",
+        "A script line's takes, best first, with each one's seconds, score and the swap that puts it on a V1 shot (editor_patch take, with sources: [swap.src]). Use it when a note asks for another take of a line.",
       inputSchema: { type: "object", properties: { edit, line: str }, required: ["edit", "line"] },
     },
     {
@@ -120,17 +180,17 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_patch",
       description:
-        "Change a version's cut without making it again: edits (written as editor_cut describes them: editor_cut with no edits says how), sources (library version_ids the add edits name, laid onto the cut first). All of them or none. Returns the timeline changes so you can check nothing else moved; its new version is filed in Review after, then look at it.",
+        "Change a version's cut without making it again: edits (written as editor_cut describes them: editor_cut with no edits says how), sources (library version_ids the add edits name, laid onto the cut first), optional render (default true; pass false to stage changes before editor_render). All of them or none. Returns the timeline changes so you can check nothing else moved.",
       inputSchema: {
         type: "object",
-        properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str } },
+        properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str }, render: renderOpt },
         required: ["edit", "version", "edits"],
       },
     },
     {
       name: "card_make",
       description:
-        "Make animated cards on a version (texts on screen, with from and to in seconds on the cut). Replace = true takes the version's cards away first. The version is made again and filed in Review after.",
+        "Make animated cards on a version (texts on screen, with from and to in seconds on the cut). Replace = true takes the version's cards away first. Optional render (default true; pass false to stage cards before editor_render).",
       inputSchema: {
         type: "object",
         properties: {
@@ -138,6 +198,7 @@ export const editorAgentTools: ToolModule = {
           version,
           cards: { type: "array", items: { type: "object", properties: { text: str, from: { type: "number" }, to: { type: "number" } }, required: ["text", "from", "to"] } },
           replace: { type: "boolean" },
+          render: renderOpt,
         },
         required: ["edit", "version", "cards"],
       },
@@ -145,15 +206,45 @@ export const editorAgentTools: ToolModule = {
     {
       name: "sfx_add",
       description:
-        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, default -12)}. Uses the Media Library's own sound for the words when there is one, else makes one. All of them go into one new version.",
+        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, default -12)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
           sounds: { type: "array", items: { type: "object", properties: { at: { type: "number" }, prompt: str, seconds: { type: "number" }, gain: { type: "number" } }, required: ["at", "prompt"] } },
+          render: renderOpt,
         },
         required: ["edit", "version", "sounds"],
+      },
+    },
+    {
+      name: "editor_render",
+      description:
+        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review.",
+      inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
+    },
+    {
+      name: "editor_history",
+      description:
+        "List every restorable point in a version's history: saved timeline revisions (rev) and filed Review versions (reviewVersion, assetId), with timestamps, duration, and notes. Use before editor_restore.",
+      inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
+    },
+    {
+      name: "editor_restore",
+      description:
+        "Roll a version back to a prior saved revision (rev) or filed Review version (reviewVersion, optional assetId) from editor_history. Pass render=false to stage the rollback before further edits and editor_render.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          rev: { type: "integer", description: "revision number from editor_history" },
+          reviewVersion: { type: "integer", description: "filed Review version number from editor_history" },
+          assetId: { type: "string", description: "optional Review assetId when restoring a Review version" },
+          render: renderOpt,
+        },
+        required: ["edit"],
       },
     },
     {
@@ -204,10 +295,16 @@ export const editorAgentTools: ToolModule = {
         text: t.text,
         takes: t.takes.map((k, i) => {
           const inF = k.cut[0]?.[0] ?? 0;
-          const outF = k.cut.at(-1)?.[1] ?? inF;
-          return { n: i + 1, score: round2(k.score), seconds: [round2(k.s), round2(k.e)], source: t.sources[k.src]?.name ?? k.src, swap: { src: k.src, in: inF, len: outF - inF } };
+          const len = k.cut.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
+          return {
+            n: i + 1,
+            score: round2(k.score),
+            seconds: [round2(k.s), round2(k.e)],
+            source: t.sources[k.src]?.name ?? k.src,
+            swap: { src: k.src, in: inF, len, ...(k.cut.length > 1 ? { cuts: k.cut } : {}) },
+          };
         }),
-        how: 'To put take n on a V1 shot: editor_patch with the shot\'s key from editor_view and {"key":"V1:<frame>","label":"…","take":<swap>}. The take is cut as the draft step cuts it.',
+        how: 'To put take n on a V1 shot: editor_patch with sources: [swap.src], the shot\'s key from editor_view, and {"key":"V1:<frame>","label":"…","take":<swap>}. Pass sources: [swap.src] so takes from alternate camera files are registered on the timeline.',
       };
     },
 
@@ -224,14 +321,24 @@ export const editorAgentTools: ToolModule = {
         hits: r.hits.map((h, i) => {
           const fps = h.fps || 30;
           const span = h.clean[0];
-          const len = span ? Math.round(Math.min(2.4, Math.max(1.2, span[1] - span[0])) * fps) : Math.round(1.2 * fps);
+          const inF = span ? Math.round(span[0] * fps) : 0;
+          const totalF = Math.floor(h.seconds * fps);
+          const avail = Math.max(0, totalF - inF);
+          const spanF = span ? Math.round((span[1] - span[0]) * fps) : avail;
+          const len = Math.min(
+            avail,
+            Math.round(2.4 * fps),
+            span ? Math.max(Math.min(Math.round(1.2 * fps), spanF), Math.min(spanF, avail)) : Math.min(Math.round(1.2 * fps), avail),
+          );
           return {
             id: h.id,
             title: h.title,
             seconds: h.seconds,
             size: h.size,
             clean: h.clean.slice(0, 3).map(([x, y]) => [round2(x), round2(y)]),
-            add: { key: `V2:new${i + 1}`, label: h.title, add: { track: "V2", src: h.id, in: span ? Math.round(span[0] * fps) : 0, rec: "<timeline frame>", len } },
+            ...(len >= 1
+              ? { add: { key: `V2:new${i + 1}`, label: h.title, add: { track: "V2", src: h.id, in: inF, rec: "<timeline frame>", len } } }
+              : {}),
           };
         }),
         note: "Put one on the cut with editor_patch: sources [its id] and its add edit, with rec set to the timeline frame it goes on.",
@@ -243,9 +350,11 @@ export const editorAgentTools: ToolModule = {
       const draft = versionOf(a.version);
       const e = await ctx.json<Edit>(path);
       const p = previewOf(e, draft);
-      const view = await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
+      const beforeDraft = await ctx.json<Draft>(draftOf(path, draft));
+      const stagedSource = beforeDraft.filed === null && !!beforeDraft.view;
+      const view = stagedSource ? beforeDraft.view! : await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
       const edits = cutEditsOf(a.edits, view.tracks.flatMap((t) => t.items));
-      return patch(ctx, path, e, draft, edits, sourceIds(a.sources));
+      return patch(ctx, path, e, draft, edits, sourceIds(a.sources), { beforeDraft, stagedSource, render: a.render !== false });
     },
 
     card_make: async (a, ctx) => {
@@ -258,8 +367,23 @@ export const editorAgentTools: ToolModule = {
         return { text: x.text.trim(), from: x.from, to: x.to };
       });
       if (!cards.length) throw new ToolError("cards is a list of {text, from, to}: from and to are seconds on the cut.");
-      const made = await ctx.json(`${draftOf(path, draft)}/cards`, "POST", { cards, ...(a.replace === true ? { replace: true } : {}) });
-      return { id: a.edit, ...pick(made, ["name"]), draft, cards: cards.length, link: `${ctx.origin}/editor/${String(a.edit)}`, note: "The cards are made on the cut and the version is filed in Review again." };
+      const render = a.render !== false;
+      const made = await ctx.json(`${draftOf(path, draft)}/cards`, "POST", {
+        cards,
+        ...(a.replace === true ? { replace: true } : {}),
+        ...(!render ? { render: false } : {}),
+      });
+      return {
+        id: a.edit,
+        ...pick(made, ["name"]),
+        draft,
+        cards: cards.length,
+        ...(!render ? { staged: true } : {}),
+        link: `${ctx.origin}/editor/${String(a.edit)}`,
+        note: !render
+          ? "Changes staged without rendering; call editor_render when ready."
+          : "The cards are made on the cut and the version is filed in Review again.",
+      };
     },
 
     sfx_add: async (a, ctx) => {
@@ -267,33 +391,55 @@ export const editorAgentTools: ToolModule = {
       const draft = versionOf(a.version);
       const e = await ctx.json<Edit>(path);
       const p = previewOf(e, draft);
-      const view = await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
+      const beforeDraft = await ctx.json<Draft>(draftOf(path, draft));
+      const stagedSource = beforeDraft.filed === null && !!beforeDraft.view;
+      const view = stagedSource ? beforeDraft.view! : await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
       const sounds = (Array.isArray(a.sounds) ? a.sounds : []).map(obj);
       if (!sounds.length || sounds.length > 20) throw new ToolError("sounds is a list of {at, prompt, seconds?, gain?}: at in seconds on the cut.");
-      // every check before any sound is paid for: a sound's time on the cut, its words, its gain in dB
-      const cutS = view.duration / view.fps;
+      // every check before any sound is paid for: a sound's time on the cut (V1 span when present), its words, its gain in dB, its seconds
+      const v1 = view.tracks.find((t) => t.id === "V1");
+      const cutEndFrames = v1?.items.length ? Math.max(0, ...v1.items.map((i) => i.rec + i.len)) : view.duration;
+      const cutS = cutEndFrames / view.fps;
       sounds.forEach((s, i) => {
         const n = `Sound ${i + 1}`;
         if (typeof s.at !== "number" || !Number.isFinite(s.at)) throw new ToolError(`${n} needs at (seconds on the cut).`);
-        if (s.at < 0 || s.at >= cutS) throw new ToolError(`${n}: at ${s.at} s is not on the cut, which runs from 0 to ${cutS.toFixed(2)} s.`);
+        if (s.at < 0 || s.at >= cutS || Math.round(s.at * view.fps) >= cutEndFrames) {
+          throw new ToolError(`${n}: at ${s.at} s is not on the cut, which runs from 0 to ${cutS.toFixed(2)} s.`);
+        }
         if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt: what the sound is.`);
-        if (s.gain != null && (typeof s.gain !== "number" || !(s.gain >= -30 && s.gain <= 30))) throw new ToolError(`${n}: gain is in dB, from -30 to 30 (-12 is the house level).`);
+        if (s.gain != null && (typeof s.gain !== "number" || !Number.isFinite(s.gain) || !(s.gain >= -30 && s.gain <= 30))) {
+          throw new ToolError(`${n}: gain is in dB, from -30 to 30 (-12 is the house level).`);
+        }
+        if (s.seconds != null && (typeof s.seconds !== "number" || !Number.isFinite(s.seconds) || !(s.seconds >= 0.5 && s.seconds <= 30))) {
+          throw new ToolError(`${n}: seconds must be between 0.5 and 30.`);
+        }
       });
-      // the sounds are made at once, each under the time left in the budget: one the budget runs out on is handed back whole
+      // the sounds are made at once, each under the time left in the budget: timeout vs API failure is classified per item
+      type SfxResult =
+        | { ok: true; waiting: string }
+        | { ok: true; id: string; clip: { source: { fps: number; dur: number } }; title: string }
+        | { ok: false; timedOut: true }
+        | { ok: false; timedOut: false; error: unknown; message: string };
       const deadline = Date.now() + SFX_BUDGET_MS;
-      const made = await Promise.allSettled(
-        sounds.map(async (s) => {
+      const made: SfxResult[] = await Promise.all(
+        sounds.map(async (s): Promise<SfxResult> => {
           const prompt = String(s.prompt).trim();
-          const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", {
-            prompt,
-            ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}),
-            timeout_ms: Math.max(1, deadline - Date.now()),
-          });
-          // a sound that waits for a computer is saved once it is back: the cut goes on without it
-          if (sfx.waiting) return { waiting: prompt };
-          const id = String(sfx.versionId);
-          const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
-          return { id, clip, title: String(sfx.title ?? prompt) };
+          const timeoutMs = Math.max(1, deadline - Date.now());
+          try {
+            const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", {
+              prompt,
+              ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}),
+              timeout_ms: timeoutMs,
+            });
+            // a sound that waits for a computer is saved once it is back: the cut goes on without it
+            if (sfx.waiting) return { ok: true, waiting: prompt };
+            const id = String(sfx.versionId);
+            const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
+            return { ok: true, id, clip, title: String(sfx.title ?? prompt) };
+          } catch (err) {
+            if (isSfxTimeout(err)) return { ok: false, timedOut: true };
+            return { ok: false, timedOut: false, error: err, message: err instanceof Error ? err.message : String(err) };
+          }
         }),
       );
       const edits: Args[] = [];
@@ -301,34 +447,131 @@ export const editorAgentTools: ToolModule = {
       const waiting: string[] = [];
       const titles: string[] = [];
       const skipped: Args[] = [];
-      let failed: unknown;
+      const failedList: { at: number; prompt: string; error: string }[] = [];
+      let firstError: unknown;
       made.forEach((r, i) => {
         const s = sounds[i]!;
-        if (r.status === "rejected") {
-          // a sound the budget ran out on is handed back as it was asked; any other failure is the call's
-          if (Date.now() >= deadline) skipped.push(s);
-          else failed ??= r.reason;
+        if (!r.ok) {
+          if (r.timedOut) {
+            skipped.push(s);
+          } else {
+            firstError ??= r.error;
+            failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: r.message });
+          }
           return;
         }
-        if ("waiting" in r.value) {
-          waiting.push(String(r.value.waiting));
+        if ("waiting" in r) {
+          waiting.push(r.waiting);
           return;
         }
-        const { id, clip, title } = r.value;
+        const { id, clip, title } = r;
+        const rec = Math.round((s.at as number) * view.fps);
+        const remRec = cutEndFrames - rec;
+        const srcFps = clip.source.fps || view.fps;
+        const maxSrcLen = Math.floor((remRec * srcFps) / view.fps);
+        const len = Math.min(clip.source.dur, maxSrcLen);
+        if (len < 1 || Math.floor((len * view.fps) / srcFps) < 1) {
+          failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: `Sound at ${s.at} s does not fit before the end of the cut.` });
+          return;
+        }
         edits.push({
           key: `A3:new${edits.length + 1}`,
           label: title,
-          add: { track: "A3", src: id, in: 0, rec: Math.round((s.at as number) * view.fps), len: clip.source.dur },
+          add: { track: "A3", src: id, in: 0, rec, len },
           gain: typeof s.gain === "number" ? s.gain : -12,
         });
         if (!sources.includes(id)) sources.push(id);
         titles.push(title);
       });
-      if (failed) throw failed;
       const late = skipped.length ? { not_started: skipped, not_started_note: "These sounds ran out of time before they were made: call sfx_add again with them (the ones made are reused)." } : {};
-      if (!edits.length) return { waiting, ...late, note: "No sound was added: each one waits for a computer to save it, or ran out of time. Say so to the person." };
-      const out = await patch(ctx, path, e, draft, edits, sources);
-      return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}), ...late };
+      const failedOut = failedList.length ? { failed: failedList } : {};
+      if (!edits.length) {
+        if (!waiting.length && firstError) throw firstError;
+        if (!waiting.length && !skipped.length && failedList.length) throw new ToolError(failedList.map((f) => f.error).join("; "));
+        return { waiting, ...late, ...failedOut, note: "No sound was added: each one waits for a computer to save it, ran out of time, or failed. Say so to the person." };
+      }
+      const out = await patch(ctx, path, e, draft, edits, sources, { beforeDraft, stagedSource, render: a.render !== false });
+      return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}), ...late, ...failedOut };
+    },
+
+    editor_render: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const e = await ctx.json<Edit>(path);
+      const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
+      if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", {});
+      const p = e.previews?.[draft];
+      return {
+        id: e.id,
+        name: e.name,
+        ...pick(made, ["id", "name", "step"]),
+        draft,
+        queued: true,
+        link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
+        note: "The version is being rendered with its staged changes and will be filed in Review.",
+      };
+    },
+
+    editor_history: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const e = await ctx.json<Edit>(path);
+      const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
+      if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
+      const { history = [] } = await ctx.json<{ history: DraftHistoryEntry[] }>(`${draftOf(path, draft)}/history`);
+      const entries = history.map((h) => ({
+        kind: h.kind,
+        ...(h.rev != null ? { rev: h.rev } : {}),
+        ...(h.reviewVersion != null ? { reviewVersion: h.reviewVersion } : {}),
+        ...(h.assetId ? { assetId: h.assetId } : {}),
+        ...(when(h.at) ? { at: when(h.at) } : {}),
+        duration_s: round2(h.durationS),
+        ...(h.handCut ? { hand_cut: true } : {}),
+        ...(h.notes?.length ? { notes: h.notes } : {}),
+      }));
+      const lines = entries.map((h) => {
+        const ref = h.kind === "revision" ? `rev ${h.rev}` : `Review v${h.reviewVersion}${h.assetId ? ` (${h.assetId})` : ""}`;
+        const tag = h.hand_cut ? " [hand cut]" : "";
+        const time = h.at ? ` at ${h.at} UTC` : "";
+        const notes = h.notes?.length ? ` — ${h.notes.join("; ")}` : "";
+        return `- ${ref}${tag}, ${h.duration_s}s${time}${notes}`;
+      });
+      return {
+        id: e.id,
+        name: e.name,
+        draft,
+        history: entries,
+        summary: lines.length ? lines.join("\n") : `No saved history yet for ${draft}.`,
+        note: lines.length
+          ? "Call editor_restore with rev (for a revision) or reviewVersion (and optional assetId) to roll back."
+          : "No prior revisions or Review versions exist for this draft yet.",
+      };
+    },
+
+    editor_restore: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const e = await ctx.json<Edit>(path);
+      const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
+      if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
+      const render = a.render !== false;
+      const body: Args = {
+        ...(typeof a.rev === "number" && Number.isFinite(a.rev) ? { rev: a.rev } : {}),
+        ...(typeof a.reviewVersion === "number" && Number.isFinite(a.reviewVersion) ? { reviewVersion: a.reviewVersion } : {}),
+        ...(typeof a.assetId === "string" && a.assetId.trim() ? { assetId: a.assetId.trim() } : {}),
+        ...(!render ? { render: false } : {}),
+      };
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/restore`, "POST", body);
+      const p = e.previews?.[draft];
+      return {
+        id: e.id,
+        name: e.name,
+        ...pick(made, ["id", "name", "restored", "rev", "reviewVersion"]),
+        draft,
+        ...(!render ? { staged: true } : { queued: true }),
+        link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
+        note: !render
+          ? "Changes staged without rendering; call editor_render when ready."
+          : "The prior version was restored and is being rendered to file in Review.",
+      };
     },
 
     editor_look: async (a, ctx) => {
@@ -408,6 +651,9 @@ export const editorAgentTools: ToolModule = {
     editor_patch: "Changing the cut",
     card_make: "Making the cards",
     sfx_add: "Making the sound effects",
+    editor_render: "Rendering the cut",
+    editor_history: "Reading the version history",
+    editor_restore: "Restoring a prior version",
     editor_look: "Looking at the cut",
     editor_critique: "Checking the cut",
     editor_rebuild: "Starting the edit over",
@@ -426,17 +672,29 @@ export const editorAgentTools: ToolModule = {
       status: "running",
       detail,
     });
-    if ((name === "editor_patch" || name === "sfx_add") && r.from_version) {
+    if ((name === "editor_patch" || name === "sfx_add") && r.from_version && r.staged !== true) {
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", "Making the next version from the timeline edits"), id: `cut:${id}:${String(r.draft)}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
         resume: `The new cut of ${String(r.draft)} is being made and is filed in Review. Look at it (editor_look), check each line of the note's checklist against it, fix what is still missing with editor_patch (two fix rounds at most), then report every line as Done or Not done, and why.`,
       };
     }
-    if (name === "card_make" && r.cards) {
+    if (name === "card_make" && r.cards && r.staged !== true) {
       return {
-        card: card("cards", "Making the cards on the cut"),
+        card: { ...card("cards", "Making the cards on the cut"), id: `cut:${id}:${String(r.draft)}` },
         resume: `The cards on ${String(r.draft)} are placed and the version is filed in Review again. Look at them (editor_look), check each line of the note's checklist, fix what is missing with the tools, then report every line as Done or Not done, and why.`,
+      };
+    }
+    if (name === "editor_render" && r.queued === true && r.draft) {
+      return {
+        card: { ...card("cut", "Rendering the version with staged changes"), id: `cut:${id}:${String(r.draft)}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
+        resume: `The new cut of ${String(r.draft)} is being made and is filed in Review. Look at it (editor_look), check each line of the note's checklist against it, fix what is still missing with editor_patch (two fix rounds at most), then report every line as Done or Not done, and why.`,
+      };
+    }
+    if (name === "editor_restore" && r.queued === true && r.staged !== true && r.draft) {
+      return {
+        card: { ...card("cut", "Restoring the version and rendering"), id: `cut:${id}:${String(r.draft)}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
+        resume: `The restored cut of ${String(r.draft)} is being made and is filed in Review. Look at it (editor_look), check each line of the note's checklist against it, fix what is still missing with editor_patch (two fix rounds at most), then report every line as Done or Not done, and why.`,
       };
     }
     if (name === "editor_critique" && r.queued === true) {

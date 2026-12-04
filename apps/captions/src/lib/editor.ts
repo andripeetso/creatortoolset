@@ -16,8 +16,8 @@ async function send<T>(url: string, method = "GET", body?: unknown, workspace?: 
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const out = (await bodyOf(r)) as T & { error?: string };
-  if (!r.ok) throw new Error(out.error ?? `Request failed (${r.status})`);
+  const out = (await bodyOf(r)) as T & { error?: string; code?: string };
+  if (!r.ok) throw Object.assign(new Error(out.error ?? `Request failed (${r.status})`), { status: r.status, code: out.code });
   return out;
 }
 
@@ -161,7 +161,7 @@ export const exportUrl = (id: string, name: string, format: "otio" | "fcpxml" | 
 /** A timeline file changed in another editing app, as the draft's next version (api/editor/sent-back.ts). */
 export const sendBack = (id: string, name: string, file: string, text: string) => send<Edit>(`${base(id)}/drafts/${name}/sent-back`, "POST", { file, text });
 /** The open comments on the draft's newest Review version, each answered and the ones it changed resolved (api/editor/revise.ts). */
-export const reviseDraft = (id: string, name: string) => send<Edit>(`${base(id)}/drafts/${name}/revise`, "POST");
+export const reviseDraft = (id: string, name: string) => send<Edit & { chatId?: string; revisedBy?: "chat" | "step" }>(`${base(id)}/drafts/${name}/revise`, "POST");
 
 /** The PUT lines body that gives line `index` of `version` the take `take`, the rest of its lines as they are. */
 export function swapTake(plan: VersionPlan, index: number, take: Pick<Take, "first" | "last">): PlansPatch {

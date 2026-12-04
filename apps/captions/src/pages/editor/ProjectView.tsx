@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
 import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
@@ -15,6 +15,7 @@ import { Picture } from "@/components/Picture";
 import { ExportGapsNote, gapsLine } from "@/components/ExportGapsNote";
 import { APPROVAL, type Approval, type ReviewView } from "@/lib/review";
 import { ENGINES, getAvailability, type EnhanceAvailability } from "@/lib/enhance";
+import { openAssistant } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
 import {
@@ -382,6 +383,7 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
   onError: (e: string | null) => void;
 }) {
   const navigate = useNavigate();
+  const { search } = useLocation();
   const [opening, setOpening] = useState(false);
   const pv = e.previews[n];
   const title = versionTitle(e, n);
@@ -437,10 +439,38 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
   const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
   const hasLocals = !!d && hasLocalSources(d.timeline);
   const localWhy = "Open timeline to process local clips before rendering or exporting";
+  const openChat = (chatId?: string) => {
+    if (chatId) {
+      const q = new URLSearchParams(search);
+      q.set("chat", chatId);
+      navigate({ search: `?${q}` }, { replace: true });
+    } else {
+      openAssistant();
+    }
+  };
+  const revise = async () => {
+    onError(null);
+    try {
+      const res = await reviseDraft(e.id, n);
+      onEdit(res);
+      if (res.revisedBy === "chat") {
+        toast.success("AI Editor is revising from comments in chat", {
+          action: { label: "Open chat", onClick: () => openChat(res.chatId) },
+        });
+        openChat(res.chatId);
+      }
+    } catch (x) {
+      const status = (x as { status?: number })?.status;
+      const msg = x instanceof Error && x.message ? x.message : status === 409 ? "The AI Editor is already busy — try again in a moment" : message(x);
+      toast.error(msg);
+      onError(msg);
+      refresh();
+    }
+  };
   const review = () => run(async () => onEdit(await reviewDraft(e.id, n)));
   const groups = [
     acts(
-      !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle || hasLocals, on: () => void run(async () => onEdit(await reviseDraft(e.id, n))),
+      !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle || hasLocals, on: () => void revise(),
         title: hasLocals ? localWhy : "Make the next version from the open comments in Review: only what each asks for changes, each gets a reply, and the ones it changed are resolved" },
       !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing || hasLocals, on: () => void review(), title: hasLocals ? localWhy : undefined },
       // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here

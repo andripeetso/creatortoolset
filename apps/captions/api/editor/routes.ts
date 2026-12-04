@@ -16,18 +16,21 @@ import { LINK_TTL_S, mediaPaths } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, MAX_SOURCES, newestDraft, redactLocalPaths, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
-import { homeOf } from "../library/access";
+import { ensureLibrary, homeOf } from "../library/access";
+import { buildAssetQuery } from "../library/query";
+import { readerOf } from "../library/reader";
+import { assetRef, canSee } from "../library/sources";
 import { ensureLibraryProxies } from "../library/places";
 import { PLACES_MAX } from "../../contracts/places";
 import { isId } from "../lib/ids";
 import { statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
@@ -35,10 +38,10 @@ import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits } from "../../contracts/edit-timeline";
 import type { TimelineSource } from "../../contracts/editor";
 import { applyEdits, draftView, EditRefused } from "./edits";
-import { AUTHOR, openComments, reviseComment, wordsFor } from "./revise";
+import { applyCommentEdits, AUTHOR, openComments, reviseComment, reviseImages, wordsFor } from "./revise";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
-import { buildBrollRanker, loadBrollCandidates, loadBrollQuality } from "./broll";
+import { BROLL_POOL_MAX, buildBrollRanker, loadBrollCandidates, loadBrollQuality } from "./broll";
 import { edlTracks, toEdl } from "./edl";
 import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent-back";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources } from "../../contracts/timeline-import";
@@ -49,10 +52,11 @@ import { rendersOf } from "./preview";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
 import { editorChatApp, revisePrompt } from "./chat";
-import { cardsApp } from "./cards/routes";
+import { cardsApp, withVersionLock } from "./cards/routes";
 import { nativeSessionApp } from "./native-session";
 import { editorCleanupApp } from "./cleanup";
-import { clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile } from "./cards/state";
+import { cardFile, clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile, STILLS } from "./cards/state";
+import { syncCardsAfterCut } from "./cards/step";
 import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } from "./todo";
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
@@ -148,6 +152,7 @@ editorApp.post("/", async (c) => {
     // made in the project asked for, if it is the person's, else the one they are in
     const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : null);
     const e = await createEdit(user, b, viaTool(c), projectId);
+    if (e && b.directorPending === true) await saveEdit({ ...e, directorPending: true as const });
     if (e) await fileIntoProjects(user, () => listFor(c.get("user")));
     return e ? c.json({ id: e.id }) : notFound(c);
   } catch (e) {
@@ -626,7 +631,7 @@ editorApp.patch("/:id", async (c) => {
       (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
     const stepsChanged = patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? []);
     const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
-    const animChanged = patch.animation !== undefined && animationOf(e) !== animationOf(now);
+    const animChanged = (patch.animation !== undefined || b.style !== undefined) && animationOf(e) !== animationOf(now);
     // another animation style on an edit with drafts: queue cards first (which chains post, sound, preview and Review)
     if (!recutsCut && animChanged) {
       if (voiceChanged) await forgetFailed(e.id);
@@ -748,17 +753,17 @@ editorApp.post("/:id/feedback", async (c) => {
   if (text.length > EDIT_FEEDBACK_TEXT_MAX) return c.json({ error: `A note is ${EDIT_FEEDBACK_TEXT_MAX.toLocaleString("en-US")} characters at most`, code: "invalid" }, 400);
   const db = libraryDb();
   const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
-  // a start over (the chat's editor_rebuild) while a run is going is refused before the note is kept: sent again then
-  if (b.rebuild === true && busy) return c.json({ error: "Wait for the run to finish, then call editor_rebuild again", code: "conflict" }, 409);
+  const rebuild = b.rebuild !== false;
+  // a start over (the chat's editor_rebuild, or any rebuild-eligible feedback) while a run is going is refused before the note is kept
+  if (rebuild && busy) return c.json({ error: "Wait for the run to finish, then call editor_rebuild again", code: "conflict" }, 409);
   const variant = newestDraft(r.e.id);
-  await addFeedback(r.e.id, [{ at: Date.now(), from: "chat", by: c.get("user").username, ...(variant ? { variant } : {}), text }]);
+  await addFeedback(r.e.id, [{ at: Date.now(), from: "chat", by: c.get("user").username, ...(variant ? { variant } : {}), ...(rebuild ? {} : { rebuild: false as const }), text }]);
   const turnAi = aiScope.getStore();
   if (turnAi) {
     const cur = readEdit(r.e.id);
     if (cur && JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
   }
   // the note is kept; a new version is queued only when `rebuild` is not false (the start-over path; the tool sends false)
-  const rebuild = b.rebuild !== false;
   if (rebuild && !busy) queueVersion(r.e, r.user);
   // the next version is made from the script or the shot list, never from a timeline: the planned versions the person
   // cut by hand since their last run are named, so whoever sent the note can say that cut is replaced (and kept: /restore)
@@ -837,9 +842,31 @@ editorApp.post("/:id/jobs/:job/go", async (c) => {
     if (note) {
       const notes = (st.sheetNotes ?? 0) + 1;
       if (notes > MAX_SHEET_NOTES) return c.json({ error: `That is ${MAX_SHEET_NOTES} notes on these cards: give the go, or Make cards again`, code: "conflict" }, 409);
-      // made again from nothing with the note: a new plan, script and draw, then a new sheet
-      await clearCards(r.e.id, variant);
-      await saveCards(r.e.id, variant, { style: st.style, calls: 0, draws: 0, drawn: [], liked: [], sheetNote: note, sheetNotes: notes });
+      const keepAt = (st.cards ?? []).filter((x) => x.at && st.drawn.includes(x.id));
+      if (keepAt.length) {
+        const keepIds = keepAt.map((x) => x.id);
+        for (const card of st.cards ?? []) {
+          if (keepIds.includes(card.id)) continue;
+          for (const s of [undefined, ...STILLS]) await rm(cardFile(r.e.id, variant, card.id, s)!, { force: true });
+        }
+        await rm(sheetFile(r.e.id, variant), { force: true });
+        await saveCards(r.e.id, variant, {
+          style: st.style,
+          calls: 0,
+          draws: 0,
+          cards: keepAt,
+          kept: keepIds,
+          drawn: keepIds,
+          liked: st.liked.filter((id) => keepIds.includes(id)),
+          replan: true,
+          sheetNote: note,
+          sheetNotes: notes,
+        });
+      } else {
+        // made again from nothing with the note: a new plan, script and draw, then a new sheet
+        await clearCards(r.e.id, variant);
+        await saveCards(r.e.id, variant, { style: st.style, calls: 0, draws: 0, drawn: [], liked: [], sheetNote: note, sheetNotes: notes });
+      }
     } else await saveCards(r.e.id, variant, { ...st, go: true });
     db.prepare("UPDATE edit_jobs SET run_after = 0 WHERE id = ? AND state = 'queued'").run(row.id);
     return c.json(viewFor(r, readEdit(r.e.id)!));
@@ -862,7 +889,7 @@ editorApp.get("/:id/jobs/:job/sheet.jpg", async (c) => {
 });
 
 editorApp.post("/:id/stop", async (c) => {
-  const r = await load(c);
+  const r = await load(c, true);
   if (!r) return notFound(c);
   stopEdit(r.e.id);
   return c.json(viewFor(r));
@@ -942,20 +969,41 @@ editorApp.post("/:id/drafts/:name/review", async (c) => {
 editorApp.post("/:id/drafts/:name/revise", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-  const got = await openComments(r.e.id, name, d.timeline);
-  if (typeof got === "string") return c.json({ error: got, code: "invalid" }, 400);
-  // an AI chat that can take the turn (the one a chat message needs) revises the cut with the editor's tools and answers
-  // each comment (chat.ts revisePrompt); else the revise step does it
-  const view = draftView(d.timeline, wordsFor(d.timeline));
-  // a reply already being written in the edit's chat takes the turn: refused, not a second writer on the cut
-  const chat = editChat(r.user, r.e.id);
-  if (chat && chatBusy(r.user, chat.id)) return c.json({ error: "The AI Editor's chat is answering: try again when it is done", code: "busy" }, 409);
-  if (startEditTurn(r.user, r.e, revisePrompt(r.e.name, name, view, got.open.map((x) => reviseComment(x, got.all))), isAdminHere(r.user))) return c.json(viewFor(r));
-  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+  if (!r) return notFound(c);
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    const got = await openComments(r.e.id, name, d.timeline);
+    if (typeof got === "string") return c.json({ error: got, code: "invalid" }, 400);
+    // a reply already being written in the edit's chat takes the turn: refused, not a second writer on the cut
+    const chat = editChat(r.user, r.e.id);
+    if (chat && chatBusy(r.user, chat.id)) return c.json({ error: "The AI Editor's chat is answering: try again when it is done", code: "busy" }, 409);
+    // an AI chat that can take the turn (the one a chat message needs) revises the cut with the editor's tools and answers
+    // each comment (chat.ts revisePrompt); else the revise step does it
+    const comments = got.open.map((x) => reviseComment(x, got.all));
+    const applied = applyCommentEdits(d.timeline, comments);
+    const unappliedIds = new Set(applied.unapplied.map((u) => u.comment));
+    const promptComments = unappliedIds.size ? comments.map((cm) => (unappliedIds.has(cm.id) ? { ...cm, edits: [] } : cm)) : comments;
+    const view = draftView(applied.timeline, wordsFor(applied.timeline));
+    const attachments = await reviseImages(got.at, got.open, r.user);
+    const shown = [
+      ...attachments.shown,
+      ...applied.unapplied.map((u) => `Note: reviewer's timeline edits on comment ${u.comment} could not be applied (${u.error}); leave it open or explain in your reply.`),
+    ];
+    const prompt = revisePrompt(r.e.name, name, view, promptComments, shown);
+    const chatId = startEditTurn(r.user, r.e, prompt, isAdminHere(r.user), attachments.images.length ? { images: attachments.images } : undefined);
+    if (chatId) {
+      if (applied.changed) {
+        const count = `${applied.appliedCount} timeline edit${applied.appliedCount === 1 ? "" : "s"}`;
+        await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, d.timeline.fps)})`);
+        await syncCardsAfterCut(r.e.id, name, applied.timeline);
+      }
+      return c.json({ ...viewFor(r), chatId, revisedBy: "chat" as const });
+    }
+    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
+    return c.json(viewFor(r));
+  });
 });
 
 /**
@@ -963,47 +1011,81 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
  * in Review on that version of the draft's video, which must be the newest. Without: made on the draft as it is now (its
  * `view`, the editor's timeline page); `edits` may be empty then when the draft is not what Review has (clips were put on
  * it): it is rendered as it is. The draft it replaces is kept as a revision. The cut then goes through post-processing
- * again (a longer shot shows frames the old copies never covered), is rendered and is filed in Review as the next version.
+ * again (a longer shot shows frames the old copies never covered), is rendered and is filed in Review as the next version
+ * (unless `render: false` stages the cut for a later `/render`).
  */
 editorApp.post("/:id/drafts/:name/cut", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
-  if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before cutting", code: "local_unprocessed" }, 409);
+  if (!r) return notFound(c);
   const b = await body(c);
+  const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict") => c.json({ error, code }, code === "invalid" ? 400 : 409);
-  const inReview = b.asset !== undefined || b.n !== undefined;
-  let base = d.timeline;
-  let on = "";
-  if (inReview) {
-    const at = readStep(r.e.id, "review")?.[name];
-    if (!at || at.assetId !== b.asset || at.n !== b.n) return bad("A newer version of this cut is in Review: make your edits on that one", "conflict");
-    const filed = readFiled(r.e.id, at.assetId, at.n);
-    if (!filed || filed.variant !== name) return bad("This version was filed before its timeline could be edited: file the cut in Review again first", "conflict");
-    base = filed.timeline;
-    on = ` on version ${at.n}`;
-  }
-  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
-  // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
-  if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
-  const edits = cleanEdits(b.edits);
-  if (!edits.length && (inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
-  const added = await libraryClips(r.user, r.e.workspaceId, b.sources);
-  if (typeof added === "string") return bad(added, "invalid");
-  if (edits.length) {
-    let timeline;
-    try {
-      timeline = applyEdits({ ...base, sources: { ...base.sources, ...added } }, edits);
-    } catch (e) {
-      if (e instanceof EditRefused) return bad(e.message, "invalid");
-      throw e;
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before cutting", code: "local_unprocessed" }, 409);
+    const inReview = b.asset !== undefined || b.n !== undefined;
+    let base = d.timeline;
+    let on = "";
+    if (inReview) {
+      const at = readStep(r.e.id, "review")?.[name];
+      if (!at || at.assetId !== b.asset || at.n !== b.n) return bad("A newer version of this cut is in Review: make your edits on that one", "conflict");
+      const filed = readFiled(r.e.id, at.assetId, at.n);
+      if (!filed || filed.variant !== name) return bad("This version was filed before its timeline could be edited: file the cut in Review again first", "conflict");
+      base = filed.timeline;
+      on = ` on version ${at.n}`;
     }
-    const count = `${edits.length} timeline edit${edits.length === 1 ? "" : "s"}`;
-    await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(edits, base.fps)})`);
-  }
-  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
+    if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
+    const edits = cleanEdits(b.edits);
+    if (!edits.length && (!render || inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
+    const added = await libraryClips(r.user, r.e.workspaceId, b.sources);
+    if (typeof added === "string") return bad(added, "invalid");
+    if (edits.length) {
+      let timeline;
+      try {
+        timeline = applyEdits({ ...base, sources: { ...base.sources, ...added } }, edits);
+      } catch (e) {
+        if (e instanceof EditRefused) return bad(e.message, "invalid");
+        throw e;
+      }
+      const count = `${edits.length} timeline edit${edits.length === 1 ? "" : "s"}`;
+      await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(edits, base.fps)})`);
+      await syncCardsAfterCut(r.e.id, name, timeline);
+      const addedIds = Object.keys(added);
+      if (addedIds.length) {
+        const updated = await serial(async () => {
+          const now = readEdit(r.e.id);
+          if (!now) return null;
+          const next = { ...now, sources: [...new Set([...now.sources, ...addedIds])] };
+          await saveEdit(next);
+          return next;
+        });
+        if (updated) r.e = updated;
+      }
+    }
+    if (render) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+    return c.json({ ...viewFor(r), ...(render ? {} : { staged: true }) });
+  });
+});
+
+/** Renders a staged version (after `render: false` on /cut, /cards or /restore): queues `cards` if undrawn cards await drawing, else `post`. */
+editorApp.post("/:id/drafts/:name/render", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r) return notFound(c);
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    const st = readCards(r.e.id, name);
+    const kind = st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
+    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, kind, r.user, true, "edit_jobs");
+    return c.json(viewFor(r));
+  });
 });
 
 /**
@@ -1050,7 +1132,9 @@ editorApp.post("/:id/drafts/:name/critique", async (c) => {
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
-  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+  if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before critiquing", code: "local_unprocessed" }, 409);
+  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+  await markDraft(r.e.id, name, { ...d, critiqueOnly: true });
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "critique", r.user, true, "edit_jobs");
   return c.json(viewFor(r));
 });
@@ -1077,7 +1161,26 @@ editorApp.get("/:id/broll/search", async (c) => {
   const q = (c.req.query("q") ?? "").trim();
   if (!q) return c.json({ error: "Give q: the phrase to find B-roll for", code: "invalid" }, 400);
   const n = Math.min(20, Math.max(1, Number(c.req.query("n")) || 5));
-  const { rows } = await loadBrollCandidates(r.e, r.user, false);
+  let { rows } = await loadBrollCandidates(r.e, r.user, true);
+  if (!rows.length && !r.e.brollCollectionId && !r.e.sources.length) {
+    const libId = await ensureLibrary(r.user, r.e.projectId);
+    const libWs = libId ? (libraryDb().prepare("SELECT workspace_id FROM libraries WHERE id = ?").get(libId) as { workspace_id: string } | undefined)?.workspace_id : undefined;
+    if (libId && libWs === r.e.workspaceId) {
+      const built = buildAssetQuery(libId, { roll: "b", kind: ["video"], limit: BROLL_POOL_MAX }, { select: "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll", maxLimit: BROLL_POOL_MAX });
+      const raw = (libraryDb().prepare(built.sql).all(...built.params) as unknown as typeof rows).slice(0, built.limit);
+      const viewer = await readerOf(r.user, libId);
+      if (viewer) {
+        if (viewer.role === "owner") rows = raw;
+        else {
+          const visible: typeof rows = [];
+          for (const row of raw) {
+            if (row.library_id && row.asset_id && (await canSee(viewer, assetRef(row.library_id, row.asset_id, row.id)))) visible.push(row);
+          }
+          rows = visible;
+        }
+      }
+    }
+  }
   const { rank } = await buildBrollRanker(rows, r.user, [q]);
   const quality = loadBrollQuality(rows);
   const byId = new Map(rows.map((x) => [x.id, x]));
@@ -1100,6 +1203,7 @@ editorApp.post("/:id/drafts/:name/answers", async (c) => {
   const at = readStep(r.e.id, "review")?.[name];
   if (!at) return c.json({ error: "This version is not in Review: nothing to answer", code: "invalid" }, 400);
   const b = await body(c);
+  if (Array.isArray(b.answers) && b.answers.length > 100) return c.json({ error: "At most 100 answers at once", code: "invalid" }, 400);
   const replies = (Array.isArray(b.answers) ? b.answers : []).flatMap((x: Record<string, unknown>) =>
     typeof x?.id === "string" && typeof x.reply === "string" && x.reply.trim() ? [{ id: x.id, reply: x.reply.slice(0, 2000), resolve: x.resolve === true }] : [],
   );
@@ -1239,21 +1343,50 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   return c.json(viewFor(r));
 });
 
-/**
- * The person's newest cut by hand back as the draft (the draft's GET says there is one: `handCut`), after a run, a revise
- * or the AI's cut took its place; that cut is kept as a revision in turn. Then post-processing, its render, and Review, as /cut.
- */
-editorApp.post("/:id/drafts/:name/restore", async (c) => {
+/** Lists restorable draft revisions and Review-filed snapshots for this version, newest first. */
+editorApp.get("/:id/drafts/:name/history", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
-  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-  const rev = handCut(r.e.id, name, d);
-  if (rev === null || !(await restoreRevision(r.e.id, name, rev))) return notFound(c);
-  const restored = readDraft(r.e.id, name);
-  if (!hasLocalSources(restored?.timeline)) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+  return c.json({ history: listDraftHistory(r.e.id, name) });
+});
+
+/**
+ * Restores a draft revision (`{ rev }`), a Review-filed snapshot (`{ reviewVersion, assetId? }`), or with an empty body
+ * the person's newest cut by hand (`handCut`). The cut it replaces is kept as a revision so the restore is undoable.
+ * Then post-processing, its render, and Review, unless `render: false` stages the restore for a later `/render`.
+ */
+editorApp.post("/:id/drafts/:name/restore", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r) return notFound(c);
+  const b = await body(c).catch(() => ({} as Record<string, unknown>));
+  const render = b.render !== false;
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (b.reviewVersion !== undefined) {
+      if (typeof b.reviewVersion !== "number" || !Number.isInteger(b.reviewVersion) || b.reviewVersion <= 0) {
+        return c.json({ error: "reviewVersion must be a positive integer", code: "invalid" }, 400);
+      }
+      const assetId = typeof b.assetId === "string" && b.assetId.trim() ? b.assetId.trim() : readStep(r.e.id, "review")?.[name]?.assetId;
+      if (!assetId || !(await restoreFiledVersion(r.e.id, name, assetId, b.reviewVersion))) return notFound(c);
+    } else if (b.rev !== undefined) {
+      if (typeof b.rev !== "number" || !Number.isInteger(b.rev) || b.rev <= 0) {
+        return c.json({ error: "rev must be a positive integer", code: "invalid" }, 400);
+      }
+      if (!(await restoreRevision(r.e.id, name, b.rev))) return notFound(c);
+    } else {
+      const rev = handCut(r.e.id, name, d);
+      if (rev === null || !(await restoreRevision(r.e.id, name, rev))) return notFound(c);
+    }
+    const restored = readDraft(r.e.id, name);
+    if (restored?.timeline) await syncCardsAfterCut(r.e.id, name, restored.timeline);
+    if (render && !hasLocalSources(restored?.timeline)) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+    return c.json({ ...viewFor(r), ...(render ? {} : { staged: true }) });
+  });
 });
 
 /**

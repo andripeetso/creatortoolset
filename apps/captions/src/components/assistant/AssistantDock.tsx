@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
-import { ArrowUpRight, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
@@ -1651,6 +1651,17 @@ export function NoToolsNote({ view }: { view: AssistantView | null }) {
 /** A reply's questions that were answered: the ones still waiting are over the message box. */
 const answered = <T extends { status: string }>(xs?: T[]) => xs?.filter((x) => x.status !== "waiting");
 
+/** Compact summary label for a server-initiated internal prompt turn (e.g. directorPass, revisePrompt). */
+function internalLabel(text: string): string {
+  const first = text.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!first) return "Auto-check / Revise instructions";
+  const dir = /^Director's pass on "[^"]+", [^:]+/i.exec(first);
+  if (dir) return dir[0];
+  const rev = /^Revise \S+ of "[^"]+" from its open Review comments/i.exec(first);
+  if (rev) return rev[0];
+  return first.length > 72 ? `${first.slice(0, 71)}…` : first;
+}
+
 export function Message({
   m,
   onRetry,
@@ -1684,6 +1695,37 @@ export function Message({
 }) {
   const enter = "motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300";
   if (m.role === "note") return <p className={cn("mx-auto max-w-[90%] text-center text-xs text-muted-foreground", enter)}>{m.text}</p>;
+  if (m.role === "user" && m.internal)
+    return (
+      <div className={cn("mx-auto flex w-full max-w-[90%] flex-col items-center gap-1", enter)}>
+        <details className="group max-w-full">
+          <summary className="mx-auto flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 rounded-full border border-border/70 bg-muted/50 px-3 py-1 text-xs text-muted-foreground select-none transition-colors hover:bg-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="truncate">{internalLabel(m.text)}</span>
+            <ChevronDown className="size-3 shrink-0 -rotate-90 transition-transform group-open:rotate-0" aria-hidden />
+          </summary>
+          {m.text.trim() && (
+            <div className="mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs whitespace-pre-wrap text-muted-foreground">
+              <LinkedText text={m.text} linkClass="underline underline-offset-2 hover:text-foreground" />
+            </div>
+          )}
+        </details>
+        {waiting && (
+          <div className="flex items-center gap-1.5">
+            <p className="ct-shimmer w-fit text-xs text-muted-foreground">{waiting.text}</p>
+            {waiting.onSteer && (
+              <button
+                type="button"
+                onClick={waiting.onSteer}
+                className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--tint)_15%,transparent)]"
+                title="Steer: stop the reply and send this now"
+              >
+                <CornerDownLeft className="size-3" /> Steer
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
   if (m.role === "user")
     return (
       <div className={cn("ml-auto flex max-w-[85%] flex-col items-end gap-1", enter)}>

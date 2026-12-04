@@ -153,7 +153,7 @@ export function recordVersion(
     proxy?: ProxyAnswer | null;
     /** "no": the add kept the new clip on its computer (db.ts versionUpload); none: null, the library's Upload */
     upload?: "no" | null;
-    /** synchronous ffprobe result when the caller already probed the file (e.g. sfx_add): seeds probe and state='ready' immediately so callers can place the clip right away while the queued probe job still builds waveforms/thumbs/copies */
+    /** synchronous media probe result when the caller already probed the file (e.g. sfx_add): seeds probe and state='ready' immediately so callers can place the clip right away while the queued probe job still builds waveforms/thumbs/copies */
     probe?: ProbeSummary;
   },
 ): string {
@@ -282,7 +282,7 @@ export async function saveToLibrary(
    *  Imports/ folder a save on a computer goes into (contracts/storage.ts importTarget); blur: the new clip's answer;
    *  blurredOf: the file is a blurred render of the original with this full SHA-256, trusted by the caller (Face Blur's
    *  covered copy, only for the library's own account): it becomes that clip's current version, as a computer's upload does;
-   *  probe: synchronous ffprobe summary so the saved version is immediately ready for timeline placement */
+   *  probe: synchronous media probe summary so the saved version is immediately ready for timeline placement */
   opts: { finals?: boolean; after?: SaveAfter; importName?: string; blur?: Blur; blurredOf?: string; probe?: ProbeSummary } = {},
 ): Promise<SavedTo | null> {
   const lib =

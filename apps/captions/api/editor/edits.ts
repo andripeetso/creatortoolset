@@ -42,7 +42,7 @@ function coverZoom(src: TimelineSource, tl: Pick<Timeline, "width" | "height">):
   const z = fillZoom(src, tl.width, tl.height);
   return z > 1.001 ? { zoom: Math.ceil(z * 1e4) / 1e4 } : {};
 }
-/** Keeps fade_in and fade_out non-negative and within `len` so ffmpeg filters never receive out-of-range fades. */
+/** Keeps fade_in and fade_out non-negative and within `len` so render filters never receive out-of-range fades. */
 function clampFades(item: Item, len: number): void {
   let fi = item.fade_in && item.fade_in > 0 ? Math.min(item.fade_in, len) : 0;
   let fo = item.fade_out && item.fade_out > 0 ? Math.min(item.fade_out, len) : 0;

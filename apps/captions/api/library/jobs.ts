@@ -197,16 +197,21 @@ export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: str
 }
 
 /** Puts running jobs whose lease ran out back in the queue (or fails them after MAX_ATTEMPTS). Returns how many. */
-export function requeueExpired(db: DatabaseSync, now = Date.now(), table: JobTable = "jobs"): number {
-  return Number(
-    db
-      .prepare(
-        `UPDATE ${table} SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
-           error = CASE WHEN attempts >= ? THEN 'lease expired' ELSE error END, lease_until = NULL
-         WHERE state = 'running' AND lease_until < ?`,
-      )
-      .run(MAX_ATTEMPTS, MAX_ATTEMPTS, now).changes,
-  );
+export function requeueExpired(db: DatabaseSync, now = Date.now(), table: JobTable = "jobs", onFailed?: (row: JobRow) => void): number {
+  const rows = db
+    .prepare(
+      `UPDATE ${table} SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
+         error = CASE WHEN attempts >= ? THEN 'lease expired' ELSE error END, lease_until = NULL
+       WHERE state = 'running' AND lease_until < ?
+       RETURNING *`,
+    )
+    .all(MAX_ATTEMPTS, MAX_ATTEMPTS, now) as unknown as JobRow[];
+  if (onFailed) {
+    for (const row of rows) {
+      if (row.state === "failed") onFailed(row);
+    }
+  }
+  return rows.length;
 }
 
 /**

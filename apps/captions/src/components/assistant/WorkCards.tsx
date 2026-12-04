@@ -6,10 +6,10 @@ import { cn } from "@/lib/utils";
 import { WORK_ICONS } from "./work-icons";
 
 
-/** Extract an edit id from a running edit card (`edit:<id>` or `edit:<id>:...`). */
+/** Extract an edit id from a running edit card (`edit:<id>`, `edit:<id>:...`, or `cut:<id>:...`). */
 function runningEditId(w: AssistantWork): string | null {
   if (w.kind !== "edit" || w.status !== "running") return null;
-  const m = /^edit:([^:]+)/.exec(w.id);
+  const m = /^(?:edit|cut):([^:]+)/.exec(w.id);
   return m?.[1] ?? null;
 }
 
@@ -113,7 +113,7 @@ export function servedWork(messages: AssistantMessage[]): Set<AssistantWork> {
       if (id) served.add(id);
     }
     for (const w of m.work ?? []) {
-      const id = w.kind === "edit" && w.status === "done" ? /^edit:([^:]+)/.exec(w.id)?.[1] : undefined;
+      const id = w.kind === "edit" && w.status === "done" ? /^(?:edit|cut):([^:]+)/.exec(w.id)?.[1] : undefined;
       if (id && served.has(id)) hidden.add(w);
     }
   }

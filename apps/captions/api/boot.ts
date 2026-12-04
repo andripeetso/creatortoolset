@@ -220,7 +220,8 @@ app.use(async (c, next) => {
   // The cap is read from the header alone, never from the body: asking the request for its body starts the node
   // request flowing into a web stream nobody reads, and a route that then streams the request itself (an upload
   // part, a Review reference) stalls after the first socket read (about 64 KB).
-  return Number(c.req.raw.headers.get("content-length")) > MAX_BODY ? c.text("Payload Too Large", 413) : next();
+  const cap = c.req.method === "POST" && /^\/api\/devices\/relay\/editor\/job\/\d+\/cards\/c[1-9]$/.test(c.req.path) ? 60 * 1024 * 1024 : MAX_BODY;
+  return Number(c.req.raw.headers.get("content-length")) > cap ? c.text("Payload Too Large", 413) : next();
 });
 
 const PUBLIC_UUID =

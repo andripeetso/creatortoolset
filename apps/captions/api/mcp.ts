@@ -24,6 +24,7 @@ import type { SessionUser } from "./users";
 import { pluginReplaces, type ServerPlugin } from "./lib/plugin";
 import { offHere } from "./lib/plugin-workspaces";
 import { editorTools, hasStyle } from "./mcp-tools/editor";
+import { editorAgentTools } from "./mcp-tools/editor-agent";
 import { one } from "./mcp-tools/editor-styles";
 import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { finalsTools } from "./mcp-tools/finals";
@@ -97,7 +98,10 @@ that first when it is there. The user's notes on a cut go to editor_feedback in 
 the last version is patched with the editor tools (editor_view first; editor_rebuild only starts over). When a talking-head cut is already made and the
 user only asks to add or change B-roll or animated cards (or updates broll_folder / animation_style), use editor_run from
 broll or cards so V1 stays untouched — never re-run from script or draft unless they ask to recut the speaker takes. For
-targeted trims, cuts, or punch-ins on an existing draft, use editor_cut instead of regenerating the whole cut.
+targeted trims, cuts, punch-ins, B-roll, cards, or sound effects on an existing draft, use editor_patch (and card_make /
+sfx_add) instead of regenerating the whole cut; when combining multiple edits, cards, or SFX in one turn, pass
+render=false to stage each change and call editor_render once at the end. Use editor_history and editor_restore to roll a
+version back to any prior saved revision or filed Review version.
 Editing styles: when the brief names one of the user's styles or clearly is that kind of edit, pass it as
 editor_create's style; when none fits, make one named for the kind of edit ("Hard edit") with editor_style_save first
 and pass that. A style can hold a playbook: what that kind of edit is, its structure, its pace in numbers, its
@@ -406,11 +410,11 @@ const MODULE_HANDLERS = new Map<string, ToolHandler>(MODULES.flatMap((m) => Obje
 const MODULE_STEPS: Record<string, string> = Object.assign({}, ...MODULES.map((m) => m.steps ?? {}));
 const DOCK_ONLY = new Set(MODULE_DEFS.filter((d) => d.dockOnly).map((d) => d.name));
 /**
- * The built-in AI Editor's own tools (mcp-tools/editor.ts). On an install where a plug-in answers /api/editor they
- * would act on that plug-in's routes by accident (its stop is a 404, its delete is not a trash), so they are left out
- * there unless the plug-in serves a tool of the same name.
+ * The built-in AI Editor's own tools (mcp-tools/editor.ts & mcp-tools/editor-agent.ts). On an install where a plug-in
+ * answers /api/editor they would act on that plug-in's routes by accident (its stop is a 404, its delete is not a
+ * trash), so they are left out there unless the plug-in serves a tool of the same name.
  */
-const BUILT_IN_EDITOR = new Set(editorTools.defs.map((d) => d.name));
+const BUILT_IN_EDITOR = new Set([...editorTools.defs, ...editorAgentTools.defs].map((d) => d.name));
 /**
  * The built-in Finals tools (mcp-tools/finals.ts) work on the pieces of the app's own library. In a workspace whose
  * Media Library is a plug-in's (mainSourceFor) the person never sees that library, so the tools would list and change
@@ -1027,11 +1031,12 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}) };
     },
     editor_create: async (a) => {
-      const gate = await libraryGate(user, jobTurn(auth.get("authorization") ?? undefined));
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      const gate = await libraryGate(user, turn);
       if (gate) return { [ACTION_NEEDED]: gate };
       const sources = Array.isArray(a.sources) ? a.sources.map(String) : [];
       if (!sources.length) throw new ToolError("Give sources: the footage's version_id (media_search or media_import_folder).");
-      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "versions", "languages", "moments", "plan", "song"]) };
+      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "versions", "languages", "moments", "plan", "song"]), ...(turn ? { directorPending: true } : {}) };
       if (a.target_s != null) body.targetS = a.target_s;
       if (a.broll_folder) body.brollCollectionId = a.broll_folder;
       // the style by its id or name, as editor_style_use takes it
@@ -1714,10 +1719,10 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * past this account (a link for other people, a pull from Instagram). A tool in none of them (a plug-in's) is labelled
  * as one that can remove, so an AI app asks before it runs.
  */
-const READS = new Set("editor_view editor_takes broll_search editor_look captions_get captions_list chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_search notes_list setup_status skill_read workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
-const REPLACES = new Set("delete_scheduled_task design_update editor_delete editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("report_bug channel_posts editor_patch editor_critique editor_rebuild editor_answer card_make sfx_add find_sound_effects instagram_comments review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs upload_file use_file workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
-const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share"]);
+const READS = new Set("editor_view editor_takes editor_history broll_search editor_look captions_get captions_list chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_search notes_list setup_status skill_read workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
+const REPLACES = new Set("delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
+const ADDS = new Set("report_bug channel_posts editor_critique editor_answer editor_render sfx_add find_sound_effects instagram_comments review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs upload_file use_file workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({
   title: name.replace(/_/g, " ").replace(/^./, (ch) => ch.toUpperCase()),

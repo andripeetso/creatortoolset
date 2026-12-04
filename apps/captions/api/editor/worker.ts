@@ -117,7 +117,7 @@ export function limitWait(e: unknown, now = Date.now()): { seconds: number; line
 /** Runs one queued step, if there is one. Returns false when the queue is empty. */
 export async function tick(now = Date.now()): Promise<boolean> {
   const db = libraryDb();
-  requeueExpired(db, now, T);
+  requeueExpired(db, now, T, moved);
   releaseQuietDevices(db, isOnline, moved);
   // a step that reads video or sound is left to one of the asker's computers while one that can take it is online (work/place.ts)
   const job = claimStep(db, "server", LEASE_S, now, T, undefined, serverMayTake);
