@@ -68,6 +68,11 @@ describe("the dictation group", () => {
     expect(html).not.toContain("Needs");
   });
 
+  it("offers the microphone test only where the Mac app can run it", () => {
+    expect(renderToStaticMarkup(<Dictation mac={state({ dictation: dictation() })} />)).not.toContain("Test microphone");
+    expect(renderToStaticMarkup(<Dictation mac={state({ dictation: dictation({ test: true }) })} />)).toContain("Test microphone");
+  });
+
   it("offers Download for a model not here, its progress while it downloads, and Remove for its own", () => {
     const base = (m: Partial<DictationState["models"][number]>) => dictation({ model: "whisper-base.en", models: [{ ...dictation().models[1], ...m }] });
     const missing = renderToStaticMarkup(<Dictation mac={state({ dictation: base({}) })} />);

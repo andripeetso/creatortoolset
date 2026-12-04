@@ -2,6 +2,7 @@
 // handler (TitleBar.swift) and every message is answered with this app's state as a `mac-this` event. The app keeps
 // all of it (servers, Take work from this server); the page only shows it. Worker buttons are plug-in rows (LaunchAgent.swift).
 import AppKit
+import AVFoundation
 import Foundation
 
 /// The questions the page may ask over the "thisMac" handler (TitleBar.swift); any other is answered as off.
@@ -112,6 +113,13 @@ extension Shell {
         case "limits": UserDefaults.standard.set(arg == "on", forKey: limitsReadingKey)
         case "page": break  // an older page's page:calm|busy: nothing opens by itself
         // dictation:<what>:<value> (Dictation.swift `command`)
+        // dictation:test:1|0 runs Settings' microphone level as `mac-mic-level` events
+        case "dictation" where arg == "test":
+            MicTest.run(parts.count > 2 && parts[2] == "1") { [weak self] level, name in
+                let detail: [String: Any] = ["level": level.map { Double($0) } ?? NSNull(), "name": name ?? NSNull()]
+                guard let data = try? JSONSerialization.data(withJSONObject: detail), let json = String(data: data, encoding: .utf8) else { return }
+                self?.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-mic-level', {detail: \(json)}))")
+            }
         case "dictation": Dictation.shared.command(arg, parts.count > 2 ? parts[2] : "")
         // recorder:<what>:<value> (Settings → Screen Recorder, RecordTypes.swift RecordPrefs)
         case "recorder": RecordPrefs.command(arg, parts.count > 2 ? parts[2] : "")
@@ -389,5 +397,26 @@ final class AiInstall: @unchecked Sendable {
             lock.lock(); running = false; activeId = nil; lock.unlock()
             done(["ok": false, "problem": "Could not start the installer."], {})
         }
+    }
+}
+
+/// Settings → Dictation's microphone test: the microphone dictation would record (Settings' choice while connected, else
+/// the default input) and its level, 0...1, about 20 times a second; a nil level when it cannot start or stops by itself.
+@MainActor enum MicTest {
+    private static let meter = MicMeter()
+    private static var stopper: Task<Void, Never>?
+
+    static func run(_ on: Bool, send: @escaping @MainActor (Float?, String?) -> Void) {
+        stopper?.cancel()
+        stopper = nil
+        meter.stop()
+        guard on else { return }
+        let uid = UserDefaults.standard.string(forKey: InputDevice.micKey) ?? ""
+        guard let device = (uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)) ?? AVCaptureDevice.default(for: .audio),
+              (try? meter.start(device: device, level: { level in Task { @MainActor in send(level, device.localizedName) } })) != nil
+        else { return send(nil, nil) }
+        send(0, device.localizedName)
+        // the microphone is never left open when the page goes away without saying so
+        stopper = Task { try? await Task.sleep(for: .seconds(60)); if !Task.isCancelled { run(false, send: send); send(nil, nil) } }
     }
 }

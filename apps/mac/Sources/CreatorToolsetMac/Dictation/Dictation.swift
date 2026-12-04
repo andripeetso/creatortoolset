@@ -1014,6 +1014,8 @@ final class Dictation: ObservableObject {
             "serverAnswers": serverAnswers() ?? NSNull(),
             // Settings may offer Cancel on a running download (`cancel` below)
             "cancel": true,
+            // Settings may test the microphone (`dictation:test:1|0`, ThisMacBridge.swift MicTest)
+            "test": true,
             "needs": (!prefs.on ? nil
                 : MicrophoneAccess.status != .authorized ? "Microphone"
                 : !AXIsProcessTrusted() ? "Accessibility" : nil) ?? NSNull(),

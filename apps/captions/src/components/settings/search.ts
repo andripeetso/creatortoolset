@@ -53,6 +53,7 @@ const STATIC_ROWS = [
   { section: "dictation", id: "dictation-file", title: "File transcription", description: "Transcribes an audio or video file on this Mac", keywords: ["dictation", "transcribe", "file", "audio", "video", "key", "shortcut", "f15", "mac app"], needs: "mac" },
   { section: "dictation", id: "dictation-sounds", title: "Sound cues", keywords: ["dictation", "sound", "beep", "mac app"], needs: "mac" },
   { section: "dictation", id: "dictation-mic", title: "Microphone", keywords: ["dictation", "mic", "input", "microphone", "mac app"], needs: "mac" },
+  { section: "dictation", id: "dictation-mic-test", title: "Test microphone", description: "Shows the level of what the microphone hears", keywords: ["dictation", "mic", "test", "level", "meter", "input", "microphone", "mac app"], needs: "mac" },
   { section: "general", id: "setup-checklist", title: "Setup checklist", description: "What each tool turned on still needs", keywords: ["setup", "onboarding", "checklist", "missing", "keys", "getting started"] },
   { section: "general", id: "setup-reminders", title: "Setup reminders", description: "The Home card and the chat's list while a tool still needs something", keywords: ["setup", "onboarding", "reminder", "hide", "checklist"] },
   { section: "general", id: "app-version", title: "Version", description: "Which Creator Toolset Mac app this is", keywords: ["version", "update", "release", "about", "mac app"], needs: "mac" },

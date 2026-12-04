@@ -62,6 +62,55 @@ function ServerField({ value, save }: { value: string; save: (v: string) => void
 }
 
 /**
+ * Listens to the microphone dictation would record (ThisMacBridge.swift MicTest) and shows its name and level, so the
+ * right one is picked up. The Mac stops it after a minute; leaving the page stops it at once.
+ */
+function MicTest({ mic }: { mic?: string }) {
+  const [on, setOn] = useState(false);
+  const [heard, setHeard] = useState<{ level: number; name: string } | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    const handle = (e: Event) => {
+      const { level, name } = (e as CustomEvent<{ level: number | null; name: string | null }>).detail ?? {};
+      if (level == null) setOn(false);
+      else setHeard({ level, name: name ?? "" });
+    };
+    window.addEventListener("mac-mic-level", handle);
+    // a new choice of microphone restarts the test on it
+    tell("dictation:test:1");
+    return () => {
+      window.removeEventListener("mac-mic-level", handle);
+      tell("dictation:test:0");
+      setHeard(null);
+    };
+  }, [on, mic]);
+  return (
+    <Row
+      id="dictation-mic-test"
+      title="Test microphone"
+      description={on ? (heard ? `Listening to ${heard.name}` : "Starting…") : "Shows the level of what the microphone hears."}
+      control={
+        <div className="flex items-center gap-3">
+          {on && (
+            <div
+              role="meter"
+              aria-label="Microphone level"
+              aria-valuemin={0}
+              aria-valuemax={1}
+              aria-valuenow={heard?.level ?? 0}
+              className="h-1.5 w-32 overflow-hidden rounded-full bg-muted"
+            >
+              <div className="h-full bg-primary transition-[width] duration-75" style={{ width: `${Math.round((heard?.level ?? 0) * 100)}%` }} />
+            </div>
+          )}
+          <Button size="sm" variant="outline" onClick={() => setOn(!on)}>{on ? "Stop" : "Test"}</Button>
+        </div>
+      }
+    />
+  );
+}
+
+/**
  * Dictation on this Mac (apps/mac Dictation.swift): shown only where the app reports it. The app keeps every value; each
  * change goes to it as `dictation:<what>:<value>` and comes back in its next answer. Every row does one thing: a key's
  * button changes that key, Open opens that window, and the Mac's models are a list of their own under the settings.
@@ -123,6 +172,7 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                   }
                 />
               )}
+              {d.test && <MicTest mic={d.mic} />}
               <Row id="dictation-file" title="File transcription" description="Transcribes an audio or video file on this Mac." control={open("file", "Open file transcription")} />
               <Row
                 id="dictation-sounds"

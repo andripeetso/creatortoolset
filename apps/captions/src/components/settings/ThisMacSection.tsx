@@ -75,6 +75,8 @@ export type DictationState = {
   serverAnswers?: boolean | null;
   /** the app stops a running download on `dictation:cancel:<id>`; missing in older Mac apps */
   cancel?: true;
+  /** the app tests the microphone on `dictation:test:1|0`, answering with `mac-mic-level` events; missing in older Mac apps */
+  test?: true;
   /** the permission still to give, or null */
   needs: "Microphone" | "Accessibility" | null;
 };
