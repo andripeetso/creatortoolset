@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Check, ChevronDown, Layers, ListFilter, Plus, Search } from "lucide-react";
+import { Check, ChevronDown, Layers, Plus, Search } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { isPhoneHub } from "@/lib/mobile";
 import { currentProject, PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
@@ -103,20 +103,30 @@ function WorkspaceItems({ picked, onPick, top }: { picked: string | null; onPick
   );
 }
 
-const iconBtn = "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground";
-
-/** The list's filter: every workspace's chats, or one workspace's. Tinted while one is picked. */
-export function ChatFilterButton({ filter, onFilter }: { filter: string | null; onFilter: (id: string | null) => void }) {
+/** The list's workspace scope: every workspace's chats, or one workspace's (picking one switches the window there too). */
+export function ChatFilterButton({ filter, onFilter, className }: { filter: string | null; onFilter: (id: string | null) => void; className?: string }) {
   const { byId } = useWorkspaceMarks();
   const on = filter ? byId.get(filter) : undefined;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button type="button" className={cn(iconBtn, on && "text-[var(--tint)]")} aria-label={on ? `Chats in ${on.name}` : "Show the chats of one workspace"} title={on ? `Only ${on.name}` : "Filter by workspace"}>
-          <ListFilter className="size-4" />
+        <button
+          type="button"
+          className={cn(
+            "flex h-7 min-w-0 items-center gap-1.5 rounded-md border px-2 text-xs outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent",
+            on ? "border-border bg-background/60 font-medium text-foreground" : "border-border/70 text-muted-foreground hover:text-foreground",
+            className,
+          )}
+          aria-label={on ? `Workspace: ${on.name}` : "Workspace: All workspaces"}
+          title={on ? `Showing ${on.name} — click to switch workspace` : "Showing all workspaces — click to pick a workspace"}
+        >
+          {on ? <WorkspaceBadge ws={on} /> : <Layers className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />}
+          <span className="min-w-0 flex-1 truncate text-left">{on ? on.name : "All workspaces"}</span>
+          <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-64">
+      <DropdownMenuContent align="start" className="w-64">
+        <DropdownMenuLabel className="text-[10px] font-normal tracking-wider text-muted-foreground uppercase">Workspace</DropdownMenuLabel>
         <WorkspaceItems
           picked={filter}
           onPick={onFilter}

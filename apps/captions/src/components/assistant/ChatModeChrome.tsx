@@ -1,6 +1,6 @@
 import { useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { PanelLeft, PanelRight, PanelRightClose, SquarePen, X } from "lucide-react";
-import type { AssistantChat } from "@contracts/assistant";
+import type { AssistantChat, AssistantView } from "@contracts/assistant";
 import { HomeActivity } from "@/components/HomeActivity";
 import { HomeLink } from "@/components/HomeLink";
 import { PlanLimitPill } from "@/components/PlanLimitPill";
@@ -8,7 +8,7 @@ import { UserMenu } from "@/components/UserMenu";
 import { LIST_MAX, LIST_MIN, LIST_W, MIN_CHAT, MIN_PAGE, chatWidthAt, dragChatEdge, useChatMode, washTo, type ChatLayout } from "@/lib/chat-mode";
 import { cn } from "@/lib/utils";
 import type { NewChatDraft } from "./chat-drafts";
-import { ChatList } from "./ChatList";
+import { ChatList, type NewChatOpts } from "./ChatList";
 import { ChatModeButton } from "./ChatModeButton";
 
 const iconBtn = "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40";
@@ -67,6 +67,8 @@ export function ChatsAside({
   onOpenDraft,
   onDiscardDraft,
   onNew,
+  onView,
+  onScopeWorkspace,
   canNew,
   reload,
   onClose,
@@ -78,7 +80,9 @@ export function ChatsAside({
   onOpen: (id: string) => Promise<unknown> | void;
   onOpenDraft?: (id: string) => void;
   onDiscardDraft?: (id: string) => void;
-  onNew: () => Promise<unknown> | void;
+  onNew: (opts?: NewChatOpts) => Promise<unknown> | void;
+  onView?: (view: AssistantView) => void;
+  onScopeWorkspace?: (id: string) => void;
   /** Off while the open chat is still an empty new chat. */
   canNew: boolean;
   reload: () => void;
@@ -126,6 +130,8 @@ export function ChatsAside({
           onOpenDraft={onOpenDraft ? pick(onOpenDraft) : undefined}
           onDiscardDraft={onDiscardDraft}
           onNew={onNew}
+          onView={onView}
+          onScopeWorkspace={onScopeWorkspace}
           reload={reload}
           newButton={<NewChatButton onNew={() => void pick(onNew)()} disabled={!canNew} />}
         />

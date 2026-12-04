@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useAssistant } from "@/lib/assistant";
 import { useAuth } from "@/lib/auth";
 import { useChatMode } from "@/lib/chat-mode";
 import { useWorkspace } from "@/lib/workspace";
@@ -23,6 +24,7 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   vi.unstubAllGlobals();
+  useAssistant.setState({ collapsed: true, notice: null, quote: null });
   useAuth.setState({ me: null });
   useChatMode.setState({ on: false, bare: false, page: true });
   useChatDrafts.getState().reset();
@@ -41,10 +43,14 @@ type ApiOpts = {
   sendFails?: boolean;
   startEmpty?: boolean;
   waitDelete?: () => Promise<void>;
+  extraChats?: Array<{ id: string; title: string; workspace: string }>;
+  initialPath?: string;
 };
 
 function setupApi(opts?: ApiOpts) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
+  const settled = new Set<string>();
+  const deleted = new Set<string>();
   const chatA = {
     id: "chat-a",
     provider: "claude",
@@ -65,17 +71,29 @@ function setupApi(opts?: ApiOpts) {
     : chatA;
   let clearedCount = 0;
 
-  const chatsList = () => [
-    {
-      id: "chat-a",
-      title: "Alpha launch",
-      at: 2,
-      count: 2,
-      last: "Ready to launch.",
-      open: current.id === "chat-a",
-      workspace: "ws-a",
-    },
-  ];
+  const chatsList = () =>
+    [
+      {
+        id: "chat-a",
+        title: "Alpha launch",
+        at: 2,
+        count: 2,
+        last: "Ready to launch.",
+        open: current.id === "chat-a",
+        workspace: "ws-a",
+        ...(settled.has("chat-a") ? { settled: true } : {}),
+      },
+      ...(opts?.extraChats ?? []).map((c, i) => ({
+        id: c.id,
+        title: c.title,
+        at: 10 + i,
+        count: 2,
+        last: "Earlier reply.",
+        open: current.id === c.id,
+        workspace: c.workspace,
+        ...(settled.has(c.id) ? { settled: true } : {}),
+      })),
+    ].filter((c) => !deleted.has(c.id));
 
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -99,6 +117,37 @@ function setupApi(opts?: ApiOpts) {
     if (url === "/api/assistant/past/chat-a/open" && method === "POST") {
       current = chatA;
       return Response.json(current);
+    }
+    if (/^\/api\/assistant\/past\/[^/]+$/.test(url) && method === "DELETE") {
+      const id = url.split("/")[4]!;
+      deleted.add(id);
+      if (current.id === id) {
+        clearedCount++;
+        current = {
+          ...chatA,
+          id: `chat-new-${clearedCount}`,
+          workspace: undefined as unknown as string,
+          messages: [],
+        };
+      }
+      return Response.json(current);
+    }
+    if (/^\/api\/assistant\/chats\/[^/]+\/cleanup$/.test(url) && method === "GET") {
+      return Response.json({ edits: [] });
+    }
+    if (/^\/api\/assistant\/chats\/[^/]+\/settle$/.test(url) && method === "POST") {
+      const id = url.split("/")[4]!;
+      const payload = body as { settled?: boolean };
+      if (payload?.settled) settled.add(id);
+      else settled.delete(id);
+      return Response.json({ ok: true });
+    }
+    if (url === "/api/workshop/workspace" && method === "PATCH") {
+      const payload = body as { currentProjectId?: string | null };
+      return Response.json({
+        currentProjectId: payload?.currentProjectId ?? null,
+        projects: useWorkspace.getState().projects,
+      });
     }
     if (/^\/api\/assistant\/chats\/[^/]+\/turn$/.test(url) && method === "POST") {
       if (opts?.sendFails) return Response.json({ error: "Server busy" }, { status: 500 });
@@ -128,7 +177,8 @@ function RouteSpy({ onPath }: { onPath: (p: string) => void }) {
 async function mountChatMode(opts?: ApiOpts) {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 1400 });
   const api = setupApi(opts);
-  const route = { current: "/" };
+  const initialPath = opts?.initialPath ?? "/";
+  const route = { current: initialPath };
   useWorkspace.setState({
     projects: [
       { id: "ws-a", name: "Studio Alpha", owner: "", audience: "", voice: "", cta: "", notes: "", createdAt: 1, updatedAt: 1 },
@@ -143,7 +193,7 @@ async function mountChatMode(opts?: ApiOpts) {
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => {
     root!.render(
-      <MemoryRouter initialEntries={["/"]}>
+      <MemoryRouter initialEntries={[initialPath]}>
         <RouteSpy onPath={(p) => (route.current = p)} />
         <AssistantDock />
       </MemoryRouter>,
@@ -414,5 +464,145 @@ describe("chat drafts in AssistantDock", () => {
     await act(async () => existingRow.click());
     await flush();
     expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("settling the open chat lands on New chat in the same workspace, keeps the page open, and archives it on the server", async () => {
+    const { calls } = await mountChatMode({
+      extraChats: [{ id: "chat-b", title: "Beta brainstorm", workspace: "ws-b" }],
+      initialPath: "/library",
+    });
+
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-a");
+    expect(useChatMode.getState().bare).toBe(false);
+
+    const settleBtn = document.querySelector<HTMLButtonElement>('button[aria-label=\'Settle "Alpha launch"\']')!;
+    expect(settleBtn).not.toBeNull();
+    await act(async () => settleBtn.click());
+    await flush();
+
+    // Never auto-opens Beta brainstorm or switches to Studio Beta; archives on the server via DELETE /api/assistant
+    expect(calls.some((c) => c.url.includes("/past/chat-b/open"))).toBe(false);
+    expect(calls.some((c) => c.url === "/api/assistant" && c.method === "DELETE")).toBe(true);
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-a");
+    const activeId = useChatDrafts.getState().activeDraftId;
+    const draft = useChatDrafts.getState().drafts.find((d) => d.id === activeId);
+    expect(draft?.workspaceId).toBe("ws-a");
+    expect(draft?.pagePath).toBe("/library");
+    expect(useChatMode.getState().bare).toBe(false);
+    expect(document.body.textContent).toContain("What should we make?");
+
+    // Exiting chat mode drops the empty draft and shows the fresh empty server chat, not the settled chat
+    await act(async () => {
+      useAssistant.setState({ collapsed: false });
+      useChatMode.setState({ on: false });
+    });
+    await flush();
+    expect(document.body.textContent).not.toContain("Launch plan");
+    expect(document.body.textContent).not.toContain("Ready to launch.");
+  });
+
+  it("deleting the open chat lands on New chat in its workspace, keeps the page open, and clears stale view", async () => {
+    const { calls } = await mountChatMode({
+      extraChats: [{ id: "chat-b", title: "Beta brainstorm", workspace: "ws-b" }],
+      initialPath: "/library",
+    });
+
+    const rowBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Alpha launch"]')!;
+    expect(rowBtn).not.toBeNull();
+    await act(async () => {
+      rowBtn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Delete chat"))!;
+    expect(deleteItem).not.toBeUndefined();
+    await act(async () => deleteItem.click());
+    await flush();
+
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Delete")!;
+    expect(confirmBtn).not.toBeUndefined();
+    await act(async () => confirmBtn.click());
+    await flush();
+
+    expect(calls.some((c) => c.url === "/api/assistant/past/chat-a" && c.method === "DELETE")).toBe(true);
+    expect(calls.some((c) => c.url.includes("/past/chat-b/open"))).toBe(false);
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-a");
+    const activeId = useChatDrafts.getState().activeDraftId;
+    const draft = useChatDrafts.getState().drafts.find((d) => d.id === activeId);
+    expect(draft?.workspaceId).toBe("ws-a");
+    expect(draft?.pagePath).toBe("/library");
+    expect(useChatMode.getState().bare).toBe(false);
+    expect(document.body.textContent).toContain("What should we make?");
+
+    // Exiting chat mode does not show the deleted chat
+    await act(async () => {
+      useAssistant.setState({ collapsed: false });
+      useChatMode.setState({ on: false });
+    });
+    await flush();
+    expect(document.body.textContent).not.toContain("Launch plan");
+    expect(document.body.textContent).not.toContain("Ready to launch.");
+  });
+
+  it("discarding an active draft with a page beside it keeps that workspace and page open", async () => {
+    await mountChatMode({ initialPath: "/library" });
+
+    // Start a draft with a page beside it in ws-b
+    await act(async () => {
+      useChatDrafts.getState().startDraft({ workspaceId: "ws-b", pagePath: "/library" });
+      useChatMode.setState({ bare: false, page: true });
+    });
+    await flush();
+    const draftId = useChatDrafts.getState().activeDraftId!;
+    await act(async () => setTextarea(document.querySelector<HTMLTextAreaElement>("textarea")!, "Discard me"));
+    await flush();
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
+
+    const discardBtn = document.querySelector<HTMLButtonElement>('button[aria-label=\'Discard draft "Discard me"\']')!;
+    await act(async () => discardBtn.click());
+    await flush();
+
+    const nextId = useChatDrafts.getState().activeDraftId;
+    expect(nextId).not.toBe(draftId);
+    const nextDraft = useChatDrafts.getState().drafts.find((d) => d.id === nextId);
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
+    expect(nextDraft?.workspaceId).toBe("ws-b");
+    expect(nextDraft?.pagePath).toBe("/library");
+    expect(useChatMode.getState().bare).toBe(false);
+  });
+
+  it("picking a workspace in the sidebar scope pill filters chats, switches the window workspace, and keeps the page beside it", async () => {
+    const { route } = await mountChatMode({
+      extraChats: [{ id: "chat-b", title: "Beta brainstorm", workspace: "ws-b" }],
+      initialPath: "/workshop/sessions/alpha-1",
+    });
+
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-a");
+    const scopeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Workspace: All workspaces"]')!;
+    expect(scopeBtn).not.toBeNull();
+
+    // Radix DropdownMenu opens on pointerdown
+    await act(async () => {
+      scopeBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      scopeBtn.click();
+    });
+    await flush();
+
+    const betaItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Studio Beta"))!;
+    expect(betaItem).not.toBeUndefined();
+    await act(async () => betaItem.click());
+    await flush();
+
+    // Scoped pill updates, sidebar hides ws-a chat, window switches to ws-b on a new draft, and workspace-specific path moves to tool index
+    expect(document.querySelector('button[aria-label="Workspace: Studio Beta"]')).not.toBeNull();
+    expect(document.querySelector('button[aria-label="Alpha launch"]')).toBeNull();
+    expect(document.querySelector('button[aria-label="Beta brainstorm"]')).not.toBeNull();
+    expect(useWorkspace.getState().currentProjectId).toBe("ws-b");
+    const activeId = useChatDrafts.getState().activeDraftId;
+    const draft = useChatDrafts.getState().drafts.find((d) => d.id === activeId);
+    expect(draft?.workspaceId).toBe("ws-b");
+    expect(draft?.pagePath).toBe("/workshop");
+    expect(route.current).toBe("/workshop");
+    expect(useChatMode.getState().bare).toBe(false);
   });
 });

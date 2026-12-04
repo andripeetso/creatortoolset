@@ -47,11 +47,11 @@ import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts
 import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
 import { useThrow } from "./useThrow";
 import { WorkCards, WorkingFor, servedWork } from "./WorkCards";
-import { chatTitle, useChats } from "./ChatList";
+import { chatTitle, useChats, type NewChatOpts } from "./ChatList";
 import { ChatEdge, ChatHeader, ChatsAside } from "./ChatModeChrome";
 import { StartSuggestions, WorkPicker } from "./WorkPicker";
 import { useWorkspace } from "@/lib/workspace";
-import { leftForWorkspace } from "@/lib/page-workspace";
+import { leaveFor, leftForWorkspace } from "@/lib/page-workspace";
 import { chatFilterNow, NewChatWorkspace } from "./Workspaces";
 import { rememberChatPage, useChatPage } from "./useChatPage";
 import { Steps } from "@/components/chat/Steps";
@@ -382,13 +382,16 @@ export function AssistantDock() {
     if (historyDepth.modal.has(window.history.state?.idx ?? 0)) return;
     const was = routeWas.current;
     routeWas.current = route;
-    // the first page seen (the app loaded on it, or on a dialog over it) is no link followed, nor is a page that left
-    // another workspace's thing (lib/page-workspace.ts): a new chat stays without a page
-    if (was === null || was === route || leftForWorkspace(routeState)) return;
+    // the first page seen (the app loaded on it, or on a dialog over it) is no link followed
+    if (was === null || was === route) return;
     const cm = useChatMode.getState();
     if (!cm.on) return;
-    // keep the active draft's picked page in step with navigation beside it
     const curDraftId = useChatDrafts.getState().activeDraftId;
+    if (leftForWorkspace(routeState)) {
+      if (curDraftId && cm.page && !cm.bare) useChatDrafts.getState().updateDraft(curDraftId, { pagePath: route });
+      return;
+    }
+    // keep the active draft's picked page in step with navigation beside it
     if (curDraftId) useChatDrafts.getState().updateDraft(curDraftId, { pagePath: route });
     // a window with no room for the page beside the chats: the page is what was asked for, the assistant floats over it
     if (forcedFull.current) {
@@ -1053,7 +1056,7 @@ export function AssistantDock() {
     if (layout) washTo(layout, null, { also: show });
     else show();
   };
-  const newChat = async () => {
+  const newChat = async (opts?: NewChatOpts) => {
     stopSpeaking();
     setError(null);
     sendWhenUp.current = null;
@@ -1069,10 +1072,11 @@ export function AssistantDock() {
       land(r.data, null, null);
       return;
     }
-    const ws = chatFilterNow() ?? useWorkspace.getState().currentProjectId;
+    const ws = opts?.workspaceId ?? (opts?.keepPage ? useWorkspace.getState().currentProjectId : chatFilterNow() ?? useWorkspace.getState().currentProjectId);
+    const keepPage = !!opts?.keepPage && cm.page && !cm.bare;
     followWorkspace(ws);
-    useChatDrafts.getState().startDraft({ workspaceId: ws, pagePath: null });
-    if (!cm.bare) washTo({ bare: true });
+    useChatDrafts.getState().startDraft({ workspaceId: ws, pagePath: keepPage ? routeRef.current : null });
+    if (!keepPage && !cm.bare) washTo({ bare: true });
   };
   const openChat = async (id: string) => {
     setError(null);
@@ -1111,6 +1115,14 @@ export function AssistantDock() {
       }
     }
   };
+  const syncView = (v: AssistantView) => {
+    openId.current = v.id;
+    setView(v);
+  };
+  const keptPageForSwitch = () => {
+    const cm = useChatMode.getState();
+    return cm.on && cm.page && !cm.bare ? (leaveFor(pathname, search) ?? routeRef.current) : null;
+  };
   const discardDraft = (id: string) => {
     const store = useChatDrafts.getState();
     const found = store.drafts.find((d) => d.id === id);
@@ -1121,9 +1133,9 @@ export function AssistantDock() {
       setError(null);
       sendWhenUp.current = null;
       const cm = useChatMode.getState();
-      const ws = (cm.on ? chatFilterNow() : null) ?? useWorkspace.getState().currentProjectId;
-      store.startDraft({ workspaceId: ws, pagePath: null });
-      if (cm.on && !cm.bare) washTo({ bare: true });
+      const keepPage = cm.on && cm.page && !cm.bare;
+      const ws = found?.workspaceId ?? (cm.on ? chatFilterNow() : null) ?? useWorkspace.getState().currentProjectId;
+      store.startDraft({ workspaceId: ws, pagePath: keepPage ? routeRef.current : null });
     }
   };
   const pickDraftWorkspace = (id: string) => {
@@ -1133,11 +1145,25 @@ export function AssistantDock() {
       const switched = cur?.workspaceId !== id;
       store.updateDraft(store.activeDraftId, {
         workspaceId: id,
-        ...(switched ? { pagePath: null, draft: (d) => ({ ...d, refs: [], clips: [] }) } : {}),
+        ...(switched ? { pagePath: keptPageForSwitch(), draft: (d) => ({ ...d, refs: [], clips: [] }) } : {}),
       });
-      if (switched && useChatMode.getState().on && !useChatMode.getState().bare) washTo({ bare: true });
     }
     if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);
+  };
+  const scopeWorkspace = (id: string) => {
+    setError(null);
+    sendWhenUp.current = null;
+    const store = useChatDrafts.getState();
+    const curDraft = store.activeDraftId ? (store.drafts.find((d) => d.id === store.activeDraftId) ?? null) : null;
+    const openWsNow = curDraft ? curDraft.workspaceId : viewRef.current?.workspace;
+    const nextPage = keptPageForSwitch();
+    if (id !== useWorkspace.getState().currentProjectId) void useWorkspace.getState().select(id);
+    if (openWsNow === id) return;
+    if (curDraft && !hasDraftContent(curDraft)) {
+      store.updateDraft(curDraft.id, { workspaceId: id, pagePath: nextPage });
+    } else {
+      store.startDraft({ workspaceId: id, pagePath: nextPage });
+    }
   };
   const pickDraftWork = (path: string) => {
     const cm = useChatMode.getState();
@@ -1262,8 +1288,8 @@ export function AssistantDock() {
           {dropping === "clips" ? "Drop clips to add them to the message" : dropping === "refs" ? "Drop to tag in the message" : "Drop files or a folder"}
         </div>
       )}
-      {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} layout={layout} />}
-      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} onClose={() => setListOpen(false)} />}
+      {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} layout={layout} />}
+      {chatMode && !layout.list && listOpen && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} onView={syncView} onScopeWorkspace={scopeWorkspace} canNew={canNew} reload={reloadChats} onClose={() => setListOpen(false)} />}
       <div className={cn("flex min-w-0 flex-1 flex-col", !chatMode && "contents")}>
       {chatMode ? (
         <ChatHeader

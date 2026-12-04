@@ -3,16 +3,16 @@ import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { AlarmClock, AlarmClockOff, Check, ChevronDown, CircleAlert, Clock, FolderPlus, Loader2, Pin, PinOff, Search, SquarePen, Trash2, Undo2, X } from "lucide-react";
 import { Link } from "react-router";
-import type { AssistantChat } from "@contracts/assistant";
+import type { AssistantChat, AssistantView } from "@contracts/assistant";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { chatText, deletePast, getChat, pinChat, renameChat, settleChat, snoozeChat, unreadChat } from "@/lib/assistant";
+import { chatText, deletePast, getChat, pinChat, renameChat, settleChat, snoozeChat, startOver, unreadChat } from "@/lib/assistant";
 import { localInput, snoozeChoices, snoozeLeft } from "@/lib/snooze";
 import { onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { cn } from "@/lib/utils";
-import { draftPreview, hasDraftContent, type NewChatDraft } from "./chat-drafts";
+import { draftPreview, hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { DeleteChatDialog } from "./DeleteChatDialog";
 import { WorkingFor } from "./WorkCards";
 import { WORK_ICONS } from "./work-icons";
@@ -103,13 +103,15 @@ const chatLink = (id: string) => `${window.location.origin}/?chat=${id}`;
 
 const rowBtn = "flex items-center rounded-md px-1.5 text-muted-foreground hover:bg-background hover:text-foreground";
 
+export type NewChatOpts = { workspaceId?: string | null; keepPage?: boolean };
+
 /**
  * The chats in chat mode. On a row, under the pointer, the time gives its place to two buttons: the clock puts the
  * chat away until a time (it is back then, or sooner if it asks something or fails), and Settle is done with it, kept
  * (it folds under Settled on every device). ⌘Z takes back a settle, a snooze or an unpin. A right-click has the rest:
  * pin, rename (also a double-click, or F2), mark unread, copy the chat's link, id or whole text, the project's settings, and
- * delete, which asks first. Settling, putting away or deleting the open chat opens the next one. The search box
- * narrows the list as you type: ↓ and ↑ move through it, Enter opens, Escape clears.
+ * delete, which asks first. Settling, putting away or deleting the open chat opens a new chat in its workspace instead
+ * of jumping to another chat. The search box narrows the list as you type: ↓ and ↑ move through it, Enter opens, Escape clears.
  */
 export function ChatList({
   chats,
@@ -119,6 +121,8 @@ export function ChatList({
   onOpenDraft,
   onDiscardDraft,
   onNew,
+  onView,
+  onScopeWorkspace,
   reload,
   newButton,
 }: {
@@ -128,7 +132,9 @@ export function ChatList({
   onOpen: (id: string) => Promise<unknown> | void;
   onOpenDraft?: (id: string) => void;
   onDiscardDraft?: (id: string) => void;
-  onNew: () => Promise<unknown> | void;
+  onNew: (opts?: NewChatOpts) => Promise<unknown> | void;
+  onView?: (view: AssistantView) => void;
+  onScopeWorkspace?: (id: string) => void;
   reload: () => void;
   /** New chat, at the end of the search row. */
   newButton?: ReactNode;
@@ -168,11 +174,13 @@ export function ChatList({
   // not read yet: its room is kept, so what stands under the list is in its place from the first moment
   if (!chats) return <div className="flex-1" />;
 
-  /** The chat to show once `gone` leaves the list: the next one that is neither folded away nor it, else a new chat. */
-  const moveOn = async (gone: AssistantChat) => {
-    if (!gone.open || activeDraftId) return;
-    const next = groups.flatMap((g) => g.chats).find((c) => c.id !== gone.id);
-    await (next ? onOpen(next.id) : onNew());
+  /** Once the open chat leaves the list, stay in its workspace on a new chat and clear it on the server too. */
+  const moveOn = async (gone: AssistantChat, nextView?: AssistantView) => {
+    if (!gone.open) return;
+    if (!activeDraftId) await onNew({ workspaceId: gone.workspace, keepPage: true });
+    const draftAfter = useChatDrafts.getState().activeDraftId;
+    const v = nextView ?? (await startOver().then((r) => (r.ok ? r.data : null)));
+    if (v && useChatDrafts.getState().activeDraftId === draftAfter) onView?.(v);
   };
   /** What a settle takes from a chat besides its place: its pin and its snooze. An undo gives them back, the pin where it was. */
   const giveBack = async (c: AssistantChat) => {
@@ -236,10 +244,9 @@ export function ChatList({
   };
   const remove = (c: AssistantChat) => setDeleting(c);
   const deleteChat = async (c: AssistantChat) => {
-    // the open chat is put among the others first: only those can be deleted
-    await moveOn(c);
     const r = await deletePast(c.id);
     if (!r.ok) throw new Error(r.error);
+    await moveOn(c, r.data);
     reload();
   };
 
@@ -431,43 +438,58 @@ export function ChatList({
         {open && <ul className="mt-1 flex flex-col gap-px">{list.map(row)}</ul>}
       </section>
     );
+  const newWorkspaceLink = (
+    <Link to="/projects?add=1" className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground" aria-label="New workspace" title="New workspace">
+      <FolderPlus className="size-4" />
+    </Link>
+  );
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* one row: the search, the workspace filter, a new workspace, a new chat */}
-      <div className="mx-2 mt-2 mb-1 flex shrink-0 items-center gap-0.5">
-      <label className="mr-1 flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg bg-zinc-500/10 px-2.5 text-muted-foreground focus-within:ring-1 focus-within:ring-[rgb(var(--violet-600))]">
-        <Search className="size-3.5 shrink-0" aria-hidden />
-        <input
-          ref={box}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-              e.preventDefault();
-              setAt((i) => Math.max(0, Math.min(rows.length - 1, i + (e.key === "ArrowDown" ? 1 : -1))));
-            } else if (e.key === "Enter" && rows[Math.max(at, 0)]) {
-              void onOpen(rows[Math.max(at, 0)]!.id);
-              setQuery("");
-            } else if (e.key === "Escape" && query) {
-              e.stopPropagation();
-              setQuery("");
-            }
-          }}
-          placeholder="Search chats"
-          aria-label="Search chats"
-          className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
-        />
-        {query && (
-          <button type="button" onClick={() => (setQuery(""), box.current?.focus())} aria-label="Clear the search" className="rounded p-0.5 hover:text-foreground">
-            <X className="size-3.5" />
-          </button>
-        )}
-      </label>
-      {many && <ChatFilterButton filter={filter} onFilter={setFilter} />}
-      <Link to="/projects?add=1" className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground" aria-label="New workspace" title="New workspace">
-        <FolderPlus className="size-4" />
-      </Link>
-      {newButton}
+      {many && (
+        <div className="mx-2 mt-2 flex shrink-0 items-center gap-1">
+          <ChatFilterButton
+            filter={filter}
+            onFilter={(id) => {
+              setFilter(id);
+              if (id) onScopeWorkspace?.(id);
+            }}
+            className="min-w-0 flex-1"
+          />
+          {newWorkspaceLink}
+        </div>
+      )}
+      {/* the search and a new chat (plus new workspace when there is only one) */}
+      <div className={cn("mx-2 mb-1 flex shrink-0 items-center gap-0.5", many ? "mt-1.5" : "mt-2")}>
+        <label className="mr-1 flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg bg-zinc-500/10 px-2.5 text-muted-foreground focus-within:ring-1 focus-within:ring-[rgb(var(--violet-600))]">
+          <Search className="size-3.5 shrink-0" aria-hidden />
+          <input
+            ref={box}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setAt((i) => Math.max(0, Math.min(rows.length - 1, i + (e.key === "ArrowDown" ? 1 : -1))));
+              } else if (e.key === "Enter" && rows[Math.max(at, 0)]) {
+                void onOpen(rows[Math.max(at, 0)]!.id);
+                setQuery("");
+              } else if (e.key === "Escape" && query) {
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
+            placeholder="Search chats"
+            aria-label="Search chats"
+            className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
+          />
+          {query && (
+            <button type="button" onClick={() => (setQuery(""), box.current?.focus())} aria-label="Clear the search" className="rounded p-0.5 hover:text-foreground">
+              <X className="size-3.5" />
+            </button>
+          )}
+        </label>
+        {!many && newWorkspaceLink}
+        {newButton}
       </div>
       {/* keeps its bar's room at all times: a list that starts to scroll moves nothing; scrolling it never scrolls the page */}
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-scroll overscroll-contain py-2 pr-2 pl-2 bars:pr-0">
