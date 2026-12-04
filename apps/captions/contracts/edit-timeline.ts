@@ -82,8 +82,14 @@ export interface TimelineView {
 /** A clip added to B-roll (V2), music (A2) or sound effects (A3). `in` and `len` are its source's frames (from `src` in
  *  tl.sources); `rec` is the version's timeline frame, as the keys are. */
 export interface ClipAdd { track: string; src: string; in: number; rec: number; len: number }
-/** A new take of a speaker shot: the source frames it is cut from (`in`, `len`); its voice is that take's sound. */
-export interface TakeSwap { src: string; in: number; len: number }
+/** A new take of a speaker shot: the source frames it is cut from (`in`, `len`, or multi-segment `[start, end]` pairs in `cuts`); its voice is that take's sound. */
+export interface TakeSwap {
+  src: string;
+  in: number;
+  len: number;
+  /** Source-frame `[start, end]` pairs for multi-segment takes where internal pauses were cut. */
+  cuts?: [number, number][];
+}
 
 export interface ItemEdit {
   key: string;
@@ -117,7 +123,7 @@ export interface ItemEdit {
   take?: TakeSwap;
 }
 
-const neutral = (e: ItemEdit) => !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.split?.length && !e.copyOf && !e.slip && e.zoom === undefined && !e.grade && !e.crop && !e.gain && !e.off && !e.speed && !e.add && !e.take;
+const neutral = (e: ItemEdit) => !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.split?.length && !e.copyOf && !e.slip && e.zoom === undefined && !e.grade && !e.crop && e.gain === undefined && !e.off && !e.speed && !e.add && !e.take;
 /** Layers an overlay may go to: the same kind, never the talent or its voice. */
 export const layerFor = (from: string, to: string) => to !== from && to[0] === from[0] && /^[VA][2-9]$/.test(to);
 const whole = (v: unknown) => (Number.isInteger(v) && v !== 0 && Math.abs(v as number) <= 100_000 ? (v as number) : undefined);
@@ -134,9 +140,33 @@ const cleanAdd = (v: unknown): ClipAdd | undefined => {
 };
 const cleanTake = (v: unknown): TakeSwap | undefined => {
   const t = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
-  const [src, nums] = [t.src, [t.in, t.len]];
-  if (typeof src !== "string" || !src || !nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
-  return { src: src.slice(0, 100), in: nums[0] as number, len: nums[1] as number };
+  const src = t.src;
+  if (typeof src !== "string" || !src) return undefined;
+  let cuts: [number, number][] | undefined;
+  if (t.cuts !== undefined) {
+    if (!Array.isArray(t.cuts) || t.cuts.length < 1 || t.cuts.length > 30) return undefined;
+    cuts = [];
+    let prevB = 0;
+    for (const p of t.cuts) {
+      if (!Array.isArray(p) || p.length !== 2) return undefined;
+      const [a, b] = p;
+      if (!Number.isInteger(a) || !Number.isInteger(b) || (a as number) < prevB || (a as number) >= (b as number) || (b as number) >= 10_000_000) return undefined;
+      cuts.push([a as number, b as number]);
+      prevB = b as number;
+    }
+  }
+  const nums = t.in === undefined && t.len === undefined && cuts
+    ? [cuts[0]![0], cuts.reduce((n, [a, b]) => n + (b - a), 0)]
+    : [t.in, t.len];
+  if (!nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
+  return { src: src.slice(0, 100), in: nums[0] as number, len: nums[1] as number, ...(cuts ? { cuts } : {}) };
+};
+
+const uniqueNewKey = (out: Map<string, ItemEdit>, track: string, key: string): string => {
+  if (!out.has(key)) return key;
+  let n = 1;
+  while (out.has(`${track}:new${n}`)) n++;
+  return `${track}:new${n}`;
 };
 
 /** A comment's edits as the server keeps them (one per item, nothing on the voice track). */
@@ -152,9 +182,12 @@ export function cleanEdits(v: unknown): ItemEdit[] {
     const x: ItemEdit = { key: e.key, label: typeof e.label === "string" && e.label.trim() ? e.label.trim().slice(0, 120) : e.key };
     if (e.add !== undefined) {
       const a = cleanAdd(e.add);
-      // a sound effect's level (dB) comes with the add: applyEdits puts it on the clip as gainDb
-      const gain = real(e.gain, -30, 30);
-      if (a && e.key.startsWith(`${a.track}:new`)) out.set(x.key, { ...x, add: a, ...(gain ? { gain } : {}) });
+      // a sound effect's level (dB) comes with the add: applyEdits puts it on the clip as gainDb (audio tracks only)
+      const gain = a && a.track[0] === "A" ? real(e.gain, -30, 30) : undefined;
+      if (a && e.key.startsWith(`${a.track}:new`)) {
+        x.key = uniqueNewKey(out, a.track, x.key);
+        out.set(x.key, { ...x, add: a, ...(gain !== undefined ? { gain } : {}) });
+      }
       continue;
     }
     if (e.remove === true) x.remove = true;
@@ -181,7 +214,7 @@ export function cleanEdits(v: unknown): ItemEdit[] {
         if (t !== undefined && sx !== undefined && sy !== undefined) x.crop = { subject: { t, x: sx, y: sy } };
       }
       const gain = e.key[0] === "A" ? real(e.gain, -30, 30) : undefined;
-      if (gain) x.gain = gain;
+      if (gain !== undefined) x.gain = gain;
       if (e.off === true && /^[VA][2-9]:/.test(e.key)) x.off = true;
       const speed = talent ? real(e.speed, 0.5, 2, 100) : undefined;
       if (speed && speed !== 1) x.speed = speed;
@@ -227,6 +260,11 @@ export function mergeEdit(list: ItemEdit[], key: string, label: string, patch: P
 export function stackEdits(lists: ItemEdit[][]): ItemEdit[] {
   const out = new Map<string, ItemEdit>();
   for (const e of lists.flat()) {
+    if (e.add !== undefined) {
+      const key = uniqueNewKey(out, e.add.track, e.key);
+      out.set(key, key === e.key ? { ...e } : { ...e, key });
+      continue;
+    }
     const was = out.get(e.key);
     const split = [...new Set([...(was?.split ?? []), ...(e.split ?? [])])].sort((a, b) => a - b);
     const copyOf = e.copyOf ?? was?.copyOf;
@@ -269,7 +307,7 @@ export function describeEdit(e: ItemEdit, fps: number): string {
     e.zoom !== undefined && `reframed to ${e.zoom.toFixed(2)}×`,
     e.grade && `graded: ${describeGrade(e.grade)}`,
     e.crop && ("x" in e.crop ? `held at ${Math.round(e.crop.x * 100)}% across` : "subject" in e.crop ? "following what was clicked" : e.crop.speaker ? `following Speaker ${e.crop.speaker}` : "following who talks"),
-    e.gain && `${e.gain > 0 ? "+" : ""}${e.gain} dB`,
+    e.gain !== undefined && `${e.gain > 0 ? "+" : ""}${e.gain} dB`,
     e.off && "switched off",
     e.speed && `plays at ${Math.round(e.speed * 100)} % with its voice, what follows moves up`,
     e.take && "a new take, what follows moves by the difference",

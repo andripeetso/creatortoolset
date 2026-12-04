@@ -153,6 +153,8 @@ export function recordVersion(
     proxy?: ProxyAnswer | null;
     /** "no": the add kept the new clip on its computer (db.ts versionUpload); none: null, the library's Upload */
     upload?: "no" | null;
+    /** synchronous ffprobe result when the caller already probed the file (e.g. sfx_add): seeds probe and state='ready' immediately so callers can place the clip right away while the queued probe job still builds waveforms/thumbs/copies */
+    probe?: ProbeSummary;
   },
 ): string {
   const now = Date.now();
@@ -172,10 +174,29 @@ export function recordVersion(
     );
   }
   const { n } = d.prepare("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM asset_versions WHERE asset_id = ?").get(assetId) as { n: number };
+  // When `o.probe` is provided, seed `probe` and `state = 'ready'` immediately so timeline/clip lookups do not 409;
+  // the background `probe` job still runs cleanly (preserving `turn`, filling `quick`, queuing wave/thumb, and markReady is a no-op on `'ready'`).
   d.prepare(
-    `INSERT INTO asset_versions (id, asset_id, n, source_key, source_path, bytes, sha256, mime, state, created_by, created_at, from_path, from_device, origin, modified_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, ?)`,
-  ).run(o.versionId, assetId, n, o.sourceKey, o.sourcePath ?? null, o.size, o.sha256, mimeOf(o.filename), o.by, now, o.fromPath ?? null, o.fromDevice ?? null, o.origin ?? null, o.modifiedAt ?? null);
+    `INSERT INTO asset_versions (id, asset_id, n, source_key, source_path, bytes, sha256, mime, probe, state, created_by, created_at, from_path, from_device, origin, modified_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    o.versionId,
+    assetId,
+    n,
+    o.sourceKey,
+    o.sourcePath ?? null,
+    o.size,
+    o.sha256,
+    mimeOf(o.filename),
+    o.probe ? JSON.stringify(o.probe) : null,
+    o.probe ? "ready" : "processing",
+    o.by,
+    now,
+    o.fromPath ?? null,
+    o.fromDevice ?? null,
+    o.origin ?? null,
+    o.modifiedAt ?? null,
+  );
   if (o.blurredOf) d.prepare("UPDATE asset_versions SET blurred_of = ? WHERE id = ?").run(o.blurredOf, o.versionId);
   d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(o.versionId, assetId);
   fileInCollection(d, o.libraryId, assetId, o.collectionId, o.by);
@@ -260,8 +281,9 @@ export async function saveToLibrary(
    *  waited for a computer lands there (work/tasks/library-save.ts); importName: the chat or edit it came from, whose
    *  Imports/ folder a save on a computer goes into (contracts/storage.ts importTarget); blur: the new clip's answer;
    *  blurredOf: the file is a blurred render of the original with this full SHA-256, trusted by the caller (Face Blur's
-   *  covered copy, only for the library's own account): it becomes that clip's current version, as a computer's upload does */
-  opts: { finals?: boolean; after?: SaveAfter; importName?: string; blur?: Blur; blurredOf?: string } = {},
+   *  covered copy, only for the library's own account): it becomes that clip's current version, as a computer's upload does;
+   *  probe: synchronous ffprobe summary so the saved version is immediately ready for timeline placement */
+  opts: { finals?: boolean; after?: SaveAfter; importName?: string; blur?: Blur; blurredOf?: string; probe?: ProbeSummary } = {},
 ): Promise<SavedTo | null> {
   const lib =
     libraryId ??
@@ -306,7 +328,7 @@ export async function saveToLibrary(
         return { duplicateOf: again };
       }
       const collectionId = sound ? soundFolder(d, lib, sound, username) : undefined;
-      const assetId = recordVersion(d, { libraryId: lib, versionId, sourceKey, filename, size, sha256, by: username, collectionId, blur: opts.blur ?? null, blurredOf: blurredOf ?? null });
+      const assetId = recordVersion(d, { libraryId: lib, versionId, sourceKey, filename, size, sha256, by: username, collectionId, blur: opts.blur ?? null, blurredOf: blurredOf ?? null, ...(opts.probe ? { probe: opts.probe } : {}) });
       // before the probe runs (same commit): the tag is what keeps the worker's AI steps off it
       fileSaved(d, assetId, versionId, username, { footage, sound, sources: from });
       d.exec("COMMIT");

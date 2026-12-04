@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLanguage } from "../../contracts/voice";
-import { BUILT_IN_BUNDLE, EDIT_FEEDBACK_MAX, EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, MAX_MOMENTS, MAX_VERSIONS, MOMENT_SHAPES, PIP_CORNERS, type MomentShape, type PipCorner, type EditIntro, type Edit, type EditBundle, type EditItem, type EditorDefaults, type EditSlot, type Timeline, type EditBrief, type EditVoice, type EditFeedback, type EditFlag, type EditJob, type EditSummary, type Line, type ReviewPreview, type Sentence, type VersionMark, type VersionPlan } from "../../contracts/editor";
+import { BUILT_IN_BUNDLE, EDIT_FEEDBACK_MAX, EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, MAX_MOMENTS, MAX_VERSIONS, MOMENT_SHAPES, PIP_CORNERS, type DraftHistoryEntry, type MomentShape, type PipCorner, type EditIntro, type Edit, type EditBundle, type EditItem, type EditorDefaults, type EditSlot, type Timeline, type EditBrief, type EditVoice, type EditFeedback, type EditFlag, type EditJob, type EditSummary, type Line, type ReviewPreview, type Sentence, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { env } from "../lib/env";
 import { listInstalled, packOn } from "../lib/packs";
 import { pluginEditFlags } from "../lib/plugin";
@@ -77,6 +77,8 @@ export interface EditMeta extends EditBrief {
   trashedAt?: number;
   /** the director's pass was started for this edit (chat.ts directorDue): once per edit */
   directed?: boolean;
+  /** set ONLY when a new edit is created from an in-app chat, never retroactively set on pre-deploy edits in readEdit() */
+  directorPending?: true;
 }
 
 /** The per-edit flags the app has itself: director = the first cut's check against the brief (chat.ts directorDue), on by default. */
@@ -111,17 +113,18 @@ export const saveEdit = (e: EditMeta) => writeJsonAtomic(fileOf(e.id), { ...e, u
 
 /**
  * Adds what the person said to the edit's notes, word for word (cut only at EDIT_FEEDBACK_TEXT_MAX), oldest first. A
- * note it holds already (same words, place, version and author) is not added twice; past EDIT_FEEDBACK_MAX the oldest
+ * note it holds already (same words, place, version, author, and rebuild flag) is not added twice; past EDIT_FEEDBACK_MAX the oldest
  * go. Returns how many were added.
  */
 export async function addFeedback(id: string, notes: EditFeedback[]): Promise<number> {
   const e = readEdit(id);
   if (!e) return 0;
   const had = e.feedback ?? [];
-  const same = (a: EditFeedback, b: EditFeedback) => a.from === b.from && a.text === b.text && a.t === b.t && a.variant === b.variant && a.by === b.by;
+  const same = (a: EditFeedback, b: EditFeedback) =>
+    a.from === b.from && a.text === b.text && a.t === b.t && a.variant === b.variant && a.by === b.by && a.rebuild === b.rebuild;
   const add: EditFeedback[] = [];
   for (const n of notes) {
-    const note = { ...n, text: n.text.slice(0, EDIT_FEEDBACK_TEXT_MAX) };
+    const note: EditFeedback = { ...n, text: n.text.slice(0, EDIT_FEEDBACK_TEXT_MAX) };
     if (note.text.trim() && ![...had, ...add].some((x) => same(x, note))) add.push(note);
   }
   if (add.length) await saveEdit({ ...e, feedback: [...had, ...add].slice(-EDIT_FEEDBACK_MAX) });
@@ -148,13 +151,13 @@ export const queueVersion = (e: EditMeta, actor: string | null = e.createdBy) =>
   enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, analysisStale(e, readStep(e.id, "analysis")) ? "analyze" : "script", actor, true, "edit_jobs");
 
 /**
- * Whose note from chat no script or plan step was given: the author of the newest one sent while the edit was being
- * made, after that run's script had started. Undefined with none, and for an edit whose script never ran with this
- * record (StepFiles.read).
+ * Whose note from chat no script or plan step was given: the author of the newest rebuild-eligible one sent while the
+ * edit was being made, after that run's script had started. Notes saved with `rebuild: false` do not trigger a rogue
+ * rebuild. Undefined with none, and for an edit whose script never ran with this record (StepFiles.read).
  */
 export function unreadNote(id: string): string | undefined {
   const read = readStep(id, "read");
-  return read ? (readEdit(id)?.feedback ?? []).filter((n) => n.from === "chat" && n.at > read.at).at(-1)?.by : undefined;
+  return read ? (readEdit(id)?.feedback ?? []).filter((n) => n.from === "chat" && n.rebuild !== false && n.at > read.at).at(-1)?.by : undefined;
 }
 
 /** The version made last (its draft written most recently): what a note in chat is about, and of `names` the one the list's Open timeline opens. */
@@ -242,6 +245,8 @@ export interface DraftFile {
   notes: string[];
   /** a planned version's cut as the AI made it: 1 awaits the look (and one silent fix if needed) before Review; 2 awaits the final look after that fix (critique.ts) */
   due?: 1 | 2;
+  /** on-demand critique (POST /:id/drafts/:name/critique): runs critiqueStep without re-filing a duplicate Review version */
+  critiqueOnly?: true;
   /** the look at this cut before Review: the shots that don't hold up */
   critique?: Critique;
   /** the look, or the fix after it, could not be made (a usage limit, no AI connected, a failure): the cut went to
@@ -303,11 +308,17 @@ export function handCut(id: string, name: string, d: DraftFile): number | null {
   return revisions.slice(0, 40).find((n) => cutByHand(readRevision(id, name, n))) ?? null;
 }
 
-/** Puts revision `n` back as the version's draft; the cut it replaces is kept as a revision (saveDraft). False: no such revision. */
+/**
+ * Puts any revision `n` (AI-made or hand-made) back as the version's draft; the cut it replaces is kept as a revision
+ * (saveDraft). Transient pipeline flags (`due`, `critiqueOnly`) are stripped so restoring a pre-critique revision does
+ * not silently trigger a critique/self-fix loop. False: no such revision.
+ */
 export async function restoreRevision(id: string, name: string, n: number): Promise<boolean> {
   const d = DRAFT.test(name) && Number.isInteger(n) && n > 0 ? readRevision(id, name, n) : null;
-  if (d) await saveDraft(id, name, d);
-  return !!d;
+  if (!d) return false;
+  const { due: _due, critiqueOnly: _critiqueOnly, ...rest } = d;
+  await saveDraft(id, name, rest);
+  return true;
 }
 
 /** Writes what a step learned about a draft into it, with no new revision: the cut is the same (critique.ts). */
@@ -320,6 +331,7 @@ export const markDraft = (id: string, name: string, d: DraftFile) => writeJsonAt
 export interface FiledCut {
   variant: string;
   timeline: Timeline;
+  notes?: string[];
 }
 const filedPath = (id: string, assetId: string, n: number) => path.join(editDir(id), "filed", `${assetId}.${n}.json`);
 const FILED_ASSET = /^[\w-]{1,64}$/;
@@ -336,6 +348,101 @@ export function readFiled(id: string, assetId: string, n: number): FiledCut | nu
   } catch {
     return null;
   }
+}
+
+const FILED_FILE = /^([\w-]{1,64})\.(\d+)\.json$/;
+
+/** Timeline duration in seconds (rounded to 0.01 s) across all enabled items on all tracks. */
+function timelineDurationS(tl: Timeline | undefined): number {
+  if (!tl?.fps || tl.fps <= 0 || !tl.tracks) return 0;
+  let end = 0;
+  for (const track of Object.values(tl.tracks)) {
+    for (const it of track?.items ?? []) {
+      if (it.enabled !== false && it.rec + it.len > end) end = it.rec + it.len;
+    }
+  }
+  return Math.round((end / tl.fps) * 100) / 100;
+}
+
+/**
+ * Lists all restorable historical points for `variant`: archived draft revisions (`drafts/<variant>.r<k>.json`)
+ * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), sorted newest first (`b.at - a.at`).
+ */
+export function listDraftHistory(id: string, variant: string): DraftHistoryEntry[] {
+  if (!DRAFT.test(variant)) return [];
+  const entries: DraftHistoryEntry[] = [];
+
+  const draftsDir = path.join(editDir(id), "drafts");
+  const revRe = new RegExp(`^${variant}\\.r(\\d+)\\.json$`);
+  try {
+    for (const f of readdirSync(draftsDir)) {
+      const m = revRe.exec(f);
+      if (!m) continue;
+      const rev = Number(m[1]);
+      if (!Number.isInteger(rev) || rev < 1) continue;
+      const filePath = path.join(draftsDir, f);
+      try {
+        const at = Math.round(statSync(filePath).mtimeMs);
+        const d = JSON.parse(readFileSync(filePath, "utf8")) as DraftFile;
+        entries.push({
+          kind: "revision",
+          rev,
+          at,
+          durationS: timelineDurationS(d.timeline),
+          notes: Array.isArray(d.notes) ? d.notes : [],
+          handCut: cutByHand(d),
+        });
+      } catch {
+        /* skip unreadable or mid-write revision */
+      }
+    }
+  } catch {
+    /* no drafts directory yet */
+  }
+
+  const filedDir = path.join(editDir(id), "filed");
+  try {
+    for (const f of readdirSync(filedDir)) {
+      const m = FILED_FILE.exec(f);
+      if (!m) continue;
+      const assetId = m[1]!;
+      const n = Number(m[2]);
+      if (!Number.isInteger(n) || n < 1) continue;
+      const filePath = path.join(filedDir, f);
+      try {
+        const at = Math.round(statSync(filePath).mtimeMs);
+        const filed = JSON.parse(readFileSync(filePath, "utf8")) as FiledCut;
+        if (filed.variant !== variant) continue;
+        entries.push({
+          kind: "review",
+          assetId,
+          reviewVersion: n,
+          at,
+          durationS: timelineDurationS(filed.timeline),
+          notes: Array.isArray(filed.notes) ? filed.notes : [],
+        });
+      } catch {
+        /* skip unreadable filed snapshot */
+      }
+    }
+  } catch {
+    /* no filed directory yet */
+  }
+
+  return entries.sort((a, b) => b.at - a.at || (b.rev ?? 0) - (a.rev ?? 0) || (b.reviewVersion ?? 0) - (a.reviewVersion ?? 0));
+}
+
+/**
+ * Restores a Review-filed timeline (`filed/<assetId>.<n>.json`) as the current draft for `variant`.
+ * Saves via `saveDraft`, which archives the current draft as a new `.r<k>.json` revision so the restore is undoable.
+ * Returns `false` if the filed version does not exist or belongs to a different variant.
+ */
+export async function restoreFiledVersion(id: string, variant: string, assetId: string, n: number): Promise<boolean> {
+  if (!DRAFT.test(variant)) return false;
+  const filed = readFiled(id, assetId, n);
+  if (!filed || filed.variant !== variant) return false;
+  await saveDraft(id, variant, { timeline: filed.timeline, notes: [`Restored from Review version ${n}`] });
+  return true;
 }
 
 /** The Review version whose cut is exactly `tl`; null when the draft changed since, or was never filed. */

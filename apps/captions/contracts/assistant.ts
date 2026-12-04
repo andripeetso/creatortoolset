@@ -45,6 +45,8 @@ export interface AssistantMessage {
   limit?: { until?: number; resume?: true };
   /** A user message the app sent for them: work the chat started failed, and the chat answers that by itself (api/assistant.ts wake). */
   woke?: true;
+  /** A server-initiated prompt turn (e.g. revisePrompt, directorPass): not typed by the human, so the UI can render it cleanly. */
+  internal?: true;
   /** A reply that ended: how long it worked (ms), shown as "Worked for 1m 12s". */
   took?: number;
   /** What the reply did on the way, one line per tool it used ("Looking through Review"), shown as it works. */

@@ -286,7 +286,7 @@ export interface LineTakes {
 export interface EditorChatView {
   /** the assistant chat (none yet: the first message makes it) */
   chat?: string;
-  messages: { id: string; role: "user" | "assistant"; text: string; at: number; steps?: string[]; error?: boolean; edit?: string }[];
+  messages: { id: string; role: "user" | "assistant"; text: string; at: number; steps?: string[]; error?: boolean; edit?: string; internal?: true }[];
   /** the reply being written now: `claimed` once it has started working */
   turn: { at: number; claimed: boolean; steps: string[] } | null;
 }
@@ -612,6 +612,18 @@ export interface Draft {
   renders?: Renders;
 }
 
+/** One restorable point in a draft's history: a saved revision on disk or a filed Review version. */
+export interface DraftHistoryEntry {
+  kind: "revision" | "review";
+  rev?: number;
+  assetId?: string;
+  reviewVersion?: number;
+  at: number;
+  durationS: number;
+  notes: string[];
+  handCut?: boolean;
+}
+
 /**
  * What a server's renders draw of a timeline: the highest `edj_version`, and per track the clip and track fields of the
  * editor's (src/lib/nle/model.ts names: zoom, gain_db, fade_in, enabled, hidden, mute…). A track not listed isn't drawn.
@@ -686,6 +698,11 @@ export interface EditFeedback {
   text: string;
   /** who said it: their username */
   by: string;
+  /**
+   * When `false`, marks patch-mode chat notes that are kept for context/memory
+   * but must NOT trigger a full `script` rebuild in `worker.ts:queueNext`.
+   */
+  rebuild?: false;
 }
 /** Notes one edit keeps, and the characters of each. */
 export const EDIT_FEEDBACK_MAX = 60;
