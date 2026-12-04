@@ -271,9 +271,16 @@ export const editorAgentTools: ToolModule = {
       const sources: string[] = [];
       const waiting: string[] = [];
       const titles: string[] = [];
+      const left: string[] = [];
+      // each sound is a generation (seconds to minutes): none is started after 30 s, so the call ends under the MCP limit; the rest are asked again
+      const started = Date.now();
       for (const raw of sounds) {
         const s = obj(raw);
         if (typeof s.at !== "number" || typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError("Each sound needs at (seconds on the cut) and prompt.");
+        if (Date.now() - started > 30_000) {
+          left.push(s.prompt.trim());
+          continue;
+        }
         const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", { prompt: s.prompt.trim(), ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}) });
         // a sound that waits for a computer is saved once it is back: the cut goes on without it
         if (sfx.waiting) {
@@ -291,9 +298,10 @@ export const editorAgentTools: ToolModule = {
         if (!sources.includes(id)) sources.push(id);
         titles.push(String(sfx.title ?? s.prompt));
       }
-      if (!edits.length) return { waiting, note: "No sound was added: each one waits for a computer to save it. Say so to the person." };
+      const late = left.length ? { not_started: left, not_started_note: "These sounds were not made in this call: call sfx_add again with them (the ones made are reused)." } : {};
+      if (!edits.length) return { waiting, ...late, note: "No sound was added: each one waits for a computer to save it, or was not started in time. Say so to the person." };
       const out = await patch(ctx, path, e, draft, edits, sources);
-      return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}) };
+      return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}), ...late };
     },
 
     editor_look: async (a, ctx) => {

@@ -346,7 +346,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     }
   }
   // clips added by hand go on last, over what they land on (placeCards' cutaway rule: what is under them is cut or split)
-  for (const e of edits) if (e.add) lay(e.add.track as TrackId, { src: e.add.src, in: e.add.in, len: recFrames(e.add.len, sfps(e.add.src), tl.fps), rec: e.add.rec });
+  for (const e of edits) if (e.add) lay(e.add.track as TrackId, { src: e.add.src, in: e.add.in, len: recFrames(e.add.len, sfps(e.add.src), tl.fps), rec: e.add.rec, ...(e.gain ? { gainDb: e.gain } : {}) });
   // then onto the new timeline: shorter by the frames taken out under it, longer by the frames gained, as far as its clip goes
   for (const t of TRACKS) {
     for (const o of laid[t]) {

@@ -355,6 +355,13 @@ describe("clips added and takes swapped by hand", () => {
     expect(out.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10 }]);
   });
 
+  it("a sound effect's level (gain, dB) goes onto its added clip", () => {
+    const t = three();
+    t.sources.M = { versionId: "M", name: "Whoosh", fps: 30, tc: 0, dur: 900, w: 0, h: 0 };
+    const out = make(t, { key: "A3:new1", label: "Whoosh", add: { track: "A3", src: "M", in: 0, rec: 10, len: 30 }, gain: -12 });
+    expect(out.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10, gainDb: -12 }]);
+  });
+
   it("trims or removes the B-roll under an added clip, as the card placement does", () => {
     // R is at 40..80 with its clip from frame 0: a new clip over 50..80 keeps 40..50 of it
     expect(at(applyEdits(three(), [addRoll(50, 30)]), "V2")).toEqual([[40, 10, 0], [50, 30, 0]]);

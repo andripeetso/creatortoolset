@@ -152,7 +152,9 @@ export function cleanEdits(v: unknown): ItemEdit[] {
     const x: ItemEdit = { key: e.key, label: typeof e.label === "string" && e.label.trim() ? e.label.trim().slice(0, 120) : e.key };
     if (e.add !== undefined) {
       const a = cleanAdd(e.add);
-      if (a && e.key.startsWith(`${a.track}:new`)) out.set(x.key, { ...x, add: a });
+      // a sound effect's level (dB) comes with the add: applyEdits puts it on the clip as gainDb
+      const gain = real(e.gain, -30, 30);
+      if (a && e.key.startsWith(`${a.track}:new`)) out.set(x.key, { ...x, add: a, ...(gain ? { gain } : {}) });
       continue;
     }
     if (e.remove === true) x.remove = true;
