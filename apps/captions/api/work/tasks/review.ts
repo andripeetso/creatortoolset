@@ -194,7 +194,12 @@ taskKind<FrameInput, null>(REVIEW_FRAME, {
     }
     return undefined;
   },
-  canRunOnServer: (t) => Boolean(t.input.src) || (serverKind() === "mac" && (!t.input.device || isThisMachine(t.input.device))),
+  canRunOnServer: (t) =>
+    Boolean(t.input.src) ||
+    (serverKind() === "mac" &&
+      (t.input.device
+        ? isThisMachine(t.input.device)
+        : !t.input.paths?.src || Boolean(authorizedLocalPath(t.input.paths.src, t.actor, { requireExists: true })))),
   can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
   async run(input, ctx) {
     const src = await ctx.file("src");

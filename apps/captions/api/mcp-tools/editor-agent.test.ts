@@ -445,4 +445,33 @@ describe("the sound effects, the cut's card, the new clips", () => {
       cutEditsOf([{ key: "V1:0", take: { src: "ver_cam2", cuts: [[75, 95], [30, 60]] } }], items),
     ).toThrow(/take can't be used/);
   });
+
+  it("cutEditsOf accepts V1 WindowCrop payloads and rejects invalid crop payloads, and editor_update supports render: false staging", async () => {
+    const items = [
+      { key: "V1:0", track: "V1", rec: 0, len: 300, label: "Hello" },
+      { key: "V2:10", track: "V2", rec: 10, len: 60, label: "Overlay" },
+    ];
+    expect(cutEditsOf([{ key: "V1:0", crop: { x: 0.35 } }], items)).toEqual([{ key: "V1:0", label: "Hello", crop: { x: 0.35 } }]);
+    expect(cutEditsOf([{ key: "V1:0", crop: { speaker: 1 } }], items)).toEqual([{ key: "V1:0", label: "Hello", crop: { speaker: 1 } }]);
+    expect(cutEditsOf([{ key: "V1:0", crop: { subject: { t: 1.5, x: 0.4, y: 0.5 } } }], items)).toEqual([
+      { key: "V1:0", label: "Hello", crop: { subject: { t: 1.5, x: 0.4, y: 0.5 } } },
+    ]);
+    expect(() => cutEditsOf([{ key: "V2:10", crop: { x: 0.5 } }], items)).toThrow(/crop can't be used/);
+    expect(() => cutEditsOf([{ key: "V1:0", crop: { x: 2 } }], items)).toThrow(/crop can't be used/);
+    expect(() => cutEditsOf([{ key: "V1:0", crop: { speaker: -1 } }], items)).toThrow(/crop can't be used/);
+
+    const { ctx, calls } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") {
+        return { id: EDIT, name: "Tiny", drafts: ["v1"] };
+      }
+      if (path === `/api/editor/${EDIT}` && method === "PATCH") {
+        return { id: EDIT, name: "Tiny", brief: (body as Args).brief, drafts: ["v1"] };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const staged = (await handler("editor_update")({ edit: EDIT, brief: "New brief", render: false }, ctx)) as Record<string, unknown>;
+    expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}`, method: "PATCH", body: { brief: "New brief", render: false } });
+    expect(staged).toMatchObject({ staged: true });
+    expect(editorTools.work?.("editor_update", { render: false }, staged) ?? null).toBeNull();
+  });
 });

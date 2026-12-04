@@ -578,6 +578,7 @@ export async function fixTalkingCut(
           item.src = rep.versionId;
           item.in = start;
           item.len = Math.max(1, maxLen);
+          clampFades(item, item.len);
           const z = coverZoom(rep, tl);
           if (z.zoom) item.zoom = z.zoom;
           else delete item.zoom;

@@ -20,7 +20,7 @@ const linkOf = (ctx: ToolContext, e: Args) => `${ctx.origin}/editor/${String(e.i
 const edit = { type: "string", description: "the edit's id" };
 
 /** What an edit on the timeline may hold, as the tool names it (copy_of is the route's copyOf). */
-const CUT_FIELDS = ["key", "label", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of", "add", "take", "gain", "zoom", "pan", "tilt", "off"];
+const CUT_FIELDS = ["key", "label", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of", "add", "take", "gain", "zoom", "pan", "tilt", "crop", "off"];
 /** How the edits are written. It rides in the timeline's answer, so a turn that cuts nothing carries none of it. */
 const HOW_TO_CUT = [
   "Each clip has key (<track>:<the frame it starts at>), at (that start as a time), frames (its length), label (its first words, or its file's name) and more ([frames of its footage before its start, after its end]: how far head and tail can make it longer). V1 is the speaker, A1 the speaker's voice, V2 the B-roll.",
@@ -95,13 +95,14 @@ export function cutEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
     if (x.track != null) given.track = x.track;
     if (Array.isArray(x.split) ? x.split.length : x.split != null) given.split = Array.isArray(x.split) ? [...new Set(x.split as number[])].sort((p, q) => p - q) : x.split;
     if (x.copy_of != null) given.copyOf = String(x.copy_of);
-    // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB), V1 zoom/pan/tilt, overlay off
+    // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB), V1 zoom/pan/tilt/crop, overlay off
     if (x.add != null) given.add = x.add;
     if (x.take != null) given.take = x.take;
     if (x.gain != null && (x.add == null || x.gain !== 0)) given.gain = x.gain;
     if (x.zoom != null) given.zoom = x.zoom;
     if (x.pan != null) given.pan = x.pan;
     if (x.tilt != null) given.tilt = x.tilt;
+    if (x.crop != null) given.crop = x.crop;
     if (x.off != null && x.off !== false) given.off = x.off;
     const kept = cleanEdits([{ ...given, key, label }])[0] as (ItemEdit & Args) | undefined;
     const lost = Object.keys(given).filter((k) => !sameValue(k, given[k], kept?.[k]));
@@ -122,7 +123,7 @@ export const editorTools: ToolModule = {
     {
       name: "editor_update",
       description:
-        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts) and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
+        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts unless render is false), render (set false to stage steps/animation_style without starting a render yet, then call editor_render once all changes are staged), and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
       inputSchema: {
         type: "object",
         properties: {
@@ -137,6 +138,7 @@ export const editorTools: ToolModule = {
           intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] },
           flags: { type: "object", additionalProperties: { type: "boolean" } },
           steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
+          render: { type: "boolean" },
           add_sources: { type: "array", items: str },
         },
         required: ["edit"],
@@ -249,6 +251,8 @@ export const editorTools: ToolModule = {
         }
         body.steps = normalized;
       }
+      const staged = a.render === false;
+      if (staged) body.render = false;
       const e = await ctx.json(path, "PATCH", body);
       // what the route kept, not what was sent: it clamps versions and leaves out an empty name or a wrong type
       const animOf = (o: Args) => (o.animation === null ? null : (o.animation ?? (o.style as Args | undefined)?.animation ?? null));
@@ -267,11 +271,12 @@ export const editorTools: ToolModule = {
               ? "broll"
               : "";
       const readWithout = !cut && from === "analyze" && jobsOf(e).some((j) => j.kind === "analyze" && j.state !== "queued");
-      const postQueued = changed.includes("steps") && !from && jobsOf(e).some((j) => j.kind === "post" && going(j));
-      const cardsQueued = changed.includes("animation_style") && !from && !postQueued && jobsOf(e).some((j) => j.kind === "cards" && going(j));
+      const postQueued = !staged && changed.includes("steps") && !from && jobsOf(e).some((j) => (j.kind === "post" || j.kind === "cards") && going(j));
+      const cardsQueued = !staged && changed.includes("animation_style") && !from && !postQueued && jobsOf(e).some((j) => j.kind === "cards" && going(j));
       return {
         ...pick(e, ["id", "name"]),
         changed,
+        ...(staged && changed.length ? { staged: true } : {}),
         ...(sent.includes("versions") ? { versions: e.versions } : {}),
         ...(sent.includes("target_s") ? { target_s: e.targetS } : {}),
         ...(sent.includes("broll_folder") ? { broll_folder: e.brollCollectionId ?? "none" } : {}),
@@ -280,22 +285,24 @@ export const editorTools: ToolModule = {
         ...(sent.includes("steps") ? { steps: e.steps } : {}),
         ...(!changed.length
           ? { note: "Nothing changed: it was so already, or the value could not be used (a name can't be empty)." }
-          : cut && from
-            ? {
-                note:
-                  from === "broll"
-                    ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact."
-                    : from === "script" && (changed.includes("broll_folder") || changed.includes("animation_style"))
-                      ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the existing V1 speaker cut intact; only use editor_run from script if you want to recut V1 from scratch."
-                      : `The drafts are as they were: editor_run from ${from} cuts them again with this.`,
-              }
-            : postQueued
-              ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
-              : cardsQueued
-                ? { note: "Animated cards are queued for the existing drafts and will update Review once finished." }
-                : readWithout
-                  ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
-                  : {}),
+          : staged && cut && !from && (changed.includes("steps") || changed.includes("animation_style"))
+            ? { note: "Staged without rendering yet. Stage any remaining edits/cards/SFX, then call editor_render once." }
+            : cut && from
+              ? {
+                  note:
+                    from === "broll"
+                      ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the speaker cut intact."
+                      : from === "script" && (changed.includes("broll_folder") || changed.includes("animation_style"))
+                        ? "The drafts are as they were: editor_run from broll updates B-roll (and cards) while keeping the existing V1 speaker cut intact; only use editor_run from script if you want to recut V1 from scratch."
+                        : `The drafts are as they were: editor_run from ${from} cuts them again with this.`,
+                }
+              : postQueued
+                ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
+                : cardsQueued
+                  ? { note: "Animated cards are queued for the existing drafts and will update Review once finished." }
+                  : readWithout
+                    ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
+                    : {}),
         link: linkOf(ctx, e),
       };
     },

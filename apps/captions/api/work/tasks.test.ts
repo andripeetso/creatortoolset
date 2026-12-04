@@ -182,4 +182,18 @@ describe("an input's file on this computer", () => {
     expect(localInput({}, "src")).toBeUndefined();
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it("cold-start paired Mac polling /relay/wait with work: 1 is woken for queued tasks before its first work/claim", async () => {
+    writeServerWork({ on: false });
+    const { deviceOf, setDeviceWork } = await import("../lib/devices");
+    const { notePoll } = await import("./poll-state");
+    const cold = pairDevice("cold-user", "Cold Mac");
+    setDeviceWork(cold.device.id, { v: WORK_V, steps: [] });
+    await startTask("test-upper", "cold-1", "cold-user", null, { word: "wake" });
+    // Before polling /relay/wait with work: 1, empty-steps device is not woken
+    expect(await workWaits(deviceOf(cold.device.id)!)).toBe(false);
+    // Once it polls /relay/wait with work: 1, cold-start Mac is recognized and woken
+    notePoll(cold.device.id);
+    expect(await workWaits(deviceOf(cold.device.id)!)).toBe(true);
+  });
 });

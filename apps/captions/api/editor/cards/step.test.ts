@@ -1403,6 +1403,8 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
       sound: false,
     };
     tl.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 120 }];
+    mkdirSync(path.dirname(cardFile(id, "v1", "c1")!), { recursive: true });
+    writeFileSync(cardFile(id, "v1", "c1")!, "card-mp4");
 
     await syncCardsAfterCut(id, "v1", tl, { dropUndrawn: true, reattachFromTimeline: true });
     const restored = readCards(id, "v1")!;
@@ -1422,5 +1424,63 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
         anchor: anchorOf(tl, 4),
       },
     ]);
+  });
+
+  it("resetCardsForReplan keeps staged undrawn at cards, cardsStep on a filed variant does not stamp due: 1, and stop clears critiqueOnly", async () => {
+    const id = await newEdit();
+    settle(id);
+    const tl = timeline();
+    await saveDraft(id, "v1", { timeline: tl, notes: [], critiqueOnly: true });
+
+    // POST /stop clears stranded critiqueOnly so subsequent file jobs actually file in Review
+    const stopRes = await call("maker", "POST", `/api/editor/${id}/stop`);
+    expect(stopRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.critiqueOnly).toBeUndefined();
+
+    // resetCardsForReplan keeps both drawn AND staged undrawn at cards
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      drawn: ["c2"],
+      liked: [],
+      done: false,
+      width: 360,
+      height: 640,
+      fps: 30,
+      cards: [
+        { id: "c1", first: 0, last: 0, text: "Line card", seconds: 2 },
+        { id: "c2", text: "Drawn range", seconds: 2, at: { from: 1, to: 3 } },
+        { id: "c3", text: "Staged range", seconds: 2, at: { from: 4, to: 6 } },
+      ],
+    });
+    const replanned = await resetCardsForReplan(id, "v1", readCards(id, "v1")!);
+    expect(replanned.cards?.map((c) => c.id)).toEqual(["c2", "c3"]);
+    expect(replanned.drawn).toEqual(["c2"]);
+
+    // Placing cards on an already-filed variant does not stamp unsolicited due: 1
+    const { saveStep } = await import("../store");
+    await saveStep(id, "review", { v1: { assetId: "rev-filed", n: 1 } });
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      drawn: ["c2"],
+      liked: [],
+      done: true,
+      go: true,
+      width: 360,
+      height: 640,
+      fps: 30,
+      cards: [{ id: "c2", text: "Drawn range", seconds: 2, at: { from: 1, to: 3 } }],
+    });
+    const c2Path = cardFile(id, "v1", "c2")!;
+    mkdirSync(path.dirname(c2Path), { recursive: true });
+    execFileSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=black:s=360x640:d=2:r=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", c2Path], { stdio: "ignore" });
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+    expect(readDraft(id, "v1")?.due).toBeUndefined();
   });
 });

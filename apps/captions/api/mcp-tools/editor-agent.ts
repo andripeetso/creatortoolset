@@ -659,7 +659,7 @@ export const editorAgentTools: ToolModule = {
       if (!step) throw new ToolError("Give step: a post-processing step's id, as editor_view lists them.");
       if (typeof a.use !== "boolean") throw new ToolError("Give use: true to turn the step on, false to turn it off.");
       await ctx.json(`/api/edit-steps/${encodeURIComponent(step)}`, "PUT", { use: a.use });
-      return { step, use: a.use, note: a.use ? "New edits use it. Drafts already cut keep their steps: editor_update steps runs post-processing on them again." : "New edits leave it out." };
+      return { step, use: a.use, note: a.use ? "New edits use it. Drafts already cut keep their steps: editor_update steps runs post-processing on them again (pass render: false if staging alongside cards/SFX/patch, then call editor_render)." : "New edits leave it out." };
     },
   },
   steps: {

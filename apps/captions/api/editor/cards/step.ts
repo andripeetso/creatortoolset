@@ -336,9 +336,10 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     const laid = placeCards(draft.timeline, clips);
     left.push(...laid.notes);
     placed = laid.timeline.tracks.V2.items.filter((i) => i.src.startsWith("card-")).map((i) => i.src.slice("card-".length));
-    // a new cut the AI made: looked at again before Review (critique.ts), an earlier look's verdict gone with the old cut
+    // preserve draft.due (or stamp due: 1 on a pre-Review cut) without triggering unsolicited critique on already-filed variants
+    const due = draft.due ?? (readStep(editId, "review")?.[variant] ? undefined : 1);
     const ai = `${AI_NOTE} (cards)`;
-    await saveDraft(editId, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], due: 1 });
+    await saveDraft(editId, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], ...(due ? { due } : {}) });
   }
   if (left.join("\n") !== (st.left ?? []).join("\n") || (placed ?? []).join(",") !== (st.placed ?? []).join(",")) {
     await saveCards(editId, variant, { ...st, left, ...(placed !== undefined ? { placed } : {}) });
@@ -349,8 +350,8 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
  * Syncs `CardsState` after a timeline edit (`POST /cut`, `PUT /timeline`, `POST /sent-back`) or restore (`POST /restore`):
  * updates each `at` card's `at` & `anchor` to match `afterTl`, removes cards whose V2 clip was explicitly deleted on `afterTl`
  * (leaving `.mp4` files intact for rollback), when `opts.dropUndrawn` is true drops abandoned undrawn staged cards, and
- * when `opts.reattachFromTimeline` is true re-attaches any V2 `card-c<n>` clip missing from `CardsState` (even if `CardsState`
- * is null) so restored cards stay visible, keep their IDs, and survive future `placeCards` runs.
+ * when `opts.reattachFromTimeline` is true re-attaches any V2 `card-c<n>` clip whose `.mp4` still exists on disk
+ * (even if `CardsState` is null) so restored cards stay visible, keep their IDs, and survive future `placeCards` runs.
  */
 export async function syncCardsAfterCut(
   editId: string,
@@ -387,13 +388,15 @@ export async function syncCardsAfterCut(
     if (c.at) {
       const nextAt = placeAt(afterTl, c.at, c.anchor);
       const nextAnchor = anchorOf(afterTl, nextAt.from) ?? c.anchor;
-      nextCards.push({ ...c, at: nextAt, ...(nextAnchor ? { anchor: nextAnchor } : {}) });
+      const isUndrawn = !st!.drawn.includes(c.id);
+      const nextSeconds = isUndrawn ? Math.round(Math.max(0, nextAt.to - nextAt.from) * 1000) / 1000 : c.seconds;
+      nextCards.push({ ...c, ...(isUndrawn && nextSeconds > 0 ? { seconds: nextSeconds } : {}), at: nextAt, ...(nextAnchor ? { anchor: nextAnchor } : {}) });
     } else {
       nextCards.push(c);
     }
   }
   const nextDrawn = (st?.drawn ?? []).filter((id) => !removed.has(id));
-  const nextKept = st?.kept?.filter((id) => !removed.has(id));
+  const nextKept = st?.kept ? st.kept.filter((id) => !removed.has(id)) : undefined;
   const nextLiked = (st?.liked ?? []).filter((id) => !removed.has(id));
   let nextPlaced = st?.placed?.filter((id) => !removed.has(id));
 
@@ -406,7 +409,7 @@ export async function syncCardsAfterCut(
       const cid = m[1]!;
       const src = afterTl.sources[item.src];
       const file = cardFile(editId, variant, cid);
-      if (!src?.file && !(file && existsSync(file))) continue;
+      if (!file || !existsSync(file)) continue;
       if (!seen.has(cid)) {
         seen.add(cid);
         reattached++;
@@ -421,6 +424,7 @@ export async function syncCardsAfterCut(
           ...(anchor ? { anchor } : {}),
         });
         if (!nextDrawn.includes(cid)) nextDrawn.push(cid);
+        if (nextKept && !nextKept.includes(cid)) nextKept.push(cid);
         nextPlaced = nextPlaced ? [...nextPlaced] : [...placedSet].filter((id) => !removed.has(id));
         if (!nextPlaced.includes(cid)) nextPlaced.push(cid);
       } else if (nextDrawn.includes(cid) && nextPlaced && !nextPlaced.includes(cid)) {
@@ -445,28 +449,32 @@ export async function syncCardsAfterCut(
     height: h,
     fps: Math.min(afterTl.fps, MAX_FPS),
   };
+  const allDrawn = nextCards.every((c) => nextDrawn.includes(c.id));
+  const resolvedKept = opts?.reattachFromTimeline && reattached > 0 && base.draws === 0 && !nextKept ? [...nextDrawn] : nextKept;
   await saveCards(editId, variant, {
     ...base,
+    ...(opts?.dropUndrawn && allDrawn ? { done: true } : {}),
     width: base.width ?? w,
     height: base.height ?? h,
     fps: base.fps ?? Math.min(afterTl.fps, MAX_FPS),
     cards: nextCards,
     drawn: nextDrawn,
-    ...(nextKept !== undefined ? { kept: nextKept } : {}),
+    ...(resolvedKept !== undefined ? { kept: resolvedKept } : {}),
     liked: nextLiked,
     ...(nextPlaced !== undefined ? { placed: nextPlaced } : {}),
   });
 }
 
-/** Resets line-based cards for re-planning while keeping drawn `at` cards, their clips, and frame dimensions intact. */
+/** Resets line-based cards for re-planning while keeping `at` cards (drawn and staged undrawn), their clips, and frame dimensions intact. */
 export async function resetCardsForReplan(
   editId: string,
   variant: string,
   st: CardsState,
   opts: { style?: string; sheetNote?: string; sheetNotes?: number; notes?: number; notesKey?: string } = {},
 ): Promise<CardsState> {
-  const keepAt = (st.cards ?? []).filter((c) => c.at && st.drawn.includes(c.id));
+  const keepAt = (st.cards ?? []).filter((c) => c.at);
   const keepIds = keepAt.map((c) => c.id);
+  const keepDrawn = keepIds.filter((id) => st.drawn.includes(id));
   for (const c of st.cards ?? []) {
     if (keepIds.includes(c.id)) continue;
     for (const s of [undefined, ...STILLS]) await rm(cardFile(editId, variant, c.id, s)!, { force: true });
@@ -477,14 +485,14 @@ export async function resetCardsForReplan(
     calls: 0,
     draws: 0,
     cards: keepAt,
-    kept: keepIds,
-    drawn: keepIds,
+    kept: keepDrawn,
+    drawn: keepDrawn,
     ...(st.placed
-      ? { placed: st.placed.filter((cid) => keepIds.includes(cid)) }
+      ? { placed: st.placed.filter((cid) => keepDrawn.includes(cid)) }
       : st.done
-        ? { placed: keepIds }
+        ? { placed: keepDrawn }
         : {}),
-    liked: st.liked.filter((id) => keepIds.includes(id)),
+    liked: st.liked.filter((id) => keepDrawn.includes(id)),
     ...(st.width !== undefined ? { width: st.width } : {}),
     ...(st.height !== undefined ? { height: st.height } : {}),
     ...(st.fps !== undefined ? { fps: st.fps } : {}),
@@ -534,7 +542,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     if (draft && Object.values(draft.timeline?.sources ?? {}).some((s) => s.file)) {
       const laid = placeCards(draft.timeline, []);
       const ai = `${AI_NOTE} (cards)`;
-      await saveDraft(edit.id, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], due: 1 });
+      await saveDraft(edit.id, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], ...(draft.due ? { due: draft.due } : {}) });
       await clearCards(edit.id, variant);
     }
     return;

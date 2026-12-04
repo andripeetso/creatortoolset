@@ -99,7 +99,7 @@ the last version is patched with the editor tools (editor_view first; editor_reb
 user only asks to add or change B-roll or animated cards (or updates broll_folder / animation_style), use editor_run from
 broll or cards so V1 stays untouched — never re-run from script or draft unless they ask to recut the speaker takes. For
 targeted trims, cuts, punch-ins, B-roll, cards, or sound effects on an existing draft, use editor_patch (and card_make /
-sfx_add) instead of regenerating the whole cut; when combining multiple edits, cards, or SFX in one turn, pass
+sfx_add) instead of regenerating the whole cut; when combining multiple edits, cards, SFX, or post steps (editor_update) in one turn, pass
 render=false to stage each change and call editor_render once at the end. Use editor_history and editor_restore to roll a
 version back to any prior saved revision or filed Review version.
 Editing styles: when the brief names one of the user's styles or clearly is that kind of edit, pass it as

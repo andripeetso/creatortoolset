@@ -388,6 +388,20 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     await fileInReview(edit, variant, d.timeline, saidOf(kept), job.actor);
     enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "file", job.actor, true, "edit_jobs");
   };
+  const clearCritiqueOnlyIfSet = async () => {
+    if (!critiqueOnly) return;
+    const cur = readDraft(edit.id, variant);
+    if (cur?.critiqueOnly) {
+      const { critiqueOnly: _co, ...rest } = cur;
+      await markDraft(edit.id, variant, rest);
+    }
+    const prev = previewFile(edit.id, variant);
+    const rev = readStep(edit.id, "review")?.[variant];
+    const filed = rev ? sourcePath(rev.assetId, rev.n) : null;
+    if (filed && existsSync(filed) && path.resolve(filed) !== path.resolve(prev)) {
+      rmSync(prev, { force: true });
+    }
+  };
   // on-demand critique: save verdict on the draft (clearing critiqueOnly, preserving due if present) without filing a duplicate Review version
   const finish = critiqueOnly
     ? async (c: Critique | undefined, skipped?: string) => {
@@ -424,6 +438,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   try {
     cut = saved ? await plannedCut(saved.plan, d) : talkingCut(d.timeline, words);
   } catch (e) {
+    if (signal.aborted) {
+      await clearCritiqueOnlyIfSet();
+      return;
+    }
     const why = await cant(e);
     if (why) return finish(d.critique, why);
     throw e;
@@ -433,7 +451,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (!signal.aborted) console.warn("[editor] render checks:", e.message);
     return [];
   });
-  if (signal.aborted) return;
+  if (signal.aborted) {
+    await clearCritiqueOnlyIfSet();
+    return;
+  }
   const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round }, found, cut.shots, cut.fps) : c);
   // looked at already in this round by a try that stopped after it: not asked again (except on-demand critiqueOnly)
   let c = !critiqueOnly && d.critique?.round === round ? d.critique : undefined;
@@ -441,11 +462,18 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     try {
       c = await look(edit, job.actor!, variant, cut, round, signal, videoFile);
     } catch (e) {
+      if (signal.aborted) {
+        await clearCritiqueOnlyIfSet();
+        return;
+      }
       const why = await cant(e);
       if (why) return finish(checked(undefined), why);
       throw e;
     }
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      await clearCritiqueOnlyIfSet();
+      return;
+    }
     if (!critiqueOnly) await markDraft(edit.id, variant, { ...d, critique: c });
   }
   const verdict = checked(c);
@@ -478,6 +506,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (fixed) {
       const { critique: _c, unchecked: _u, ...cleanDraft } = looked;
       await saveDraft(edit.id, variant, { ...cleanDraft, timeline: fixed.timeline, notes: fixed.notes, due: 2 });
+      const { syncCardsAfterCut } = await import("./cards/step");
+      await syncCardsAfterCut(edit.id, variant, fixed.timeline);
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "post", job.actor, true, "edit_jobs");
       return;
     }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, readdir, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -7,7 +7,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Hono, type Context } from "hono";
 import type { Device } from "../../contracts/providers";
-import { WORK_V, type TaskPackage } from "../../contracts/work";
+import { WORK_MIN, WORK_V, type TaskPackage } from "../../contracts/work";
 import { offOf } from "../lib/balance";
 import { deviceForToken, isOnline, listDevices, touchDevice } from "../lib/devices";
 import { env, serverKind } from "../lib/env";
@@ -18,6 +18,7 @@ import { MAX_ATTEMPTS, WAITS_FOR_COMPUTER } from "../library/jobs";
 import type { WorkerOptions } from "./computer";
 import { machineDisks } from "./disks";
 import { mayRunHere } from "./may-run";
+import { polls } from "./poll-state";
 import { takeTurn, TURN_LINE } from "./turn";
 import { serverWeight, serverWorks } from "./server-work";
 
@@ -127,13 +128,19 @@ export const taskOf = (id: number): TaskRow | undefined => rowOf(db().prepare("S
 export const taskFor = (kind: string, ref: string): TaskRow | undefined =>
   rowOf(db().prepare("SELECT * FROM computer_tasks WHERE kind = ? AND ref = ?").get(kind, ref) as Raw | undefined);
 
-const works = (d: Device, kind: string): boolean => !!d.work?.tasks?.includes(kind) && !d.work.libraryOnly;
+/** A paired computer actively polling `/relay/wait` with `work: 1` that has not claimed a task yet (`work.tasks` still unset). */
+export const startsForTask = (d: Pick<Device, "id" | "work">, now = Date.now()): boolean =>
+  (d.work?.v ?? 0) >= WORK_MIN && !d.work?.libraryOnly && d.work?.at === undefined && d.work?.tasks === undefined && polls(d, now);
+
+/** Whether computer `d` can take task `kind` now (already claimed with `kind`, or polling ready to start its worker). */
+export const canTakeTask = (d: Pick<Device, "id" | "work">, kind: string, now = Date.now()): boolean =>
+  !d.work?.libraryOnly && (!!d.work?.tasks?.includes(kind) || startsForTask(d, now));
 
 /** The asker's online computers that may take task `t` now. */
 function takers(t: TaskRow): Device[] {
   const def = kinds.get(t.kind);
   const off = offOf(t.actor);
-  return listDevices((d) => d.owner === t.actor && isOnline(d.id) && !off.has(d.id) && works(d, t.kind) && (def?.can?.(d, t) ?? true));
+  return listDevices((d) => d.owner === t.actor && isOnline(d.id) && !off.has(d.id) && canTakeTask(d, t.kind) && (def?.can?.(d, t) ?? true));
 }
 
 /** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here, except tasks that write to a named computer's folder (`onComputer`) or cannot run on this server (`canRunOnServer`). */
@@ -342,8 +349,9 @@ export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
 
 /** Whether a task waits that computer `d` would be handed now: its device runner's long poll starts the worker. */
 export function tasksWait(d: Device, now = Date.now()): boolean {
-  const mine = d.work?.tasks?.filter((k) => kinds.has(k)) ?? [];
-  if (!mine.length || d.work?.libraryOnly || offOf(d.owner).has(d.id)) return false;
+  if (d.work?.libraryOnly || offOf(d.owner).has(d.id)) return false;
+  const mine = startsForTask(d, now) ? [...kinds.keys()] : (d.work?.tasks?.filter((k) => kinds.has(k)) ?? []);
+  if (!mine.length) return false;
   for (const t of queuedTasks(`run_after <= ? AND actor = ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, d.owner, ...mine])) if (kinds.get(t.kind)!.can?.(d, t) ?? true) return true;
   return false;
 }
@@ -620,15 +628,13 @@ function insideAnyRoot(resolved: string, real: string | undefined, roots: string
   return false;
 }
 
+/** Rejects any symlink along `resolved` (leaf or ancestor directory), allowing macOS's `/private` system prefix. */
+const noSymlinkEscape = (resolved: string, real: string): boolean =>
+  real === resolved || (process.platform === "darwin" && real === `/private${resolved}`);
+
 function isRegisteredLibraryPath(resolved: string, real: string | undefined, actor: string): boolean {
   if (!actor) return false;
-  if (real !== undefined) {
-    try {
-      if (lstatSync(resolved).isSymbolicLink()) return false;
-    } catch {
-      return false;
-    }
-  }
+  if (real !== undefined && !noSymlinkEscape(resolved, real)) return false;
   try {
     const ws = homeOf(actor);
     const row = libraryDb()
@@ -711,14 +717,7 @@ export function localInput(
   const diskRoots = machineDisks().map((d) => d.path);
   if (localRoots !== undefined || localAllowed !== undefined) {
     const exact = localAllowed?.[name];
-    let exactOk = false;
-    if (typeof exact === "string" && path.isAbsolute(exact) && resolved === path.resolve(exact)) {
-      try {
-        exactOk = !lstatSync(resolved).isSymbolicLink();
-      } catch {
-        exactOk = false;
-      }
-    }
+    const exactOk = typeof exact === "string" && path.isAbsolute(exact) && resolved === path.resolve(exact) && noSymlinkEscape(resolved, real);
     const rootOk = insideAnyRoot(resolved, real, [...(localRoots ?? []), ...dataMediaRoots, ...diskRoots]);
     return exactOk || rootOk ? here : undefined;
   }

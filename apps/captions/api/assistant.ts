@@ -638,6 +638,7 @@ export function noteWork(username: string, turn: string, card: NonNullable<Assis
   const work = (m.work ??= []);
   const had = work.find((w) => w.id === card.id);
   // this reply has just read work that ended while it was being written: it says so itself, so the waiting line is dropped
+  let pendingChanged = false;
   const prev = later.get(turn);
   if (prev) {
     const waiting = prev.filter((x) => !cardOf(card.id, x.idStart));
@@ -657,16 +658,22 @@ export function noteWork(username: string, turn: string, card: NonNullable<Assis
               : chat.pendingResume.endsWith(`\n\n${prevInMem}`)
                 ? chat.pendingResume.slice(0, -(prevInMem.length + 2))
                 : chat.pendingResume;
-          const next = [persisted, remInMem].filter(Boolean).join("\n\n");
-          chat.pendingResume = next || undefined;
+          const next = [persisted, remInMem].filter(Boolean).join("\n\n") || undefined;
+          if (next !== chat.pendingResume) {
+            chat.pendingResume = next;
+            pendingChanged = true;
+          }
         }
-        if (dropped.some((x) => x.wake) && !waiting.some((x) => x.wake)) chat.pendingWake = undefined;
+        if (dropped.some((x) => x.wake) && !waiting.some((x) => x.wake) && chat.pendingWake) {
+          chat.pendingWake = undefined;
+          pendingChanged = true;
+        }
       }
     }
   }
   if (had) Object.assign(had, { status: card.status, detail: card.detail, ...(resume ? { resume } : {}) });
   else if (!onlyUpdate && work.length < 20) work.push(resume ? { ...card, resume } : card);
-  else return;
+  else if (!pendingChanged) return;
   saveSoon(username, turn);
 }
 
@@ -736,7 +743,7 @@ onActionDone((username, done, goOn) => {
 /** The chat goes on by itself: `ask` as the user's next message, its reply started by pump like any turn sent. Call pump after saving. */
 function carryOn(conv: Conv, list: AssistantMessage[], ask: Pick<AssistantMessage, "text" | "woke">, go: Resume): void {
   const t = Date.now();
-  const asked: AssistantMessage = { id: randomUUID(), role: "user", at: t, ...ask };
+  const asked: AssistantMessage = { id: randomUUID(), role: "user", at: t, internal: true, ...ask };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: t + 1, status: "thinking" };
   list.push(asked, reply);
   (conv.held ??= {})[reply.id] = { ask: asked.id, files: [], pasted: [], ...go, at: t };
@@ -1414,7 +1421,7 @@ function chatList(username: string): AssistantChat[] {
   const all: Chat[] = [{ id: conv.id!, ...kept(conv), messages: conv.messages }, ...(conv.past ?? [])];
   return all
     .map((c) => {
-      const line = ([...c.messages].reverse().find((m) => m.text.trim())?.text ?? "").replace(/\s+/g, " ").trim();
+      const line = ([...c.messages].reverse().find((m) => !m.internal && !m.woke && m.text.trim())?.text ?? "").replace(/\s+/g, " ").trim();
       const isWorking = working(c);
       const since = isWorking ? workingSince(c) : undefined;
       return {
@@ -2331,7 +2338,7 @@ export function saidInChat(username: string, turn: string): Array<{ id: string; 
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn && m.status === "thinking"));
   if (!list || unattended(username, turn)) return null;
   const sent = list.filter((m) => m.status !== "thinking");
-  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !m.internal && !sent[i - 1]?.choices?.includes(m.text);
+  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !m.internal && !m.woke && !sent[i - 1]?.choices?.includes(m.text);
   return sent.map((m, i) => (typed(m, i) ? { id: m.id, text: m.text, at: m.at } : null)).slice(-HISTORY).filter((m) => !!m).reverse();
 }
 /**
@@ -2360,7 +2367,7 @@ export function pastedInChat(username: string, turn: string): string[] | null {
   const sent = list.filter((m) => m.status !== "thinking");
   const i = sent.findIndex((m) => m.id === kept?.ask);
   const asked = sent[i];
-  if (!kept || !asked || asked.role !== "user" || asked.task || asked.internal || sent[i - 1]?.choices?.includes(asked.text)) return [];
+  if (!kept || !asked || asked.role !== "user" || asked.task || asked.internal || asked.woke || sent[i - 1]?.choices?.includes(asked.text)) return [];
   return kept.texts;
 }
 
@@ -2373,7 +2380,7 @@ export function picturesInChat(username: string, turn: string): Array<{ id: stri
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn && m.status === "thinking"));
   if (!list || unattended(username, turn)) return null;
   return list
-    .filter((m) => m.role === "user" && !m.task && !m.internal)
+    .filter((m) => m.role === "user" && !m.task && !m.internal && !m.woke)
     .flatMap((m) => m.images ?? [])
     .flatMap((im) => {
       const found = imageFile(username, im.id);

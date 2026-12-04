@@ -65,7 +65,7 @@ vi.mock("../library/transcribe", () => ({
 vi.mock("./script", () => ({ macAway: () => null }));
 
 const { draftView } = await import("./edits");
-const { applyCommentEdits, parseAnswers, planRevision, reviseImages, reviseStep, reviseText, zonesOf } = await import("./revise");
+const { applyCommentEdits, openComments, parseAnswers, planRevision, reviseImages, reviseStep, reviseText, zonesOf } = await import("./revise");
 const { directorDue, directorPass, revisePrompt } = await import("./chat");
 
 /** Three 30-frame shots of one take at 30 fps, each with its voice, and a B-roll clip over the second. */
@@ -310,5 +310,21 @@ describe("revise from Review comments", () => {
     expect(w.savedEdits).toHaveLength(1);
     expect(w.edit).toMatchObject({ directed: true });
     expect(w.edit).not.toHaveProperty("directorPending");
+  });
+
+  it("openComments keeps drawing-only, ref-only, and reply-carrying comments while dropping empty ones", async () => {
+    const tl = cut();
+    w.timeline = tl;
+    w.comments = [
+      { id: "c-draw", version: 2, t: 1.0, text: "", drawing: [{ points: [[0, 0], [1, 1]] }], author: "Tiny", createdAt: 1 },
+      { id: "c-ref", version: 2, t: 1.5, text: "", refs: [{ id: "r1", name: "ref.png", kind: "image" }], author: "Tiny", createdAt: 2 },
+      { id: "c-parent", version: 2, t: 2.0, text: "", author: "Tiny", createdAt: 3 },
+      { id: "r-child", version: 2, parentId: "c-parent", text: "trim this bit", author: "Tiny", createdAt: 4 },
+      { id: "c-empty", version: 2, t: 2.5, text: "   ", author: "Tiny", createdAt: 5 },
+    ];
+    const res = await openComments("e1", "v1", tl);
+    expect(typeof res).toBe("object");
+    if (typeof res === "string") throw new Error(res);
+    expect(res.open.map((c) => c.id)).toEqual(["c-draw", "c-ref", "c-parent"]);
   });
 });

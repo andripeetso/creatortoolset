@@ -335,5 +335,28 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
 
     const edView = chatView("rita", "ed-img-1");
     expect(edView.messages[0]).toMatchObject({ role: "user", internal: true });
+
+    // Automated resume (carryOn) marks asked as internal: true, and chatList skips internal/woke prompts for snippets
+    const { saidInChat } = await import("./assistant");
+    const t = await sent(cookie, "Real user prompt");
+    await work(t.token, "tiny_resume", "int1");
+    await finish(t.id, "Started.");
+    expect(workEnded("rita", "edit:int1", { status: "done" })).toBe(true);
+    const resumed = await claim();
+    const afterResume = await viewOf(cookie);
+    const autoAsk = afterResume.messages.at(-2)!;
+    expect(autoAsk).toMatchObject({ role: "user", woke: true, internal: true });
+    const replyId = afterResume.messages.at(-1)!.id;
+    const said = (saidInChat("rita", replyId) ?? []).map((m) => m.text);
+    expect(said).not.toContain(RESUME_TEXT);
+    expect(said).toContain("Real user prompt");
+    await finish(resumed.id, "Checked.");
+
+    // Sidebar chatList should not show internal/woke prompts as the chat preview snippet
+    const listRes = await app.request("/api/assistant/chats", { headers: { cookie } });
+    expect(listRes.status).toBe(200);
+    const list = (await listRes.json()) as { chats: Array<{ id: string; preview?: string }> };
+    const imgChat = list.chats.find((c) => c.id === chatId);
+    expect(imgChat?.preview ?? "").not.toContain("Revise this cut from Review comments.");
   });
 });

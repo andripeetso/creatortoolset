@@ -283,9 +283,37 @@ describe("REVIEW_FRAME multi-Mac server routing", () => {
       expect(placeTask({ kind: REVIEW_FRAME, actor, workspace: null, input: { src: "", at: 1 } })).toBe("server");
       // Clip hosted on server (src non-empty): MAY run on this Mac server regardless of device
       expect(placeTask({ kind: REVIEW_FRAME, actor, workspace: null, input: { src: "/tmp/hosted.mp4", device: otherMac.device.id, at: 1 } })).toBe("server");
+      // Clip with remote paths.src that does NOT exist on This Mac and no device: routes to computer
+      expect(placeTask({ kind: REVIEW_FRAME, actor, workspace: null, input: { src: "", paths: { src: "/Volumes/OtherMac/Shoots/clip.mov" }, at: 1 } })).toBe("computer");
+      // Clip with authorized local paths.src that DOES exist on This Mac and no device: MAY run on This Mac server
+      const localDir = path.join(root, "this-mac-footage");
+      mkdirSync(localDir, { recursive: true });
+      const localSrc = path.join(localDir, "this-mac-local.mp4");
+      writeFileSync(localSrc, "local-bytes");
+      writeStorage(actor, { folders: [{ id: "local", name: "Local", role: "footage", origin: { host: thisMac.device.id, path: localDir } }] });
+      expect(placeTask({ kind: REVIEW_FRAME, actor, workspace: null, input: { src: "", paths: { src: localSrc }, at: 1 } })).toBe("server");
     } finally {
       delete process.env.CT_LOCAL;
     }
+  });
+
+  it("blocks ancestor-directory symlink escapes in both authorizedLocalPath and localInput", () => {
+    const actor = "ancestor-symlink";
+    const dev = pairDevice(actor, "Actor Mac");
+    const allowedDir = path.join(root, "allowed-ancestor");
+    const outsideDir = path.join(root, "outside-ancestor");
+    mkdirSync(allowedDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideClip = path.join(outsideDir, "secret.mp4");
+    writeFileSync(outsideClip, "secret-video");
+    const dirLink = path.join(allowedDir, "sublink");
+    symlinkSync(outsideDir, dirLink);
+    const escapedPath = path.join(dirLink, "secret.mp4");
+    writeStorage(actor, { folders: [{ id: "f1", name: "Allowed", role: "footage", origin: { host: dev.device.id, path: allowedDir } }] });
+
+    expect(authorizedLocalPath(escapedPath, actor, { requireExists: true })).toBeUndefined();
+    expect(localInput({ paths: { src: escapedPath } }, "src", actor, [allowedDir])).toBeUndefined();
+    expect(localInput({ paths: { src: escapedPath } }, "src", actor, [], { src: escapedPath })).toBeUndefined();
   });
 });
 

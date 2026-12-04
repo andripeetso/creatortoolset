@@ -22,7 +22,7 @@ import type { Device } from "../../contracts/providers";
 import { passesDone } from "./passes";
 import { editLeaves, markStart } from "./preview";
 import { draining } from "../server-update";
-import { editRole, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
+import { draftNames, editRole, markDraft, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
 
 export type { StepContext } from "./engine";
 
@@ -60,6 +60,13 @@ const fail = (db: DatabaseSync, job: JobRow, why: string) => {
 export function stopEdit(editId: string): void {
   libraryDb().prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')`).run(editId);
   for (const r of running.values()) if (r.edit === editId) r.ctl.abort();
+  for (const name of draftNames(editId)) {
+    const d = readDraft(editId, name);
+    if (d?.critiqueOnly) {
+      const { critiqueOnly: _co, ...rest } = d;
+      void markDraft(editId, name, rest).catch(() => {});
+    }
+  }
   editStopped(editId);
 }
 

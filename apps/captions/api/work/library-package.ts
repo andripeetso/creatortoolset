@@ -94,17 +94,12 @@ export const takesLibrary = (d: Pick<Device, "work">): boolean =>
 /** The kinds added after the first library jobs: only a computer that names them in its claim (work/library.ts LIBRARY_HERE) gets one. */
 export const LATER_KINDS = ["probe", "thumb", "describe"];
 
-export const POLL_FRESH_MS = 120_000;
-// ponytail: in memory; a restart forgets it, and the boot grace in G3 covers the first POLL_FRESH_MS
-export const polled = new Map<string, number>();
-export const notePoll = (id: string, now = Date.now()): void => {
-  polled.set(id, now);
-};
+export { POLL_FRESH_MS, notePoll, polled, polls } from "./poll-state";
+import { polls } from "./poll-state";
 export const called = new Map<string, number>();
 export const noteRunnerCall = (id: string, now = Date.now()): void => {
   called.set(id, now);
 };
-export const polls = (d: Pick<Device, "id">, now = Date.now()): boolean => now - (polled.get(d.id) ?? -Infinity) < POLL_FRESH_MS;
 const isOldAppVersion = (v?: string): boolean => /^\d+\.\d+\.\d+/.test(v ?? "") && !macAtLeast(v, MAC_WORK_SINCE);
 export const oldApp = (d: Pick<Device, "id" | "version">, _now = Date.now()): boolean => isOnline(d.id) && isOldAppVersion(d.version);
 export const relayBusy = (d: Pick<Device, "id" | "version">, now = Date.now()): boolean =>

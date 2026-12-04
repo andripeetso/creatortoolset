@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLocalSource, isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import type { Device } from "../../contracts/providers";
 import { offOf } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
@@ -252,6 +253,7 @@ function resolveMacTarget(
   edit: EditMeta | null,
   taskKindName: string,
   authorizePath: (rawPath: string, owner: string) => string | undefined,
+  canTake: (d: Pick<Device, "id" | "work">, kind: string) => boolean,
 ): SourceTarget | undefined {
   const still = isStillSource(s);
   if (s && isLocalSource(s)) {
@@ -276,7 +278,7 @@ function resolveMacTarget(
   const folders = foldersOf(actor);
   const off = offOf(actor);
   const on = listDevices(
-    (d) => d.owner === actor && isOnline(d.id) && !off.has(d.id) && !d.work?.libraryOnly && !!d.work?.tasks?.includes(taskKindName),
+    (d) => d.owner === actor && isOnline(d.id) && !off.has(d.id) && canTake(d, taskKindName),
   )
     .map((d) => ({ d, at: fileFor(row, d.id, folders, isThisMachine) }))
     .flatMap((x) => (x.at && "path" in x.at ? [{ device: x.d.id, path: x.at.path }] : []))[0];
@@ -317,7 +319,7 @@ export async function lookAt(
   if (!times.length) return { images: [], tiles: [], note: "Nothing plays on the cut to look at" };
   const deadline = Date.now() + LOOK_BUDGET_MS;
 
-  const { authorizedLocalPath, startTask, awaitTask, dropTask } = await import("../work/tasks");
+  const { authorizedLocalPath, canTakeTask, startTask, awaitTask, dropTask } = await import("../work/tasks");
   const { REVIEW_FRAME } = await import("../work/tasks/review");
   const seen = times.map((t) => visibleItemAt(tl, t));
 
@@ -330,7 +332,7 @@ export async function lookAt(
       const file = (await localFiles({ ...tl, sources: { [id]: s! } }, editId, true))[id]!;
       targets[id] = { src: file, still: isStillSource(s) };
     } catch (e) {
-      const mac = resolveMacTarget(id, s, opts.actor, edit, REVIEW_FRAME, authorizedLocalPath);
+      const mac = resolveMacTarget(id, s, opts.actor, edit, REVIEW_FRAME, authorizedLocalPath, canTakeTask);
       if (mac) targets[id] = mac;
       else why.push(`${s?.name ?? id}: ${(e as Error).message.slice(0, 200)}`);
     }

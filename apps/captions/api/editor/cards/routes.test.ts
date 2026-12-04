@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,7 +17,7 @@ const rootReplaced = (await import("../../lib/plugin")).pluginReplaces("/api/edi
 const { libraryDb } = await import("../../library/db");
 const { readDraft, saveDraft } = await import("../store");
 const { emptyTracks } = await import("../timeline");
-const { clearCards, readCards, saveCards } = await import("./state");
+const { cardFile, clearCards, readCards, saveCards } = await import("./state");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -192,6 +192,9 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     tlWithCard.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 30 }];
 
     const id = await makeEditWithDraft(tlWithCard);
+    const c1File = cardFile(id, "v1", "c1")!;
+    mkdirSync(path.dirname(c1File), { recursive: true });
+    writeFileSync(c1File, "card-mp4");
     await saveCards(id, "v1", {
       style: anim.id,
       calls: 2,
@@ -239,8 +242,10 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(afterAdd.drawn).toEqual(["c1"]);
     expect(afterAdd.kept).toEqual(["c1"]);
 
-    // Also verify re-attachment works when CardsState was completely cleared (null)
+    // Also verify re-attachment works when CardsState was completely cleared (null) while card file still exists on disk
     await clearCards(id, "v1");
+    mkdirSync(path.dirname(c1File), { recursive: true });
+    writeFileSync(c1File, "card-mp4");
     expect(readCards(id, "v1")).toBeNull();
     const restoreFromNull = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1, render: false });
     expect(restoreFromNull.status).toBe(200);
@@ -249,8 +254,35 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(recreated.style).toBe(anim.id);
     expect(recreated.drawn).toEqual(["c1"]);
     expect(recreated.placed).toEqual(["c1"]);
+    expect(recreated.kept).toEqual(["c1"]);
+    expect(recreated.done).toBe(true);
     expect(recreated.width).toBeGreaterThan(0);
     expect(recreated.height).toBeGreaterThan(0);
     expect(recreated.fps).toBe(30);
+
+    // When the card's MP4 was deleted from disk (e.g. after clearCards), POST /restore scrubs the missing source and V2 item so preview never crashes
+    await clearCards(id, "v1");
+    const restoreMissing = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1, render: false });
+    expect(restoreMissing.status).toBe(200);
+    const scrubbed = readDraft(id, "v1")!;
+    expect(scrubbed.timeline.sources["card-c1"]).toBeUndefined();
+    expect(scrubbed.timeline.tracks.V2.items).toEqual([]);
+  });
+
+  it("accepts card to within 1-frame rounding tolerance of cutEnd on 29.97 fps timelines", async () => {
+    const tl = baseTimeline();
+    tl.fps = 29.97;
+    tl.sources.ver_a1!.fps = 29.97;
+    tl.tracks.V1.items = [{ src: "ver_a1", in: 0, len: 300, rec: 0, link: "c1" }]; // dur = 300 / 29.97 = 10.01001...
+    tl.tracks.A1.items = [{ src: "ver_a1", in: 0, len: 300, rec: 0, link: "c1" }];
+    const id = await makeEditWithDraft(tl);
+    // 10.02 is 2-decimal rounded UI display slightly past 10.01001, within 1 frame (0.033s)
+    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Outro Card", from: 8, to: 10.02 }],
+      render: false,
+    });
+    expect(res.status).toBe(200);
+    const st = readCards(id, "v1")!;
+    expect(st.cards?.[0]?.at?.to).toBeCloseTo(300 / 29.97, 5);
   });
 });

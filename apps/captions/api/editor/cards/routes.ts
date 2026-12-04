@@ -109,16 +109,19 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
 
     if (!Array.isArray(raw.cards) || !raw.cards.length || raw.cards.length > MAX_CARDS) return bad(`Send from 1 to ${MAX_CARDS} cards`);
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
-    const dur = cutEndOf(tl) / tl.fps;
+    const cutEnd = cutEndOf(tl);
+    const dur = cutEnd / tl.fps;
     const shortest = rulesAt(tl.fps).min / tl.fps;
     const asked: { text: string; from: number; to: number }[] = [];
     for (const x of raw.cards as unknown[]) {
       const k = (x ?? {}) as Record<string, unknown>;
       const text = typeof k.text === "string" ? k.text.trim() : "";
       const from = num(k.from);
-      const to = num(k.to);
+      const rawTo = num(k.to);
       if (!text || text.length > CARD_TEXT_MAX) return bad(`A card has 1 to ${CARD_TEXT_MAX} characters`);
-      if (!(from >= 0) || !(to > from) || to > dur) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
+      if (!(from >= 0) || !(rawTo > from) || Math.round(rawTo * tl.fps) > cutEnd + 1) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
+      const to = Math.min(rawTo, dur);
+      if (!(to > from)) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
       if (to - from > MAX_CARD_SECONDS) return bad(`A card shows ${MAX_CARD_SECONDS} seconds at most`);
       if (to - from < shortest) return bad(`A card shows ${shortest.toFixed(2)} seconds at least`);
       asked.push({ text, from, to });

@@ -292,7 +292,18 @@ export async function openComments(id: string, variant: string, draft: Timeline)
   // changed since (by hand, a render that failed): its comments are about another cut, and revising would drop the change
   if (JSON.stringify(filed.timeline) !== JSON.stringify(draft)) return "This version changed since it was filed in Review: file it in Review again first";
   const all = await readComments(at.assetId);
-  const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved && (x.text.trim() || cleanEdits((x.plugins?.[TIMELINE_EDITS] as { edits?: unknown } | undefined)?.edits).length));
+  const hasReply = new Set(all.filter((r) => r.parentId && r.text.trim()).map((r) => r.parentId!));
+  const open = all.filter(
+    (x) =>
+      x.version === at.n &&
+      !x.parentId &&
+      !x.resolved &&
+      (x.text.trim() ||
+        !!x.drawing?.length ||
+        !!x.refs?.length ||
+        hasReply.has(x.id) ||
+        cleanEdits((x.plugins?.[TIMELINE_EDITS] as { edits?: unknown } | undefined)?.edits).length),
+  );
   if (!open.length) return `There are no open comments on version ${at.n} in Review`;
   return { at, tl: filed.timeline, open, all };
 }
@@ -312,7 +323,7 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
   const { at, tl, open, all } = got;
   const comments = open.sort((a, b) => a.createdAt - b.createdAt).map((x) => reviseComment(x, all));
   const view = draftView(tl, wordsFor(tl));
-  const worded = comments.filter((c) => c.text);
+  const worded = comments.filter((c) => c.text || c.drawn || c.refs > 0 || c.replies.length);
   let answers: Answer[] = [];
   if (worded.length) {
     const who = whoFor(job.actor ?? "");

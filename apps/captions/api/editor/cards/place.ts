@@ -66,7 +66,7 @@ export function anchorOf(tl: Timeline, sec: number): { src: string; in: number }
   const shot = tl.tracks.V1.items.find((i) => i.rec <= rec && rec < i.rec + i.len);
   if (!shot) return undefined;
   const sfps = tl.sources[shot.src]?.fps || tl.fps;
-  const raw = sfps === tl.fps ? shot.in + (rec - shot.rec) : Math.floor(shot.in + ((rec - shot.rec) * sfps) / tl.fps);
+  const raw = sfps === tl.fps ? shot.in + (rec - shot.rec) : Math.round(shot.in + ((rec - shot.rec) * sfps) / tl.fps);
   const maxIn = shot.in + Math.max(0, (sfps === tl.fps ? shot.len : Math.floor((shot.len * sfps) / tl.fps)) - 1);
   return { src: shot.src, in: Math.max(shot.in, Math.min(maxIn, raw)) };
 }
@@ -74,15 +74,16 @@ export function anchorOf(tl: Timeline, sec: number): { src: string; in: number }
 /** A card asked for over seconds, moved to where its footage now sits on `tl` (anchorOf); the seconds as they are when that footage is gone. */
 export function placeAt(tl: Timeline, at: { from: number; to: number }, anchor?: { src: string; in: number }): { from: number; to: number } {
   if (!anchor) return at;
-  const cutEndSec = cutEndOf(tl) / tl.fps;
   const dur = at.to - at.from;
+  const cutEndSec = cutEndOf(tl) / tl.fps;
   for (const i of tl.tracks.V1.items) {
     const sfps = tl.sources[i.src]?.fps || tl.fps;
     const shotSrcLen = sfps === tl.fps ? i.len : (i.len * sfps) / tl.fps;
     if (i.src !== anchor.src || anchor.in < i.in || anchor.in >= i.in + shotSrcLen) continue;
     const rec = i.rec + Math.round(((anchor.in - i.in) * tl.fps) / sfps);
     const newFrom = rec / tl.fps;
-    if (Math.abs(newFrom - at.from) <= 1 / tl.fps + 1e-9) return at;
+    const tol = (sfps === tl.fps ? 0.5 / tl.fps : 0.5 / sfps) + 1e-6;
+    if (Math.abs(newFrom - at.from) <= tol) return at;
     return { from: newFrom, to: Math.min(newFrom + dur, cutEndSec) };
   }
   // head-trim resilience: if the shot's head moved past anchor.in, snap to i.rec when the card still overlaps the shot
