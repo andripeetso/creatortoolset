@@ -44,6 +44,7 @@ export interface LookResult {
 
 /** The timeline item the viewer sees at `t` seconds: V2 over V1, as pictureShots; undefined where nothing plays. */
 export function visibleAt(tl: Timeline, t: number): { key: string; src: string; inS: number } | undefined {
+  // the frame the time is in; the epsilon keeps a frame's own time (f / fps) from floating just under f
   const f = Math.floor(t * tl.fps + 1e-6);
   for (const track of ["V2", "V1"] as const) {
     const item = tl.tracks[track].items.find((i) => i.rec <= f && f < i.rec + i.len);
@@ -63,9 +64,10 @@ export function spreadTimes(xs: number[], n: number): number[] {
 
 /** The times a look checks by default: two frames of each shot the viewer sees (shotFrames), spread to at most `max`. */
 export function lookTimes(tl: Timeline, max = LOOK_MAX): number[] {
+  // unrounded: a time rounded to ms can fall just before its frame (at 30 fps, 10 frames → 0.333 s → frame 9)
   const frames = shotFrames({ fps: tl.fps, shots: pictureShots(tl) });
   return spreadTimes(
-    frames.map((f) => Math.round((f / tl.fps) * 1000) / 1000),
+    frames.map((f) => f / tl.fps),
     max,
   );
 }

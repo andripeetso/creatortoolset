@@ -3,7 +3,7 @@ import { EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources
 import { deviceOf } from "../lib/devices";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
-import { isAdminHere, picturesInChat, startEditTurn } from "../assistant";
+import { chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn } from "../assistant";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { onUploadDone } from "../library/upload-done";
@@ -746,6 +746,10 @@ editorApp.post("/:id/feedback", async (c) => {
   const text = b.text;
   if (typeof text !== "string" || !text.trim()) return c.json({ error: "text is what the person said about the cut", code: "invalid" }, 400);
   if (text.length > EDIT_FEEDBACK_TEXT_MAX) return c.json({ error: `A note is ${EDIT_FEEDBACK_TEXT_MAX.toLocaleString("en-US")} characters at most`, code: "invalid" }, 400);
+  const db = libraryDb();
+  const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
+  // a start over (the chat's editor_rebuild) while a run is going is refused before the note is kept: sent again then
+  if (b.rebuild === true && busy) return c.json({ error: "Wait for the run to finish, then call editor_rebuild again", code: "conflict" }, 409);
   const variant = newestDraft(r.e.id);
   await addFeedback(r.e.id, [{ at: Date.now(), from: "chat", by: c.get("user").username, ...(variant ? { variant } : {}), text }]);
   const turnAi = aiScope.getStore();
@@ -753,8 +757,6 @@ editorApp.post("/:id/feedback", async (c) => {
     const cur = readEdit(r.e.id);
     if (cur && JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
   }
-  const db = libraryDb();
-  const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
   // the note is kept; a new version is queued only when `rebuild` is not false (the start-over path; the tool sends false)
   const rebuild = b.rebuild !== false;
   if (rebuild && !busy) queueVersion(r.e, r.user);
@@ -948,6 +950,9 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   // an AI chat that can take the turn (the one a chat message needs) revises the cut with the editor's tools and answers
   // each comment (chat.ts revisePrompt); else the revise step does it
   const view = draftView(d.timeline, wordsFor(d.timeline));
+  // a reply already being written in the edit's chat takes the turn: refused, not a second writer on the cut
+  const chat = editChat(r.user, r.e.id);
+  if (chat && chatBusy(r.user, chat.id)) return c.json({ error: "The AI Editor's chat is answering: try again when it is done", code: "busy" }, 409);
   if (startEditTurn(r.user, r.e, revisePrompt(r.e.name, name, view, got.open.map((x) => reviseComment(x, got.all))), isAdminHere(r.user))) return c.json(viewFor(r));
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
   return c.json(viewFor(r));
@@ -1025,10 +1030,14 @@ async function libraryClips(user: string, workspaceId: string, raw: unknown): Pr
 editorApp.post("/:id/sfx", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
+  // the sound is saved in the Media Library: a read-only account does not make one
+  if (!mayChange(c.get("user"), "media")) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
   const b = await body(c);
   if (typeof b.prompt !== "string" || !b.prompt.trim()) return c.json({ error: "Describe the sound effect.", code: "invalid" }, 400);
+  // timeout_ms: the caller's time left (sfx_add runs its sounds under the tool's limit); past it the sound is not waited for
+  const ms = typeof b.timeout_ms === "number" && b.timeout_ms > 0 ? Math.min(b.timeout_ms, 5 * 60_000) : undefined;
   try {
-    return c.json(await makeSfx(c.get("user"), { prompt: b.prompt, ...(typeof b.seconds === "number" ? { seconds: b.seconds } : {}), ...(r.e.projectId ? { projectId: r.e.projectId } : {}) }));
+    return c.json(await makeSfx(c.get("user"), { prompt: b.prompt, ...(typeof b.seconds === "number" ? { seconds: b.seconds } : {}), ...(r.e.projectId ? { projectId: r.e.projectId } : {}), ...(ms ? { signal: AbortSignal.timeout(ms) } : {}) }));
   } catch (e) {
     if (e instanceof SfxError) return c.json({ error: e.message, code: "invalid" }, e.status);
     throw e;
@@ -1046,15 +1055,17 @@ editorApp.post("/:id/drafts/:name/critique", async (c) => {
   return c.json(viewFor(r));
 });
 
-/** Contact sheets of a version's cut as its timeline plays (look.ts), made from the sources: no render. */
-editorApp.post("/:id/drafts/:name/look", async (c) => {
-  const r = await load(c);
+/**
+ * Contact sheets of a version's cut as its timeline plays (look.ts), made from the sources: no render. A GET, so a read-only
+ * Editor access may look; `times` is a comma list of seconds. A teammate must see every clip the cut uses (`use`).
+ */
+editorApp.get("/:id/drafts/:name/look", async (c) => {
+  const r = await load(c, true);
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
-  const b = await body(c);
-  const times = Array.isArray(b.times) ? b.times.filter((t: unknown): t is number => typeof t === "number") : undefined;
-  const look = await lookAt(r.e.id, name, { actor: r.user, ...(times?.length ? { times } : {}) });
+  const times = (c.req.query("times") ?? "").split(",").filter((s) => s.trim()).map(Number).filter(Number.isFinite);
+  const look = await lookAt(r.e.id, name, { actor: r.user, ...(times.length ? { times } : {}) });
   // each tile's contact sheet, in order (look.ts lays LOOK_MAX tiles to a sheet)
   return c.json({ ...look, tiles: look.tiles.map((t, i) => ({ ...t, sheet: Math.floor(i / LOOK_MAX) + 1 })) });
 });
@@ -1084,6 +1095,8 @@ editorApp.post("/:id/drafts/:name/answers", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   if (!r) return notFound(c);
+  // Review's comments are answered in Review: a read-only Review access does not reply
+  if (!mayChange(c.get("user"), "review")) return c.json({ error: "Review is read-only for your account", code: "READ_ONLY" }, 403);
   const at = readStep(r.e.id, "review")?.[name];
   if (!at) return c.json({ error: "This version is not in Review: nothing to answer", code: "invalid" }, 400);
   const b = await body(c);

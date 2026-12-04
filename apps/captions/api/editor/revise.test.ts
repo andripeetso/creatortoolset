@@ -136,8 +136,8 @@ describe("revise from Review comments", () => {
     ]);
     expect(text).toContain("V2:35 frames 35-55 (1.17-1.83 s) Mat (room: 0 frames before, 280 after)");
     expect(text).toContain("Words (word@frame): we@0 teach@9");
-    expect(text).toContain("- c1 at 1.10 s (frame 33) [drew on the frame (shown below)]: cut the um\n    reply: which um?");
-    expect(text).toContain("- c2 general: too long");
+    expect(text).toContain('- c1 at 1.10 s (frame 33) [drew on the frame (shown below)]: "cut the um"\n    reply: "which um?"');
+    expect(text).toContain('- c2 general: "too long"');
   });
 
   it("applies a mid-shot punch-in (split + zoom) from a Review comment and shows existing V1 zoom in reviseText", () => {
@@ -194,7 +194,7 @@ describe("revise from Review comments", () => {
     ] });
     const job = { actor: "maker", version_id: "e1:v1", attempts: 1 };
     await reviseStep({ edit: { id: "e1", workspaceId: "ws" } as never, job: job as never, variant: "v1", signal: new AbortController().signal });
-    expect(w.asked[0]).toMatch(/- c0 general: lovely\n- c1 at 1\.10 s \(frame 33\): cut the um\n {4}reply: the second one/);
+    expect(w.asked[0]).toMatch(/- c0 general: "lovely"\n- c1 at 1\.10 s \(frame 33\): "cut the um"\n {4}reply: "the second one"/);
     expect(w.asked[0]).not.toContain("old version");
     const [[id, name, saved]] = w.saved as [[string, string, { timeline: Timeline; notes: string[] }]];
     expect([id, name]).toEqual(["e1", "v1"]);

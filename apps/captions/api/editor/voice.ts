@@ -51,7 +51,16 @@ async function call(key: string, url: string, init: RequestInit = {}): Promise<R
     creditBack("ELEVENLABS_API_KEY", key);
     return res;
   }
-  const body = (await res.text().catch(() => "")).slice(0, 600);
+  const f = elevenLabsFailure(res.status, (await res.text().catch(() => "")).slice(0, 600), key, "Voices in the Editor", "voice", " (a limited key needs Text to Speech and Voices)");
+  throw new VoiceError(f.message, f.status);
+}
+
+/**
+ * What an ElevenLabs answer that is not ok means, as the person reads it (voices and sound effects, sfx-make.ts, both
+ * throw it): out of credits (counted against `key`), a refused key, a busy service, or the sentence the answer gave.
+ * `made` names what was asked for; `keyNote` adds what a limited key needs.
+ */
+export function elevenLabsFailure(status: number, body: string, key: string, feature: string, made: string, keyNote = ""): { message: string; status: 400 | 402 | 502 } {
   // { detail: { status, message } }, or FastAPI's { detail: [{ msg }] }
   const said = (() => {
     try {
@@ -62,13 +71,13 @@ async function call(key: string, url: string, init: RequestInit = {}): Promise<R
       return "";
     }
   })();
-  if (isOutOfCredits(res.status, body)) {
-    creditOut("ELEVENLABS_API_KEY", key, "Voices in the Editor");
-    throw new VoiceError("The ElevenLabs account is out of credits: add credits at elevenlabs.io", 402);
+  if (isOutOfCredits(status, body)) {
+    creditOut("ELEVENLABS_API_KEY", key, feature);
+    return { message: "The ElevenLabs account is out of credits: add credits at elevenlabs.io", status: 402 };
   }
-  if (res.status === 401) throw new VoiceError(`ElevenLabs refused the key${said ? ` (${said})` : ""}: check it in Settings → API keys (a limited key needs Text to Speech and Voices)`);
-  if (res.status === 429) throw new VoiceError("ElevenLabs is busy: try again in a minute", 502);
-  throw new VoiceError(`ElevenLabs could not make the voice${said ? `: ${said}` : ""}`, 502);
+  if (status === 401) return { message: `ElevenLabs refused the key${said ? ` (${said})` : ""}: check it in Settings → API keys${keyNote}`, status: 400 };
+  if (status === 429) return { message: "ElevenLabs is busy: try again in a minute", status: 502 };
+  return { message: `ElevenLabs could not make the ${made}${said ? `: ${said}` : ""}`, status: 502 };
 }
 
 /** The key the voice runs on: the person's own (the server's only for its admin), or the sentence that says where to add it. */

@@ -90,6 +90,16 @@ describe("a sound effect made from a prompt", () => {
     ]);
   });
 
+  it("ends the call when its signal is aborted, and says it ran out of time", async () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    elevenLabs.mockImplementationOnce(async (_input, init) => {
+      init?.signal?.throwIfAborted();
+      return answer();
+    });
+    await expect(makeSfx(user, { prompt: "Tiny Acrobatics zxqwhistle", signal: ctrl.signal })).rejects.toThrow(/ran out of time/);
+  });
+
   it("refuses a refused key with the sentence that says where to check it", async () => {
     answer = () => Response.json({ detail: { status: "invalid_api_key", message: "bad key" } }, { status: 401 });
     await expect(makeSfx(user, { prompt: "Tiny Acrobatics bell" })).rejects.toThrow(/refused the key \(bad key\)/);

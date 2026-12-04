@@ -118,7 +118,8 @@ export function reviseText(view: TimelineView, comments: ReviseComment[]): strin
       c.refs ? `attached ${c.refs} reference${c.refs === 1 ? "" : "s"} (shown below)` : "",
       c.edits.length ? `their own timeline edits, made already: ${describeEdits(c.edits, fps)}` : "",
     ].filter(Boolean).map((x) => ` [${x}]`).join("");
-    rows.push(`- ${c.id} ${where}${extra}: ${c.text}`, ...c.replies.map((r) => `    reply: ${r}`));
+    // the reviewer's words quoted as they are (JSON), so a comment cannot start a line of its own
+    rows.push(`- ${c.id} ${where}${extra}: ${JSON.stringify(c.text)}`, ...c.replies.map((r) => `    reply: ${JSON.stringify(r)}`));
   }
   return rows.join("\n");
 }

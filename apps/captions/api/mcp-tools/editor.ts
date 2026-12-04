@@ -53,8 +53,12 @@ export function cutEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
     const label = items.find((i) => i.key === key)?.label ?? (typeof x.label === "string" && x.label.trim() ? x.label.trim().slice(0, 120) : key);
     const odd = Object.keys(x).filter((k) => !CUT_FIELDS.includes(k));
     if (odd.length) throw new ToolError(`${label || "An edit"}: an edit has no ${odd.join(", ")}. It takes ${CUT_FIELDS.join(", ")}.`);
-    if (seen.has(key)) throw new ToolError(`${label}: two edits name this clip. Give one edit per clip.`);
-    seen.add(key);
+    // a new clip (add, or a key <track>:new<n>) names nothing on the cut yet: several can come in one list
+    const fresh = x.add != null || /:new\d+$/.test(key);
+    if (!fresh) {
+      if (seen.has(key)) throw new ToolError(`${label}: two edits name this clip. Give one edit per clip.`);
+      seen.add(key);
+    }
     // what the edit asks for (false and 0 ask for nothing), in the route's names
     const given: Args = {};
     if (x.remove != null && x.remove !== false) given.remove = x.remove;
@@ -376,7 +380,7 @@ export const editorTools: ToolModule = {
       ? { card: { id: `edit:${String(r.id)}:retry`, kind: "edit", title: String(r.name ?? "Edit"), href: `/editor/${encodeURIComponent(String(r.id))}`, status: "running", detail: "The Editor is working on it" } }
       // a cut made from timeline edits: its card opens the cut in Review, and ends when the new version is filed
       : name === "editor_cut" && r.id && r.from_version
-        ? { card: { id: `edit:${String(r.id)}:cut`, kind: "edit", title: String(r.name ?? "Edit"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, ""), status: "running", detail: "Making the next version from the timeline edits" } }
+        ? { card: { id: `cut:${String(r.id)}:${String(r.draft)}`, kind: "edit", title: String(r.name ?? "Edit"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, ""), status: "running", detail: "Making the next version from the timeline edits" } }
         : null,
 };
 

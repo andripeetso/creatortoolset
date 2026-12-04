@@ -36,7 +36,8 @@ const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor
 const { libraryDb } = await import("../library/db");
 const { installPack } = await import("../lib/packs");
 const { STEPS, tick } = await import("./worker");
-const { createEdit, gradeOf, ownerOf, readEdit, setChosenDefault } = await import("./store");
+const { createEdit, gradeOf, ownerOf, readEdit, saveDraft, setChosenDefault } = await import("./store");
+const { emptyTracks } = await import("./timeline");
 const { workspaceSetup } = await import("./plan");
 
 const cookies: Record<string, string> = {};
@@ -236,5 +237,25 @@ describe.skipIf(rootReplaced)("AI Editor: the defaults are each workspace's own"
     const d = await json(at(THIRD));
     expect(d.chosen).toEqual({});
     expect(d.bundle.grade).toBe("none");
+  });
+});
+
+describe.skipIf(rootReplaced)("AI Editor: a teammate's reach into an edit they were given", () => {
+  it("a teammate who cannot see every clip of an edit gets no contact sheets of its cut", async () => {
+    const hidden = await make("ana", ["ver_1"]);
+    // the cut uses a clip of the other workspace, which bo was not given
+    const timeline = { name: "v1", fps: 30, width: 1080, height: 1920, tracks: emptyTracks(), markers: [], sources: { ver_2: { name: "Take 2", fps: 30, tc: 0, dur: 300, versionId: "ver_2", w: 1080, h: 1920 } } };
+    await saveDraft(hidden, "v1", { timeline: timeline as never, notes: [] });
+    expect((await call("bo", "GET", `/api/editor/${hidden}/drafts/v1/look`)).status).toBe(404);
+  });
+
+  it("a read-only Media Library or Review access does not save a sound or answer a comment", async () => {
+    setRead(findUser("bo")!, ["media", "review"]);
+    try {
+      expect((await call("bo", "POST", `/api/editor/${anas}/sfx`, { prompt: "door" })).status).toBe(403);
+      expect((await call("bo", "POST", `/api/editor/${anas}/drafts/v1/answers`, { answers: [{ id: "c1", reply: "Done" }] })).status).toBe(403);
+    } finally {
+      setRead(findUser("bo")!, []);
+    }
   });
 });

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AuthVars } from "../auth";
-import { creditBack, creditOut, isOutOfCredits } from "../credits";
+import { creditBack } from "../credits";
 import { ensureLibrary, mainSourceFor } from "../library/access";
 import { libraryDb } from "../library/db";
 import { nameWords } from "../library/sfx-type";
@@ -11,7 +11,7 @@ import { saveToLibrary } from "../library/routes";
 import { recordService } from "../lib/service-usage";
 import { keyFor } from "../my-keys";
 import { librarySounds, type SfxSound } from "./sfx";
-import { editFromVoice, type VoiceWaits } from "./voice";
+import { editFromVoice, elevenLabsFailure, type VoiceWaits } from "./voice";
 
 /**
  * A sound effect made from a text prompt (ElevenLabs sound generation, the person's own key): saved in their Media Library
@@ -41,41 +41,28 @@ export interface MadeSfx {
   seconds: number | null;
 }
 
-/** A POST to ElevenLabs sound generation on `key`; an answer that is not ok becomes a sentence (as voice.ts). */
-async function generate(key: string, body: { text: string; duration_seconds?: number }): Promise<Response> {
+/**
+ * A POST to ElevenLabs sound generation on `key`; an answer that is not ok becomes a sentence (voice.ts elevenLabsFailure).
+ * `signal` ends the call early (the caller's time left); an aborted call says so in words.
+ */
+async function generate(key: string, body: { text: string; duration_seconds?: number }, signal?: AbortSignal): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(`${API}/v1/sound-generation`, {
       method: "POST",
       headers: { "xi-api-key": key, "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(5 * 60_000),
+      signal: AbortSignal.any([AbortSignal.timeout(5 * 60_000), ...(signal ? [signal] : [])]),
     });
   } catch {
-    throw new SfxError("Could not reach ElevenLabs: try again later", 502);
+    throw new SfxError(signal?.aborted ? "The sound effect ran out of time: ask for it again" : "Could not reach ElevenLabs: try again later", 502);
   }
   if (res.ok) {
     creditBack("ELEVENLABS_API_KEY", key);
     return res;
   }
-  const text = (await res.text().catch(() => "")).slice(0, 600);
-  // { detail: { status, message } }, or FastAPI's { detail: [{ msg }] }
-  const said = (() => {
-    try {
-      const d = (JSON.parse(text) as { detail?: unknown }).detail;
-      const one = Array.isArray(d) ? d[0] : d;
-      return typeof one === "string" ? one : String((one as { message?: unknown; msg?: unknown })?.message ?? (one as { msg?: unknown })?.msg ?? "");
-    } catch {
-      return "";
-    }
-  })();
-  if (isOutOfCredits(res.status, text)) {
-    creditOut("ELEVENLABS_API_KEY", key, "Sound effects in the Editor");
-    throw new SfxError("The ElevenLabs account is out of credits: add credits at elevenlabs.io", 402);
-  }
-  if (res.status === 401) throw new SfxError(`ElevenLabs refused the key${said ? ` (${said})` : ""}: check it in Settings → API keys`);
-  if (res.status === 429) throw new SfxError("ElevenLabs is busy: try again in a minute", 502);
-  throw new SfxError(`ElevenLabs could not make the sound effect${said ? `: ${said}` : ""}`, 502);
+  const f = elevenLabsFailure(res.status, (await res.text().catch(() => "")).slice(0, 600), key, "Sound effects in the Editor", "sound effect");
+  throw new SfxError(f.message, f.status);
 }
 
 /**
@@ -105,7 +92,7 @@ export function findSfx(libraryId: string, words: string[]): SfxSound | null {
  */
 export async function makeSfx(
   user: AuthVars["user"],
-  input: { prompt: string; seconds?: number; edit?: Record<string, unknown>; projectId?: string },
+  input: { prompt: string; seconds?: number; edit?: Record<string, unknown>; projectId?: string; signal?: AbortSignal },
 ): Promise<MadeSfx | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username);
@@ -125,7 +112,7 @@ export async function makeSfx(
   if (r.missing) throw new SfxError(r.missing);
   const key = r.key;
   const asked = typeof input.seconds === "number" && Number.isFinite(input.seconds) ? Math.min(SFX_GEN_MAX_S, Math.max(SFX_GEN_MIN_S, input.seconds)) : undefined;
-  const res = await generate(key, { text: prompt, ...(asked ? { duration_seconds: asked } : {}) });
+  const res = await generate(key, { text: prompt, ...(asked ? { duration_seconds: asked } : {}) }, input.signal);
   // ponytail: records one use, not the seconds: the price list has no per-second rate for sound effects
   void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: sound effect", units: 1, unit: "sound effect" });
 

@@ -548,7 +548,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     ]);
     expect(readDraft(id, "v1")!.timeline.tracks.V1.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 30, 0], [30, 20, 210]]);
     expect((await editOf(id)).jobs.filter((j) => j.variant === "v1").map((j) => [j.kind, j.state])).toEqual([["post", "queued"]]);
-    expect(await cardOf(`edit:${id}:cut`)).toMatchObject({ kind: "edit", title: "Tiny tour", href: `/review/${at.assetId}`, status: "running", detail: "Making the next version from the timeline edits" });
+    expect(await cardOf(`cut:${id}:v1`)).toMatchObject({ kind: "edit", title: "Tiny tour", href: `/review/${at.assetId}`, status: "running", detail: "Making the next version from the timeline edits" });
     // while that version is being made a second cut waits, in the route's words
     expect((await cut([{ key: "V1:0", tail: -3 }])).text).toBe("This version is still being made");
     await site(`/api/editor/${id}/stop`, "POST");

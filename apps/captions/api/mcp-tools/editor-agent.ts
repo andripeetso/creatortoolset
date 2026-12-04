@@ -1,5 +1,6 @@
 import type { TimelineView } from "../../contracts/edit-timeline";
 import type { Draft, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
+import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
 import { cutEditsOf } from "./editor";
 import { clock, pick, str, ToolError, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
@@ -8,8 +9,8 @@ import { clock, pick, str, ToolError, type Args, type ToolContext, type ToolModu
 // (editor_patch, card_make, sfx_add), looks at the result (editor_look, editor_critique), and starts over only when asked
 // (editor_rebuild). Every write goes through the routes the page uses (api/editor/routes.ts), as the account that asks.
 
-const HOUSE =
-  "House defaults, for the cut when the brief and the person's notes say nothing else: the face on camera in the first 1.5 s (the hook); the call to action on camera; cutaways 1.2 to 2.4 s; a sound effect about every 2 s, at -12 dB, on the cuts. The person's notes override these, and these never block a note.";
+/** The time one sfx_add call may spend making its sounds, inside the MCP call's ~55 s limit; a sound not made by then comes back whole. */
+const SFX_BUDGET_MS = 40_000;
 
 const edit = { type: "string", description: "the edit's id" };
 const version = { type: "string", description: "the version's name as editor_view lists it (v1, v2)" };
@@ -92,7 +93,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   if (flags.length) out.push(`Flags: ${flags.join(", ")}.`);
   const lines = e.lines ?? [];
   if (lines.length) out.push(`Script lines (take counts; editor_takes lists a line's takes):`, ...lines.slice(0, 40).map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`));
-  out.push(HOUSE);
+  out.push(HOUSE_RULES);
   return { view: out.join("\n") };
 }
 
@@ -119,7 +120,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_patch",
       description:
-        "Change a version's cut without making it again: edits (the editor_cut edits; add: {track, src, in, rec, len} puts a library clip on V2/A2/A3, take swaps a V1 shot's take), sources (library version_ids the add edits name, laid onto the cut first). All of them or none. Returns the timeline changes so you can check nothing else moved; its new version is filed in Review after, then look at it.",
+        "Change a version's cut without making it again: edits (written as editor_cut describes them: editor_cut with no edits says how), sources (library version_ids the add edits name, laid onto the cut first). All of them or none. Returns the timeline changes so you can check nothing else moved; its new version is filed in Review after, then look at it.",
       inputSchema: {
         type: "object",
         properties: { edit, version, edits: { type: "array", items: { type: "object" } }, sources: { type: "array", items: str } },
@@ -219,7 +220,8 @@ export const editorAgentTools: ToolModule = {
         `${path}/broll/search?q=${encodeURIComponent(query)}&n=${n}`,
       );
       return {
-        hits: r.hits.map((h) => {
+        // each hit's add edit is its own new clip (V2:new1, V2:new2 …): the cut takes them in one call
+        hits: r.hits.map((h, i) => {
           const fps = h.fps || 30;
           const span = h.clean[0];
           const len = span ? Math.round(Math.min(2.4, Math.max(1.2, span[1] - span[0])) * fps) : Math.round(1.2 * fps);
@@ -229,7 +231,7 @@ export const editorAgentTools: ToolModule = {
             seconds: h.seconds,
             size: h.size,
             clean: h.clean.slice(0, 3).map(([x, y]) => [round2(x), round2(y)]),
-            add: { key: "V2:new1", label: h.title, add: { track: "V2", src: h.id, in: span ? Math.round(span[0] * fps) : 0, rec: "<timeline frame>", len } },
+            add: { key: `V2:new${i + 1}`, label: h.title, add: { track: "V2", src: h.id, in: span ? Math.round(span[0] * fps) : 0, rec: "<timeline frame>", len } },
           };
         }),
         note: "Put one on the cut with editor_patch: sources [its id] and its add edit, with rec set to the timeline frame it goes on.",
@@ -265,42 +267,66 @@ export const editorAgentTools: ToolModule = {
       const draft = versionOf(a.version);
       const e = await ctx.json<Edit>(path);
       const p = previewOf(e, draft);
-      const fps = (await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`)).fps;
-      const sounds = Array.isArray(a.sounds) ? a.sounds : [];
+      const view = await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
+      const sounds = (Array.isArray(a.sounds) ? a.sounds : []).map(obj);
       if (!sounds.length || sounds.length > 20) throw new ToolError("sounds is a list of {at, prompt, seconds?, gain?}: at in seconds on the cut.");
+      // every check before any sound is paid for: a sound's time on the cut, its words, its gain in dB
+      const cutS = view.duration / view.fps;
+      sounds.forEach((s, i) => {
+        const n = `Sound ${i + 1}`;
+        if (typeof s.at !== "number" || !Number.isFinite(s.at)) throw new ToolError(`${n} needs at (seconds on the cut).`);
+        if (s.at < 0 || s.at >= cutS) throw new ToolError(`${n}: at ${s.at} s is not on the cut, which runs from 0 to ${cutS.toFixed(2)} s.`);
+        if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt: what the sound is.`);
+        if (s.gain != null && (typeof s.gain !== "number" || !(s.gain >= -30 && s.gain <= 30))) throw new ToolError(`${n}: gain is in dB, from -30 to 30 (-12 is the house level).`);
+      });
+      // the sounds are made at once, each under the time left in the budget: one the budget runs out on is handed back whole
+      const deadline = Date.now() + SFX_BUDGET_MS;
+      const made = await Promise.allSettled(
+        sounds.map(async (s) => {
+          const prompt = String(s.prompt).trim();
+          const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", {
+            prompt,
+            ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}),
+            timeout_ms: Math.max(1, deadline - Date.now()),
+          });
+          // a sound that waits for a computer is saved once it is back: the cut goes on without it
+          if (sfx.waiting) return { waiting: prompt };
+          const id = String(sfx.versionId);
+          const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
+          return { id, clip, title: String(sfx.title ?? prompt) };
+        }),
+      );
       const edits: Args[] = [];
       const sources: string[] = [];
       const waiting: string[] = [];
       const titles: string[] = [];
-      const left: string[] = [];
-      // each sound is a generation (seconds to minutes): none is started after 30 s, so the call ends under the MCP limit; the rest are asked again
-      const started = Date.now();
-      for (const raw of sounds) {
-        const s = obj(raw);
-        if (typeof s.at !== "number" || typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError("Each sound needs at (seconds on the cut) and prompt.");
-        if (Date.now() - started > 30_000) {
-          left.push(s.prompt.trim());
-          continue;
+      const skipped: Args[] = [];
+      let failed: unknown;
+      made.forEach((r, i) => {
+        const s = sounds[i]!;
+        if (r.status === "rejected") {
+          // a sound the budget ran out on is handed back as it was asked; any other failure is the call's
+          if (Date.now() >= deadline) skipped.push(s);
+          else failed ??= r.reason;
+          return;
         }
-        const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", { prompt: s.prompt.trim(), ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}) });
-        // a sound that waits for a computer is saved once it is back: the cut goes on without it
-        if (sfx.waiting) {
-          waiting.push(s.prompt.trim());
-          continue;
+        if ("waiting" in r.value) {
+          waiting.push(String(r.value.waiting));
+          return;
         }
-        const id = String(sfx.versionId);
-        const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
+        const { id, clip, title } = r.value;
         edits.push({
           key: `A3:new${edits.length + 1}`,
-          label: String(sfx.title ?? s.prompt),
-          add: { track: "A3", src: id, in: 0, rec: Math.round(s.at * fps), len: clip.source.dur },
+          label: title,
+          add: { track: "A3", src: id, in: 0, rec: Math.round((s.at as number) * view.fps), len: clip.source.dur },
           gain: typeof s.gain === "number" ? s.gain : -12,
         });
         if (!sources.includes(id)) sources.push(id);
-        titles.push(String(sfx.title ?? s.prompt));
-      }
-      const late = left.length ? { not_started: left, not_started_note: "These sounds were not made in this call: call sfx_add again with them (the ones made are reused)." } : {};
-      if (!edits.length) return { waiting, ...late, note: "No sound was added: each one waits for a computer to save it, or was not started in time. Say so to the person." };
+        titles.push(title);
+      });
+      if (failed) throw failed;
+      const late = skipped.length ? { not_started: skipped, not_started_note: "These sounds ran out of time before they were made: call sfx_add again with them (the ones made are reused)." } : {};
+      if (!edits.length) return { waiting, ...late, note: "No sound was added: each one waits for a computer to save it, or ran out of time. Say so to the person." };
       const out = await patch(ctx, path, e, draft, edits, sources);
       return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}), ...late };
     },
@@ -308,11 +334,9 @@ export const editorAgentTools: ToolModule = {
     editor_look: async (a, ctx) => {
       const path = pathOf(a.edit);
       const draft = versionOf(a.version);
-      const times = Array.isArray(a.times) ? a.times.filter((t): t is number => typeof t === "number") : [];
+      const times = Array.isArray(a.times) ? a.times.filter((t): t is number => typeof t === "number" && Number.isFinite(t)) : [];
       const look = await ctx.json<{ images: string[]; tiles: { t: number; key: string; label: string; sheet: number }[]; note?: string }>(
-        `${draftOf(path, draft)}/look`,
-        "POST",
-        times.length ? { times } : {},
+        `${draftOf(path, draft)}/look${times.length ? `?times=${times.join(",")}` : ""}`,
       );
       return {
         tiles: look.tiles.map((t) => `${t.t.toFixed(2)} s ${t.key} ${t.label} (sheet ${t.sheet})`),
@@ -347,11 +371,12 @@ export const editorAgentTools: ToolModule = {
       const path = pathOf(a.edit);
       const text = typeof a.note === "string" ? a.note.trim() : "";
       if (!text) throw new ToolError("Give note: what the person asked for a start over, word for word.");
+      // a run in progress is answered 409 (the route keeps the note out): the reply's words say to call this again then
       const e = await ctx.json(`${path}/feedback`, "POST", { text, rebuild: true });
       return {
         ...pick(e, ["id", "name"]),
         queued: e.queued === true,
-        note: e.queued === true ? "The edit is made again from its script with this note, and the chat says when it is in Review: end your reply rather than wait." : "Kept. The edit is being made now: the note goes into its next version.",
+        note: "The edit is made again from its script with this note, and the chat says when it is in Review: end your reply rather than wait.",
       };
     },
 
@@ -402,8 +427,9 @@ export const editorAgentTools: ToolModule = {
       detail,
     });
     if ((name === "editor_patch" || name === "sfx_add") && r.from_version) {
+      // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
-        card: { ...card("cut", "Making the next version from the timeline edits"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
+        card: { ...card("cut", "Making the next version from the timeline edits"), id: `cut:${id}:${String(r.draft)}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
         resume: `The new cut of ${String(r.draft)} is being made and is filed in Review. Look at it (editor_look), check each line of the note's checklist against it, fix what is still missing with editor_patch (two fix rounds at most), then report every line as Done or Not done, and why.`,
       };
     }

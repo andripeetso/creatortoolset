@@ -75,6 +75,11 @@ describe("lookTimes and spreadTimes", () => {
     expect(times.every((t) => t >= 0)).toBe(true);
   });
 
+  it("keeps each look time on its own frame at 30 fps: a time rounded to ms falls a frame early (shows the shot before the cut)", () => {
+    const tl = { ...timeline(), fps: 30 } as unknown as Timeline;
+    for (const t of lookTimes(tl)) expect(Math.abs(t * 30 - Math.round(t * 30))).toBeLessThan(1e-9);
+  });
+
   it("spreads a long list evenly to the cap and keeps the endpoints", () => {
     const xs = Array.from({ length: 100 }, (_, i) => i);
     const picked = spreadTimes(xs, LOOK_MAX);

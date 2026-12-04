@@ -932,3 +932,15 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
 });
 
 
+
+describe.skipIf(rootReplaced)("AI Editor: a start over while a run is going", () => {
+  it("editor_rebuild's note is refused with 409 while a run is going, and kept out of the edit until it can start the version", async () => {
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Busy" }));
+    enqueueJob(libraryDb(), "maker", `${id}:`, "analyze", "maker", false, "edit_jobs");
+    const res = await call("maker", "POST", `/api/editor/${id}/feedback`, { text: "Start again", rebuild: true });
+    expect(res.status).toBe(409);
+    expect(await json(res)).toMatchObject({ error: expect.stringContaining("Wait for the run to finish, then call editor_rebuild again") });
+    expect((await json<Edit & { feedback?: unknown[] }>(call("maker", "GET", `/api/editor/${id}`))).feedback ?? []).toHaveLength(0);
+    await call("maker", "POST", `/api/editor/${id}/stop`);
+  });
+});
