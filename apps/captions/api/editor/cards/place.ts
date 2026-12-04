@@ -35,14 +35,24 @@ export interface CardClip {
   text: string;
   /** the line it sits on, by the marker's name; null when the version no longer has its take */
   line: string | null;
+  /** or a range in seconds on the cut (a request, routes.ts): placed there instead of over a line */
+  at?: { from: number; to: number };
   source: TimelineSource;
   whole?: boolean;
+}
+
+/** A range in seconds on the cut, in timeline frames; null when it starts before the cut or runs past its end. */
+function rangeWindow(tl: Timeline, at: { from: number; to: number }): Window | null {
+  const rec = Math.round(at.from * tl.fps);
+  const end = Math.round(at.to * tl.fps);
+  const cutEnd = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
+  return rec >= 0 && end > rec && end <= cutEnd ? { rec, len: end - rec } : null;
 }
 
 /**
  * Lays the cards over `tl` (a copy comes back; the speaker track is untouched). Cards placed before are taken off
  * first, so a version cut again gets them where its lines are now. A B-roll cutaway under a card goes. A card with no
- * room, or whose take is no longer in the version, is left out with a note.
+ * room, or whose take is no longer in the version, is left out with a note; so is one that would cover a card laid before it.
  */
 export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timeline; notes: string[] } {
   const out = structuredClone(tl);
@@ -52,16 +62,18 @@ export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timelin
   let v2 = out.tracks.V2.items.filter((i) => !own.has(i.src));
   const min = rulesAt(out.fps).min;
   const cover = noPicture(out);
+  const laid: Window[] = [];
   for (const c of cards) {
-    const w = c.line ? cardWindow(out, c.line, c.whole) : null;
+    const w = c.at ? rangeWindow(out, c.at) : c.line ? cardWindow(out, c.line, c.whole) : null;
     // the clip is as long as its room was when it was drawn: it ends on his cut, as a cutaway does, however long the room is now
     // (a hair added before the floor: at 29.97 and 23.976 frames a second, n * fps / fps comes out just under n)
     const len = Math.min(w?.len ?? 0, Math.floor((c.source.dur * out.fps) / c.source.fps + 1e-6));
-    if (!w || len < min) {
+    const rec = w ? w.rec + w.len - len : 0;
+    if (!w || len < min || laid.some((p) => rec < p.rec + p.len && p.rec < rec + len)) {
       notes.push(`no room for “${c.text}” in this cut`);
       continue;
     }
-    const rec = w.rec + w.len - len;
+    laid.push({ rec, len });
     // a cutaway under a card goes; in a cut with no picture the B-roll is the whole picture, so only the part under the card goes
     v2 = cover ? v2.flatMap((i) => around(i, rec, rec + len, out)) : v2.filter((i) => i.rec + i.len <= rec || i.rec >= rec + len);
     out.sources[c.key] = c.source;

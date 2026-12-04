@@ -19,6 +19,8 @@ import { editDir } from "../store";
 export const MAX_CARDS = 6;
 /** Characters on a card at most. */
 export const CARD_TEXT_MAX = 60;
+/** Seconds a card lasts at most: the Mac refuses a longer one (CardJobs.swift maxSeconds). */
+export const MAX_CARD_SECONDS = 30;
 /** The longest script taken from the AI, in characters. A longer answer is refused, never cut. */
 export const SCRIPT_MAX = 60_000;
 /** A version's cards are sent to be drawn at most this many times: the script as made, its fix when it threw on the Mac, and once more when the look at the stills corrects it. */
@@ -37,14 +39,16 @@ export interface PlannedCard {
   id: string;
   text: string;
   /** the take of the line it sits on (its first and last sentence): a script run again gives lines new ids, never new takes */
-  first: number;
-  last: number;
-  /** the words that take speaks */
-  line: string;
+  first?: number;
+  last?: number;
+  /** the words that take speaks; absent for a card placed by `at` */
+  line?: string;
   /** how long it shows */
   seconds: number;
   /** a person's note asked for it over the whole line (the last one too): it covers the line's whole shot */
   whole?: true;
+  /** placed over these seconds of the cut (a request, routes.ts), not over a line */
+  at?: { from: number; to: number };
 }
 
 export interface CardsState {
@@ -72,6 +76,8 @@ export interface CardsState {
   fixed?: boolean;
   /** the cards that have a clip */
   drawn: string[];
+  /** cards kept from before a request (routes.ts): their clips stay, and the script and draw leave them out */
+  kept?: string[];
   /** the cards whose still the person put in the style's Made & liked */
   liked: string[];
   /** why the version has no cards, or not all of them */

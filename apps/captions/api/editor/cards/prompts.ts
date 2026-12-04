@@ -89,7 +89,7 @@ export interface FrameInput {
 }
 
 const frame = (i: FrameInput) =>
-  `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards.map((c) => `${c.id} (${c.seconds.toFixed(1)} s): ${JSON.stringify(c.text)} over the line ${JSON.stringify(c.line)}`).join("\n")}`;
+  `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards.map((c) => `${c.id} (${c.seconds.toFixed(1)} s): ${JSON.stringify(c.text)}${c.line === undefined ? "" : ` over the line ${JSON.stringify(c.line)}`}`).join("\n")}`;
 
 /** `made` and `inspirations`: how many of each the call carries as pictures, the made ones first. */
 export function makePrompt(i: FrameInput & { made: number; inspirations: number }): { system: string; user: string } {

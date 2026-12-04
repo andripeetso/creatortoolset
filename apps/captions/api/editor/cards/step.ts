@@ -54,7 +54,7 @@ export const LOOK_PICTURES = 4;
 export const SHEET_MAX_SIDE = 2048;
 export const SHEET_MAX_BYTES = 600_000;
 /** Cards are drawn at the preview's size, and at the cut's frame rate up to this. */
-const MAX_FPS = 60;
+export const MAX_FPS = 60;
 const LABEL = "Editor cards";
 const NO_MAC = "no Mac with the Mac app is online";
 
@@ -242,7 +242,8 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       await save({ ...st, cards, notes: feedback.length, width: w, height: h, fps: Math.min(tl.fps, MAX_FPS) });
       if (!cards.length) return end("the AI found no line that needs one");
     }
-    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: st.cards! };
+    // cards kept from before a request keep their clips: only the new ones are scripted and drawn
+    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: st.cards!.filter((c) => !st.kept?.includes(c.id)) };
     if (st.draws === 0) {
       if (!(await spend())) return end();
       const pictures = await stylePictures(owner, style, MAKE_PICTURES);
@@ -291,8 +292,8 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
       continue;
     }
     const key = `card-${c.id}`;
-    const line = lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null;
-    clips.push({ key, text: c.text, line, ...(c.whole ? { whole: true } : {}), source: { ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
+    const line = c.at ? null : (lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null);
+    clips.push({ key, text: c.text, line, ...(c.at ? { at: c.at } : {}), ...(c.whole ? { whole: true } : {}), source:{ ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
   }
   const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
   if (clips.length || had) {

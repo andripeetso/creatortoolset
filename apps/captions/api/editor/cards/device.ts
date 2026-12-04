@@ -37,7 +37,8 @@ function held(device: string, job: number): { editId: string; variant: string } 
 export function cardsDraw(device: string, job: number): CardsDraw | null {
   const at = held(device, job);
   const st = at && readCards(at.editId, at.variant);
-  if (!at || !st?.cards?.length || !st.width || !st.height || !st.fps) return null;
+  const todo = (st && st.cards?.filter((c) => !st.kept?.includes(c.id))) || [];
+  if (!at || !st || !todo.length || !st.width || !st.height || !st.fps) return null;
   let script: string;
   try {
     script = readFileSync(scriptFile(at.editId, at.variant), "utf8");
@@ -49,7 +50,7 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
     height: st.height,
     fps: st.fps,
     script,
-    cards: st.cards.map((c) => ({ id: c.id, seconds: c.seconds, content: { id: c.id, text: c.text, line: c.line } })),
+    cards: todo.map((c) => ({ id: c.id, seconds: c.seconds, content: { id: c.id, text: c.text, line: c.line ?? "" } })),
   };
 }
 

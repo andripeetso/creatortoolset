@@ -1005,3 +1005,131 @@ describe.skipIf(rootReplaced)("the caps", () => {
     await call("maker", "POST", `/api/editor/${id}/stop`);
   });
 });
+
+describe("a card asked for over a range", () => {
+  const clip = (key: string, from: number, to: number, dur = (to - from) * 30) => ({
+    key, text: key, line: null, at: { from, to },
+    source: { versionId: key, name: key, fps: 30, tc: 0, dur, w: 360, h: 640, file: `cards/v1/${key}.mp4` },
+  });
+
+  it("is placed over its seconds on the cut, the B-roll under it taken off", () => {
+    const laid = placeCards(timeline(), [clip("card-c1", 0.5, 4.5)]);
+    expect(laid.notes).toEqual([]);
+    expect(laid.timeline.tracks.V2.items).toEqual([
+      { src: "card-c1", in: 0, len: 120, rec: 15 },
+      { src: "ver_b", in: 60, len: 40, rec: 150 },
+    ]);
+  });
+
+  it("left out with a note when the cut does not reach it, and when it covers a card laid before", () => {
+    const laid = placeCards(timeline(), [clip("card-c1", 10, 13, 90), clip("card-c2", 0.5, 4.5), clip("card-c3", 3, 5)]);
+    expect(laid.notes).toEqual(["no room for “card-c1” in this cut", "no room for “card-c3” in this cut"]);
+    expect(laid.timeline.tracks.V2.items.filter((i) => i.src.startsWith("card-")).map((i) => i.src)).toEqual(["card-c2"]);
+  });
+});
+
+describe.skipIf(rootReplaced)("cards asked for by range", () => {
+  let rangeId = "";
+  /** An edit with its draft and plan and no step queued: the cards are the only step asked for. */
+  async function askedEdit(): Promise<string> {
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor", { name: "Asked", sources: ["ver_a"], style: style.id }));
+    await saveStep(id, "analysis", { sentences, notes: [] });
+    await saveStep(id, "plan", plan());
+    await saveDraft(id, "v1", { timeline: timeline(), notes: [] });
+    return id;
+  }
+  /** Stops what the chain queued for the edit's version (its post step), as a finished run leaves it. */
+  const settle = (id: string) => void libraryDb().prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+  const askCards = (id: string, body: object, user = "maker") => call(user, "POST", `/api/editor/${id}/drafts/v1/cards`, body);
+
+  it("an edit with no animation style answers with the setting to make", async () => {
+    const id = await newEdit("maker", null);
+    const r = await askCards(id, { cards: [{ text: "Tuck your chin", from: 0.5, to: 4.5 }] });
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toContain("editor_update, animation_style");
+  });
+
+  it("a card is checked before anything is queued: its text, its range inside the cut, its length, and the count", async () => {
+    const id = await askedEdit();
+    const card = (o: object) => ({ text: "Tuck your chin", from: 0, to: 2, ...o });
+    const bodies = [
+      { cards: [] },
+      { cards: [card({ text: "  " })] },
+      { cards: [card({ text: "x".repeat(CARD_TEXT_MAX + 1) })] },
+      { cards: [card({ from: 5, to: 4 })] },
+      { cards: [card({ from: 10, to: 13 })] }, // the cut is 12 s
+      { cards: [card({ to: 0.5 })] }, // under the 1.2 s a card needs
+      { cards: Array.from({ length: MAX_CARDS + 1 }, () => card({})) },
+    ];
+    for (const b of bodies) expect((await askCards(id, b)).status, JSON.stringify(b)).toBe(400);
+    expect((await askCards(id, { cards: [card({})] }, "other")).status).toBe(404);
+    expect(jobOf(id, "cards")).toBeUndefined();
+    expect((await askCards(id, { cards: [card({})] })).status).toBe(200);
+    expect(jobOf(id, "cards")).toMatchObject({ state: "queued" });
+  });
+
+  it("409 while the version is being made", async () => {
+    const id = await askedEdit();
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    expect((await askCards(id, { cards: [{ text: "Tuck your chin", from: 0, to: 2 }] })).status).toBe(409);
+  });
+
+  it("the cards are asked for with no plan call: the make and the look only, laid over the range", async () => {
+    rangeId = await askedEdit();
+    expect((await askCards(rangeId, { cards: [{ text: "Tuck your chin", from: 0.5, to: 4.5 }] })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(rangeId);
+    await step(); // the make: the plan is skipped
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.text).not.toContain("The lines");
+    expect(asked[0]!.text).toContain('c1 (4.0 s): "Tuck your chin"');
+    const sheet = await drawOnMac();
+    expect(sheet.cards).toEqual([{ id: "c1", seconds: 4, content: { id: "c1", text: "Tuck your chin", line: "" } }]);
+    await step(); // the look
+    expect(asked).toHaveLength(2);
+    expect(jobOf(rangeId, "cards")).toMatchObject({ state: "done" });
+    expect(cardsOnCut(rangeId)).toEqual([{ src: "card-c1", in: 0, len: 120, rec: 15 }]);
+    expect(readCards(rangeId, "v1")).toMatchObject({ calls: 2, draws: 1, drawn: ["c1"], done: true, cards: [{ id: "c1", seconds: 4, at: { from: 0.5, to: 4.5 } }] });
+  }, 120_000);
+
+  it("a version cut again places the range with no AI call, and leaves it out with a note when the cut is too short", async () => {
+    await saveDraft(rangeId, "v1", { timeline: timeline(["L3"]), notes: [] }); // 2 s
+    settle(rangeId);
+    enqueueJob(libraryDb(), "maker", `${rangeId}:v1`, "cards", "maker", true, "edit_jobs");
+    only(rangeId);
+    await step();
+    expect(asked).toEqual([]);
+    expect(cardsOnCut(rangeId)).toEqual([]);
+    expect((await view(rangeId)).cards!.v1!.note).toBe("Cards: no room for “Tuck your chin” in this cut");
+  });
+
+  it("cards drawn before stay when more are asked for, and replace starts them afresh", async () => {
+    const id = await askedEdit();
+    await askCards(id, { cards: [{ text: "Tuck your chin", from: 0.5, to: 4.5 }] });
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    await drawOnMac();
+    await step();
+    expect(readCards(id, "v1")).toMatchObject({ drawn: ["c1"] });
+    settle(id); // the chain's post step is queued after the cards: the version is free again
+
+    // the second: only its card is scripted and drawn, and the first keeps its clip
+    expect((await askCards(id, { cards: [{ text: "Push both hands", from: 6, to: 7.5 }] })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    expect(asked).toHaveLength(3);
+    expect(asked[2]!.text).toContain('c2 (1.5 s): "Push both hands"');
+    expect(asked[2]!.text).not.toContain("Tuck your chin");
+    expect((await drawOnMac()).cards.map((c) => c.id)).toEqual(["c2"]);
+    await step();
+    expect(cardsOnCut(id).map((i) => i.src)).toEqual(["card-c1", "card-c2"]);
+    expect(readCards(id, "v1")).toMatchObject({ drawn: ["c1", "c2"], kept: ["c1"] });
+
+    // replace: nothing drawn is kept, and the card asked for is the only one
+    settle(id);
+    expect((await askCards(id, { replace: true, cards: [{ text: "Push both hands", from: 6, to: 7.5 }] })).status).toBe(200);
+    expect(readCards(id, "v1")).toMatchObject({ drawn: [], kept: [], cards: [{ id: "c1", text: "Push both hands" }] });
+  }, 120_000);
+});
