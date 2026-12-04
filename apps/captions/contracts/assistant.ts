@@ -72,6 +72,8 @@ export interface AssistantMessage {
   localFiles?: string[];
   /** Media Library clips dragged into a user message: already in the library, nothing uploaded; the tools take versionId. */
   clips?: AssistantClip[];
+  /** Workspace items tagged in a user message (`@` references, `/` skills, or a Media Library folder dragged in). */
+  refs?: AssistantRef[];
   /** Files the iPhone app sent with a user message as Media Library adds (the turn's `uploads`): its reply waits until each is ready. */
   adds?: AssistantAdd[];
   /**
@@ -237,6 +239,8 @@ export interface AssistantTurnInput {
   paths?: string[];
   /** Media Library clips dragged in, by version id: only the chat's workspace's library's (400 otherwise); nothing uploads. */
   clips?: string[];
+  /** Workspace items tagged with `@` or `/` (or a Media Library folder dragged in): verified in the chat's workspace. */
+  refs?: AssistantRefInput[];
   context?: AssistantContext;
   /** The workspace picked for a new chat; a chat that has one keeps it (AssistantChat.workspace). */
   workspace?: string;
@@ -250,6 +254,39 @@ export interface AssistantClip {
   id: string;
   versionId: string;
   title: string;
+}
+
+/** Kinds of workspace items that can be tagged in a chat message (`@` references, `/` skills, or a dragged library folder). */
+export const ASSISTANT_REF_KINDS = [
+  "libraryFolder",
+  "workshop",
+  "workshopPiece",
+  "editingStyle",
+  "animationStyle",
+  "carouselStyle",
+  "edit",
+  "review",
+  "knowledge",
+  "skill",
+] as const;
+export type AssistantRefKind = (typeof ASSISTANT_REF_KINDS)[number];
+
+/** Maximum number of tagged workspace references one message may carry. */
+export const MAX_REFS = 20;
+
+/** What the client sends for a tagged item: its kind and ids; the server verifies ownership and fills in title/detail. */
+export interface AssistantRefInput {
+  kind: AssistantRefKind;
+  id: string;
+  /** For `workshopPiece`: the piece's doc id inside Workshop project `id`. For `libraryFolder`: its library id (optional). */
+  subId?: string;
+}
+
+/** A verified workspace reference kept on a user message and shown as a chip in the composer/history. */
+export interface AssistantRef extends AssistantRefInput {
+  title: string;
+  /** Short secondary label (e.g. parent project name for a piece, or kind hint like "Editing style"). */
+  detail?: string;
 }
 
 /**

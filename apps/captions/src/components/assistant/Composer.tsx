@@ -1,12 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Clapperboard, FileText, Film, Folder, Loader2, Paperclip, Quote, X } from "lucide-react";
+import type { AssistantRef } from "@contracts/assistant";
 import { ICON_BTN, MicButton, SendButton, VoiceDone, VoiceError, VoiceStatus, boxClass, useChatVoice } from "@/components/chat/MessageBox";
 import { attachScreen } from "@/lib/assistant";
+import { refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
 import { canSnapshot } from "@/lib/page-context";
 import { backdropClose } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { MAX_PICTURES, draftEmpty, filesPending, folderName, lineCount, type Draft } from "./draft";
+import { MentionMenu, type MentionMenuHandle } from "./MentionMenu";
+import { parseTrigger, refIcon, refSubtitle, stripTrigger } from "./mention-data";
 import { cn } from "@/lib/utils";
 
 const MAX_ROWS_PX = 160;
@@ -30,6 +34,7 @@ export function Composer({
   onDropQuote,
   waiting,
   autoFocus,
+  workspaceId,
   aiPicker,
 }: {
   draft: Draft;
@@ -46,15 +51,20 @@ export function Composer({
   onDropQuote: () => void;
   waiting: boolean;
   autoFocus?: boolean;
+  /** Workspace the chat/draft belongs to, used by the `@` and `/` quick-tag picker. */
+  workspaceId?: string | null;
   /** The AI button (AiPicker), before send. */
   aiPicker?: ReactNode;
 }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const pick = useRef<HTMLInputElement>(null);
+  const mentionRef = useRef<MentionMenuHandle>(null);
   const [openPaste, setOpenPaste] = useState<number | null>(null);
   const [bigPicture, setBigPicture] = useState<string | null>(null);
   const [shooting, setShooting] = useState(false);
   const [shotFailed, setShotFailed] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [dismissed, setDismissed] = useState<string | null>(null);
   const { text } = draft;
   const setText = (t: string) => setDraft((d) => ({ ...d, text: t }));
   const v = useChatVoice((said) => {
@@ -62,6 +72,40 @@ export function Composer({
     requestAnimationFrame(() => box.current?.focus());
   });
   const { voice, recording, writing } = v;
+
+  const trigger = !recording && !writing ? parseTrigger(text, caret) : null;
+  const triggerKey = trigger ? `${trigger.mode}:${trigger.start}` : null;
+  const menuOpen = !!trigger && dismissed !== triggerKey;
+
+  useEffect(() => {
+    if (dismissed && dismissed !== triggerKey) setDismissed(null);
+  }, [dismissed, triggerKey]);
+
+  const restoreCaret = (pos: number) => {
+    setCaret(pos);
+    requestAnimationFrame(() => {
+      const el = box.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const pickRef = (ref: AssistantRef) => {
+    if (!trigger) return;
+    const next = stripTrigger(text, trigger);
+    setDraft((d) => ({ ...d, text: next.text, refs: withRefs(d.refs, [ref]) }));
+    setDismissed(null);
+    restoreCaret(next.caret);
+  };
+
+  const pickClip = (clip: DraggedClip) => {
+    if (!trigger) return;
+    const next = stripTrigger(text, trigger);
+    setDraft((d) => ({ ...d, text: next.text, clips: withClips(d.clips, [clip]) }));
+    setDismissed(null);
+    restoreCaret(next.caret);
+  };
 
   // the box grows with what you write, up to a few lines
   useLayoutEffect(() => {
@@ -85,10 +129,15 @@ export function Composer({
   };
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (menuOpen && mentionRef.current?.onKeyDown(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       send();
     }
+  };
+
+  const syncCaret = (el: HTMLTextAreaElement) => {
+    setCaret(el.selectionStart ?? el.value.length);
   };
 
   const iconBtn = ICON_BTN;
@@ -119,8 +168,33 @@ export function Composer({
         </div>
       )}
 
-      {(draft.images.length > 0 || draft.pasted.length > 0 || draft.files.length > 0 || draft.folders.length > 0 || draft.clips.length > 0) && (
+      {(draft.images.length > 0 || draft.pasted.length > 0 || draft.files.length > 0 || draft.folders.length > 0 || draft.clips.length > 0 || draft.refs.length > 0) && (
         <div className="flex flex-wrap gap-2 px-1 pt-1.5">
+          {/* workspace items tagged with @ or /, or Media Library folders dragged in */}
+          {draft.refs.map((r) => {
+            const Icon = refIcon(r);
+            const label = r.kind === "skill" ? `/${r.title}` : r.title;
+            const key = refKey(r);
+            return (
+              <div key={key} className="group/chip relative motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95" title={label}>
+                <div className="flex h-14 max-w-52 items-center gap-1.5 rounded-lg border bg-muted px-2.5 text-[11px]">
+                  <Icon className="size-4 shrink-0 text-[var(--tint)]" aria-hidden />
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium">{label}</span>
+                    <span className="block truncate text-muted-foreground">{refSubtitle(r)}</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDraft((d) => ({ ...d, refs: d.refs.filter((x) => refKey(x) !== key) }))}
+                  className={chipX}
+                  aria-label={`Remove ${r.title}`}
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            );
+          })}
           {/* a clip dragged in from the Media Library: it goes by its id, nothing uploads */}
           {draft.clips.map((k) => (
             <div key={k.versionId} className="group/chip relative motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95" title={k.title}>
@@ -232,13 +306,27 @@ export function Composer({
         <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/60 p-2 font-sans text-[11px] whitespace-pre-wrap text-muted-foreground">{draft.pasted[openPaste].text}</pre>
       )}
 
+      <div className="relative">
+        {menuOpen && trigger && (
+          <MentionMenu
+            ref={mentionRef}
+            mode={trigger.mode}
+            query={trigger.query}
+            workspaceId={workspaceId}
+            selectedRefs={draft.refs}
+            selectedClips={draft.clips}
+            onPickRef={pickRef}
+            onPickClip={pickClip}
+            onClose={() => setDismissed(triggerKey)}
+          />
+        )}
       <div
         // The field gets the whole width; its buttons sit on a row under it: attach on the left, the model and Send on the right.
         className={cn(boxClass(recording), "cursor-text flex-col items-stretch gap-1 pl-1.5")}
         onKeyDown={(e) => recording && e.key === "Escape" && voice.cancel()}
         onMouseDown={(e) => {
           // a click on the box's padding or the button row's gaps puts you in the field
-          if ((e.target as HTMLElement).closest("button, textarea, [role=menu]")) return;
+          if ((e.target as HTMLElement).closest("button, textarea, [role=menu], [role=listbox]")) return;
           e.preventDefault();
           box.current?.focus();
         }}
@@ -250,7 +338,13 @@ export function Composer({
             ref={box}
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              syncCaret(e.currentTarget);
+            }}
+            onClick={(e) => syncCaret(e.currentTarget)}
+            onKeyUp={(e) => syncCaret(e.currentTarget)}
+            onSelect={(e) => syncCaret(e.currentTarget)}
             onKeyDown={onKey}
             onPaste={(e) => onPaste(e.clipboardData) && e.preventDefault()}
             placeholder="Message"
@@ -327,6 +421,7 @@ export function Composer({
           </>
         )}
         </div>
+      </div>
       </div>
       {bigPicture && <PictureOverlay src={bigPicture} onClose={() => setBigPicture(null)} />}
     </div>

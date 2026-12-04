@@ -33,6 +33,7 @@ export function draftPreview(d: Pick<NewChatDraft, "draft" | "quote">): string {
     ...d.draft.files.map((f) => f.name),
     ...d.draft.folders.map(folderName),
     ...d.draft.clips.map((c) => c.title),
+    ...d.draft.refs.map((r) => r.title),
     ...d.draft.pasted.map((p) => p.name),
     d.draft.images.length ? `${d.draft.images.length} picture${d.draft.images.length === 1 ? "" : "s"}` : "",
   ].filter(Boolean);

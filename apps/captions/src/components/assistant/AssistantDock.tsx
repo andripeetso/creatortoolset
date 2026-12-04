@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
-import type { AssistantImage, AssistantMessage, AssistantView, AssistantWork } from "@contracts/assistant";
+import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
 import { isLimitLine } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
@@ -40,7 +40,8 @@ import { whenSaid } from "@/lib/when-said";
 import { Composer } from "./Composer";
 import { ChatPicture } from "@/components/chat/ChatPicture";
 import { AiPicker } from "./AiPicker";
-import { CLIP_CARDS, readClips, withClips, type DraggedClip } from "@/lib/chat-clips";
+import { CLIP_CARDS, LIBRARY_REFS, readClips, readRefs, refKey, withClips, withRefs, type DraggedClip } from "@/lib/chat-clips";
+import { refIcon } from "./mention-data";
 import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPdf, isPicture, readContextFile, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
 import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
 import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
@@ -83,7 +84,7 @@ const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-
 
 const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; quote?: string; ai?: Selection | null };
+export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null };
 const storedQueue = (): Queued[] => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
@@ -540,7 +541,7 @@ export function AssistantDock() {
 
   // Pictures and long pastes: dropped on the card, pasted, picked with the paperclip, or handed over from
   // elsewhere in the app (a screenshot of this screen). Each one is shrunk here to stay well under the server's cap.
-  const [dropping, setDropping] = useState<false | "files" | "clips">(false);
+  const [dropping, setDropping] = useState<false | "files" | "clips" | "refs">(false);
   const addPictures = useCallback(
     (imgs: AssistantImage[]) => {
       setError(null);
@@ -804,9 +805,10 @@ export function AssistantDock() {
       ],
       folders: [...new Set([...cur.folders, ...(it.folders ?? [])])],
       clips: withClips(cur.clips, it.clips ?? []),
+      refs: withRefs(cur.refs, it.refs ?? []),
   });
   // the pending highlighted text goes with this message and leaves the box
-  const submit = ({ files, folders, clips, ...d }: Draft, opts?: { keepDraft?: boolean }) => {
+  const submit = ({ files, folders, clips, refs, ...d }: Draft, opts?: { keepDraft?: boolean }) => {
     follow();
     const store = useChatDrafts.getState();
     const rawDraft = useChatMode.getState().on && store.activeDraftId ? (store.drafts.find((x) => x.id === store.activeDraftId) ?? null) : null;
@@ -822,6 +824,7 @@ export function AssistantDock() {
       ...(files.some((f) => f.path) ? { local: files.flatMap((f) => (f.path ? [f.path] : [])) } : {}),
       ...(folders.length ? { folders } : {}),
       ...(clips.length ? { clips } : {}),
+      ...(refs.length ? { refs } : {}),
       ...(usedQuote ? { quote: usedQuote } : {}),
       ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : !keepDraft && view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
     };
@@ -862,7 +865,7 @@ export function AssistantDock() {
         })();
         return;
       }
-      const snap: NewChatDraft = { ...rawDraft, draft: { files, folders, clips, ...d } };
+      const snap: NewChatDraft = { ...rawDraft, draft: { files, folders, clips, refs, ...d } };
       void (async () => {
         let targetId = viewRef.current && !viewRef.current.messages.length && !viewRef.current.pending ? viewRef.current.id : undefined;
         setBusy(true);
@@ -1214,12 +1217,13 @@ export function AssistantDock() {
       // --chat-w is the layout's width on <html> (lib/chat-mode.ts): the panel follows a drag of its edge at once
       style={chatMode ? { ...tint, width: "var(--chat-w)" } : place.mode === "dock" ? { ...tint, width: DOCK_W } : tint}
       onDragOver={(e) => {
-        // the Media Library's clips (only the type list is readable while dragging) or files from the computer
+        // the Media Library's clips or folders (only the type list is readable while dragging) or files from the computer
         const clips = e.dataTransfer.types.includes(CLIP_CARDS);
-        if (!connectedNow || (!clips && !e.dataTransfer.types.includes("Files"))) return;
+        const refs = e.dataTransfer.types.includes(LIBRARY_REFS);
+        if (!connectedNow || (!clips && !refs && !e.dataTransfer.types.includes("Files"))) return;
         e.preventDefault();
-        if (clips) e.dataTransfer.dropEffect = "copy";
-        setDropping(clips ? "clips" : "files");
+        if (clips || refs) e.dataTransfer.dropEffect = "copy";
+        setDropping(clips ? "clips" : refs ? "refs" : "files");
       }}
       onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setDropping(false)}
       onDrop={(e) => {
@@ -1229,6 +1233,12 @@ export function AssistantDock() {
           // by their ids: the clips stay in the library, nothing uploads
           e.preventDefault();
           setDraft((cur) => ({ ...cur, clips: withClips(cur.clips, clips) }));
+          return;
+        }
+        const refs = connectedNow ? readRefs(e.dataTransfer) : [];
+        if (refs.length) {
+          e.preventDefault();
+          setDraft((cur) => ({ ...cur, refs: withRefs(cur.refs, refs) }));
           return;
         }
         if (!connectedNow || !e.dataTransfer.files.length) return;
@@ -1246,7 +1256,7 @@ export function AssistantDock() {
     >
       {dropping && (
         <div className="pointer-events-none absolute inset-1.5 z-10 flex items-center justify-center rounded-[14px] border-2 border-dashed border-[var(--tint)] bg-[color-mix(in_srgb,var(--tint)_10%,transparent)] text-sm font-medium text-[var(--tint)] motion-safe:animate-in motion-safe:fade-in">
-          {dropping === "clips" ? "Drop clips to add them to the message" : "Drop files or a folder"}
+          {dropping === "clips" ? "Drop clips to add them to the message" : dropping === "refs" ? "Drop to tag in the message" : "Drop files or a folder"}
         </div>
       )}
       {chatMode && layout.list && <ChatsAside chats={chats} drafts={chatDrafts} activeDraftId={activeDraftId} onOpen={openChat} onOpenDraft={openDraft} onDiscardDraft={discardDraft} onNew={newChat} canNew={canNew} reload={reloadChats} layout={layout} />}
@@ -1417,7 +1427,7 @@ export function AssistantDock() {
               // the last reply failed or was cut off (a restart, the Mac gone): send the question again
               const retry =
                 !quiet && i === all.length - 1 && m.status === "error" && asked?.role === "user" && !thinking && !busy
-                  ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}) }, true)
+                  ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}), ...(asked.refs?.length ? { refs: asked.refs } : {}) }, true)
                   : undefined;
               // the newest reply's buttons (offer_choices) answer it in one press, until something else is said
               const choose = i === all.length - 1 && m.status === "done" && m.choices?.length && !thinking && !busy ? chipSend : undefined;
@@ -1538,6 +1548,7 @@ export function AssistantDock() {
             onDropQuote={() => (activeDraftId ? useChatDrafts.getState().updateDraft(activeDraftId, { quote: null }) : setQuote(null))}
             waiting={activeDraft ? busy : busy || thinking}
             autoFocus
+            workspaceId={activeDraft ? (activeDraft.workspaceId ?? wsNow) : (view?.workspace ?? wsNow)}
             aiPicker={
               view && view.provider !== "none" ? (
                 <AiPicker
@@ -1571,7 +1582,7 @@ export function AssistantDock() {
 
 /**
  * A queued message as POST /turn takes it, before its page context: the words and what came with them. Uploaded videos by
- * their upload ids, Mac files and folders by path, library clips by version id (they never upload).
+ * their upload ids, Mac files and folders by path, library clips by version id (they never upload), tagged workspace items by kind and id.
  */
 export const turnOf = (it: Omit<Queued, "id">) => ({
   text: it.text,
@@ -1581,11 +1592,22 @@ export const turnOf = (it: Omit<Queued, "id">) => ({
   ...(it.local?.length ? { localFiles: it.local } : {}),
   ...(it.folders?.length ? { paths: it.folders } : {}),
   ...(it.clips?.length ? { clips: it.clips.map((k) => k.versionId) } : {}),
+  ...(it.refs?.length ? { refs: it.refs.map((r) => ({ kind: r.kind, id: r.id, ...(r.subId ? { subId: r.subId } : {}) })) } : {}),
 });
 
 /** "2 pictures, Pasted text": what a queued message carries besides its words. */
 const attachmentsLabel = (it: Queued) =>
-  [it.images?.length ? `${it.images.length} picture${it.images.length === 1 ? "" : "s"}` : "", ...(it.pasted ?? []).map((p) => p.name), ...(it.files ?? []).map((f) => f.name), ...(it.local ?? []).map(folderName), ...(it.folders ?? []).map(folderName), ...(it.clips ?? []).map((k) => k.title)].filter(Boolean).join(", ");
+  [
+    it.images?.length ? `${it.images.length} picture${it.images.length === 1 ? "" : "s"}` : "",
+    ...(it.pasted ?? []).map((p) => p.name),
+    ...(it.files ?? []).map((f) => f.name),
+    ...(it.local ?? []).map(folderName),
+    ...(it.folders ?? []).map(folderName),
+    ...(it.clips ?? []).map((k) => k.title),
+    ...(it.refs ?? []).map((r) => (r.kind === "skill" ? `/${r.title}` : r.title)),
+  ]
+    .filter(Boolean)
+    .join(", ");
 
 /** The header's "OpenCode · no app tools", only for an AI that truly has none of the app's tools. */
 export function NoToolsNote({ view }: { view: AssistantView | null }) {
@@ -1646,11 +1668,21 @@ export function Message({
             «{m.quote}»
           </p>
         )}
-        {(!!m.images?.length || !!m.pasted?.length || !!m.files?.length || !!m.folders?.length || !!m.localFiles?.length || !!m.clips?.length) && (
+        {(!!m.images?.length || !!m.pasted?.length || !!m.files?.length || !!m.folders?.length || !!m.localFiles?.length || !!m.clips?.length || !!m.refs?.length) && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {m.images?.map((im) => (
               <ChatPicture key={im.id} src={`/api/assistant/images/${encodeURIComponent(im.id)}`} name={im.name} />
             ))}
+            {m.refs?.map((r) => {
+              const Icon = refIcon(r);
+              const label = r.kind === "skill" ? `/${r.title}` : r.title;
+              return (
+                <span key={refKey(r)} className="flex h-8 max-w-full items-center gap-1.5 rounded-lg border bg-muted px-2 text-[11px]" title={r.detail ? `${label} · ${r.detail}` : label}>
+                  <Icon className="size-3.5 shrink-0 text-[var(--tint)]" aria-hidden />
+                  <span className="truncate">{label}</span>
+                </span>
+              );
+            })}
             {m.files?.map((f) => (
               <span key={f.id} className="flex h-8 max-w-full items-center gap-1.5 rounded-lg border bg-muted px-2 text-[11px]" title={f.name}>
                 <Film className="size-3.5 shrink-0 text-[var(--tint)]" aria-hidden />

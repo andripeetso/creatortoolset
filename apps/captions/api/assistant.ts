@@ -48,7 +48,8 @@ import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../co
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
-import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
+import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
+import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
  * The in-app assistant (the dock, src/components/assistant): an account's chats (the dock's open one and the earlier
@@ -407,6 +408,9 @@ interface TurnInput {
   /** Media Library clips dragged in: version ids from the body, then (sendTurn) the clips in the chat's workspace. */
   clipIds: string[];
   clips: AssistantClip[];
+  /** Workspace items tagged with `@` or `/` (or a library folder dragged in): ids from the body, then resolved by sendTurn. */
+  refInputs: AssistantRefInput[];
+  refs: AssistantRef[];
   /** Where its pictures and pastes go in the Mac's assistant folder, which every reply shares: "" or "place-<n>/" (placeOf). */
   dir?: string;
   context?: AssistantContext;
@@ -469,7 +473,8 @@ function parseTurn(raw: unknown): TurnInput {
   if (b.clips !== undefined && (!Array.isArray(b.clips) || b.clips.length > MAX_CLIPS || b.clips.some((x) => typeof x !== "string" || !x || x.length > 100)))
     throw new Error(`Add up to ${MAX_CLIPS} library clips at a time.`);
   const clipIds = [...new Set((b.clips ?? []) as string[])];
-  if (!text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length) throw new Error("Write a message, or add a picture or pasted text.");
+  const refInputs = parseRefs(b.refs);
+  if (!text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length && !refInputs.length) throw new Error("Write a message, or add a picture or pasted text.");
   const c = (b.context && typeof b.context === "object" ? b.context : null) as Record<string, unknown> | null;
   const where = c && capped(c.path, CONTEXT_CAPS.path);
   const context: AssistantContext | undefined = c && where
@@ -484,7 +489,7 @@ function parseTurn(raw: unknown): TurnInput {
       }
     : undefined;
   const ai = b.ai === null ? null : b.ai === undefined ? undefined : readSelection(b.ai);
-  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
+  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
 }
 
 /** A turn's `ai`, checked for shape (its model goes to the AI program as an argument); whose AI it is, sendTurn checks. */
@@ -1475,7 +1480,7 @@ const pictures = (username: string, m: AssistantMessage, folder: boolean): strin
 
 /** An earlier message's attachments: its pictures (where they are, or names only), pastes, videos and folders. */
 const marks = (username: string, m: AssistantMessage, folder: boolean) =>
-  [...cards(m), ...cuts(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`)].filter(Boolean).join(" ");
+  [...cards(m), ...cuts(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`), ...refMarks(m.refs ?? [])].filter(Boolean).join(" ");
 
 /** What came with the newest message, as facts: its files in the folder, the page it was sent from, what was highlighted. */
 function newestFacts(input: TurnInput, msgId: string): string[] {
@@ -1488,6 +1493,7 @@ function newestFacts(input: TurnInput, msgId: string): string[] {
   for (const p of input.paths) out.push(`The user dropped a folder from their computer: ${JSON.stringify(p)} (its path there).`);
   for (const p of input.local) out.push(`The user dropped a file from their computer: ${JSON.stringify(p)} (its path there). use_file takes it by this path and the app sends it itself: never copy, upload or inspect it with a shell command.`);
   if (input.clips.length) out.push(clipsSaid(input.clips));
+  if (input.refs.length) out.push(refsSaid(input.refs));
   if (input.note) out.push(input.note);
   for (const [i, p] of input.pasted.entries()) out.push(`The user pasted "${p.name}" (${p.text.length.toLocaleString("en-US")} characters), in ${pastedName(p.name, i, input.dir)}.`);
   const c = input.context;
@@ -2137,7 +2143,7 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
       ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}${h.sound ? ` (sound: ${h.sound})` : ""}, then the rest of what the user asked.`
       : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
-  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
+  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
@@ -2529,6 +2535,12 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     if (!clips) return c.json({ error: CLIP_ELSEWHERE }, 400);
     input.clips = clips;
   }
+  // tagged workspace items (`@` references, `/` skills, or a dragged library folder): verified in the chat's workspace
+  if (input.refInputs.length) {
+    const refs = await inWs(() => resolveRefs(u, input.refInputs, ws));
+    if (!refs) return c.json({ error: REF_NOT_HERE }, 400);
+    input.refs = refs;
+  }
   // and only into the chat's workspace's library, as a clip dragged in
   if (adds.length) {
     const here = new Set((await inWs(() => librariesHere(u.username))).map((l) => l.id));
@@ -2577,12 +2589,13 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.paths.length ? { folders: input.paths } : {}),
     ...(input.local.length ? { localFiles: input.local } : {}),
     ...(input.clips.length ? { clips: input.clips } : {}),
+    ...(input.refs.length ? { refs: input.refs } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(...(again ? [] : [asked]), reply);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
-    const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name)];
+    const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name), ...input.refs.map((r) => r.title)];
     void nameChat(u.username, chat.id, { text: input.text, project: project?.name, page: input.context?.title, visible: input.context?.visible, quote: input.context?.selection, attachments }, chat.ai);
   }
   // every turn goes through the queue: one with nothing ahead and its videos in starts in this call (Stop counts on that)

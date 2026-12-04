@@ -24,6 +24,8 @@ export interface Tab {
   movable?: boolean;
   /** its sign before the name (an automatic folder's) */
   icon?: LucideIcon;
+  /** Optional drag payload (e.g. dragging a folder tab into the assistant chat). */
+  drag?: (e: React.DragEvent) => void;
 }
 
 type Mark = { id: string; after: boolean };
@@ -138,14 +140,16 @@ function TabButton({ tab: t, moving, move, line }: { tab: Tab; moving: React.Ref
       onClick={t.onOpen}
       aria-current={t.active ? "page" : undefined}
       data-tab={t.id}
-      draggable={!!move}
+      draggable={Boolean(move || t.drag)}
       onDragStart={
-        move &&
-        ((e) => {
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", t.label); // a drag needs some data in Firefox
-          move.start();
-        })
+        move || t.drag
+          ? (e) => {
+              e.dataTransfer.effectAllowed = move && t.drag ? "copyMove" : move ? "move" : "copy";
+              e.dataTransfer.setData("text/plain", t.label); // a drag needs some data in Firefox
+              t.drag?.(e);
+              move?.start();
+            }
+          : undefined
       }
       onDragEnd={move?.end}
       onDragOver={(e) => {

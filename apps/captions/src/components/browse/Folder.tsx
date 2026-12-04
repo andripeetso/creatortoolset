@@ -34,6 +34,8 @@ export interface FolderProps {
   icon?: LucideIcon;
   /** One line under the card's name (an automatic folder's rule). */
   note?: string;
+  /** Optional drag source (e.g. dragging a Media Library folder into the assistant chat); defaults to non-draggable. */
+  drag?: { draggable: boolean; onDragStart: (e: React.DragEvent) => void };
 }
 
 export interface FolderDrop {
@@ -125,7 +127,8 @@ export function FolderCard({ covers, lines, aspect = "video", ...p }: FolderProp
     <FolderMenu {...p}>
       <Link
         to={p.to}
-        draggable={false}
+        draggable={Boolean(p.drag?.draggable)}
+        onDragStart={p.drag?.onDragStart}
         {...handlers}
         className={cn(
           "group overflow-hidden rounded-xl border bg-zinc-900/50 transition-colors hover:border-violet-500/60",
@@ -185,7 +188,8 @@ export function FolderRow(p: FolderProps) {
     <FolderMenu {...p}>
       <Link
         to={p.to}
-        draggable={false}
+        draggable={Boolean(p.drag?.draggable)}
+        onDragStart={p.drag?.onDragStart}
         {...handlers}
         className={cn(
           "flex items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-colors hover:border-violet-500/50",
@@ -213,7 +217,7 @@ export function FolderSidebar({ top, folders, label = "Folders" }: { top: Omit<S
       <SidebarLine {...top} depth={0} />
       {folders.map((f) => (
         <FolderMenu key={f.id} {...f}>
-          <SidebarLine name={f.name} to={f.to} meta={f.meta} drop={f.drop} depth={f.depth} on={f.on} icon={f.icon} />
+          <SidebarLine name={f.name} to={f.to} meta={f.meta} drop={f.drop} drag={f.drag} depth={f.depth} on={f.on} icon={f.icon} />
         </FolderMenu>
       ))}
     </nav>
@@ -221,14 +225,15 @@ export function FolderSidebar({ top, folders, label = "Folders" }: { top: Omit<S
 }
 
 /** `menu`: what the right-click menu's trigger hands its child (its handlers and ref), passed on to the link. */
-function SidebarLine({ name, to, meta, drop, depth, on, icon, ...menu }: Pick<SidebarFolder, "name" | "to" | "meta" | "drop" | "depth" | "on" | "icon"> & React.HTMLAttributes<HTMLAnchorElement>) {
+function SidebarLine({ name, to, meta, drop, drag, depth, on, icon, ...menu }: Pick<SidebarFolder, "name" | "to" | "meta" | "drop" | "drag" | "depth" | "on" | "icon"> & React.HTMLAttributes<HTMLAnchorElement>) {
   const { over, handlers } = useFolderDrop(drop);
   const Icon = icon ?? FolderIcon;
   return (
     <Link
       {...menu}
       to={to}
-      draggable={false}
+      draggable={Boolean(drag?.draggable)}
+      onDragStart={drag?.onDragStart}
       {...handlers}
       aria-current={on ? "page" : undefined}
       style={{ paddingLeft: `${0.5 + depth * 0.75}rem` }}

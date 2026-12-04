@@ -2422,7 +2422,7 @@ workshopApp.get("/sources/:id/text", async (c) => {
  * workspace given to this account they are the owner's, to read only. Which workspace that is comes from getWorkspace,
  * which reads the giving fresh, never from an id in the request. With no workspace: the account's own sources.
  */
-async function contextFiles(user: SessionUser): Promise<KnowledgeSource[]> {
+export async function contextFiles(user: SessionUser): Promise<KnowledgeSource[]> {
   const { currentProjectId, projects } = await getWorkspace(user);
   const p = projects.find((x) => x.id === currentProjectId);
   if (!p) return listSources(user);

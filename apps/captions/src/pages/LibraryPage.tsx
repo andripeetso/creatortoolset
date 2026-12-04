@@ -82,7 +82,8 @@ import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./libra
 import { GalleryGrid, GalleryTile } from "./library/Gallery";
 import { Near } from "./library/Near";
 import { DRAG, putBack, ROLL_LABEL, rollOfFolder, takeOut, takesRoll, type Roll } from "./library/moves";
-import { CLIP_CARDS, type DraggedClip } from "@/lib/chat-clips";
+import type { AssistantRef } from "@contracts/assistant";
+import { CLIP_CARDS, LIBRARY_REFS, type DraggedClip } from "@/lib/chat-clips";
 import { ActiveFilters, LibrarySidebar, SidebarSheet, sidebarPicked } from "./library/Sidebar";
 import { ListHeader, SORT_IDS, SortControls } from "./library/SortControls";
 import { noBrowserMenu, SpaceMenu } from "./library/SpaceMenu";
@@ -708,6 +709,23 @@ export default function LibraryPage() {
   // only where it holds more than the name (Rename is beside it): a rule, Blur faces, or Available offline on This Mac
   const hasSettings = (c: Collection) => !!thisMacDevice() || (!readOnly && (sortsItself(c) || blurShown(c)));
   const settingsItem = (c: Collection) => (hasSettings(c) ? <ContextMenuItem onSelect={() => setSetting(c)}>Folder settings</ContextMenuItem> : null);
+  const folderRef = (c: Collection): AssistantRef => ({
+    kind: "libraryFolder",
+    id: c.id,
+    ...(libId ? { subId: libId } : {}),
+    title: c.name,
+    detail: c.kind === "smart" || c.rule ? "Smart folder" : "Media Library",
+  });
+  const setFolderDrag = (c: Collection) => (e: React.DragEvent) => {
+    e.dataTransfer.setData(LIBRARY_REFS, JSON.stringify([folderRef(c)]));
+  };
+  const folderDrag = (c: Collection) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      setFolderDrag(c)(e);
+      e.dataTransfer.effectAllowed = "copy";
+    },
+  });
   const folderProps = (c: Collection): FolderProps => ({
     name: c.name,
     to: folderTo(c.id),
@@ -719,6 +737,7 @@ export default function LibraryPage() {
       !readOnly && (holdsClips(c) || rollOfFolder(c))
         ? { type: DRAG, onItems: (ids) => void move(ids, c.id), label: rollOfFolder(c) ? `File as ${c.name}` : "Move into this folder" }
         : undefined,
+    drag: trash ? undefined : folderDrag(c),
     onRename: readOnly ? undefined : () => void renameFolder(c),
     onDelete: readOnly ? undefined : () => removeFolder(c),
     menu:
@@ -785,6 +804,7 @@ export default function LibraryPage() {
                     onItems: readOnly ? undefined : (ids) => void fileAs(ids, r),
                     menu: folderMenu(f, r),
                     icon: FolderCog,
+                    drag: setFolderDrag(f),
                   },
                 ]
               : [];
@@ -814,6 +834,7 @@ export default function LibraryPage() {
                 onItems: readOnly || !holdsClips(c) ? undefined : (ids) => void move(ids, c.id),
                 menu: folderMenu(c),
                 movable: !readOnly,
+                drag: setFolderDrag(c),
               }),
             ),
         ];
