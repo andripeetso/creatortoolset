@@ -154,10 +154,11 @@ export function availableSteps(owner: string): EditStepDef[] {
   return out;
 }
 
-/** A change to one loaded step's use or values, or what is wrong with it. */
+/** A change to one loaded or paired-computer step's use or values, or what is wrong with it. */
 export async function changeStep(user: string, id: string, body: Record<string, unknown>): Promise<string | null> {
   const st = pluginEditorSteps().find((s) => s.id === id);
-  if (!st) return "No such step in this app";
+  const remote = st ? undefined : availableSteps(user).find((s) => s.id === id);
+  if (!st && !remote) return "No such step in this app";
   const saved = readSaved(user);
   const next = { ...saved[id] };
   if (body.use !== undefined) {
@@ -167,15 +168,23 @@ export async function changeStep(user: string, id: string, body: Record<string, 
   if (body.values !== undefined) {
     const given = body.values as Record<string, unknown>;
     if (!given || typeof given !== "object" || Array.isArray(given)) return "values is an object";
-    const values = { ...next.values };
-    for (const [k, v] of Object.entries(given)) {
-      const o = st.options?.find((x) => x.id === k);
-      if (!o) return `${st.title} has no option "${k}"`;
-      if (typeof v !== "string" || v.length > 2000) return `${o.label}: a text of at most 2000 characters`;
-      if (o.kind === "choice" && !o.choices?.some((c) => c.value === v)) return `${o.label} is one of ${o.choices?.map((c) => c.value).join(", ")}`;
-      values[k] = v;
+    if (st) {
+      const values = { ...next.values };
+      for (const [k, v] of Object.entries(given)) {
+        const o = st.options?.find((x) => x.id === k);
+        if (!o) return `${st.title} has no option "${k}"`;
+        if (typeof v !== "string" || v.length > 2000) return `${o.label}: a text of at most 2000 characters`;
+        if (o.kind === "choice" && !o.choices?.some((c) => c.value === v)) return `${o.label} is one of ${o.choices?.map((c) => c.value).join(", ")}`;
+        values[k] = v;
+      }
+      next.values = values;
+    } else {
+      const merged = { ...next.values };
+      for (const [k, v] of Object.entries(given)) {
+        if (k.length <= 100 && short(v, 2000)) merged[k] = v;
+      }
+      next.values = Object.fromEntries(Object.entries(merged).slice(0, MAX_STEPS));
     }
-    next.values = values;
   }
   await mkdir(path.dirname(fileOf(user)), { recursive: true });
   await writeJsonAtomic(fileOf(user), { ...saved, [id]: next });

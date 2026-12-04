@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CARDS_DRAW_KIND, type CardsDraw } from "../../../contracts/devices";
 import { libraryDb } from "../../library/db";
-import { cardFile, readCards, scriptFile, STILLS } from "./state";
+import { cardFile, MAX_CARD_SECONDS, readCards, scriptFile, STILLS } from "./state";
 
 /**
  * The server's side of a `cards-draw` step (contracts/devices.ts): what the Mac that holds the step is to draw, and
@@ -17,11 +17,15 @@ const CLIP_MAX = 40 * 1024 * 1024;
 const STILL_MAX = 5 * 1024 * 1024;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 
+/** Whether a draw failed because a card exceeded its Mac rendering time limit (CardJobs.swift `cardFailure`). */
+export const scriptTimedOut = (why: string | null | undefined) => /\bCard \d+ of \d+ took longer than \d+ seconds to draw\./.test(why ?? "");
+
 /**
- * Whether a draw failed because the script threw on a card: the Mac's sentence says so in its own words (CardJobs.swift
- * `cardFailure`, "Card 2 of 4 has a script that failed (…)."). Drawn again, the same script throws the same way.
+ * Whether a draw failed because the script threw or timed out on a card: the Mac's sentence says so in its own words
+ * (CardJobs.swift `cardFailure`). Drawn again unchanged, the same script throws or times out the same way, so the card
+ * step asks the AI to fix or simplify it instead of retrying 3x.
  */
-export const scriptThrew = (why: string | null | undefined) => /\bCard \d+ of \d+ has a script that failed \(/.test(why ?? "");
+export const scriptThrew = (why: string | null | undefined) => /\bCard \d+ of \d+ has a script that failed \(/.test(why ?? "") || scriptTimedOut(why);
 
 /** The cards-draw step this device holds, as its edit and version; null when it holds no such step. */
 function held(device: string, job: number): { editId: string; variant: string } | null {
@@ -50,7 +54,11 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
     height: st.height,
     fps: st.fps,
     script,
-    cards: todo.map((c) => ({ id: c.id, seconds: c.seconds, content: { id: c.id, text: c.text, line: c.line ?? "" } })),
+    cards: todo.map((c) => ({
+      id: c.id,
+      seconds: Math.min(MAX_CARD_SECONDS, Math.max(1.2, c.seconds)),
+      content: { id: c.id, text: c.text, line: c.line ?? "" },
+    })),
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
-import { lookPrompt, makePrompt, parsePlan, planPrompt, type FrameInput } from "./prompts";
+import { fixPrompt, lookPrompt, makePrompt, parsePlan, planPrompt, type FrameInput } from "./prompts";
 
 const lines = [
   { n: 1, text: "Here is the thing about rolling.", ok: true, seconds: 1.2, whole: 3 }, // 3 words
@@ -49,5 +49,16 @@ describe("the stage", () => {
       expect(makePrompt({ ...frame(w, h), made: 0, inspirations: 0 }).system).not.toContain("Words stay between");
       expect(lookPrompt({ ...frame(w, h), script: "", columns: true, pictures: 0 }).system).not.toContain("reel's buttons");
     }
+  });
+
+  it("clamps card seconds in frame prompts to [1.2, 30] and guides timeout fixes", () => {
+    const made = makePrompt({
+      brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
+      cards: [{ id: "c1", text: "Too short", seconds: 0.5 }, { id: "c2", text: "Too long", seconds: 45 }],
+    });
+    expect(made.user).toContain('c1 (1.2 s): "Too short"');
+    expect(made.user).toContain('c2 (30.0 s): "Too long"');
+    const fix = fixPrompt({ brief: "", width: 1080, height: 1920, fps: 30, cards: [], script: "function kitFrame(){}", error: "Card 1 of 1 took longer than 60 seconds to draw." });
+    expect(fix.system).toContain("timed out");
   });
 });

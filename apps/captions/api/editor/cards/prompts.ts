@@ -2,7 +2,7 @@ import { isVertical, REEL_BAND } from "../../../contracts/design";
 import { wordBudget, wordCount } from "../../../contracts/reading";
 import { parseJsonObject } from "../../lib/instagram/vision";
 import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
-import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
+import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARD_SECONDS, MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
 
 /**
  * The questions the card step asks the person's AI (plan, make, look, and a fix when a script threw), and how each
@@ -36,7 +36,7 @@ const look = (brief: string) => `The look, in the author's own words:\n${brief.t
 /** `packText`: the installed packs' instructions for editor.cards (api/lib/packs.ts), added after the app's own text, as the script step adds its own. */
 /** `notes`: the person's notes on the edit's versions (plan.ts notesPrompt), when there are any. */
 export function planPrompt(i: { lines: PlanLine[]; brief: string; packText?: string; notes?: string }): { system: string; user: string } {
-  const lines = i.lines.map((l) => `${l.n}${l.ok ? `* (${wordBudget(l.seconds)} words at most)` : ""}${i.notes && l.whole ? ` [whole line: ${wordBudget(l.whole)} words at most]` : ""} ${l.text}`).join("\n");
+  const lines = i.lines.map((l) => `${l.n}${l.ok ? `* (${wordBudget(Math.min(MAX_CARD_SECONDS, l.seconds))} words at most)` : ""}${i.notes && l.whole ? ` [whole line: ${wordBudget(Math.min(MAX_CARD_SECONDS, l.whole))} words at most]` : ""} ${l.text}`).join("\n");
   const system = i.notes ? `${PLAN}\n\n${NOTES}` : PLAN;
   return {
     system: i.packText ? `${system}\n\n${i.packText}` : system,
@@ -60,7 +60,7 @@ export function parsePlan(text: string, lines: PlanLine[]): { line: number; text
     const said = typeof c?.text === "string" ? c.text.replace(/\s+/g, " ").trim() : "";
     const words = said.slice(0, CARD_TEXT_MAX).trim();
     const l = lines.find((x) => x.n === line && (whole ? x.whole > 0 : x.ok));
-    if (!words || !l || wordCount(said) > wordBudget(whole ? l.whole : l.seconds) || out.some((x) => x.line === line)) continue;
+    if (!words || !l || wordCount(said) > wordBudget(Math.min(MAX_CARD_SECONDS, whole ? l.whole : l.seconds)) || out.some((x) => x.line === line)) continue;
     if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === MAX_CARDS) break;
   }
   return out;
@@ -89,7 +89,7 @@ export interface FrameInput {
 }
 
 const frame = (i: FrameInput) =>
-  `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards.map((c) => `${c.id} (${c.seconds.toFixed(1)} s): ${JSON.stringify(c.text)}${c.line === undefined ? "" : ` over the line ${JSON.stringify(c.line)}`}`).join("\n")}`;
+  `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards.map((c) => `${c.id} (${Math.min(MAX_CARD_SECONDS, Math.max(1.2, c.seconds)).toFixed(1)} s): ${JSON.stringify(c.text)}${c.line === undefined ? "" : ` over the line ${JSON.stringify(c.line)}`}`).join("\n")}`;
 
 /** `made` and `inspirations`: how many of each the call carries as pictures, the made ones first. */
 export function makePrompt(i: FrameInput & { made: number; inspirations: number }): { system: string; user: string } {
@@ -102,7 +102,7 @@ export function makePrompt(i: FrameInput & { made: number; inspirations: number 
   return { system: `${MAKE}\n\n${stage(i.width, i.height)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}${shown}\n\n${frame(i)}` };
 }
 
-const FIX = `You fix the drawing code for the animated cards of one short video. The script threw an error on the Mac that draws them, and a card it throws on is not drawn. You are given the script and the Mac's words about it: change what makes it throw, and keep its look.`;
+const FIX = `You fix the drawing code for the animated cards of one short video. The script threw an error on the Mac that draws them, and a card it throws on is not drawn. You are given the script and the Mac's words about it: change what makes it throw, and keep its look. If a card timed out, simplify its per-frame drawing so it finishes faster.`;
 
 /** The fix of a script that threw on the Mac, in words alone: the make call's stage and frame, the script, and the Mac's words up to ERROR_MAX. */
 export function fixPrompt(i: FrameInput & { script: string; error: string }): { system: string; user: string } {

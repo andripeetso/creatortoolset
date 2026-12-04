@@ -1,6 +1,7 @@
 import type { Item, Timeline, TimelineSource } from "../../../contracts/editor";
 import { rulesAt } from "../broll";
 import { noPicture } from "../timeline";
+import { MAX_CARD_SECONDS } from "./state";
 
 /**
  * Where a card goes on the cut, in code: a full-frame cutaway on the B-roll track over the first shot of its line, by
@@ -13,16 +14,34 @@ export interface Window {
   len: number;
 }
 
+/** Cut end in timeline frames: from V1 items when present, else max end across all tracks (for voice-only timelines). */
+function cutEndOf(tl: Timeline): number {
+  const v1 = tl.tracks.V1.items;
+  if (v1.length) return Math.max(0, ...v1.map((i) => i.rec + i.len));
+  const all = Object.values(tl.tracks).flatMap((t) => t.items);
+  return Math.max(0, ...all.map((i) => i.rec + i.len));
+}
+
 /** The room a card has over the line `lineId` (a marker's name), in timeline frames; null when there is none.
- * `whole`: a person's note asked for the whole line covered, so the card takes its whole shot, hook and last line too. */
+ * `whole`: a person's note asked for the whole line covered, so the card spans all V1 items of that line, hook and last line too. */
 export function cardWindow(tl: Timeline, lineId: string, whole = false): Window | null {
   const at = tl.markers.find((m) => m.name === lineId)?.rec;
+  if (at === undefined) return null;
+  const r = rulesAt(tl.fps);
+  if (whole) {
+    const nextRecs = tl.markers.map((m) => m.rec).filter((rec) => rec > at);
+    const nextMarker = nextRecs.length ? Math.min(...nextRecs) : Infinity;
+    const lineItems = tl.tracks.V1.items.filter((i) => i.rec >= at && i.rec < nextMarker);
+    if (!lineItems.length) return null;
+    const end = Math.max(...lineItems.map((i) => Math.min(i.rec + i.len, nextMarker)));
+    const maxLen = Math.floor(MAX_CARD_SECONDS * tl.fps);
+    const len = Math.min(end - at, maxLen);
+    return len < r.min ? null : { rec: at, len };
+  }
   const shot = tl.tracks.V1.items.find((i) => i.rec === at);
   if (!shot) return null;
-  if (whole) return { rec: shot.rec, len: shot.len };
   // the last line is the call to action: from its marker on, nothing covers his face
   const ctaFrom = Math.max(...tl.markers.map((m) => m.rec));
-  const r = rulesAt(tl.fps);
   const b = Math.min(shot.rec + shot.len, ctaFrom);
   let a = Math.max(shot.rec + r.gap, r.hook);
   if (b - a > r.max) a = b - r.max;
@@ -47,17 +66,35 @@ export function anchorOf(tl: Timeline, sec: number): { src: string; in: number }
   const shot = tl.tracks.V1.items.find((i) => i.rec <= rec && rec < i.rec + i.len);
   if (!shot) return undefined;
   const sfps = tl.sources[shot.src]?.fps || tl.fps;
-  return { src: shot.src, in: Math.round(shot.in + ((rec - shot.rec) * sfps) / tl.fps) };
+  const raw = sfps === tl.fps ? shot.in + (rec - shot.rec) : Math.floor(shot.in + ((rec - shot.rec) * sfps) / tl.fps);
+  const maxIn = shot.in + Math.max(0, (sfps === tl.fps ? shot.len : Math.floor((shot.len * sfps) / tl.fps)) - 1);
+  return { src: shot.src, in: Math.max(shot.in, Math.min(maxIn, raw)) };
 }
 
 /** A card asked for over seconds, moved to where its footage now sits on `tl` (anchorOf); the seconds as they are when that footage is gone. */
 export function placeAt(tl: Timeline, at: { from: number; to: number }, anchor?: { src: string; in: number }): { from: number; to: number } {
   if (!anchor) return at;
+  const cutEndSec = cutEndOf(tl) / tl.fps;
+  const dur = at.to - at.from;
   for (const i of tl.tracks.V1.items) {
     const sfps = tl.sources[i.src]?.fps || tl.fps;
-    if (i.src !== anchor.src || anchor.in < i.in || anchor.in >= i.in + (i.len * sfps) / tl.fps) continue;
+    const shotSrcLen = sfps === tl.fps ? i.len : (i.len * sfps) / tl.fps;
+    if (i.src !== anchor.src || anchor.in < i.in || anchor.in >= i.in + shotSrcLen) continue;
     const rec = i.rec + Math.round(((anchor.in - i.in) * tl.fps) / sfps);
-    return { from: rec / tl.fps, to: rec / tl.fps + (at.to - at.from) };
+    const newFrom = rec / tl.fps;
+    if (Math.abs(newFrom - at.from) <= 1 / tl.fps + 1e-9) return at;
+    return { from: newFrom, to: Math.min(newFrom + dur, cutEndSec) };
+  }
+  // head-trim resilience: if the shot's head moved past anchor.in, snap to i.rec when the card still overlaps the shot
+  for (const i of tl.tracks.V1.items) {
+    if (i.src !== anchor.src || !(anchor.in < i.in)) continue;
+    const sfps = tl.sources[i.src]?.fps || tl.fps;
+    const cardEndSrc = anchor.in + Math.round(dur * sfps);
+    if (i.in < cardEndSrc) {
+      const newFrom = i.rec / tl.fps;
+      const remaining = (cardEndSrc - i.in) / sfps;
+      return { from: newFrom, to: Math.min(newFrom + remaining, cutEndSec) };
+    }
   }
   return at;
 }
@@ -65,8 +102,9 @@ export function placeAt(tl: Timeline, at: { from: number; to: number }, anchor?:
 /** A range in seconds on the cut, in timeline frames; null when it starts before the cut or runs past its end. */
 function rangeWindow(tl: Timeline, at: { from: number; to: number }): Window | null {
   const rec = Math.round(at.from * tl.fps);
-  const end = Math.round(at.to * tl.fps);
-  const cutEnd = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
+  let end = Math.round(at.to * tl.fps);
+  const cutEnd = cutEndOf(tl);
+  if (end === cutEnd + 1) end = cutEnd;
   return rec >= 0 && end > rec && end <= cutEnd ? { rec, len: end - rec } : null;
 }
 

@@ -85,8 +85,12 @@ struct KitWalls: OptionSet {
 }
 
 enum KitRunner {
-    /// The most time one card may take, from loading its page to its last frame.
+    /// Minimum time one card gets (and the probe limit). Longer cards scale up via `limit(forFrames:)`.
     static let cardLimit: TimeInterval = 20
+    /// Time limit for one card scaled by its frame count (20 s minimum, up to 180 s).
+    static func limit(forFrames frames: Int) -> TimeInterval {
+        min(180, max(cardLimit, ceil(Double(frames) * 0.15) + 15))
+    }
     /// Nothing loads but the page's own inline script and style, and `data:` images.
     static let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
     /// The dead proxy's port on this Mac: 1, where nothing listens.
@@ -161,12 +165,12 @@ enum KitRunner {
     /// card: loading the page (the script's own top level runs then), every call into the script and every picture.
     /// Past it the card fails with `timedOut`.
     @MainActor
-    static func draw(_ card: KitCard, limit: TimeInterval = cardLimit, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
+    static func draw(_ card: KitCard, limit: TimeInterval? = nil, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
         if !checked {
             try await probe()
             checked = true
         }
-        try await draw(card, on: try KitWebView(width: card.width, height: card.height), limit: limit, frame: frame)
+        try await draw(card, on: try KitWebView(width: card.width, height: card.height), limit: limit ?? Self.limit(forFrames: card.frameCount), frame: frame)
     }
 
     /// The same on a web view the caller made (the tests look at its process afterwards).

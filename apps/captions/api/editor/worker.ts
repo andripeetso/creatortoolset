@@ -13,6 +13,7 @@ import { NeedsKey } from "../library/transcribe";
 import type { SessionUser } from "../users";
 import { Waiting } from "./analyze";
 import { scriptThrew } from "./cards/device";
+import { readCards } from "./cards/state";
 import { editStopped, runEnded } from "./ended";
 import { claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
 import { jobFiles } from "./reach";
@@ -80,8 +81,10 @@ export const markRead = (edit: EditMeta) => saveStep(edit.id, "read", { at: Math
  * does (routes.ts). That version's script reads it, so it is asked for once.
  */
 function queueNext(db: DatabaseSync, job: JobRow, edit: EditMeta, variant: string): void {
-  const due = job.kind === "preview" && !!readDraft(edit.id, variant)?.due;
-  if (variant || job.kind !== "draft") for (const kind of nextFor(job.kind, edit, NEXT, passesDone(edit.id, variant), due)) enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
+  const draft = job.kind === "preview" ? readDraft(edit.id, variant) : null;
+  const due = !!(draft?.due || draft?.critiqueOnly);
+  const hasCards = job.kind === "broll" && !!variant && !!readCards(edit.id, variant)?.cards?.length;
+  if (variant || job.kind !== "draft") for (const kind of nextFor(job.kind, edit, NEXT, passesDone(edit.id, variant), due, hasCards)) enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
   const by = unreadNote(edit.id);
   if (by && !db.prepare(`SELECT 1 FROM ${T} WHERE edit_id = ? AND state IN ('queued', 'running')`).get(edit.id)) queueVersion(edit, by);
 }
@@ -115,7 +118,7 @@ export function limitWait(e: unknown, now = Date.now()): { seconds: number; line
 export async function tick(now = Date.now()): Promise<boolean> {
   const db = libraryDb();
   requeueExpired(db, now, T);
-  releaseQuietDevices(db, isOnline);
+  releaseQuietDevices(db, isOnline, moved);
   // a step that reads video or sound is left to one of the asker's computers while one that can take it is online (work/place.ts)
   const job = claimStep(db, "server", LEASE_S, now, T, undefined, serverMayTake);
   if (!job) return false;
@@ -196,7 +199,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
  */
 export async function claimForDevice(device: { id: string; owner: string }, kinds: string[], now = Date.now(), fits?: (job: JobRow) => boolean): Promise<DeviceJob | null> {
   const db = libraryDb();
-  releaseQuietDevices(db, isOnline);
+  releaseQuietDevices(db, isOnline, moved);
   const job = claimStep(db, claimableBy(kinds), LEASE_S, now, T, { actor: device.owner, device: device.id }, fits);
   if (!job) return null;
   moved(job);
@@ -215,7 +218,7 @@ export async function claimForDevice(device: { id: string; owner: string }, kind
  */
 export async function claimForComputer(d: Device, now = Date.now()): Promise<{ job: JobRow; gate?: unknown } | null> {
   const db = libraryDb();
-  releaseQuietDevices(db, isOnline);
+  releaseQuietDevices(db, isOnline, moved);
   const fits = await fitsWork(d, now);
   for (let i = 0; i < 5; i++) {
     const job = claimStep(db, coreKinds(), LEASE_S, now, T, { actor: d.owner, device: d.id }, fits);

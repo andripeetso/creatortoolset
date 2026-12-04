@@ -95,11 +95,11 @@ export async function makeSfx(
   input: { prompt: string; seconds?: number; edit?: Record<string, unknown>; projectId?: string; signal?: AbortSignal },
 ): Promise<MadeSfx | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
-  const main = await mainSourceFor(user.username);
+  const main = await mainSourceFor(user.username, input.projectId);
   if (main) throw new SfxError(`In this workspace the Media Library is the ${main.label}: a sound effect cannot be added to it`);
   const prompt = input.prompt.replace(/\s+/g, " ").trim();
   if (!prompt) throw new SfxError("Describe the sound effect.");
-  const lib = await ensureLibrary(user.username);
+  const lib = await ensureLibrary(user.username, input.projectId);
   if (!lib) throw new SfxError("Needs a Media Library this account can add to");
 
   const found = findSfx(lib, nameWords(prompt));
@@ -121,7 +121,8 @@ export async function makeSfx(
     const title = prompt.replace(/[/\\]/g, " ").slice(0, 100);
     const file = path.join(dir, "sound.mp3");
     await writeFile(file, Buffer.from(await res.arrayBuffer()));
-    const seconds = (await probe(file).catch(() => null))?.duration || null;
+    const probed = await probe(file).catch(() => null);
+    const seconds = probed?.duration || null;
     const saved = await saveToLibrary(
       user.username,
       file,
@@ -130,7 +131,10 @@ export async function makeSfx(
       lib,
       false,
       "effect",
-      input.edit ? { after: { edit: input.edit, ...(input.projectId ? { projectId: input.projectId } : {}) } } : {},
+      {
+        ...(input.edit ? { after: { edit: input.edit, ...(input.projectId ? { projectId: input.projectId } : {}) } } : {}),
+        ...(probed ? { probe: probed } : {}),
+      },
     );
     if (!saved) throw new SfxError("Needs a Media Library this account can add to");
     if ("error" in saved) throw new SfxError(saved.error, 502);
@@ -138,6 +142,11 @@ export async function makeSfx(
     if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
     const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
     const a = libraryDb().prepare("SELECT current_version_id FROM assets WHERE id = ?").get(assetId) as { current_version_id: string };
+    if ("duplicateOf" in saved && probed) {
+      libraryDb()
+        .prepare("UPDATE asset_versions SET probe = ?, state = CASE WHEN state = 'processing' THEN 'ready' ELSE state END WHERE id = ? AND probe IS NULL")
+        .run(JSON.stringify(probed), a.current_version_id);
+    }
     return { versionId: a.current_version_id, title, seconds };
   } finally {
     await rm(dir, { recursive: true, force: true });

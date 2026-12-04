@@ -416,11 +416,170 @@ describe("clips added and takes swapped by hand", () => {
     expect(refused(edit({ key: "V1:30", label: "Take A", take, head: -5 }))).toBe("Take A: a new take replaces the whole shot, so it can't also be trimmed");
     expect(refused(edit({ key: "V1:30", label: "Take A", take, remove: true }))).toBe("Take A is taken out, so it can't get a new take");
     expect(refused(edit({ key: "V1:30", label: "Take A", take }), edit({ key: "A1:30", label: "Voice", remove: true }))).toBe("Take A: its voice is cut, so it can't get a new take");
-    expect(refused(edit({ key: "V1:30", label: "Take A", take, split: [15] }))).toBe("Take A: a new take replaces the whole shot, so it can't also be cut");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take, split: [45] }))).toBe("Take A: a new take replaces the whole shot, so it can't also be cut");
+    expect(refused(edit({ key: "V1:30", label: "Take A", split: [45] }), edit({ key: "V1:45", label: "Take A p2", take }))).toBe("Take A p2: a new take replaces the whole shot, so it can't also be cut");
     expect(refused(edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 0, len: 9001 } }))).toBe("Take A: no more footage there");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 0, len: 1 } }))).toBe("Take A: new take is too short to show");
     const t = three();
     t.sources.IMG = { versionId: "IMG", name: "Card", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, mediaKind: "image" };
+    t.sources.AUD = { versionId: "AUD", name: "VoiceOnly", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" };
     expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "IMG", in: 0, len: 30 } })])).toThrow("Take A: a still can't be a new take");
+    expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "AUD", in: 0, len: 30 } })])).toThrow("Take A: source AUD has no picture for a new take");
+  });
+
+  it("refuses incompatible media streams on add (C7): audio-only on V2, stills or silent sources on A2/A3", () => {
+    const t = three();
+    t.sources.AUD = { versionId: "AUD", name: "VoiceOnly", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" };
+    t.sources.IMG = { versionId: "IMG", name: "Card", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, mediaKind: "image" };
+    t.sources.MUTE = { versionId: "MUTE", name: "SilentClip", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920, ...({ sound: false } as Record<string, unknown>) };
+    expect(() => applyEdits(t, [edit({ key: "V2:new1", label: "Audio", add: { track: "V2", src: "AUD", in: 0, rec: 0, len: 30 } })])).toThrow("Audio: source AUD has no picture for V2");
+    expect(() => applyEdits(t, [edit({ key: "A2:new1", label: "Card", add: { track: "A2", src: "IMG", in: 0, rec: 0, len: 30 } })])).toThrow("Card: a still can't be added to A2");
+    expect(() => applyEdits(t, [edit({ key: "A3:new1", label: "Card", add: { track: "A3", src: "IMG", in: 0, rec: 0, len: 30 } })])).toThrow("Card: a still can't be added to A3");
+    expect(() => applyEdits(t, [edit({ key: "A2:new1", label: "Silent", add: { track: "A2", src: "MUTE", in: 0, rec: 0, len: 30 } })])).toThrow("Silent: source MUTE has no sound for A2");
+  });
+
+  it("applies gain (including reset to 0) on existing A1/A2/A3 clips, omits gainDb for gain 0 on add, and applies off on overlays (H4)", () => {
+    const t = three();
+    t.sources.M = { versionId: "M", name: "Music", fps: 30, tc: 0, dur: 900, w: 0, h: 0 };
+    t.tracks.A2.items = [{ src: "M", in: 0, len: 90, rec: 0, gainDb: -10 }];
+    t.tracks.A3.items = [{ src: "M", in: 0, len: 20, rec: 10 }];
+    t.tracks.A1.items[0]!.gainDb = -8;
+
+    const out = make(
+      t,
+      { key: "A1:0", gain: 0 },
+      { key: "A1:30", split: [45] },
+      { key: "A1:45", gain: -6 },
+      { key: "A2:0", gain: 0 },
+      { key: "A3:10", gain: -12 },
+      { key: "V2:40", off: true },
+      { key: "A3:new1", add: { track: "A3", src: "M", in: 0, rec: 40, len: 15 }, gain: 0 },
+    );
+    // A1:0 gain reset to 0 deletes gainDb
+    expect(out.tracks.A1.items[0]!.gainDb).toBeUndefined();
+    // A1:30 split at 45: first half untouched, second half gets -6 dB (and V1 splits with it)
+    expect(at(out, "A1")).toEqual([[0, 30, 100], [30, 15, 200], [45, 15, 230], [60, 30, 300]]);
+    expect(out.tracks.A1.items[1]!.gainDb).toBeUndefined();
+    expect(out.tracks.A1.items[2]!.gainDb).toBe(-6);
+    // A2:0 gain reset to 0 deletes gainDb; A3:10 gets -12 dB; added A3 with gain 0 omits gainDb
+    expect(out.tracks.A2.items[0]!.gainDb).toBeUndefined();
+    expect(out.tracks.A3.items.find((i) => i.rec === 10)!.gainDb).toBe(-12);
+    expect(out.tracks.A3.items.find((i) => i.rec === 40)!.gainDb).toBeUndefined();
+    // V2:40 switched off sets enabled = false
+    expect(out.tracks.V2.items[0]!.enabled).toBe(false);
+  });
+
+  it("handles multi-segment take cuts, L/J-cut protection, fade clamping, unvoiced takes, and stale camera framing cleanup (H6)", () => {
+    // Multi-segment take swap preserves internal silence cuts cleanly
+    const t = three();
+    t.sources.B = { versionId: "B", name: "Take B", fps: 60, tc: 0, dur: 9000, w: 1080, h: 1920 };
+    t.tracks.V1.items[1]!.zoom = 1.3;
+    t.tracks.V1.items[1]!.pan = 20;
+    t.tracks.V1.items[1]!.tilt = -10;
+    t.tracks.V1.items[1]!.fade_in = 12;
+    t.tracks.V1.items[1]!.fade_out = 12;
+    t.tracks.A1.items[1]!.fade_in = 12;
+    t.tracks.A1.items[1]!.fade_out = 12;
+
+    const multi = make(t, { key: "V1:30", take: { src: "B", in: 100, len: 120, cuts: [[100, 160], [260, 320]] } });
+    // Two 30-frame segments from Take B (total 60 frames -> +30 over original 30), shot 3 shifts 60 -> 90
+    expect(at(multi, "V1")).toEqual([[0, 30, 100], [30, 30, 100], [60, 30, 260], [90, 30, 300]]);
+    expect(at(multi, "A1")).toEqual(at(multi, "V1"));
+    expect(multi.tracks.V1.items[1]!.src).toBe("B");
+    expect(multi.tracks.V1.items[2]!.src).toBe("B");
+    // Stale zoom/pan/tilt from old camera A cleared when swapping to B
+    expect(multi.tracks.V1.items[1]!.zoom).toBeUndefined();
+    expect(multi.tracks.V1.items[1]!.pan).toBeUndefined();
+    expect(multi.tracks.V1.items[1]!.tilt).toBeUndefined();
+    // Only first segment keeps fade_in, only last segment keeps fade_out
+    expect(multi.tracks.V1.items[1]!.fade_in).toBe(12);
+    expect(multi.tracks.V1.items[1]!.fade_out).toBeUndefined();
+    expect(multi.tracks.V1.items[2]!.fade_in).toBeUndefined();
+    expect(multi.tracks.V1.items[2]!.fade_out).toBe(12);
+    expect(multi.markers.map((m) => m.rec)).toEqual([0, 30, 90]);
+
+    // Sub-frame segment inside cuts is refused
+    expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "B", in: 100, len: 61, cuts: [[100, 160], [200, 201]] } })]))
+      .toThrow("Take A: new take is too short to show");
+
+    // Fade clamping on short take: fade_in (12) + fade_out (12) > 15 -> scaled down to fit within 15
+    const shortTake = make(t, { key: "V1:30", take: { src: "B", in: 100, len: 30 } });
+    const sv = shortTake.tracks.V1.items[1]!;
+    const sa = shortTake.tracks.A1.items[1]!;
+    expect((sv.fade_in ?? 0) + (sv.fade_out ?? 0)).toBeLessThanOrEqual(sv.len);
+    expect((sa.fade_in ?? 0) + (sa.fade_out ?? 0)).toBeLessThanOrEqual(sa.len);
+    expect(sv.fade_in).toBe(7);
+    expect(sv.fade_out).toBe(7);
+
+    // L/J-cut A1 protection: shifted A1 refuses take swap cleanly
+    const lj = three();
+    lj.tracks.A1.items[1] = { src: "A", in: 200, len: 15, rec: 45, link: "c1" };
+    expect(() => applyEdits(lj, [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 60 } })]))
+      .toThrow("Take A: its voice is offset from its picture (L/J-cut), so it can't get a new take");
+
+    // Unvoiced V1 (no link, no overlapping A1) stays unvoiced on take swap
+    const silentV1 = three();
+    delete silentV1.tracks.V1.items[1]!.link;
+    silentV1.tracks.A1.items.splice(1, 1);
+    const silentOut = applyEdits(silentV1, [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 60 } })]);
+    expect(at(silentOut, "V1")).toEqual([[0, 30, 100], [30, 30, 1000], [60, 30, 300]]);
+    expect(at(silentOut, "A1")).toEqual([[0, 30, 100], [60, 30, 300]]);
+  });
+
+  it("validates and lays add edits on post-edit tracks (V1+add and sound-only timelines) (H7)", () => {
+    // V1 trimmed shorter + V2 added: added clip lands at exact post-edit rec/len without being shrunk by skips
+    const trimmedAdd = applyEdits(three(), [
+      edit({ key: "V1:0", tail: -15 }),
+      addRoll(0, 30),
+    ]);
+    expect(at(trimmedAdd, "V1")).toEqual([[0, 15, 100], [15, 30, 200], [45, 30, 300]]);
+    // V2:new0 is exact [0, 30), and existing V2 (was 40..80 -> post-edit 25..65) is trimmed to 30..65
+    expect(at(trimmedAdd, "V2")).toEqual([[0, 30, 0], [30, 35, 5]]);
+    // Adding past post-edit end (75) is refused even though pre-edit end was 90
+    expect(() => applyEdits(three(), [edit({ key: "V1:0", tail: -15 }), addRoll(60, 30)])).toThrow("Logo runs past the end of the cut");
+
+    // V1 extended longer (post-edit end 120) + V2 added in the gained tail [90, 120)
+    const extendedAdd = applyEdits(three(), [
+      edit({ key: "V1:60", tail: 30 }),
+      addRoll(90, 30),
+    ]);
+    expect(at(extendedAdd, "V2")).toEqual([[40, 40, 0], [90, 30, 0]]);
+
+    // Sound-only timeline (no V1): can add A3 within A2's duration, refused past it
+    const soundOnly: Timeline = {
+      name: "sound",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: { M: { versionId: "M", name: "Music", fps: 30, tc: 0, dur: 300, w: 0, h: 0 } },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    soundOnly.tracks.A2.items = [{ src: "M", in: 0, len: 60, rec: 0 }];
+    const withSfx = applyEdits(soundOnly, [edit({ key: "A3:new1", label: "Hit", add: { track: "A3", src: "M", in: 0, rec: 10, len: 30 } })]);
+    expect(withSfx.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10 }]);
+    expect(() => applyEdits(soundOnly, [edit({ key: "A3:new1", label: "Hit", add: { track: "A3", src: "M", in: 0, rec: 40, len: 30 } })]))
+      .toThrow("Hit runs past the end of the cut");
+  });
+
+  it("applies coverZoom to landscape V2 adds (H9) and allows overlapping A3 SFX without truncating (M11)", () => {
+    const t = three();
+    t.sources.WIDE = { versionId: "WIDE", name: "Landscape", fps: 30, tc: 0, dur: 300, w: 1920, h: 1080 };
+    t.sources.SFX = { versionId: "SFX", name: "Whoosh", fps: 30, tc: 0, dur: 300, w: 0, h: 0 };
+    const out = make(
+      t,
+      { key: "V2:new1", label: "Wide", add: { track: "V2", src: "WIDE", in: 0, rec: 0, len: 30 } },
+      { key: "A3:new1", label: "Sfx 1", add: { track: "A3", src: "SFX", in: 0, rec: 10, len: 30 }, gain: -6 },
+      { key: "A3:new2", label: "Sfx 2", add: { track: "A3", src: "SFX", in: 0, rec: 20, len: 30 }, gain: -9 },
+    );
+    // Landscape 1920x1080 on 1080x1920 timeline gets coverZoom (> 3)
+    const wide = out.tracks.V2.items.find((i) => i.src === "WIDE")!;
+    expect(wide.zoom).toBeGreaterThan(3);
+    // Both overlapping A3 SFX survive intact at their full 30-frame lengths
+    expect(out.tracks.A3.items).toEqual([
+      { src: "SFX", in: 0, len: 30, rec: 10, gainDb: -6 },
+      { src: "SFX", in: 0, len: 30, rec: 20, gainDb: -9 },
+    ]);
   });
 
   it("keeps added clips and takes through cleanEdits, and describes them", () => {
@@ -456,5 +615,36 @@ describe("clips added and takes swapped by hand", () => {
       "A1 Take A: moved 0.50 s later",
       "A1 Take A: moved 0.50 s later",
     ]);
+
+    // H8: gain, slip, same-source take, zoom/pan/tilt, enabled, fade changes never return []
+    const base = three();
+    base.tracks.A1.items[0]!.gainDb = -6;
+    const gainDiff = timelineDiff(base, make(base, { key: "A1:0", gain: 0 }, { key: "A1:30", gain: -12 }));
+    expect(gainDiff).toContain("A1 Take A: gain reset to 0 dB");
+    expect(gainDiff).toContain("A1 Take A: gain -12 dB");
+
+    const slipDiff = timelineDiff(three(), make(three(), { key: "V2:40", slip: 15 }));
+    expect(slipDiff).toEqual(["V2 Roll: slipped +0.50 s"]);
+
+    // Same-source take swap with identical length reports different take on V1 and A1
+    const sameTakeDiff = timelineDiff(three(), make(three(), { key: "V1:30", take: { src: "A", in: 1000, len: 60 } }));
+    expect(sameTakeDiff.some((l) => l.startsWith("V1 Take A: different take"))).toBe(true);
+    expect(sameTakeDiff.some((l) => l.startsWith("A1 Take A: different take"))).toBe(true);
+
+    // Pure head trim does NOT falsely report "different take"
+    const headTrimDiff = timelineDiff(three(), make(three(), { key: "V1:30", head: -10 }));
+    expect(headTrimDiff.some((l) => l.includes("different take"))).toBe(false);
+
+    // Zoom/pan/tilt and off (enabled) changes are reported
+    const frameDiff = timelineDiff(three(), make(three(), { key: "V1:0", zoom: 1.3, pan: 20, tilt: -40 }, { key: "V2:40", off: true }));
+    expect(frameDiff).toEqual([
+      "V1 Take A: zoom 1.3x, pan 20, tilt -40",
+      "V2 Roll: disabled",
+    ]);
+
+    // Fade changes are reported
+    const faded = three();
+    faded.tracks.A1.items[0]!.fade_in = 15;
+    expect(timelineDiff(three(), faded)).toEqual(["A1 Take A: fade in 0.50 s"]);
   });
 });

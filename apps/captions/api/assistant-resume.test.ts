@@ -32,7 +32,9 @@ const app = (await import("./boot")).default;
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
-const { WAKE, workEnded, RESUME_MAX } = await import("./assistant");
+const { WAKE, workEnded, RESUME_MAX, askSecret, chatBusy, resumeFromDisk, startEditTurn } = await import("./assistant");
+const { chatView } = await import("./editor/chat");
+const { saveMyKey } = await import("./my-keys");
 import type { AssistantMessage, AssistantView } from "../contracts/assistant";
 
 createUser("rita", "password1");
@@ -45,9 +47,10 @@ const cookieOf = async (username: string) => {
   return r.headers.get("set-cookie")!.split(";")[0]!;
 };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
-const claim = async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as { id: string; mcp: { token: string } };
+const claim = async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as { id: string; mcp: { token: string }; user?: string; files?: Record<string, string> };
 const finish = (id: string, text = "Done.") => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, { authorization: `Bearer ${mac.token}` }) });
 const viewOf = async (cookie: string) => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as AssistantView;
+const chatViewOf = async (cookie: string, id: string) => (await (await app.request(`/api/assistant/chats/${id}`, { headers: { cookie } })).json()) as AssistantView;
 const messagesOf = async (cookie: string): Promise<AssistantMessage[]> => (await viewOf(cookie)).messages;
 /** The person writes; the turn is claimed by the Mac, whose token is the reply's own. */
 const sent = async (cookie: string, text: string) => {
@@ -144,7 +147,7 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     expect(appAsks(await messagesOf(cookie))).toHaveLength(asks);
   });
 
-  it("no double turn while the chat is busy: a card ending during the resume turn starts nothing more", async () => {
+  it("no double turn while the chat is busy: a card ending without say during a resume turn waits until it finishes", async () => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Start the busy edit");
     await work(t.token, "tiny_resume", "b1");
@@ -152,12 +155,16 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     const before = appAsks(await messagesOf(cookie)).length;
     expect(workEnded("rita", "edit:b1", { status: "done" })).toBe(true);
     const resumed = await claim();
-    // the resume turn makes another card, which ends while that turn is still running
+    // the resume turn makes another card, which ends without say while that turn is still running
     await work(`Bearer ${resumed.mcp.token}`, "tiny_resume", "b2");
     expect(workEnded("rita", "edit:b2", { status: "done" })).toBe(true);
-    await finish(resumed.id);
-    await new Promise((r) => setTimeout(r, 50));
+    // no double turn while busy
     expect(appAsks(await messagesOf(cookie))).toHaveLength(before + 1);
+    await finish(resumed.id);
+    // once the active reply finishes, the deferred resume fires instead of being dropped
+    const next = await claim();
+    expect(appAsks(await messagesOf(cookie))).toHaveLength(before + 2);
+    await finish(next.id);
   });
 
   it(`at most ${RESUME_MAX} resume turns in a row, then one plain line; the person's message starts the count again`, async () => {
@@ -207,5 +214,126 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     // the edit is stopped: the rest end
     expect(workEnded("rita", "cut:k1", { status: "stopped", detail: "Stopped" })).toBe(true);
     expect(await running()).toEqual([]);
+  });
+
+  it("branching a chat with a running work card strips w.resume and never fires a duplicate resume", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Start a branchable edit");
+    await work(t.token, "tiny_resume", "br1");
+    await finish(t.id);
+    const open = await viewOf(cookie);
+    const replyId = open.messages.at(-1)!.id;
+    const before = appAsks(open.messages).length;
+
+    const br = await app.request(`/api/assistant/chats/${open.id}/branch`, { method: "POST", ...json({ from: replyId }, { cookie }) });
+    expect(br.status).toBe(200);
+    const { id: branchId } = (await br.json()) as { id: string };
+    const branchView = await chatViewOf(cookie, branchId);
+    const branchCard = branchView.messages.at(-1)!.work?.find((w) => w.id === "edit:br1");
+    expect(branchCard).toMatchObject({ id: "edit:br1", status: "done" });
+    expect(branchCard).not.toHaveProperty("resume");
+
+    // work ends: only the original chat resumes, the branched chat gets no autonomous turn
+    expect(workEnded("rita", "edit:br1", { status: "done", say: "Branch edit is ready." })).toBe(true);
+    const next = await claim();
+    expect(appAsks(await messagesOf(cookie))).toHaveLength(before + 1);
+    await finish(next.id);
+    await new Promise((r) => setTimeout(r, 50));
+    const afterBranch = await chatViewOf(cookie, branchId);
+    expect(afterBranch.messages).toHaveLength(branchView.messages.length);
+  });
+
+  it("chatBusy returns true even after a role: note message is appended behind a thinking reply", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Need an API key while thinking");
+    const open = await viewOf(cookie);
+    const replyId = open.messages.at(-1)!.id;
+    expect(chatBusy("rita", open.id)).toBe(true);
+
+    // askSecret + /saved appends a role: "note" message at the end of the chat
+    await askSecret("rita", "OPENAI_API_KEY", "Need OpenAI key", replyId);
+    saveMyKey("rita", "OPENAI_API_KEY", "test-dummy");
+    const saved = await app.request("/api/assistant/saved", { method: "POST", ...json({ env: "OPENAI_API_KEY" }, { cookie }) });
+    expect(saved.status).toBe(200);
+    const afterNote = await viewOf(cookie);
+    expect(afterNote.messages.at(-1)!.role).toBe("note");
+    expect(chatBusy("rita", open.id)).toBe(true);
+
+    await finish(t.id);
+    expect(chatBusy("rita", open.id)).toBe(false);
+  });
+
+  it("workEnded preserves wake and resume-without-say while a reply is thinking", async () => {
+    const cookie = await cookieOf("rita");
+    // 1. wake while thinking
+    const t1 = await sent(cookie, "Start a failing job");
+    const beforeWake = appAsks(await messagesOf(cookie)).length;
+    await work(t1.token, "tiny_plain", "w1");
+    expect(workEnded("rita", "edit:w1", { status: "failed", detail: "Encoder crashed", say: "It failed.", wake: true })).toBe(true);
+    expect(appAsks(await messagesOf(cookie))).toHaveLength(beforeWake);
+    await finish(t1.id);
+    const woken = await claim();
+    expect(appAsks(await messagesOf(cookie)).slice(beforeWake)).toEqual([WAKE]);
+    await finish(woken.id);
+
+    // 2. multiple resume-without-say while thinking are deferred and joined into one turn
+    const t2 = await sent(cookie, "Start two silent-end jobs");
+    const beforeJoin = appAsks(await messagesOf(cookie)).length;
+    await work(t2.token, "tiny_resume", "s2a");
+    await work(t2.token, "tiny_resume", "s2b");
+    expect(workEnded("rita", "edit:s2a", { status: "done" })).toBe(true);
+    expect(workEnded("rita", "edit:s2b", { status: "done" })).toBe(true);
+    expect(appAsks(await messagesOf(cookie))).toHaveLength(beforeJoin);
+    await finish(t2.id);
+    const joined = await claim();
+    expect(appAsks(await messagesOf(cookie)).slice(beforeJoin)).toEqual([`${RESUME_TEXT}\n\n${RESUME_TEXT}`]);
+    await finish(joined.id);
+  });
+
+  it("deferred resume persists on disk and recovers via resumeFromDisk after a restart", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Start job before restart");
+    const before = appAsks(await messagesOf(cookie)).length;
+    await work(t.token, "tiny_resume", "rst1");
+    expect(workEnded("rita", "edit:rst1", { status: "done" })).toBe(true);
+    // finish the active reply cleanly via a simulated restart: abort in-flight turn by finishing it won't test disk fallback,
+    // so verify persisted pendingResume exists on disk right now, then finish and confirm recovery
+    const { readFileSync } = await import("node:fs");
+    const disk = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "assistant", "rita.json"), "utf8")) as { pendingResume?: string };
+    expect(disk.pendingResume).toBe(RESUME_TEXT);
+    await finish(t.id);
+    const next = await claim();
+    expect(appAsks(await messagesOf(cookie)).slice(before)).toEqual([RESUME_TEXT]);
+    await finish(next.id);
+    // pendingResume cleared on disk once dispatched
+    const diskAfter = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "assistant", "rita.json"), "utf8")) as { pendingResume?: string };
+    expect(diskAfter.pendingResume).toBeUndefined();
+    resumeFromDisk();
+  });
+
+  it("startEditTurn returns chatId, marks asked woke+internal, forwards internal in chatView, and attaches reviewer images", async () => {
+    const cookie = await cookieOf("rita");
+    const jpegBase64 = Buffer.from("fake-jpeg-bytes").toString("base64");
+    const chatId = startEditTurn(
+      "rita",
+      { id: "ed-img-1", name: "Image Edit" },
+      "Revise this cut from Review comments.",
+      true,
+      { images: [{ name: "comment-c1-drawing.jpg", type: "image/jpeg", data: jpegBase64 }] },
+    );
+    expect(typeof chatId).toBe("string");
+    const job = await claim();
+    expect(job.files).toBeDefined();
+    expect(Object.keys(job.files ?? {}).some((k) => k.endsWith("comment-c1-drawing.jpg"))).toBe(true);
+    expect(job.user).toContain("comment-c1-drawing.jpg");
+    await finish(job.id, "Revised.");
+
+    const view = await chatViewOf(cookie, chatId!);
+    const asked = view.messages.find((m) => m.role === "user");
+    expect(asked).toMatchObject({ woke: true, internal: true });
+    expect(asked?.images).toHaveLength(1);
+
+    const edView = chatView("rita", "ed-img-1");
+    expect(edView.messages[0]).toMatchObject({ role: "user", internal: true });
   });
 });

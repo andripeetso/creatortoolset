@@ -12,11 +12,11 @@ process.env.PUBLIC_ORIGIN = "https://tiny.example";
 // one made-up tool whose work card is one version's cut card (cut:<editId>:<variant>), as the editor's tools make them
 const { MODULES } = await import("../mcp-tools");
 MODULES.push({
-  defs: [{ name: "tiny_cut", description: "Starts one version's tiny work.", inputSchema: { type: "object", properties: { id: { type: "string" }, variant: { type: "string" } } } }],
+  defs: [{ name: "tiny_cut", description: "Starts one version's tiny work.", inputSchema: { type: "object", properties: { id: { type: "string" }, variant: { type: "string" }, resume: { type: "string" } } } }],
   handlers: { tiny_cut: async (a) => ({ id: a.id }) },
   work: (name, a) =>
     name === "tiny_cut"
-      ? { card: { id: `cut:${a.id}:${a.variant}`, kind: "edit" as const, title: "Tiny edit", href: `/editor/${a.id}`, status: "running" as const } }
+      ? { card: { id: `cut:${a.id}:${a.variant}`, kind: "edit" as const, title: "Tiny edit", href: `/editor/${a.id}`, status: "running" as const, ...(a.resume ? { resume: String(a.resume) } : {}) } }
       : null,
 });
 
@@ -25,11 +25,13 @@ const app = (await import("../boot")).default;
 const { pairDevice } = await import("../lib/devices");
 const { saveSettings } = await import("../lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
-const { workEnded } = await import("../assistant");
+const { newEditChat, sweepWork, workEnded } = await import("../assistant");
 const { libraryDb } = await import("../library/db");
-const { enqueueJob } = await import("../library/jobs");
+const { enqueueJob, MAX_ATTEMPTS } = await import("../library/jobs");
 const { editStopped, runEnded } = await import("./ended");
-const { saveEdit } = await import("./store");
+const { releaseQuietDevices } = await import("./engine");
+const { readEdit, saveEdit } = await import("./store");
+const { CARDS_DRAW_KIND } = await import("../../contracts/devices");
 const { randomUUID } = await import("node:crypto");
 import type { JobRow } from "../library/jobs";
 
@@ -37,22 +39,28 @@ createUser("rita", "password1");
 const mac = pairDevice("rita", "Rita's Mac");
 await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: mac.device.id }] }, "rita");
 
+createUser("sam", "password1");
+const samMac = pairDevice("sam", "Sam's Mac");
+await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: samMac.device.id }] }, "sam");
+
 const cookieOf = async (username: string) => {
   const r = await app.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username, password: "password1" }) });
   return r.headers.get("set-cookie")!.split(";")[0]!;
 };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
-const claim = async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as { id: string; mcp: { token: string } };
-const finish = (id: string, text = "Done.") => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, { authorization: `Bearer ${mac.token}` }) });
+const claimFor = async (token: string) => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${token}` }) })).json()) as { id: string; mcp: { token: string } };
+const claim = () => claimFor(mac.token);
+const finishFor = (token: string, id: string, text = "Done.") => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, { authorization: `Bearer ${token}` }) });
+const finish = (id: string, text = "Done.") => finishFor(mac.token, id, text);
 const messagesOf = async (cookie: string): Promise<AssistantMessage[]> => ((await (await app.request("/api/assistant", { headers: { cookie } })).json()) as { messages: AssistantMessage[] }).messages;
 /** The person writes; the turn is claimed by the Mac, whose token is the reply's own. */
-const sent = async (cookie: string, text: string) => {
+const sent = async (cookie: string, text: string, deviceToken = mac.token) => {
   expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text }, { cookie }) })).status).toBe(202);
-  const job = await claim();
+  const job = await claimFor(deviceToken);
   return { id: job.id, token: `Bearer ${job.mcp.token}` };
 };
-const cutWork = async (token: string, id: string, variant: string) => {
-  const r = await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tiny_cut", arguments: { id, variant } } }, { authorization: token }) });
+const cutWork = async (token: string, id: string, variant: string, resume?: string) => {
+  const r = await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tiny_cut", arguments: { id, variant, ...(resume ? { resume } : {}) } } }, { authorization: token }) });
   expect(((await r.json()) as { result: { isError?: boolean } }).result.isError).toBeFalsy();
 };
 /** Each version's card as the chat has it: [variant, status]. A line that says the work carries a copy of its card, so the cards are taken by id. */
@@ -62,16 +70,16 @@ const cardsOf = async (cookie: string, id: string) => {
 };
 
 /** An edit this store has, with its versions' jobs in the edit_jobs table (queued unless a test changes them). */
-const editWith = async (username: string) => {
+const editWith = async (username: string, extra: Partial<EditMeta> = {}) => {
   const id = randomUUID();
-  await saveEdit({ id, name: "Tiny edit", workspaceId: "ws", createdBy: username, createdAt: Date.now(), sources: [] } as unknown as EditMeta);
+  await saveEdit({ id, name: "Tiny edit", workspaceId: "ws", createdBy: username, createdAt: Date.now(), sources: [], ...extra } as unknown as EditMeta);
   return id;
 };
-const jobFor = (editId: string, variant: string, kind: string, state: "failed" | "done" | "queued", error?: string): JobRow => {
+const jobFor = (editId: string, variant: string, kind: string, state: "failed" | "done" | "queued" | "running", error?: string, actor = "rita"): JobRow => {
   const db = libraryDb();
-  enqueueJob(db, "lib", `${editId}:${variant}`, kind, "rita", false, "edit_jobs");
-  db.prepare("UPDATE edit_jobs SET state = ?, error = ? WHERE version_id = ?").run(state, error ?? null, `${editId}:${variant}`);
-  return db.prepare("SELECT * FROM edit_jobs WHERE version_id = ?").get(`${editId}:${variant}`) as unknown as JobRow;
+  enqueueJob(db, "lib", `${editId}:${variant}`, kind, actor, false, "edit_jobs");
+  db.prepare("UPDATE edit_jobs SET state = ?, error = ? WHERE version_id = ? AND kind = ?").run(state, error ?? null, `${editId}:${variant}`, kind);
+  return db.prepare("SELECT * FROM edit_jobs WHERE version_id = ? AND kind = ?").get(`${editId}:${variant}`, kind) as unknown as JobRow;
 };
 
 describe("a version's cut card ends by its own version's work", () => {
@@ -110,5 +118,87 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(await cardsOf(cookie, id)).toEqual([["A", "running"], ["B", "running"]]);
     editStopped(id);
     expect(await cardsOf(cookie, id)).toEqual([["A", "stopped"], ["B", "stopped"]]);
+  });
+
+  it("checkWork('cut') reaps orphaned cut cards after two sweeps while keeping active ones running", async () => {
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Orphaned cut cards");
+    await cutWork(t.token, id, "A");
+    await cutWork(t.token, id, "B");
+    await cutWork(t.token, id, "C");
+    await finish(t.id);
+    // A finished without runEnded, B failed without runEnded, C is still queued
+    jobFor(id, "A", "file", "done");
+    jobFor(id, "B", "post", "failed", "encoder died");
+    jobFor(id, "C", "post", "queued");
+    await sweepWork();
+    await sweepWork();
+    expect(await cardsOf(cookie, id)).toEqual([["A", "done"], ["B", "failed"], ["C", "running"]]);
+  });
+
+  it("shared-workspace teammate actor resolves teammate's cut card and resumes teammate's chat", async () => {
+    const samCookie = await cookieOf("sam");
+    const id = await editWith("rita");
+    const t = await sent(samCookie, "Cut version A as teammate", samMac.token);
+    await cutWork(t.token, id, "A", "Inspect version A now.");
+    await finishFor(samMac.token, t.id);
+    runEnded(jobFor(id, "A", "file", "done", undefined, "sam"));
+    expect(await cardsOf(samCookie, id)).toEqual([["A", "done"]]);
+    const msgs = await messagesOf(samCookie);
+    expect(msgs.some((m) => m.role === "user" && m.woke && m.text === "Inspect version A now.")).toBe(true);
+    // clean up the queued resume turn so later tests stay tidy
+    const resumed = await claimFor(samMac.token);
+    await finishFor(samMac.token, resumed.id);
+  });
+
+  it("directorPass fires only after file completes with no queued/running jobs left for the variant", async () => {
+    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
+    newEditChat("rita", id, "Tiny edit");
+
+    // 1) preview done while file is queued: directorPass must NOT fire yet
+    jobFor(id, "A", "file", "queued");
+    runEnded(jobFor(id, "A", "preview", "done"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(readEdit(id)?.directed).toBeUndefined();
+
+    // 2) file done while another job for variant A is still queued: directorPass must NOT fire yet
+    jobFor(id, "A", "post", "queued");
+    runEnded(jobFor(id, "A", "file", "done"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(readEdit(id)?.directed).toBeUndefined();
+
+    // 3) once no queued/running jobs remain for A and file is done: directorPass fires and marks directed
+    libraryDb().prepare("UPDATE edit_jobs SET state = 'done' WHERE version_id = ? AND kind = 'post'").run(`${id}:A`);
+    runEnded(jobFor(id, "A", "file", "done"));
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(readEdit(id)?.directed).toBe(true);
+    // drain the director turn on Rita's Mac so it doesn't interfere with later tests
+    const dirTurn = await claim();
+    await finish(dirTurn.id);
+  });
+
+  it("whole-edit failure (variant === '') ends running cut cards cleanly", async () => {
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Whole-edit failure");
+    await cutWork(t.token, id, "A");
+    await cutWork(t.token, id, "B");
+    await finish(t.id);
+    runEnded(jobFor(id, "", "script", "failed", "script failed"));
+    expect(await cardsOf(cookie, id)).toEqual([["A", "failed"], ["B", "failed"]]);
+  });
+
+  it("abandoned device job released by releaseQuietDevices notifies runEnded and ends its cut card", async () => {
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Device job fails quietly");
+    await cutWork(t.token, id, "A");
+    await finish(t.id);
+    const db = libraryDb();
+    enqueueJob(db, "lib", `${id}:A`, CARDS_DRAW_KIND, "rita", false, "edit_jobs");
+    db.prepare("UPDATE edit_jobs SET state = 'running', attempts = ?, device = 'dead-dev' WHERE version_id = ? AND kind = ?").run(MAX_ATTEMPTS, `${id}:A`, CARDS_DRAW_KIND);
+    expect(releaseQuietDevices(db, () => false, runEnded)).toBe(1);
+    expect(await cardsOf(cookie, id)).toEqual([["A", "failed"]]);
   });
 });

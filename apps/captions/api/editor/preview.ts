@@ -463,7 +463,7 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short or silent one fails the render
   const checked = await checkRender(out, { duration: previewSeconds(d.timeline), sound: true });
   if (!checked.ok) throw new Error(checked.why);
-  if (d.due) return;
+  if (d.due || d.critiqueOnly) return;
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
 }
 
@@ -555,9 +555,6 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   }));
   await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, draftView(timeline, words));
   await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(by ? { by } : {}) } });
-  // the director's pass (chat.ts): a new edit's first cut is checked against its brief by the chat that started it; once
-  // per edit (`directed`), so a filing that found no free AI gets it on the next one
-  void import("./chat").then((m) => m.directorPass(edit, variant)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
 }
 
 /**

@@ -162,11 +162,13 @@ export function nextKinds(): Record<string, string[]> {
  * its look (`due`, critique.ts) goes to the look, which files it. Post goes to the sound step for an edit with a bed, sound
  * effects or a voice to make (soundDue), else straight to its preview.
  */
-export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" | "animation"> & Partial<EditMeta>, next: Record<string, string[]>, done: string[] = [], due = false): string[] =>
+export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" | "animation"> & Partial<EditMeta>, next: Record<string, string[]>, done: string[] = [], due = false, hasCards = false): string[] =>
   kind === "preview" && due
     ? ["critique"]
     : kind === "post" && soundDue(edit)
     ? ["sound"]
+    : kind === "broll" && hasCards
+    ? ["cards"]
     : edit.style?.passes && ((kind === "draft" && !done.includes("broll")) || (kind === "broll" && !done.includes("cards")))
     ? ["post"]
     : kind === "broll" && animationOf(edit) && !edit.moments ? ["cards"] : (next[kind] ?? []);
@@ -232,7 +234,7 @@ export function claimStep(
  * does); a core step a computer ran (the work package) goes back with its try not counted: a laptop that sleeps did not
  * fail it (a crash is reported with fail, which counts). Returns how many steps were released.
  */
-export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string) => boolean): number {
+export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string) => boolean, onFailed?: (job: JobRow) => void): number {
   const held = db.prepare("SELECT DISTINCT device FROM edit_jobs WHERE state = 'running' AND device IS NOT NULL").all() as { device: string }[];
   let released = 0;
   for (const { device } of held) {
@@ -249,15 +251,20 @@ export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string)
         )
         .run(device, ...core).changes,
     );
-    released += Number(
-      db
-        .prepare(
-          `UPDATE edit_jobs SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
-             error = CASE WHEN attempts >= ? THEN 'device went quiet' ELSE error END, lease_until = NULL, device = NULL
-           WHERE state = 'running' AND device = ?`,
-        )
-        .run(MAX_ATTEMPTS, MAX_ATTEMPTS, device).changes,
-    );
+    const updated = db
+      .prepare(
+        `UPDATE edit_jobs SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
+           error = CASE WHEN attempts >= ? THEN 'device went quiet' ELSE error END, lease_until = NULL, device = NULL
+         WHERE state = 'running' AND device = ?
+         RETURNING *`,
+      )
+      .all(MAX_ATTEMPTS, MAX_ATTEMPTS, device) as unknown as JobRow[];
+    released += updated.length;
+    if (onFailed) {
+      for (const row of updated) {
+        if (row.state === "failed") onFailed(row);
+      }
+    }
   }
   return released;
 }

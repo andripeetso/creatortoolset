@@ -62,6 +62,8 @@ export interface CardsState {
   cards?: PlannedCard[];
   /** how many of the edit's notes (EditMeta.feedback) the plan was made with: a newer note plans the cards again */
   notes?: number;
+  /** fingerprint of EditMeta.feedback when these cards were planned: detects new notes even past EDIT_FEEDBACK_MAX (60) */
+  notesKey?: string;
   /** the size and rate the Mac draws at */
   width?: number;
   height?: number;
@@ -80,6 +82,10 @@ export interface CardsState {
   drawn: string[];
   /** cards kept from before a request (routes.ts): their clips stay, and the script and draw leave them out */
   kept?: string[];
+  /** cards currently placed on V2 by the last place() run */
+  placed?: string[];
+  /** line-based cards are being re-planned after a new note while drawn `at` cards stay kept */
+  replan?: true;
   /** the cards whose still the person put in the style's Made & liked */
   liked: string[];
   /** why the version has no cards, or not all of them */
@@ -96,6 +102,13 @@ export interface CardsState {
   sheetNote?: string;
   /** how many notes these cards were made again for (each a new plan, script and draw): MAX_SHEET_NOTES at most */
   sheetNotes?: number;
+}
+
+/** Fingerprint of an edit's feedback list: changes whenever a new note arrives, even once length hits EDIT_FEEDBACK_MAX. */
+export function notesKeyOf(feedback?: readonly { at: number; text: string }[]): string {
+  const list = feedback ?? [];
+  const last = list.at(-1);
+  return `${list.length}:${last?.at ?? 0}:${last?.text.slice(0, 64) ?? ""}`;
 }
 
 /** A version's card state before anything is made for it. */

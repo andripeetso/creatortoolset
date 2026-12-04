@@ -366,25 +366,33 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     if (!list.length) throw new Error("The plan has no shots");
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    const rawSong = tl.tracks.A2.items[0];
-    const song = !tl.tracks.A2.mute && rawSong && rawSong.enabled !== false && !silent.has(rawSong.src) ? rawSong : undefined;
-    const songSrc = song && tl.sources[song.src];
-    const songMix = song && songSrc
-      ? `[0:a]aresample=48000[x];[1:a]asetpts=PTS-STARTPTS,atrim=0:${total.toFixed(6)},${song.gainDb ? `volume=${song.gainDb}dB,` : ""}aresample=48000,aformat=channel_layouts=stereo,afade=t=out:st=${Math.max(0, total - 0.6).toFixed(3)}:d=0.6[s];[x][s]amix=inputs=2:duration=first:normalize=0`
-      : null;
-    // the sound effects (A3) mix under the bed, after the song (sfxMix)
-    const sfx = sfxMix(tl, files, songSrc ? 2 : 1, songMix ? "[m]" : "[0:a]", ["A3"], (it) => !silent.has(it.src));
+    const totalFrames = Math.round(total * tl.fps);
+    const a2Tl: Timeline = {
+      ...tl,
+      tracks: {
+        ...tl.tracks,
+        A2: {
+          ...tl.tracks.A2,
+          items: tl.tracks.A2.items.map((it) => {
+            if (it.fade_out !== undefined || it.rec >= totalFrames || it.rec + it.len < totalFrames) return it;
+            const len = Math.max(1, Math.min(it.len, totalFrames - it.rec));
+            const maxFadeOut = Math.max(0, len - (it.fade_in ?? 0));
+            const fadeOut = Math.min(maxFadeOut, Math.round(0.6 * tl.fps));
+            return fadeOut > 0 ? { ...it, len, fade_out: fadeOut } : { ...it, len };
+          }),
+        },
+      },
+    };
+    // the music (A2) and sound effects (A3) mix under the shots' sound (sfxMix)
+    const sfx = sfxMix(a2Tl, files, 1, "[0:a]", ["A2", "A3"], (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
     // nothing heard at all (every shot's sound off, no song, no sfx): silence stays silence, as levelling it divides by zero
-    const norm = songSrc || heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
-    const mix = sfx
-      ? `${songMix ? `${songMix}[m];` : ""}${sfx.filter};[sfxm]${norm}[a]`
-      : songMix ? `${songMix},${norm}[a]` : `[0:a]${norm}[a]`;
-    // the B-roll's inputs come after the joined shots (0), the song (1) and the sound effects
-    const v2First = (songSrc ? 2 : 1) + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
+    const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
+    const mix = sfx ? `${sfx.filter};[sfxm]${norm}[a]` : `[0:a]${norm}[a]`;
+    // the B-roll's inputs come after the joined shots (0) and the mixed sound (A2 + A3)
+    const v2First = 1 + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
     const v2 = v2OverlayFilter(tl, files, v2First);
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
-      ...(song && songSrc ? ["-ss", (song.in / songSrc.fps).toFixed(6), "-i", files[song.src]!] : []),
       ...(sfx?.inputs ?? []),
       ...(v2?.inputs ?? []),
       "-filter_complex", v2 ? `${mix};${v2.filter}` : mix,

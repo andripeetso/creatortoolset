@@ -90,7 +90,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make), look with editor_look, and take a verdict from editor_critique. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: the face on camera in the first 1.5 s, the call to action on camera, cutaways 1.2 to 2.4 s, a sound effect about every 2 s at -12 dB. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision), look with editor_look, and take a verdict from editor_critique. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: the face on camera in the first 1.5 s, the call to action on camera, cutaways 1.2 to 2.4 s, a sound effect about every 2 s at -12 dB. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -226,10 +226,18 @@ interface Chat {
   /** The AI Editor edit it is about (api/editor/chat.ts; "" = the AI Editor, no one edit); null = let go of by a new
    *  conversation there. Absent: about whichever edit its replies opened (editChat). */
   edit?: string | null;
+  /** Deferred work-ended resume text waiting behind a thinking reply; persisted on disk so a restart doesn't lose it. */
+  pendingResume?: string;
+  /** Deferred work-ended wake flag waiting behind a thinking reply; persisted on disk so a restart doesn't lose it. */
+  pendingWake?: true;
 }
 
 /** What a chat keeps besides its messages, on its way among the earlier chats and back to being the open one. */
-const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({ title: c.title, task: c.task, settled: c.settled, seen: c.seen, pinned: c.pinned, snooze: c.snooze, workspace: c.workspace, ai: c.ai, edit: c.edit });
+const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
+  title: c.title, task: c.task, settled: c.settled, seen: c.seen, pinned: c.pinned, snooze: c.snooze, workspace: c.workspace, ai: c.ai, edit: c.edit,
+  ...(c.pendingResume ? { pendingResume: c.pendingResume } : {}),
+  ...(c.pendingWake ? { pendingWake: c.pendingWake } : {}),
+});
 
 interface Conv {
   /** The open chat's id, title and task (it keeps them going into `past` and coming back). */
@@ -243,6 +251,8 @@ interface Conv {
   workspace?: string;
   ai?: Selection;
   edit?: string | null;
+  pendingResume?: string;
+  pendingWake?: true;
   messages: AssistantMessage[];
   /** One key asked for (ask_secret), account-wide; `turn` is the reply that asked (its chat shows the box). */
   pending?: { env: string; why: string; at: number; turn?: string };
@@ -308,7 +318,7 @@ function archive(username: string, conv: Conv): void {
   // a page this chat asked for goes with it; one another chat asked for waits for that chat
   if (!conv.navigateChat || conv.navigateChat === conv.id) conv.navigate = conv.navigateChat = undefined;
   conv.id = randomUUID();
-  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = undefined;
+  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = undefined;
   conv.messages = [];
 }
 
@@ -627,9 +637,18 @@ export function noteWork(username: string, turn: string, card: NonNullable<Assis
   const work = (m.work ??= []);
   const had = work.find((w) => w.id === card.id);
   // this reply has just read work that ended while it was being written: it says so itself, so the waiting line is dropped
-  const waiting = later.get(turn)?.filter((x) => !cardOf(card.id, x.idStart));
-  if (waiting && !waiting.length) later.delete(turn);
-  else if (waiting) later.set(turn, waiting);
+  const prev = later.get(turn);
+  if (prev) {
+    const waiting = prev.filter((x) => !cardOf(card.id, x.idStart));
+    if (!waiting.length) later.delete(turn);
+    else later.set(turn, waiting);
+    const chat = chatWith(load(username), turn);
+    if (chat) {
+      const rem = waiting.flatMap((x) => (x.resume ? [x.resume] : []));
+      chat.pendingResume = rem.length ? rem.join("\n\n") : undefined;
+      chat.pendingWake = waiting.some((x) => x.wake) ? true : undefined;
+    }
+  }
   if (had) Object.assign(had, { status: card.status, detail: card.detail, ...(resume ? { resume } : {}) });
   else if (!onlyUpdate && work.length < 20) work.push(resume ? { ...card, resume } : card);
   else return;
@@ -783,8 +802,11 @@ export const unattended = (username: string, turn: string): boolean => !!taskOf(
  * Lines waiting for a reply that is still being written in their chat, by that reply's id (said when it ends).
  * ponytail: in memory, so a line waiting for a reply that goes on after a restart is never said; the work's own card still shows its end. Kept in the conversation file if that is missed.
  */
-const later = new Map<string, Array<{ line: AssistantMessage; idStart: string; resume?: string }>>();
+type LaterItem = { line?: AssistantMessage; idStart: string; resume?: string; wake?: boolean };
+const later = new Map<string, LaterItem[]>();
 const cardOf = (id: string, idStart: string) => id === idStart || id.startsWith(`${idStart}:`);
+const chatForList = (conv: Conv, list: AssistantMessage[]): Chat | undefined =>
+  list === conv.messages ? (conv as Chat) : conv.past?.find((c) => c.messages === list);
 
 /**
  * Work the assistant started has ended (an edit's job, a Video Note, the Workshop's writer). Its running cards, in
@@ -802,9 +824,9 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
   if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.error ?? end.detail, ref: idStart });
   const conv = load(username);
   let hit = false;
-  let said = false;
   let woke = false;
   for (const list of everyChat(conv)) {
+    let said = false;
     const mine = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && cardOf(w.id, idStart);
     const holders = list.filter((m) => m.work?.some(mine));
     if (!holders.length) continue;
@@ -827,10 +849,13 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
     const cardResume = end.status === "done" && texts.length ? texts.join("\n\n") : undefined;
     const resume = end.status !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
     const capped = !!resume && resumesInRow(list) >= RESUME_MAX;
+    const activeResume = resume && !capped ? resume : undefined;
+    const shouldWake = !activeResume && !!end.wake;
     const say = end.say ?? (capped ? (end.status === "failed" ? STOPPED : READY) : undefined);
-    const last = list.at(-1);
-    // the resume starts now, or (behind a line that waits for the reply being written) once that line is in: sayLater
-    let lineLater = false;
+    const thinking = [...list].reverse().find((m) => m.status === "thinking");
+    const chat = chatForList(conv, list);
+    // the resume or wake starts now, or (behind a reply being written) once that reply finishes: sayLater
+    let deferred = false;
     if (say && !said) {
       said = true;
       // the line carries the card it is about, so it has a page to open however far back the work was started; `media`: the cuts it made, to play in the chat
@@ -838,16 +863,24 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
       const id = randomUUID();
       const line: AssistantMessage = { id, role: "assistant", text: say, at: Date.now(), status: "done", ...(about ? { work: [{ ...about }] } : {}), ...(end.choices?.length ? { choices: end.choices.slice(0, 4) } : {}), ...(end.media?.length ? { media: end.media.slice(0, 4) } : {}), ...(end.action ? { action: stepped(id, end.action) } : {}) };
       // a reply being written there keeps the last word until it ends
-      if (last?.status === "thinking") {
-        lineLater = true;
-        later.set(last.id, [...(later.get(last.id) ?? []), { line, idStart, ...(resume && !capped ? { resume } : {}) }]);
+      if (thinking) {
+        deferred = true;
+        later.set(thinking.id, [...(later.get(thinking.id) ?? []), { line, idStart, ...(activeResume ? { resume: activeResume } : {}), ...(shouldWake ? { wake: true } : {}) }]);
+        if (chat && activeResume) chat.pendingResume = chat.pendingResume ? `${chat.pendingResume}\n\n${activeResume}` : activeResume;
+        if (chat && shouldWake) chat.pendingWake = true;
       } else {
         list.push(line);
-        if (!resume && end.wake && wake(username, conv, list)) woke = true;
+        if (shouldWake && wake(username, conv, list)) woke = true;
       }
+    } else if (thinking && (activeResume || shouldWake)) {
+      deferred = true;
+      later.set(thinking.id, [...(later.get(thinking.id) ?? []), { idStart, ...(activeResume ? { resume: activeResume } : {}), ...(shouldWake ? { wake: true } : {}) }]);
+      if (chat && activeResume) chat.pendingResume = chat.pendingResume ? `${chat.pendingResume}\n\n${activeResume}` : activeResume;
+      if (chat && shouldWake) chat.pendingWake = true;
+    } else if (!say && shouldWake) {
+      if (wake(username, conv, list)) woke = true;
     }
-    // a resume waits behind a reply being written there, like any turn sent meanwhile (pump)
-    if (resume && !capped && !lineLater && resumeChat(username, conv, list, resume)) woke = true;
+    if (activeResume && !deferred && resumeChat(username, conv, list, activeResume)) woke = true;
   }
   if (hit) {
     save(username);
@@ -1014,6 +1047,7 @@ export async function sweepWork(): Promise<void> {
       const end = ends.get(w.id);
       if (!end) continue;
       Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}) });
+      delete w.resume;
       hit = true;
     }
     if (hit) {
@@ -1025,18 +1059,30 @@ export async function sweepWork(): Promise<void> {
 }
 if (env.isProduction) setInterval(() => void sweepWork().catch((e) => console.error("[assistant] card sweep:", e)), 30_000).unref();
 
-/** A reply ended: the lines that waited for it go under it. */
+/** A reply ended: the lines, resumes, and wakes that waited for it go under it. */
 function sayLater(username: string, replyId: string): void {
-  const lines = later.get(replyId);
-  if (!lines) return;
-  later.delete(replyId);
+  const items = later.get(replyId);
+  if (items) later.delete(replyId);
   const conv = load(username);
-  const list = everyChat(conv).find((l) => l.some((m) => m.id === replyId));
+  const chat = chatWith(conv, replyId);
+  if (!chat) return;
+  const pendingResume = chat.pendingResume;
+  const pendingWake = chat.pendingWake;
+  if (!items?.length && !pendingResume && !pendingWake) return;
+  chat.pendingResume = undefined;
+  chat.pendingWake = undefined;
+  const list = chat.messages;
   const now = Date.now();
-  list?.push(...lines.map((l, i) => ({ ...l.line, at: now + i })));
-  // the resumes held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
-  const texts = lines.flatMap((l) => (l.resume ? [l.resume] : []));
-  if (list && texts.length && resumeChat(username, conv, list, texts.join("\n\n"))) void pump(username);
+  const lines = (items ?? []).flatMap((l) => (l.line ? [l.line] : []));
+  if (lines.length) list.push(...lines.map((line, i) => ({ ...line, at: now + i })));
+  // the resumes or wake held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
+  const texts = items ? items.flatMap((l) => (l.resume ? [l.resume] : [])) : (pendingResume ? [pendingResume] : []);
+  const shouldWake = items ? items.some((l) => l.wake) : !!pendingWake;
+  if (texts.length) {
+    if (resumeChat(username, conv, list, texts.join("\n\n"))) void pump(username);
+  } else if (shouldWake) {
+    if (wake(username, conv, list)) void pump(username);
+  }
 }
 
 /* ---- what the reply asks to do on the user's Mac (MacOpts.onAsk) ---- */
@@ -1998,6 +2044,16 @@ async function pumpOnce(username: string): Promise<void> {
     (conv.held ??= {})[reply.id] = { ask: asked.id, files: [], pasted: [], ...r, at: t };
     changed = true;
   }
+  for (const chat of chatsHere(conv)) {
+    if ((!chat.pendingResume && !chat.pendingWake) || replyWorking(chat)) continue;
+    const pendingResume = chat.pendingResume;
+    const pendingWake = chat.pendingWake;
+    chat.pendingResume = undefined;
+    chat.pendingWake = undefined;
+    if (pendingResume) resumeChat(username, conv, chat.messages, pendingResume);
+    else if (pendingWake) wake(username, conv, chat.messages);
+    changed = true;
+  }
   const held = conv.held ?? {};
   const starting: Promise<unknown>[] = [];
   // replies being written now, in every chat: up to MAX_RUNNING at once
@@ -2227,7 +2283,7 @@ export function resumeFromDisk(): void {
   }
   for (const f of names) {
     const text = readFileSync(path.join(dirOf(), f), "utf-8");
-    if (!text.includes('"held":{"') && !text.includes('"resume":{"')) continue;
+    if (!text.includes('"held":{"') && !text.includes('"resume":{"') && !text.includes('"pendingResume":') && !text.includes('"pendingWake":')) continue;
     const username = f.slice(0, -5);
     cache.delete(username);
     void pump(username);
@@ -2264,7 +2320,7 @@ export function saidInChat(username: string, turn: string): Array<{ id: string; 
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn && m.status === "thinking"));
   if (!list || unattended(username, turn)) return null;
   const sent = list.filter((m) => m.status !== "thinking");
-  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !sent[i - 1]?.choices?.includes(m.text);
+  const typed = (m: AssistantMessage, i: number) => m.role === "user" && !m.task && !m.internal && !sent[i - 1]?.choices?.includes(m.text);
   return sent.map((m, i) => (typed(m, i) ? { id: m.id, text: m.text, at: m.at } : null)).slice(-HISTORY).filter((m) => !!m).reverse();
 }
 /**
@@ -2293,7 +2349,7 @@ export function pastedInChat(username: string, turn: string): string[] | null {
   const sent = list.filter((m) => m.status !== "thinking");
   const i = sent.findIndex((m) => m.id === kept?.ask);
   const asked = sent[i];
-  if (!kept || !asked || asked.role !== "user" || asked.task || sent[i - 1]?.choices?.includes(asked.text)) return [];
+  if (!kept || !asked || asked.role !== "user" || asked.task || asked.internal || sent[i - 1]?.choices?.includes(asked.text)) return [];
   return kept.texts;
 }
 
@@ -2318,7 +2374,7 @@ export { foundIn } from "./lib/memory";
 
 /** A reply is being written in this chat now: a run waits for it to end. */
 export function chatBusy(username: string, chat: string | undefined): boolean {
-  return chatOf(load(username), chat)?.messages.at(-1)?.status === "thinking";
+  return !!chatOf(load(username), chat)?.messages.some((m) => m.status === "thinking");
 }
 
 /**
@@ -2657,27 +2713,57 @@ export function forgetEditChat(username: string, edit: string): void {
 /** A message to that chat (the body is the assistant's turn: `text`, …); `about` tells its AI which edit it means. */
 export const sendEditTurn = (c: Context<{ Variables: AuthVars }>, chatId: string, about: string) => sendTurn(c, chatId, about);
 
+export interface StartEditTurnOpts {
+  images?: AssistantImage[];
+  pasted?: AssistantPaste[];
+  files?: string[];
+}
+
 /**
- * The server starts a turn in an edit's chat, with `text` as the person's words (Review's revise, the director's pass):
- * the same held turn a message makes, answered with the editor's tools. False when no AI is connected, no tools address
- * is known, or the chat is answering already (nothing is started then).
+ * The server starts a turn in an edit's chat, with `text` as the prompt (Review's revise, the director's pass):
+ * the same held turn a message makes, answered with the editor's tools. Returns the chat's id when started, or null
+ * when no AI is connected, no tools address is known, or the chat is answering already (nothing is started then).
  */
-export function startEditTurn(username: string, edit: { id: string; name: string; projectId?: string }, text: string, admin: boolean): boolean {
+export function startEditTurn(
+  username: string,
+  edit: { id: string; name: string; projectId?: string },
+  text: string,
+  admin: boolean,
+  opts?: StartEditTurnOpts,
+): string | null {
   const url = toolsUrl();
-  if (!url || !routeOf(username, admin)) return false;
+  if (!url || !routeOf(username, admin)) return null;
   const id = editChat(username, edit.id)?.id ?? newEditChat(username, edit.id, edit.name, edit.projectId);
-  if (chatBusy(username, id)) return false;
+  if (chatBusy(username, id)) return null;
   const conv = load(username);
   const chat = chatOf(conv, id);
-  if (!chat) return false;
+  if (!chat) return null;
   const now = Date.now();
-  const asked: AssistantMessage = { id: randomUUID(), role: "user", text, at: now };
+  const savedImages: Array<{ id: string; name: string }> = [];
+  for (const im of (opts?.images ?? []).slice(0, 12)) {
+    if (!(im.type in IMAGE_EXT) || !im.data) continue;
+    const bytes = Buffer.from(im.data, "base64");
+    if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) continue;
+    savedImages.push(saveImage(username, im, bytes));
+  }
+  const pasted = (opts?.pasted ?? []).slice(0, MAX_PASTES).filter((p) => typeof p.text === "string");
+  const fileIds = [...new Set((opts?.files ?? []).slice(0, MAX_FILES).filter((fid) => typeof fid === "string" && fid))];
+  const asked: AssistantMessage = {
+    id: randomUUID(),
+    role: "user",
+    text,
+    at: now,
+    woke: true,
+    internal: true,
+    ...(savedImages.length ? { images: savedImages } : {}),
+    ...(pasted.length ? { pasted: pasted.map((p) => p.name) } : {}),
+  };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(asked, reply);
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
-    files: [],
-    pasted: [],
+    files: fileIds,
+    pasted,
     url,
     admin,
     at: now,
@@ -2687,7 +2773,7 @@ export function startEditTurn(username: string, edit: { id: string; name: string
   save(username);
   tell(username, reply.id);
   void pump(username);
-  return true;
+  return id;
 }
 
 /** What the usage tally counts a chat's name as. */
@@ -2920,7 +3006,7 @@ assistantApp.post("/chats/:id/seen", (c) => {
  * A new chat that carries on from one message: { from: message id } → { id, chats }. It holds the chat up to and with
  * that message (its pictures copied, so deleting one chat leaves the other's), first among the earlier chats; the one it
  * came from stays as it is. What waited for an answer there (a Yes / No, an Allow / Deny, an upload, a resume at a
- * limit's reset) stays there alone.
+ * limit's reset, a running work card's completion or resume) stays there alone.
  */
 assistantApp.post("/chats/:id/branch", async (c) => {
   const u = c.get("user");
@@ -2941,6 +3027,11 @@ assistantApp.post("/chats/:id/branch", async (c) => {
     m.send = undefined;
     m.wait = undefined;
     if (m.limit) m.limit = m.limit.until ? { until: m.limit.until } : {};
+    if (m.work) {
+      m.work = m.work.map(({ resume: _resume, ...w }) =>
+        w.status === "running" ? { ...w, status: "done" as const } : w,
+      );
+    }
     if (m.images) m.images = m.images.map((im) => copyImage(u.username, im));
     return m;
   });
@@ -2976,7 +3067,7 @@ assistantApp.get("/chats/:id/cleanup", async (c) => {
     if (other.edit) otherEdits.add(other.edit);
     for (const m of other.messages) {
       for (const w of m.work ?? []) {
-        const hit = /^edit:([^:]+)(?::|$)/.exec(w.id);
+        const hit = /^(?:edit|cut):([^:]+)(?::|$)/.exec(w.id);
         if (hit) otherEdits.add(hit[1]!);
       }
     }

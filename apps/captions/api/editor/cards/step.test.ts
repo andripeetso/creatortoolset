@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CARDS_DRAW_KIND, EDITOR_HINT, type CardsDraw } from "../../../contracts/devices";
-import type { Edit, Sentence, Timeline } from "../../../contracts/editor";
+import { EDIT_FEEDBACK_MAX, type Edit, type Sentence, type Timeline } from "../../../contracts/editor";
 import type { AnimationStyle, EditingStyle } from "../../../contracts/editor-styles";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 
@@ -37,14 +37,14 @@ const { runSteps } = await import("../post");
 const voice = (await import("../../../editor-steps/voice/plugin")).default.editor!.steps![0]!;
 const { faceRanges } = await import("../../../editor-steps/face-refine/plugin");
 const { localFiles, renderPreview } = await import("../preview");
-const { editDir, readDraft, readEdit, saveDraft, saveStep } = await import("../store");
+const { addFeedback, editDir, readDraft, readEdit, saveDraft, saveEdit, saveStep } = await import("../store");
 const { emptyTracks } = await import("../timeline");
 const { tick } = await import("../worker");
-const { CARD_TEXT_MAX, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, readCards } = await import("./state");
-const { cardWindow, placeCards } = await import("./place");
+const { CARD_TEXT_MAX, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, notesKeyOf, readCards, saveCards } = await import("./state");
+const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
-const { scriptThrew } = await import("./device");
-const { clock, LOOK_PICTURES, MAKE_PICTURES, SHEET_MAX_BYTES, SHEET_MAX_SIDE } = await import("./step");
+const { scriptThrew, scriptTimedOut } = await import("./device");
+const { clock, LOOK_PICTURES, MAKE_PICTURES, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -557,13 +557,13 @@ describe.skipIf(rootReplaced)("a script that throws on the Mac", () => {
     await toCards(e);
     await throws();
     await step();
-    for (let attempt = 1; attempt <= 3; attempt++) await drawOnMac({ fail: "Card 2 of 2 took longer than 20 seconds to draw.", skip: ["c2"], colour: "blue" });
+    for (let attempt = 1; attempt <= 3; attempt++) await drawOnMac({ fail: "Card 2 of 2 could not be made into a clip (writer).", skip: ["c2"], colour: "blue" });
     expect(jobOf(e, CARDS_DRAW_KIND)).toMatchObject({ state: "failed" });
     await step();
     expect(asked).toHaveLength(3); // a draw that failed is not looked at
     expect(cardsOnCut(e).map((i) => i.src)).toEqual(["card-c1"]);
     expect(readFileSync(path.join(editDir(e), "cards", "v1", "c1.mp4")).equals(readFileSync(path.join(dir, "card-blue-2.4.mp4")))).toBe(true);
-    expect((await view(e)).cards).toEqual({ v1: { cards: [{ id: "c1", text: "Tuck your chin", liked: false }], note: "Cards: Card 2 of 2 took longer than 20 seconds to draw." } });
+    expect((await view(e)).cards).toEqual({ v1: { cards: [{ id: "c1", text: "Tuck your chin", liked: false }], note: "Cards: Card 2 of 2 could not be made into a clip (writer)." } });
     expect(readCards(e, "v1")).toMatchObject({ calls: 3, draws: 2, done: true });
     await call("maker", "POST", `/api/editor/${e}/stop`);
   });
@@ -703,8 +703,8 @@ describe.skipIf(rootReplaced)("cards never hold an edit up", () => {
     const id = await newEdit();
     answers = [PLAN, SCRIPT, "OK"];
     await toCards(id);
-    await drawOnMac({ fail: "Card 2 of 2 took longer than 20 seconds to draw.", skip: ["c2"] });
-    expect(jobOf(id, CARDS_DRAW_KIND)).toEqual({ kind: CARDS_DRAW_KIND, state: "queued", error: "Card 2 of 2 took longer than 20 seconds to draw." });
+    await drawOnMac({ fail: "Card 2 of 2 could not be made into a clip (writer).", skip: ["c2"] });
+    expect(jobOf(id, CARDS_DRAW_KIND)).toEqual({ kind: CARDS_DRAW_KIND, state: "queued", error: "Card 2 of 2 could not be made into a clip (writer)." });
     await step(); // the cards step still waits
     expect(jobOf(id, "cards")).toMatchObject({ state: "queued" });
     expect(asked).toHaveLength(2);
@@ -720,11 +720,11 @@ describe.skipIf(rootReplaced)("cards never hold an edit up", () => {
     const id = await newEdit();
     answers = [PLAN, SCRIPT];
     await toCards(id);
-    for (let attempt = 1; attempt <= 3; attempt++) await drawOnMac({ fail: "Card 2 of 2 took longer than 20 seconds to draw.", skip: ["c2"] });
+    for (let attempt = 1; attempt <= 3; attempt++) await drawOnMac({ fail: "Card 2 of 2 could not be made into a clip (writer).", skip: ["c2"] });
     expect(jobOf(id, CARDS_DRAW_KIND)).toMatchObject({ state: "failed" });
     expect(await claim()).toEqual({ job: null });
     await step();
-    expect(await ended(id)).toEqual({ cards: [{ id: "c1", text: "Tuck your chin", liked: false }], note: "Cards: Card 2 of 2 took longer than 20 seconds to draw." });
+    expect(await ended(id)).toEqual({ cards: [{ id: "c1", text: "Tuck your chin", liked: false }], note: "Cards: Card 2 of 2 could not be made into a clip (writer)." });
     expect(cardsOnCut(id).map((i) => i.src)).toEqual(["card-c1"]);
     expect(asked).toHaveLength(2); // a draw that failed is not looked at
     expect(readCards(id, "v1")).toMatchObject({ draws: 1, done: true });
@@ -910,13 +910,18 @@ describe.skipIf(rootReplaced)("the device contract", () => {
 });
 
 describe("what the Mac said", () => {
-  it("a script that threw is told by the Mac's own words (CardJobs.swift), and no other failure is", () => {
+  it("a script that threw or timed out is told by the Mac's own words (CardJobs.swift), and no other failure is", () => {
     const swift = readFileSync(path.join(import.meta.dirname, "../../../../mac/Sources/CreatorToolsetMac/CardJobs.swift"), "utf8");
     expect(swift).toContain('case KitRunnerError.badCard(let why): return "has a script that failed (\\(why.prefix(200)))."');
     expect(swift).toContain('failed.append("\\(name) \\(cardFailure(error, limit: limit))")');
     expect(scriptThrew("Card 2 of 4 has a script that failed (Error: no such font). Card 3 of 4 drew nothing.")).toBe(true);
-    for (const other of ["Card 2 of 2 took longer than 20 seconds to draw.", "Card 1 of 2 drew nothing.", "Card 1 of 2 made its page stop (it crashed, or took too much memory).", "Card 1 of 2 could not be made into a clip (writer).", "Cards can't be drawn on this Mac: this macOS has no switch for link preconnect.", "device went quiet", "lease expired", "Stopped", "has a script that failed (no card named)", null]) {
+    expect(scriptTimedOut("Card 2 of 2 took longer than 20 seconds to draw.")).toBe(true);
+    expect(scriptTimedOut("Card 1 of 2 took longer than 69 seconds to draw.")).toBe(true);
+    expect(scriptThrew("Card 2 of 2 took longer than 20 seconds to draw.")).toBe(true);
+    expect(scriptThrew("Card 1 of 2 took longer than 123 seconds to draw.")).toBe(true);
+    for (const other of ["Card 1 of 2 drew nothing.", "Card 1 of 2 made its page stop (it crashed, or took too much memory).", "Card 1 of 2 could not be made into a clip (writer).", "Cards can't be drawn on this Mac: this macOS has no switch for link preconnect.", "device went quiet", "lease expired", "Stopped", "has a script that failed (no card named)", null]) {
       expect(scriptThrew(other), String(other)).toBe(false);
+      expect(scriptTimedOut(other), String(other)).toBe(false);
     }
   });
 
@@ -1140,4 +1145,193 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     expect((await askCards(id, { replace: true, cards: [{ text: "Push both hands", from: 6, to: 7.5 }] })).status).toBe(200);
     expect(readCards(id, "v1")).toMatchObject({ drawn: [], kept: [], cards: [{ id: "c1", text: "Push both hands" }] });
   }, 120_000);
+});
+
+describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent false-success, passes go, syncCardsAfterCut)", () => {
+  const settle = (id: string) => void libraryDb().prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+  const askCards = (id: string, body: object, user = "maker") => call(user, "POST", `/api/editor/${id}/drafts/v1/cards`, body);
+
+  it("a draw timeout on draw 1 triggers fixPrompt immediately instead of retrying the slow script 3x", async () => {
+    const id = await newEdit();
+    const FAST = `${SCRIPT}\n// simplified`;
+    answers = [PLAN, SCRIPT, FAST, "OK"];
+    await toCards(id);
+    await drawOnMac({ fail: "Card 2 of 2 took longer than 60 seconds to draw.", skip: ["c2"] });
+    // immediately marked failed (not queued for retry)
+    expect(jobOf(id, CARDS_DRAW_KIND)).toEqual({ kind: CARDS_DRAW_KIND, state: "failed", error: "Card 2 of 2 took longer than 60 seconds to draw." });
+    expect(await claim()).toEqual({ job: null });
+    await step(); // fixPrompt runs
+    expect(asked).toHaveLength(3);
+    expect(asked[2]!.text).toContain("Card 2 of 2 took longer than 60 seconds to draw.");
+    expect((await drawOnMac({ colour: "blue" })).script).toBe(FAST);
+    await step(); // look
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    expect(readCards(id, "v1")).toMatchObject({ calls: 4, draws: 2, fixed: true, done: true, drawn: ["c1", "c2"] });
+    settle(id);
+  }, 120_000);
+
+  it("notesKey detects new notes past EDIT_FEEDBACK_MAX (60) and re-plans line cards", async () => {
+    const id = await newEdit();
+    await addFeedback(id, Array.from({ length: EDIT_FEEDBACK_MAX }, (_, k) => ({ at: 1000 + k, from: "chat" as const, by: "maker", text: `note ${k}` })));
+    answers = [PLAN, SCRIPT, "OK"];
+    await toCards(id);
+    await drawOnMac();
+    await step();
+    expect(readCards(id, "v1")).toMatchObject({ done: true, notes: EDIT_FEEDBACK_MAX, notesKey: notesKeyOf(readEdit(id)!.feedback) });
+    settle(id);
+
+    // 61st note arrives: feedback.length stays capped at EDIT_FEEDBACK_MAX (60), but notesKey changes!
+    await addFeedback(id, [{ at: 2000, from: "chat", by: "maker", text: "note 60 make it punchier" }]);
+    expect(readEdit(id)!.feedback).toHaveLength(EDIT_FEEDBACK_MAX);
+    answers = [JSON.stringify({ cards: [{ line: 2, text: "Tuck chin fast" }] }), SCRIPT, "OK"];
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step(); // re-plans and makes!
+    expect(asked).toHaveLength(5); // 3 earlier + 2 new (plan + make)
+    await drawOnMac();
+    await step(); // look
+    expect(readCards(id, "v1")?.cards).toMatchObject([{ id: "c1", text: "Tuck chin fast" }]);
+    settle(id);
+  }, 120_000);
+
+  it("when notes change on mixed line + at cards, drawn at cards stay intact while line cards re-plan; pure at-only cards stay untouched", async () => {
+    const id = await newEdit();
+    answers = [PLAN, SCRIPT, "OK"];
+    await toCards(id);
+    await drawOnMac();
+    await step();
+    settle(id);
+
+    // Add an explicit `at` card alongside the line cards
+    expect((await askCards(id, { cards: [{ text: "Hold tight", from: 9.2, to: 11.2 }] })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    await drawOnMac();
+    await step();
+    expect(readCards(id, "v1")?.drawn).toEqual(["c1", "c2", "c3"]);
+    settle(id);
+
+    // Send a new note: line cards (c1, c2) re-plan while `at` card (c3) stays kept!
+    await addFeedback(id, [{ at: 5000, from: "chat", by: "maker", text: "change the line cards" }]);
+    answers = [JSON.stringify({ cards: [{ line: 2, text: "New line card" }] }), SCRIPT, "OK"];
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step(); // re-plans line cards, keeps c3
+    const sheet = await drawOnMac();
+    expect(sheet.cards.map((c) => c.id)).toEqual(["c1"]); // only the new line card is drawn, not c3
+    await step(); // look + place
+    const st = readCards(id, "v1")!;
+    expect(st.cards?.map((c) => [c.id, c.text, !!c.at])).toEqual([["c3", "Hold tight", true], ["c1", "New line card", false]]);
+    expect(st.drawn).toEqual(["c3", "c1"]);
+    settle(id);
+
+    // Pure `at`-only cards: adding a note NEVER clears them (664793c30)
+    const pureId = await newEdit();
+    settle(pureId);
+    expect((await askCards(pureId, { cards: [{ text: "Manual card", from: 0.5, to: 2.5 }] })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(pureId);
+    await step();
+    await drawOnMac();
+    await step();
+    settle(pureId);
+    await addFeedback(pureId, [{ at: 6000, from: "chat", by: "maker", text: "unrelated note" }]);
+    asked = [];
+    enqueueJob(libraryDb(), "maker", `${pureId}:v1`, "cards", "maker", true, "edit_jobs");
+    only(pureId);
+    await step();
+    expect(asked).toEqual([]); // no AI calls: `at`-only cards were NOT cleared
+    expect(readCards(pureId, "v1")?.cards?.map((c) => c.text)).toEqual(["Manual card"]);
+    settle(pureId);
+  }, 120_000);
+
+  it("does not silently succeed when kept cards exist and the Mac fails to send a newly requested card", async () => {
+    const id = await newEdit();
+    settle(id);
+    expect((await askCards(id, { cards: [{ text: "First card", from: 0.5, to: 2.5 }] })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    await drawOnMac();
+    await step();
+    settle(id);
+
+    // Ask for a second card; Mac calls done without uploading c2
+    expect((await askCards(id, { cards: [{ text: "Missing card", from: 6, to: 7.5 }] })).status).toBe(200);
+    answers = [SCRIPT];
+    only(id);
+    await step();
+    await drawOnMac({ skip: ["c2"] });
+    await step();
+    expect(readCards(id, "v1")?.note).toBe("the Mac sent no card");
+    expect(readCards(id, "v1")?.drawn).toEqual(["c1"]);
+    settle(id);
+  }, 120_000);
+
+  it("proceeds directly to place() in passes mode when st.go === true without stalling 6 hours", async () => {
+    const id = await newEdit();
+    const e = readEdit(id)!;
+    await saveEdit({ ...e, style: { id: "s1", name: "Test", notes: "", pace: "tight", ...e.style, passes: true } });
+    settle(id);
+    expect((await askCards(id, { cards: [{ text: "Go card", from: 0.5, to: 2.5 }] })).status).toBe(200);
+    // Simulate Wave 2's card_make route setting go: true
+    await saveCards(id, "v1", { ...readCards(id, "v1")!, go: true });
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    await drawOnMac();
+    await step(); // finishes and places directly without Waiting(6h, SHEET_LINE)
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    expect(cardsOnCut(id).map((i) => i.src)).toEqual(["card-c1"]);
+    settle(id);
+  }, 120_000);
+
+  it("syncCardsAfterCut updates at/anchor after V1 deletion, removes explicitly deleted V2 cards, and keeps undrawn cards", async () => {
+    const id = await newEdit();
+    settle(id);
+    const before = timeline(); // L1: 0..3s (in 0), L2: 3..7s (in 90), L3: 7..9s (in 180), L4: 9..12s (in 270)
+    const c1Anchor = anchorOf(before, 4.0); // L2 at 1s in -> src in 120
+    const c2Anchor = anchorOf(before, 7.5); // L3 at 0.5s in -> src in 195
+    const c3Anchor = anchorOf(before, 9.5); // L4 at 0.5s in -> src in 285
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 2,
+      draws: 1,
+      done: true,
+      drawn: ["c1", "c2"],
+      placed: ["c1", "c2"],
+      liked: ["c1", "c2"],
+      cards: [
+        { id: "c1", text: "Kept on cut", seconds: 2, at: { from: 4.0, to: 6.0 }, anchor: c1Anchor },
+        { id: "c2", text: "Deleted from V2", seconds: 1.5, at: { from: 7.5, to: 9.0 }, anchor: c2Anchor },
+        { id: "c3", text: "Undrawn card", seconds: 2, at: { from: 9.5, to: 11.5 }, anchor: c3Anchor },
+      ],
+    });
+    // Cut removes L1 (3 s deleted from front), keeps card-c1 on V2, explicitly removes card-c2 from V2
+    const after: Timeline = {
+      name: "After", fps: 30, width: 360, height: 640,
+      sources: before.sources,
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    after.tracks.V1.items = [
+      { src: "ver_a", in: 90, len: 120, rec: 0 },   // L2 shifted from 90 to 0
+      { src: "ver_a", in: 180, len: 60, rec: 120 }, // L3 shifted from 210 to 120
+      { src: "ver_a", in: 270, len: 90, rec: 180 }, // L4 shifted from 270 to 180
+    ];
+    after.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 30 }];
+
+    await syncCardsAfterCut(id, "v1", after);
+    const synced = readCards(id, "v1")!;
+    expect(synced.cards?.map((c) => c.id)).toEqual(["c1", "c3"]);
+    expect(synced.drawn).toEqual(["c1"]);
+    expect(synced.liked).toEqual(["c1"]);
+    expect(synced.placed).toEqual(["c1"]);
+    expect(synced.cards![0]!.at).toEqual({ from: 1.0, to: 3.0 });
+    expect(synced.cards![0]!.anchor).toEqual({ src: "ver_a", in: 120 });
+    // Undrawn card c3 was NOT deleted and had its `at` shifted too
+    expect(synced.cards![1]!.at).toEqual({ from: 6.5, to: 8.5 });
+    expect(synced.cards![1]!.anchor).toEqual({ src: "ver_a", in: 285 });
+  });
 });

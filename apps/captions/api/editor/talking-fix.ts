@@ -1,5 +1,5 @@
 import type { Critique } from "../../contracts/edit-plan";
-import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import { isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { ProbeSummary } from "../library/media/probe";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -345,10 +345,12 @@ function fixDuplicateWordSlips(
     for (const item of cand.tracks.A1.items) if (item !== cA && item.rec > cutRec) item.rec -= trimF;
     for (const item of cand.tracks.V1.items) if (item !== cV && item.rec > cutRec) item.rec -= trimF;
 
-    // Keep V2/A2 aligned without damaging drawn cards
+    // Keep V2/A2/A3 aligned without damaging drawn cards (sources with `.file`)
     const minCutF = Math.round(MIN_CUTAWAY_S * cand.fps);
-    const shiftOverlay = (items: Item[]): Item[] => {
+    const newV1End = Math.max(0, ...cand.tracks.V1.items.map((i) => i.rec + i.len));
+    const shiftOverlay = (items: Item[], isV2: boolean): Item[] => {
       const next: Item[] = [];
+      const minLen = isV2 ? minCutF : 1;
       for (const item of items) {
         if (item.rec >= cutRec + trimF) {
           item.rec -= trimF;
@@ -357,9 +359,15 @@ function fixDuplicateWordSlips(
           // Starts inside the trimmed region
           const overlap = cutRec + trimF - item.rec;
           if (isCard(cand, item)) {
+            // Never slice an animated card mid-entrance (`in` stays untouched)
             item.rec = cutRec;
+            if (newV1End > cutRec && item.rec + item.len > newV1End) {
+              item.len = Math.max(1, newV1End - item.rec);
+            }
             next.push(item);
-          } else if (item.len - overlap >= minCutF) {
+          } else if (item.len - overlap >= minLen) {
+            const src = cand.sources[item.src];
+            if (src && !isStillSource(src)) item.in += Math.round((overlap * src.fps) / cand.fps);
             item.rec = cutRec;
             item.len -= overlap;
             next.push(item);
@@ -367,7 +375,7 @@ function fixDuplicateWordSlips(
         } else if (item.rec + item.len > cutRec) {
           // Straddles the cut
           const shrink = Math.min(trimF, item.rec + item.len - cutRec);
-          if (isCard(cand, item) || item.len - shrink >= minCutF) {
+          if (isCard(cand, item) || item.len - shrink >= minLen) {
             item.len = Math.max(1, item.len - shrink);
             next.push(item);
           }
@@ -375,11 +383,27 @@ function fixDuplicateWordSlips(
           next.push(item);
         }
       }
-      return next;
+      if (!isV2) return next;
+      // If a protected card kept its full length at `cutRec`, trim any following non-card B-roll it would now overlap
+      next.sort((a, b) => a.rec - b.rec);
+      const resolved: Item[] = [];
+      for (const item of next) {
+        const prev = resolved.at(-1);
+        if (prev && prev.rec + prev.len > item.rec && !isCard(cand, item)) {
+          const cut = prev.rec + prev.len - item.rec;
+          if (item.len - cut < minCutF) continue;
+          const src = cand.sources[item.src];
+          if (src && !isStillSource(src)) item.in += Math.round((cut * src.fps) / cand.fps);
+          item.rec += cut;
+          item.len -= cut;
+        }
+        resolved.push(item);
+      }
+      return resolved;
     };
-    cand.tracks.V2.items = shiftOverlay(cand.tracks.V2.items);
-    if (cand.tracks.A2?.items.length) cand.tracks.A2.items = shiftOverlay(cand.tracks.A2.items);
-    if (cand.tracks.A3?.items.length) cand.tracks.A3.items = shiftOverlay(cand.tracks.A3.items);
+    cand.tracks.V2.items = shiftOverlay(cand.tracks.V2.items, true);
+    if (cand.tracks.A2?.items.length) cand.tracks.A2.items = shiftOverlay(cand.tracks.A2.items, false);
+    if (cand.tracks.A3?.items.length) cand.tracks.A3.items = shiftOverlay(cand.tracks.A3.items, false);
     for (const m of cand.markers) if (m.rec > cutRec) m.rec = Math.max(cutRec, m.rec - trimF);
     if (cand.speakers?.length) {
       const mapRec = (f: number) => (f <= cutRec ? f : Math.max(cutRec, f - trimF));

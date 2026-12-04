@@ -8,10 +8,12 @@ import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import { ensureLibrary, mainSourceFor } from "../library/access";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
+import { probe } from "../library/media/probe";
 import { resolveProjectId } from "../lib/workshop/workspace";
 import { saveToLibrary } from "../library/routes";
 import { recordService } from "../lib/service-usage";
 import { keyFor } from "../my-keys";
+import { mayChange } from "../users";
 import { change, read } from "./styles";
 
 /**
@@ -122,7 +124,7 @@ export async function makeVoice(
   input: { text: string; voice?: string; name?: string; edit?: Record<string, unknown>; projectId?: string },
 ): Promise<MadeVoice | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
-  const main = await mainSourceFor(user.username);
+  const main = await mainSourceFor(user.username, input.projectId);
   if (main) throw new VoiceError(`In this workspace the Media Library is the ${main.label}: a voice cannot be added to it`);
   const text = input.text.trim();
   if (!text) throw new VoiceError("Give the text the voice says.");
@@ -138,8 +140,13 @@ export async function makeVoice(
     const title = (input.name?.trim() || `Voice: ${text.replace(/\s+/g, " ").split(" ").slice(0, 7).join(" ")}`).replace(/[/\\]/g, " ").slice(0, 100);
     const file = path.join(dir, "voice.mp3");
     await writeFile(file, Buffer.from(await res.arrayBuffer()));
-    await ensureLibrary(user.username);
-    const saved = await saveToLibrary(user.username, file, `${title}.mp3`, [], undefined, true, undefined, input.edit ? { after: { edit: input.edit, ...(input.projectId ? { projectId: input.projectId } : {}) } } : {});
+    const lib = await ensureLibrary(user.username, input.projectId);
+    if (!lib) throw new VoiceError("Needs a Media Library this account can add to");
+    const probed = await probe(file).catch(() => null);
+    const saved = await saveToLibrary(user.username, file, `${title}.mp3`, [], lib, true, undefined, {
+      ...(input.edit ? { after: { edit: input.edit, ...(input.projectId ? { projectId: input.projectId } : {}) } } : {}),
+      ...(probed ? { probe: probed } : {}),
+    });
     if (!saved) throw new VoiceError("Needs a Media Library this account can add to");
     if ("error" in saved) throw new VoiceError(saved.error, 502);
     // Upload none and their computer offline: the voice is saved there once it is back, and the edit asked for (if any)
@@ -147,6 +154,11 @@ export async function makeVoice(
     if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
     const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
     const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
+    if ("duplicateOf" in saved && probed) {
+      libraryDb()
+        .prepare("UPDATE asset_versions SET probe = ?, state = CASE WHEN state = 'processing' THEN 'ready' ELSE state END WHERE id = ? AND probe IS NULL")
+        .run(JSON.stringify(probed), a.current_version_id);
+    }
     change(user.username, (f) => void (f.voice = voice.id));
     return { versionId: a.current_version_id, assetId, libraryId: a.library_id, name: title, voice: { id: voice.id, name: voice.name } };
   } finally {
@@ -191,12 +203,17 @@ voiceApp.get("/", (c) =>
   }),
 );
 
-voiceApp.post("/", (c) =>
-  answer(c, async () => {
+voiceApp.post("/", (c) => {
+  // the voice is saved in the Media Library: a read-only account does not make one
+  if (!mayChange(c.get("user"), "media")) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
+  return answer(c, async () => {
     const b = ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
     const s = (v: unknown) => (typeof v === "string" ? v : "");
     const edit = b.edit && typeof b.edit === "object" && !Array.isArray(b.edit) ? (b.edit as Record<string, unknown>) : undefined;
-    const projectId = edit ? await resolveProjectId(c.get("user"), typeof edit.projectId === "string" ? edit.projectId : null) : undefined;
+    const projectId =
+      edit || typeof b.projectId === "string"
+        ? await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null)
+        : undefined;
     return makeVoice(c.get("user"), { text: s(b.text), voice: s(b.voice), name: s(b.name), ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}) });
-  }),
-);
+  });
+});

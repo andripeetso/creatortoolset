@@ -133,7 +133,7 @@ func cardFailure(_ error: Error, limit: TimeInterval) -> String {
 /// Draws one card: its clip at `clip`, and its three stills as PNG. Throws with nothing left at `clip`.
 @MainActor
 func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval) async throws -> [Data] {
-    let writer = try CardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps)
+    let writer = try CardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds)
     let wanted = CardStill.frames(of: card.frameCount)
     var stills: [Int: (data: Data, blank: Bool)] = [:]
     do {
@@ -196,7 +196,8 @@ struct CardJob {
     let id: Int
     /// a folder of this step's own for the clip being made; it is removed when the step ends
     let folder: URL
-    var limit: TimeInterval = KitRunner.cardLimit
+    /// optional per-card time limit override (tests); nil scales with each card's frame count via KitRunner.limit(forFrames:)
+    var limit: TimeInterval? = nil
     var beatEvery: TimeInterval = 15
     var stopped: () -> Bool = { false }
 
@@ -257,7 +258,7 @@ struct CardJob {
             let name = "Card \(n + 1) of \(sheet.cards.count)"
             let clip = folder.appendingPathComponent("\(n + 1).mp4")
             let kit = KitCard(kit: sheet.script, width: sheet.width, height: sheet.height, seconds: card.seconds, fps: sheet.fps, content: card.content)
-            let limit = limit
+            let limit = self.limit ?? KitRunner.limit(forFrames: kit.frameCount)
             let drawn: Result<[Data], Error> = waitFor {
                 do { return .success(try await drawCard(kit, clip: clip, limit: limit)) } catch { return .failure(error) }
             }

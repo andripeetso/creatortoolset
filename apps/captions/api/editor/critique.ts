@@ -15,6 +15,7 @@ import { clock, COLS, ROWS, RULE } from "../library/look";
 import { ffmpeg, ffmpegSlot } from "../library/media/run";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { NeedsKey, wordsOf } from "../library/transcribe";
+import { sourcePath } from "../review";
 import { ask, onComputer } from "../work/on-computer";
 import { blackAtEnd, cutsOf, oddAt, TAIL_S, TH, TW, wordSlips, withFound, type Found } from "./checks";
 import { Waiting } from "./analyze";
@@ -60,7 +61,8 @@ export function shotFrames(plan: { fps: number; shots: { at: number; dur: number
     const a = Math.round(s.at * plan.fps);
     const len = Math.max(1, Math.round((s.at + s.dur) * plan.fps) - a);
     const inset = Math.min(Math.round(len / 4), Math.round(plan.fps), Math.floor((len - 1) / 2));
-    for (const f of [a + inset, a + len - 1 - inset]) out.push(Math.max(f, (out.at(-1) ?? -1) + 1));
+    const picks = len === 1 ? [a] : [a + inset, a + len - 1 - inset];
+    for (const f of picks) out.push(Math.max(f, (out.at(-1) ?? -1) + 1));
   }
   return out;
 }
@@ -177,7 +179,13 @@ export interface PictureShot {
 
 /** The shots a cut's picture shows, in order: a cutaway (V2) over the speaker (V1) is what plays where it lies. */
 export function pictureShots(tl: Timeline): PictureShot[] {
-  const top = [...tl.tracks.V2.items, ...tl.tracks.V1.items];
+  const hasPicture = (srcId: string) => {
+    const src = tl.sources[srcId];
+    return !src || (src.w > 0 && src.h > 0);
+  };
+  const v2 = tl.tracks.V2.hidden ? [] : tl.tracks.V2.items.filter((i) => i.enabled !== false && hasPicture(i.src));
+  const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false);
+  const top = [...v2, ...v1];
   const edges = [...new Set(top.flatMap((i) => [i.rec, i.rec + i.len]))].sort((a, b) => a - b);
   const out: (PictureShot & { item: object })[] = [];
   for (let k = 0; k + 1 < edges.length; k++) {
@@ -190,7 +198,7 @@ export function pictureShots(tl: Timeline): PictureShot[] {
       continue;
     }
     const sfps = tl.sources[item.src]?.fps || tl.fps;
-    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS: item.in / sfps + (a - item.rec) / tl.fps, cutaway: tl.tracks.V2.items.includes(item) });
+    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS: item.in / sfps + (a - item.rec) / tl.fps, cutaway: v2.includes(item) });
   }
   return out.map(({ item: _, ...s }) => s);
 }
@@ -310,14 +318,28 @@ function talkingCut(tl: Timeline, words: Record<string, { w: string; s: number; 
   return { fps: tl.fps, landscape: tl.width >= tl.height, shots, lines: talkLines(shots, titles, (at, dur) => said(Math.round(at * tl.fps), Math.round(dur * tl.fps))), song: false };
 }
 
+/** Video file to inspect: rendered preview if present, else for on-demand critique the already-filed Review video. */
+function critiqueVideoFile(editId: string, variant: string, critiqueOnly?: boolean): string | null {
+  const prev = previewFile(editId, variant);
+  if (existsSync(prev)) return prev;
+  if (critiqueOnly) {
+    const rev = readStep(editId, "review")?.[variant];
+    if (rev) {
+      const filed = sourcePath(rev.assetId, rev.n);
+      if (existsSync(filed)) return filed;
+    }
+  }
+  return null;
+}
+
 /** The look at one version's rendered cut. */
-async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut, round: number, signal: AbortSignal): Promise<Critique> {
+async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut, round: number, signal: AbortSignal, videoFile = previewFile(edit.id, variant)): Promise<Critique> {
   const who = whoFor(actor);
   const route = aiFor(who, "editor", LABEL);
   if (route.off) throw new NeedsKey(route.off);
   const dir = path.join(editDir(edit.id), "previews", `${variant}.sheets`);
   try {
-    const sheets = await cutSheets(previewFile(edit.id, variant), shotFrames(cut), cut.landscape, dir);
+    const sheets = await cutSheets(videoFile, shotFrames(cut), cut.landscape, dir);
     const images = await Promise.all(sheets.map(async (f) => ({ jpegBase64: (await readFile(f)).toString("base64") })));
     const { system, user } = critiquePrompt({
       brief: edit.brief,
@@ -345,18 +367,20 @@ async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut
  * looked at and checked (checks.ts). On round 1 of a planned cut, a failing verdict triggers one silent pre-Review
  * self-fix (plan-fix.ts) that updates shots.json with round: 2 and re-queues draft without filing in Review, so only
  * ONE version (v1) is ever filed. On round 2, a passing cut, a speech-led cut, or any error that cannot retry, the cut
- * is filed in Review immediately (never held back and never creating Draft 2).
+ * is filed in Review immediately (never held back and never creating Draft 2). For on-demand critique (`critiqueOnly`),
+ * the already-filed Review video (or preview) is inspected and `critique` is saved on the draft without re-filing.
  */
 export async function critiqueStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   const d = readDraft(edit.id, variant);
   if (!d) throw new Error(`Draft ${variant || "the versions"} first`);
-  // a preview reported done whose file never reached the server (an older Mac app's refused upload): render it again,
-  // and the preview goes on to this look once more (engine.ts nextFor, as the draft is still `due`)
-  if (!existsSync(previewFile(edit.id, variant))) {
+  const { due, critiqueOnly, ...looked } = d;
+  const videoFile = critiqueVideoFile(edit.id, variant, critiqueOnly);
+  // a preview reported done whose file never reached the server (an older Mac app's refused upload), or on-demand
+  // critique with neither preview nor filed Review video yet: render it again, and preview routes back here (due/critiqueOnly)
+  if (!videoFile) {
     enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "preview", job.actor, true, "edit_jobs");
     return;
   }
-  const { due, ...looked } = d;
   // `skipped`: the look or the fix that could not be made, said on the Review version and kept with the draft
   const file = async (c: Critique | undefined, skipped?: string) => {
     const kept = { ...looked, ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
@@ -364,6 +388,14 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     await fileInReview(edit, variant, d.timeline, saidOf(kept), job.actor);
     enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "file", job.actor, true, "edit_jobs");
   };
+  // on-demand critique: save verdict on the draft (clearing critiqueOnly) without filing a duplicate Review version
+  const finish = critiqueOnly
+    ? async (c: Critique | undefined, skipped?: string) => {
+        const { unchecked: _u, ...base } = looked;
+        const kept: DraftFile = { ...base, ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
+        await markDraft(edit.id, variant, kept);
+      }
+    : file;
   // Why a look or a fix can't be made, in the person's words, or null while it is to be tried again. A rendered cut
   // never waits on its check: the plan's limit (days, on a weekly one), an AI that isn't connected and footage still
   // being read say so at once, any other failure after its last try. The worker is read when it's needed, as it
@@ -376,7 +408,7 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     const why = limit ? (isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached") : e instanceof Waiting ? (e.line ?? "The footage is still being read") : plainWhy(e instanceof Error ? e.message : String(e));
     return `Not checked before Review${why ? `: ${why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX)}` : ""}`;
   };
-  if (!due) return file(d.critique);
+  if (!due && !critiqueOnly) return finish(d.critique);
   const round: 1 | 2 = due === 2 ? 2 : 1;
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
   const saved = readStep(edit.id, "shots")?.[variant];
@@ -387,37 +419,37 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     cut = saved ? await plannedCut(saved.plan, d) : talkingCut(d.timeline, words);
   } catch (e) {
     const why = await cant(e);
-    if (why) return file(d.critique, why);
+    if (why) return finish(d.critique, why);
     throw e;
   }
   // the checks on the render itself: named on the cut, never a reason to hold it (a check that fails to run is skipped)
-  const found = await renderChecks(d.timeline, previewFile(edit.id, variant), words, signal).catch((e: Error) => {
+  const found = await renderChecks(d.timeline, videoFile, words, signal).catch((e: Error) => {
     if (!signal.aborted) console.warn("[editor] render checks:", e.message);
     return [];
   });
   if (signal.aborted) return;
   const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round }, found, cut.shots, cut.fps) : c);
-  // looked at already in this round by a try that stopped after it: not asked again
-  let c = d.critique?.round === round ? d.critique : undefined;
+  // looked at already in this round by a try that stopped after it: not asked again (except on-demand critiqueOnly)
+  let c = !critiqueOnly && d.critique?.round === round ? d.critique : undefined;
   if (!c) {
     try {
-      c = await look(edit, job.actor!, variant, cut, round, signal);
+      c = await look(edit, job.actor!, variant, cut, round, signal, videoFile);
     } catch (e) {
       const why = await cant(e);
-      if (why) return file(checked(undefined), why);
+      if (why) return finish(checked(undefined), why);
       throw e;
     }
     if (signal.aborted) return;
-    await markDraft(edit.id, variant, { ...d, critique: c });
+    if (!critiqueOnly) await markDraft(edit.id, variant, { ...d, critique: c });
   }
   const verdict = checked(c);
-  if (round === 1 && verdict && !verdict.ok && saved && saved.round !== 2) {
+  if (!critiqueOnly && round === 1 && verdict && !verdict.ok && saved && saved.round !== 2) {
     let fixed: { plan: EditPlan; notes: string[] } | null;
     try {
       fixed = await fixPlannedCut(edit, job.actor!, variant, saved, verdict, signal);
     } catch (e) {
       const why = await cant(e);
-      if (why) return file(verdict, why.replace(/^Not checked/, "Not fixed"));
+      if (why) return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
       throw e;
     }
     if (signal.aborted) return;
@@ -426,14 +458,14 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "draft", job.actor, true, "edit_jobs");
       return;
     }
-  } else if (round === 1 && verdict && !verdict.ok && !saved) {
+  } else if (!critiqueOnly && round === 1 && verdict && !verdict.ok && !saved) {
     let fixed: { timeline: Timeline; notes: string[] } | null;
     try {
       const { fixTalkingCut } = await import("./talking-fix");
       fixed = await fixTalkingCut(edit, job.actor!, d, verdict, words, signal);
     } catch (e) {
       const why = await cant(e);
-      if (why) return file(verdict, why.replace(/^Not checked/, "Not fixed"));
+      if (why) return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
       throw e;
     }
     if (signal.aborted) return;
@@ -444,5 +476,5 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       return;
     }
   }
-  return file(verdict);
+  return finish(verdict);
 }

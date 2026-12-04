@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
+import { serverKind } from "../../lib/env";
+import { ffmpegSlot } from "../../library/media/run";
 import { keep, taskKind } from "../tasks";
 
 /**
@@ -24,9 +26,16 @@ export interface FrameInput {
   at?: number;
   width?: number;
   strokes?: Stroke[];
-  /** server: the file it is cut from, and where the JPEG goes */
+  /** still image: omit `-ss` seek so ffmpeg decodes the single frame */
+  still?: boolean;
+  /** server: the file it is cut from (empty for a Mac-local-only clip), and where the JPEG goes */
   src: string;
   out: string;
+  /** library clip/version ref for a Mac-local-only clip resolved on a paired computer */
+  clipId?: string;
+  versionId?: string;
+  /** paired computer id holding a Mac-local-only clip */
+  device?: string;
   paths?: { src?: string };
   /** the size of the file at `paths.src` (the version's own): another size there is a later render, and the server's plays */
   sizes?: { src?: number };
@@ -34,19 +43,32 @@ export interface FrameInput {
 
 // frames are asked for on public share links: a version keeps this many, the newest
 const FRAMES_KEPT = 50;
+const FRAME_TIMEOUT_MS = 15_000;
+const STILL_EXT = /\.(?:png|jpe?g|webp|heic|bmp|tiff?)$/i;
+
+/** Whether `file` is a still image (by flag or extension) and must be read without `-ss` seeking. */
+export function isStillFile(file: string, still?: boolean): boolean {
+  return still === true || STILL_EXT.test(path.extname(file));
+}
 
 /** A file's length in seconds, 0 when ffprobe cannot say. */
-function seconds(file: string): Promise<number> {
+function seconds(file: string, signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) return Promise.resolve(0);
   return new Promise((resolve) => {
     const p = spawn("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]);
     let out = "";
     const kill = setTimeout(() => p.kill("SIGKILL"), 30_000);
-    p.stdout.on("data", (d) => (out += d.toString()));
-    p.on("error", () => resolve(0));
-    p.on("close", () => {
+    kill.unref?.();
+    const onAbort = () => p.kill("SIGKILL");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = (v: number) => {
       clearTimeout(kill);
-      resolve(Number(out.trim()) || 0);
-    });
+      signal?.removeEventListener("abort", onAbort);
+      resolve(v);
+    };
+    p.stdout.on("data", (d) => (out += d.toString()));
+    p.on("error", () => done(0));
+    p.on("close", () => done(Number(out.trim()) || 0));
   });
 }
 
@@ -71,57 +93,113 @@ export function paintStrokes(rgba: Buffer, w: number, h: number, strokes: Stroke
   }
 }
 
-/** ffmpeg with an optional stdin, its stdout as one buffer. */
-function ffmpegPipe(args: string[], input?: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", ...args]);
-    const out: Buffer[] = [];
-    let err = "";
-    p.stdout.on("data", (d: Buffer) => out.push(d));
-    p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-    p.on("error", reject);
-    p.on("close", (code) => (code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err || `ffmpeg ${code}`))));
-    p.stdin.on("error", () => {}); // ffmpeg may exit before reading it all
-    p.stdin.end(input);
-  });
+/** ffmpeg with an optional stdin, its stdout as one buffer; bounded by ffmpegSlot, timeout, and AbortSignal. */
+function ffmpegPipe(args: string[], input?: Buffer, signal?: AbortSignal, timeoutMs = FRAME_TIMEOUT_MS): Promise<Buffer> {
+  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
+  return ffmpegSlot(
+    () =>
+      new Promise<Buffer>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Aborted"));
+          return;
+        }
+        const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", ...args]);
+        const out: Buffer[] = [];
+        let err = "";
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          fn();
+        };
+        const kill = () => {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+        };
+        const onAbort = () => {
+          kill();
+          finish(() => reject(new Error("Aborted")));
+        };
+        const timer = setTimeout(() => {
+          kill();
+          finish(() => reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`)));
+        }, timeoutMs);
+        timer.unref?.();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        p.stdout.on("data", (d: Buffer) => out.push(d));
+        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+        p.on("error", (e) => finish(() => reject(e)));
+        p.on("close", (code) => finish(() => (code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err || `ffmpeg ${code}`)))));
+        p.stdin.on("error", () => {}); // ffmpeg may exit before reading it all
+        p.stdin.end(input);
+      }),
+    true,
+  );
 }
 
 /** The frame at t as a JPEG `width` wide, with a comment's drawing painted on it. */
-async function frameJpeg(file: string, t: number, width: number, strokes?: Stroke[]): Promise<Buffer> {
+async function frameJpeg(
+  file: string,
+  t: number,
+  width: number,
+  strokes?: Stroke[],
+  opts: { still?: boolean; signal?: AbortSignal } = {},
+): Promise<Buffer> {
+  const still = isStillFile(file, opts.still);
   // decoded (so rotated like the player) and scaled; its height follows from the bytes
-  const rgba = await ffmpegPipe([
-    "-ss", String(t), "-i", file, "-frames:v", "1",
-    "-vf", `scale=${width}:-2`, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
-  ]);
+  const rgba = await ffmpegPipe(
+    [
+      ...(still ? [] : ["-ss", String(t)]),
+      "-i", file, "-frames:v", "1",
+      "-vf", `scale=${width}:-2`, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+    ],
+    undefined,
+    opts.signal,
+  );
   const height = rgba.length / (width * 4);
   if (!Number.isInteger(height) || height < 1) throw new Error("No frame there");
   if (strokes) paintStrokes(rgba, width, height, strokes);
-  return ffmpegPipe([
-    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "pipe:0",
-    "-frames:v", "1", "-q:v", "3", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
-  ], rgba);
+  return ffmpegPipe(
+    [
+      "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "pipe:0",
+      "-frames:v", "1", "-q:v", "3", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
+    ],
+    rgba,
+    opts.signal,
+  );
 }
 
 /** What an AI reads of a reference: a still at most 1568 px, or one that
  *  moves as 9 frames spread across it in a 3×3 sheet. */
-async function refLook(file: string, kind: "image" | "video"): Promise<Buffer> {
+async function refLook(file: string, kind: "image" | "video", signal?: AbortSignal): Promise<Buffer> {
   const fit = (px: number) => `scale=w='min(${px},iw)':h='min(${px},ih)':force_original_aspect_ratio=decrease`;
-  const duration = kind === "video" ? await seconds(file) : 0;
+  const duration = kind === "video" ? await seconds(file, signal) : 0;
   const vf = kind === "image" ? fit(1568) : `fps=${duration > 0 ? 9 / duration : 1},${fit(512)},tile=3x3`;
-  return ffmpegPipe(["-i", file, "-vf", vf, "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "pipe:1"]);
+  return ffmpegPipe(["-i", file, "-vf", vf, "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "pipe:1"], undefined, signal);
 }
 
 taskKind<FrameInput, null>(REVIEW_FRAME, {
-  serve: (t, name) => (name === "src" ? (t.input as FrameInput).src : undefined),
+  serve: (t, name) => (name === "src" ? (t.input as FrameInput).src || undefined : undefined),
+  can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
   async run(input, ctx) {
-    const src = await ctx.file("src");
-    const jpeg = input.look ? await refLook(src, input.look) : await frameJpeg(src, input.at ?? 0, input.width ?? 540, input.strokes);
+    const src =
+      ctx.where === "server" && !input.src && serverKind() === "mac" && input.paths?.src && existsSync(input.paths.src)
+        ? input.paths.src
+        : await ctx.file("src");
+    const jpeg = input.look
+      ? await refLook(src, input.look, ctx.signal)
+      : await frameJpeg(src, input.at ?? 0, input.width ?? 540, input.strokes, { still: input.still, signal: ctx.signal });
     await writeFile(path.join(ctx.dir, "out.jpg"), jpeg);
     return { result: null, files: ["out.jpg"] };
   },
   async apply(t, _r, files) {
-    // its version or reference went meanwhile: nothing to file it beside
-    if (!existsSync(t.input.src) || !files["out.jpg"]) return;
+    // its version or reference went meanwhile: nothing to file it beside (Mac-local clips have no server src)
+    if ((t.input.src && !existsSync(t.input.src)) || !files["out.jpg"]) return;
     await keep(files["out.jpg"], t.input.out);
     if (t.input.look) return;
     const dir = path.dirname(t.input.out);

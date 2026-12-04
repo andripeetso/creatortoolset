@@ -1,3 +1,4 @@
+import type { AssistantImage } from "../../contracts/assistant";
 import type { Timeline } from "../../contracts/editor";
 import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits, splitView, stackEdits, type ItemEdit, type TimelineView } from "../../contracts/edit-timeline";
@@ -111,12 +112,12 @@ export function reviseText(view: TimelineView, comments: ReviseComment[]): strin
   rows.push("", "Open comments:");
   for (const c of comments) {
     const where = c.anchors.length
-      ? `pinned to ${c.anchors.map((a) => `${a.track}:${a.rec} (${a.label})`).join(", ")}`
+      ? `pinned to ${c.anchors.map((a) => `${a.track}:${a.rec} (${JSON.stringify(a.label)})`).join(", ")}`
       : c.t !== undefined ? `at ${c.t.toFixed(2)} s (frame ${Math.round(c.t * fps)})${c.tEnd !== undefined ? ` to ${c.tEnd.toFixed(2)} s (frame ${Math.round(c.tEnd * fps)})` : ""}` : "general";
     const extra = [
       c.drawn ? "drew on the frame (shown below)" : "",
       c.refs ? `attached ${c.refs} reference${c.refs === 1 ? "" : "s"} (shown below)` : "",
-      c.edits.length ? `their own timeline edits, made already: ${describeEdits(c.edits, fps)}` : "",
+      c.edits.length ? `their own timeline edits, made already: ${describeEdits(c.edits, fps).replace(/[\r\n]+/g, " ")}` : "",
     ].filter(Boolean).map((x) => ` [${x}]`).join("");
     // the reviewer's words quoted as they are (JSON), so a comment cannot start a line of its own
     rows.push(`- ${c.id} ${where}${extra}: ${JSON.stringify(c.text)}`, ...c.replies.map((r) => `    reply: ${JSON.stringify(r)}`));
@@ -193,7 +194,79 @@ export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseC
   return { timeline, edits: kept, replies };
 }
 
-type ReviewComment = Awaited<ReturnType<typeof readComments>>[number];
+export type ReviewComment = Awaited<ReturnType<typeof readComments>>[number];
+
+export interface AppliedCommentEdits {
+  timeline: Timeline;
+  changed: boolean;
+  edits: ItemEdit[];
+  appliedCount: number;
+  appliedComments: string[];
+  unapplied: Array<{ comment: string; error: string }>;
+}
+
+/**
+ * Applies each comment's own hand timeline edits (`c.edits`) onto `tl` (oldest first), skipping any comment whose edits
+ * are refused so the rest still stand. Used by chat-turn `/revise` before building the revise prompt so
+ * `[their own timeline edits, made already: ...]` is true on the draft timeline.
+ */
+export function applyCommentEdits(tl: Timeline, comments: ReviseComment[]): AppliedCommentEdits {
+  let kept: ItemEdit[] = [];
+  let timeline: Timeline | null = null;
+  let appliedCount = 0;
+  const appliedComments: string[] = [];
+  const unapplied: Array<{ comment: string; error: string }> = [];
+  for (const c of comments) {
+    if (!c.edits.length) continue;
+    const next = stackEdits([kept, c.edits]);
+    try {
+      timeline = applyEdits(tl, next);
+      kept = next;
+      appliedCount += c.edits.length;
+      appliedComments.push(c.id);
+    } catch (e) {
+      if (!(e instanceof EditRefused)) throw e;
+      unapplied.push({ comment: c.id, error: e.message });
+    }
+  }
+  return { timeline: timeline ?? tl, changed: timeline !== null, edits: kept, appliedCount, appliedComments, unapplied };
+}
+
+export interface ReviseAttachments {
+  images: AssistantImage[];
+  shown: string[];
+}
+
+/**
+ * Extracts reviewer drawings (rendered onto their frame) and reference attachments as JPEG AssistantImages compatible
+ * with `startEditTurn` (`opts.images`) and `reviseStep`.
+ */
+export async function reviseImages(
+  at: { assetId: string; n: number },
+  comments: ReviewComment[],
+  actor = "",
+  maxImages = 12,
+): Promise<ReviseAttachments> {
+  const images: AssistantImage[] = [];
+  const shown: string[] = [];
+  for (const x of comments) {
+    if (images.length >= maxImages) break;
+    if (x.drawing?.length && x.t !== undefined) {
+      const jpeg = await frameJpeg(sourcePath(at.assetId, at.n), x.t, 540, x.drawing, actor).catch(() => null);
+      if (jpeg) {
+        images.push({ name: `comment-${x.id}-drawing.jpg`, type: "image/jpeg", data: jpeg.toString("base64") });
+        shown.push(`Picture ${images.length}: what comment ${x.id} drew on its frame.`);
+        if (images.length >= maxImages) break;
+      }
+    }
+    for (const r of await refLooks(at.assetId, at.n, x.refs)) {
+      if (images.length >= maxImages) break;
+      images.push({ name: `comment-${x.id}-${r.name || "ref"}.jpg`, type: "image/jpeg", data: r.image });
+      shown.push(`Picture ${images.length}: a reference comment ${x.id} attached, ${JSON.stringify(r.name)}${r.kind === "video" ? " (a video: frames across it)" : ""}.`);
+    }
+  }
+  return { images, shown };
+}
 
 /** A Review comment as the revision reads it. */
 export function reviseComment(x: ReviewComment, all: ReviewComment[]): ReviseComment {
@@ -246,22 +319,8 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
     const route = aiFor(who, "editor", LABEL);
     if (route.off) throw new NeedsKey(route.off);
     // what the reviewer drew, on the frame it was drawn on, and the references they attached
-    const images: { jpegBase64: string }[] = [];
-    const shown: string[] = [];
-    for (const x of open) {
-      if (!worded.some((c) => c.id === x.id)) continue;
-      if (x.drawing?.length && x.t !== undefined) {
-        const jpeg = await frameJpeg(sourcePath(at.assetId, at.n), x.t, 540, x.drawing, job.actor ?? "").catch(() => null);
-        if (jpeg) {
-          images.push({ jpegBase64: jpeg.toString("base64") });
-          shown.push(`Picture ${images.length}: what comment ${x.id} drew on its frame.`);
-        }
-      }
-      for (const r of await refLooks(at.assetId, at.n, x.refs)) {
-        images.push({ jpegBase64: r.image });
-        shown.push(`Picture ${images.length}: a reference comment ${x.id} attached, "${r.name}"${r.kind === "video" ? " (a video: frames across it)" : ""}.`);
-      }
-    }
+    const { images: rawImages, shown } = await reviseImages(at, open.filter((x) => worded.some((c) => c.id === x.id)), job.actor ?? "");
+    const images = rawImages.map((im) => ({ jpegBase64: im.data }));
     const user = [reviseText(view, worded), ...(shown.length ? ["", ...shown] : [])].join("\n");
     try {
       answers = images.length

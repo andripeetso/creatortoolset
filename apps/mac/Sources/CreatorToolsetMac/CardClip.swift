@@ -36,7 +36,14 @@ final class CardClipWriter {
     /// 1000 ticks a frame, so a rate like 29.97 keeps its length
     private let timescale: Int32
 
-    init(to url: URL, width: Int, height: Int, fps: Double) throws {
+    /// Target bitrate for a card: 0.15 bits/pixel/frame capped so clips up to 30 s stay safely under the 40 MiB server limit.
+    static func bitrate(width: Int, height: Int, fps: Double, seconds: Double) -> Int {
+        let rawBitrate = Double(width * height) * fps * 0.15
+        let maxBitrateForSize = (32.0 * 1024 * 1024 * 8) / max(1.0, seconds)
+        return max(1, Int(min(rawBitrate, max(2_000_000, maxBitrateForSize))))
+    }
+
+    init(to url: URL, width: Int, height: Int, fps: Double, seconds: Double = 2.4) throws {
         self.width = width
         self.height = height
         timescale = Int32((fps * 1000).rounded())
@@ -52,8 +59,8 @@ final class CardClipWriter {
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             ],
             AVVideoCompressionPropertiesKey: [
-                // text and flat colour: 0.15 bit a pixel is about 9 Mbit/s at 1080 × 1920, 30 frames a second
-                AVVideoAverageBitRateKey: Int(Double(width * height) * fps * 0.15),
+                // text and flat colour: 0.15 bit a pixel, capped by duration so 10–30 s / 60 fps / large cards stay under 40 MiB
+                AVVideoAverageBitRateKey: Self.bitrate(width: width, height: height, fps: fps, seconds: seconds),
                 AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded())),
                 // frames in the order they are shown, so a cut into the clip never waits for a later frame
                 AVVideoAllowFrameReorderingKey: false,
