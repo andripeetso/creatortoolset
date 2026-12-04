@@ -12,7 +12,7 @@ import { sendFile } from "../lib/send-file";
 import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
 import { notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
-import { isFinal } from "./finals";
+import { finalsCollectionId, isFinal } from "./finals";
 import { pushFinalCopy } from "./routes";
 import { libraryRole, mayWrite } from "./access";
 import { readerOf } from "./reader";
@@ -653,7 +653,7 @@ collectionApp.get("/:id/pieces", async (c) => {
   return c.json({ pieces });
 });
 
-// POST /api/library/:id/pieces { label, collectionId? } → 201 Piece
+// POST /api/library/:id/pieces { label, collectionId?, finals?, kind? } → 201 Piece
 collectionApp.post("/:id/pieces", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -661,14 +661,24 @@ collectionApp.post("/:id/pieces", async (c) => {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   const label = nameOf(body?.label);
   if (!label) return c.json({ error: "A label is needed", code: "invalid" }, 400);
-  const collectionId = typeof body?.collectionId === "string" ? body.collectionId : null;
-  if (collectionId && !rowIn(libraryId, collectionId)) return notFound(c);
+  const collectionId =
+    body?.finals === true
+      ? finalsCollectionId(libraryId)
+      : typeof body?.collectionId === "string"
+        ? body.collectionId
+        : null;
+  if (collectionId && body?.finals !== true && !rowIn(libraryId, collectionId)) return notFound(c);
+  let kind: string | null = null;
+  if (body?.kind !== undefined && body.kind !== null) {
+    if (!PIECE_KINDS.some((k) => k === body.kind)) return c.json({ error: "Not a piece type", code: "invalid" }, 400);
+    kind = body.kind as string;
+  }
   const id = `pce_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
   db()
-    .prepare("INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(id, libraryId, collectionId, label, user.username, Date.now());
+    .prepare("INSERT INTO pieces (id, library_id, collection_id, label, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(id, libraryId, collectionId, label, kind, user.username, Date.now());
   return c.json(
-    pieceOf({ id, library_id: libraryId, collection_id: collectionId, label, created_by: user.username, cover_key: null, cover_version_id: null, cover_at: null }),
+    pieceOf({ id, library_id: libraryId, collection_id: collectionId, label, kind, created_by: user.username, cover_key: null, cover_version_id: null, cover_at: null }),
     201,
   );
 });
@@ -794,33 +804,77 @@ collectionApp.delete("/:id/pieces/:pid", async (c) => {
   return c.json({ ok: true });
 });
 
-/** A version live in this library that the account may change, for a piece's item; false when not. */
-async function liveVersion(username: string, libraryId: string, versionId: string): Promise<boolean> {
+/** A version live in this library that the account may change, for a piece's item; its asset id, else null. */
+async function liveVersion(username: string, libraryId: string, versionId: string): Promise<string | null> {
   const live = versionId
     ? (db()
         .prepare("SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
         .get(versionId, libraryId) as { asset_id: string } | undefined)
     : undefined;
-  return !!live && (await mayWrite(username, libraryId, live.asset_id, versionId));
+  return live && (await mayWrite(username, libraryId, live.asset_id, versionId)) ? live.asset_id : null;
 }
 
 // POST /api/library/:id/pieces/:pid/items { versionId, label? } → 201 Piece. Added last; the version must be live here.
 collectionApp.post("/:id/pieces/:pid/items", async (c) => {
+  const user = c.get("user").username;
   const libraryId = c.req.param("id");
-  const piece = await writablePiece(c.get("user").username, libraryId, c.req.param("pid"));
+  const piece = await writablePiece(user, libraryId, c.req.param("pid"));
   if (!piece) return notFound(c);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   const versionId = typeof body?.versionId === "string" ? body.versionId : "";
-  if (!(await liveVersion(c.get("user").username, libraryId, versionId))) return notFound(c);
+  const assetId = await liveVersion(user, libraryId, versionId);
+  if (!assetId) return notFound(c);
   if (db().prepare("SELECT 1 FROM piece_items WHERE piece_id = ? AND version_id = ?").get(piece.id, versionId)) {
     return c.json({ error: "That version is already in this piece", code: "conflict" }, 409);
   }
-  const last = (db().prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(piece.id) as { p: number }).p;
-  db()
-    .prepare("INSERT INTO piece_items (id, piece_id, version_id, label, position) VALUES (?, ?, ?, ?, ?)")
-    .run(`pci_${randomUUID().replace(/-/g, "").slice(0, 16)}`, piece.id, versionId, itemLabel(body?.label), last + 1);
+  inTx(() => {
+    const last = (db().prepare("SELECT COALESCE(MAX(position), 0) AS p FROM piece_items WHERE piece_id = ?").get(piece.id) as { p: number }).p;
+    db()
+      .prepare("INSERT INTO piece_items (id, piece_id, version_id, label, position) VALUES (?, ?, ?, ?, ?)")
+      .run(`pci_${randomUUID().replace(/-/g, "").slice(0, 16)}`, piece.id, versionId, itemLabel(body?.label), last + 1);
+    if (piece.collection_id) {
+      db()
+        .prepare(
+          `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
+           SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
+        )
+        .run(piece.collection_id, assetId, user, piece.collection_id);
+    }
+  });
   if (isFinal(versionId)) void pushFinalCopy(versionId).catch(() => {});
   return c.json(pieceOf(piece), 201);
+});
+
+// PUT /api/library/:id/pieces/:pid/order { ids } → Piece: sets item positions atomically in one transaction.
+// Ids from other pieces are ignored; items not named keep their relative order after the named ones.
+collectionApp.put("/:id/pieces/:pid/order", async (c) => {
+  const libraryId = c.req.param("id");
+  const piece = await writablePiece(c.get("user").username, libraryId, c.req.param("pid"));
+  if (!piece) return notFound(c);
+  const body = (await c.req.json().catch(() => null)) as { ids?: unknown } | null;
+  if (!Array.isArray(body?.ids) || !body.ids.every((x) => typeof x === "string")) {
+    return c.json({ error: "ids are needed", code: "invalid" }, 400);
+  }
+  inTx(() => {
+    const existing = (
+      db().prepare("SELECT id FROM piece_items WHERE piece_id = ? ORDER BY position, id").all(piece.id) as { id: string }[]
+    ).map((r) => r.id);
+    const valid = new Set(existing);
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const id of body.ids as string[]) {
+      if (valid.has(id) && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+    for (const id of existing) {
+      if (!seen.has(id)) ordered.push(id);
+    }
+    const set = db().prepare("UPDATE piece_items SET position = ? WHERE id = ? AND piece_id = ?");
+    ordered.forEach((id, i) => set.run(i + 1, id, piece.id));
+  });
+  return c.json(pieceOf(piece));
 });
 
 // PATCH /api/library/:id/pieces/:pid/items/:iid { label?, position?, winner?, postDescription?, versionId? } → the piece.

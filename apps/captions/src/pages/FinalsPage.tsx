@@ -1,21 +1,20 @@
-import { useState } from "react";
-import { Link } from "react-router";
-import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2 } from "lucide-react";
+import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { Link, UNSAFE_NavigationContext } from "react-router";
+import { Clapperboard, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuRadioGroup,
-  ContextMenuRadioItem,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
+  DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from "@/components/ui/dropdown-menu";
+import { PointMenu } from "@/components/ui/point-menu";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ClipShare } from "./library/ClipShare";
 import { PostingForm } from "./FinalsPiece";
+import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { undoable } from "@/lib/undo";
 import { PIECE_KINDS, type AssetCard, type Collection, type LibrarySummary, type Piece, type PieceKind } from "@contracts/library";
@@ -148,26 +147,51 @@ export function FinalsView({
   const [view, setView] = useBrowseView("finals");
   const [find, setFind] = useState("");
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORTS));
-  if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
+  const [menu, setMenu] = useState<{ piece: Piece; at: { x: number; y: number } } | null>(null);
+
+  const openMenu = useCallback((piece: Piece, x: number, y: number) => {
+    setMenu({ piece, at: { x, y } });
+  }, []);
 
   // Only the facets Finals shows narrow it: a Media Library facet (scope "library") never filters these pieces.
-  const own = pickedFor(picked, "finals");
-  const faceted = Object.values(own).some((v) => v.length > 0);
-  const all = finalsTiles(pieces, cards, faceted);
-  const kept = all.filter((t) => (!kind || t.kind === kind) && matches(find, t.piece.label));
+  const own = useMemo(() => pickedFor(picked, "finals"), [picked]);
+  const faceted = useMemo(() => Object.values(own).some((v) => v.length > 0), [own]);
+  const all = useMemo(() => finalsTiles(pieces, cards, faceted), [pieces, cards, faceted]);
   const byName = sort === "name" || sort === "name-za";
-  // the right-click menu's Merge piece list: every piece here, by name
-  const mergeList = actions ? [...pieces].sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" })) : [];
-  const ordered = byName ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" })) : kept;
-  const shown = sort === "newest" || sort === "name-za" ? [...ordered].reverse() : ordered;
+
+  const shown = useMemo(() => {
+    const kept = all.filter((t) => (!kind || t.kind === kind) && matches(find, t.piece.label));
+    const ordered = byName
+      ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))
+      : kept;
+    return sort === "newest" || sort === "name-za" ? [...ordered].reverse() : ordered;
+  }, [all, kind, find, byName, sort]);
+
+  const counts = useMemo(() => {
+    const map: Record<FinalsKind, number> = { reel: 0, carousel: 0, ad: 0, other: 0 };
+    for (const t of all) map[t.kind]++;
+    return map;
+  }, [all]);
+
+  // Only built when a right-click menu is actually open (avoids O(N^2) menu nodes on every render).
+  const mergeList = useMemo(() => {
+    if (!menu || !actions) return [];
+    return pieces
+      .filter((o) => o.id !== menu.piece.id)
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
+  }, [menu, actions, pieces]);
+
+  if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
+
   const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
+  const onMenu = actions ? openMenu : undefined;
 
   return (
     <>
       <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-2xl sm:grid-cols-5 sm:gap-3 sm:overflow-visible">
         {kinds.map((k) => {
           const Icon = k ? KIND_ICON[k] : LayoutGrid;
-          const n = k ? all.filter((t) => t.kind === k).length : all.length;
+          const n = k ? counts[k] : all.length;
           return (
             <button
               key={k ?? "all"}
@@ -217,19 +241,19 @@ export function FinalsView({
       ) : view === "list" ? (
         <div className="flex flex-col gap-1.5">
           {shown.map((t) => (
-            <PieceMenu key={t.piece.id} piece={t.piece} others={mergeList} actions={actions}>
-              <PieceRow tile={t} work={workshop[t.piece.id]} />
-            </PieceMenu>
+            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
           {shown.map((t) => (
-            <PieceMenu key={t.piece.id} piece={t.piece} others={mergeList} actions={actions}>
-              <PieceCard tile={t} work={workshop[t.piece.id]} />
-            </PieceMenu>
+            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} />
           ))}
         </div>
+      )}
+
+      {actions && menu && (
+        <PiecePointMenu piece={menu.piece} at={menu.at} into={mergeList} actions={actions} onClose={() => setMenu(null)} />
       )}
     </>
   );
@@ -250,85 +274,134 @@ export interface PieceActions {
   onTrash: (piece: Piece) => void;
 }
 
-/** A piece's right-click menu (grid and list): Open, Download, Share, Mark as posted, Add post link, Type, Merge piece, Move to trash. */
-function PieceMenu({ piece, others, actions, children }: { piece: Piece; others: Piece[]; actions?: PieceActions; children: React.ReactElement }) {
-  if (!actions) return children;
-  const into = others.filter((o) => o.id !== piece.id);
+/** One shared right-click menu for the grid and list, mounted only while open. */
+function PiecePointMenu({
+  piece,
+  at,
+  into,
+  actions,
+  onClose,
+}: {
+  piece: Piece;
+  at: { x: number; y: number };
+  into: Piece[];
+  actions: PieceActions;
+  onClose: () => void;
+}) {
   const has = piece.items.length > 0;
   return (
-    <ContextMenu>
-      <ContextMenuTrigger className="block">{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <ContextMenuItem asChild>
-          <Link to={`/finals/${piece.id}`} state={FROM_LIST}>
-            Open
-          </Link>
-        </ContextMenuItem>
-        {has && (
-          <ContextMenuItem asChild>
-            <a href={actions.zipUrl(piece)} download>
-              Download
-            </a>
-          </ContextMenuItem>
-        )}
-        <ContextMenuItem onSelect={() => actions.onShare(piece)}>
-          Share
-        </ContextMenuItem>
-        {has && !piece.items.some((i) => i.postings.length > 0) && (
-          <ContextMenuItem onSelect={() => actions.onPosted(piece)}>
-            Mark as posted
-          </ContextMenuItem>
-        )}
-        {has && (
-          <ContextMenuItem onSelect={() => actions.onPostLink(piece)}>
-            Add post link
-          </ContextMenuItem>
-        )}
-        <ContextMenuSub>
-          <ContextMenuSubTrigger>
-            Type
-          </ContextMenuSubTrigger>
-          <ContextMenuSubContent>
-            <ContextMenuRadioGroup value={piece.kind ?? "auto"} onValueChange={(v) => typeOf(v) !== (piece.kind ?? null) && actions.onKind(piece, typeOf(v))}>
-              {TYPE_CHOICES.map((c) => (
-                <ContextMenuRadioItem key={c.value} value={c.value}>
-                  {c.label}
-                </ContextMenuRadioItem>
-              ))}
-            </ContextMenuRadioGroup>
-          </ContextMenuSubContent>
-        </ContextMenuSub>
-        {into.length > 0 && (
-          <ContextMenuSub>
-            <ContextMenuSubTrigger>
-              Merge piece
-            </ContextMenuSubTrigger>
-            <ContextMenuSubContent className="max-h-80 overflow-y-auto">
-              {into.map((o) => (
-                <ContextMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
-                  <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                  <span className="text-xs text-zinc-500">{o.items.length}</span>
-                </ContextMenuItem>
-              ))}
-            </ContextMenuSubContent>
-          </ContextMenuSub>
-        )}
-        <ContextMenuSeparator />
-        <ContextMenuItem variant="destructive" onSelect={() => actions.onTrash(piece)}>
-          <Trash2 /> Move to trash
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
+    <PointMenu at={at} onClose={onClose} label={`${piece.label} menu`}>
+      <DropdownMenuItem asChild>
+        <Link to={`/finals/${piece.id}`} state={FROM_LIST}>
+          Open
+        </Link>
+      </DropdownMenuItem>
+      {has && (
+        <DropdownMenuItem asChild>
+          <a href={actions.zipUrl(piece)} download>
+            Download
+          </a>
+        </DropdownMenuItem>
+      )}
+      <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
+      {has && !piece.items.some((i) => i.postings.length > 0) && (
+        <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
+      )}
+      {has && <DropdownMenuItem onSelect={() => actions.onPostLink(piece)}>Add post link</DropdownMenuItem>}
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger>Type</DropdownMenuSubTrigger>
+        <DropdownMenuSubContent>
+          <DropdownMenuRadioGroup value={piece.kind ?? "auto"} onValueChange={(v) => typeOf(v) !== (piece.kind ?? null) && actions.onKind(piece, typeOf(v))}>
+            {TYPE_CHOICES.map((c) => (
+              <DropdownMenuRadioItem key={c.value} value={c.value}>
+                {c.label}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+      {into.length > 0 && (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>Merge piece</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
+            {into.map((o) => (
+              <DropdownMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
+                <span className="min-w-0 flex-1 truncate">{o.label}</span>
+                <span className="text-xs text-zinc-500">{o.items.length}</span>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      )}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem variant="destructive" onSelect={() => actions.onTrash(piece)}>
+        <Trash2 /> Move to trash
+      </DropdownMenuItem>
+    </PointMenu>
+  );
+}
+
+/** Link for list/grid cards that reads NavigationContext (stable across URL changes) instead of LocationContext,
+ *  so opening or closing a piece modal over 100+ cards triggers zero re-renders of the card grid. */
+function CardLink({
+  to,
+  state,
+  onContextMenu,
+  className,
+  children,
+}: {
+  to: string;
+  state?: unknown;
+  onContextMenu?: (e: MouseEvent<HTMLAnchorElement>) => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  const nav = useContext(UNSAFE_NavigationContext);
+  const href = nav?.navigator ? nav.navigator.createHref(to) : to;
+  return (
+    <a
+      href={href}
+      onContextMenu={onContextMenu}
+      onClick={(e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return;
+        if (!nav?.navigator) return;
+        e.preventDefault();
+        nav.navigator.push(to, state);
+      }}
+      className={className}
+    >
+      {children}
+    </a>
   );
 }
 
 /** A piece in the list view: its cover small, its name, what it is, how many versions, posted or not. */
-function PieceRow({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
+const PieceRow = memo(function PieceRow({
+  tile,
+  work,
+  onMenu,
+}: {
+  tile: FinalsTile;
+  work?: WorkshopFinal;
+  onMenu?: (piece: Piece, x: number, y: number) => void;
+}) {
   const { piece, kind, cover, posted } = tile;
   const versions = piece.items.length;
   const noun = kind === "carousel" ? "slide" : "version";
   return (
-    <Link to={`/finals/${piece.id}`} state={FROM_LIST} className="flex items-center gap-3 rounded-lg border border-zinc-500/25 bg-zinc-500/5 px-2 py-1.5 transition-colors hover:border-zinc-400/60">
+    <CardLink
+      to={`/finals/${piece.id}`}
+      state={FROM_LIST}
+      onContextMenu={
+        onMenu
+          ? (e) => {
+              e.preventDefault();
+              onMenu(piece, e.clientX, e.clientY);
+            }
+          : undefined
+      }
+      className="flex items-center gap-3 rounded-lg border border-zinc-500/25 bg-zinc-500/5 px-2 py-1.5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_60px] hover:border-zinc-400/60"
+    >
       <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded bg-black">
         <ImageOff className="absolute inset-0 m-auto h-4 w-4 text-zinc-800" />
         {cover && (
@@ -337,6 +410,7 @@ function PieceRow({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
             alt=""
             draggable={false}
             loading="lazy"
+            decoding="async"
             onError={(e) => (e.currentTarget.style.visibility = "hidden")}
             onLoad={(e) => (e.currentTarget.style.visibility = "")}
             className="relative h-full w-full object-cover"
@@ -351,11 +425,19 @@ function PieceRow({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
       </span>
       {!posted && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
       <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
-    </Link>
+    </CardLink>
   );
-}
+});
 
-function PieceCard({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
+const PieceCard = memo(function PieceCard({
+  tile,
+  work,
+  onMenu,
+}: {
+  tile: FinalsTile;
+  work?: WorkshopFinal;
+  onMenu?: (piece: Piece, x: number, y: number) => void;
+}) {
   const { piece, kind, card, cover, posted } = tile;
   const badges = card ? libraryBadges(card) : [];
   const versions = piece.items.length;
@@ -364,7 +446,19 @@ function PieceCard({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
   const winner = piece.items.find((i) => i.winner) ?? piece.items[0];
   const description = (winner && work?.versions[winner.id]?.text) || work?.description || "";
   return (
-    <Link to={`/finals/${piece.id}`} state={FROM_LIST} className="block overflow-hidden rounded-xl border border-zinc-500/25 bg-zinc-500/5 transition-colors hover:border-zinc-400/60">
+    <CardLink
+      to={`/finals/${piece.id}`}
+      state={FROM_LIST}
+      onContextMenu={
+        onMenu
+          ? (e) => {
+              e.preventDefault();
+              onMenu(piece, e.clientX, e.clientY);
+            }
+          : undefined
+      }
+      className="block overflow-hidden rounded-xl border border-zinc-500/25 bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60"
+    >
       <div className="relative aspect-[4/5] overflow-hidden bg-black">
         <ImageOff className="absolute inset-0 m-auto h-8 w-8 text-zinc-800" />
         {cover && (
@@ -373,6 +467,7 @@ function PieceCard({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
             alt=""
             draggable={false}
             loading="lazy"
+            decoding="async"
             onError={(e) => (e.currentTarget.style.visibility = "hidden")}
             onLoad={(e) => (e.currentTarget.style.visibility = "")}
             className="relative h-full w-full object-cover"
@@ -401,12 +496,13 @@ function PieceCard({ tile, work }: { tile: FinalsTile; work?: WorkshopFinal }) {
         <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{posted ? "Posted" : "Not posted"}</p>
         {description && <p className="mt-1 line-clamp-2 text-[10px] text-zinc-400 sm:text-xs">{description}</p>}
       </div>
-    </Link>
+    </CardLink>
   );
-}
+});
 
 /** /finals: reads the first library's Finals collection and its pieces, and the facet-filtered cards for their tiles. */
 export default function FinalsPage() {
+  const nav = useContext(UNSAFE_NavigationContext);
   // every list is the saved copy first (lib/local-cache), kept live by the change stream's library topic: a merge, a
   // trash or a version added in Review elsewhere reads it again, and nothing here waits on the network to paint
   const libs = useCachedLoad<LibrarySummary[]>("/api/library", listLibraries);
@@ -418,14 +514,11 @@ export default function FinalsPage() {
   // the right-click menu's Share and Add post link: the piece they are for
   const [sharing, setSharing] = useState<Piece | null>(null);
   const [posting, setPosting] = useState<Piece | null>(null);
+  // Upload modal launched from the Upload button or by dropping files onto the Finals page
+  const [upload, setUpload] = useState<{ files: File[] } | null>(null);
+  const [dropOver, setDropOver] = useState(false);
   const library = libraries?.[0] ?? null;
   const libId = library?.id;
-  // a posting on the piece's winner (else its first version); Undo takes it out again
-  const post = (lib: string, piece: Piece, input: { platform: string; url?: string }, what: string) => {
-    const item = piece.items.find((i) => i.winner) ?? piece.items[0];
-    const failed = (e: unknown) => setError(message(e));
-    void addPostingUndoable(lib, piece.id, item.id, input, what, () => void shown.refresh(), failed).then(() => void shown.refresh(), failed);
-  };
   const collections = useCachedLoad<Collection[]>(libId ? `/api/library/${libId}/collections` : null, () => listCollections(libId!));
   // undefined: not read yet; null: the library has no Finals collection (nothing is created on read)
   const finals = collections.data ? (collections.data.find(isFinals) ?? null) : undefined;
@@ -439,6 +532,16 @@ export default function FinalsPage() {
       return { pieces, cards, workshop: await workshopRead };
     },
   );
+  const refreshShown = shown.refresh;
+  // a posting on the piece's winner (else its first version); Undo takes it out again
+  const post = useCallback(
+    (lib: string, piece: Piece, input: { platform: string; url?: string }, what: string) => {
+      const item = piece.items.find((i) => i.winner) ?? piece.items[0];
+      const onErr = (e: unknown) => setError(message(e));
+      void addPostingUndoable(lib, piece.id, item.id, input, what, () => void refreshShown(), onErr).then(() => void refreshShown(), onErr);
+    },
+    [refreshShown],
+  );
   const trash = useCachedLoad<Piece[]>(libId && finals && trashView ? `/api/library/${libId}/finals/${finals.id}/trash` : null, () =>
     listTrashedPieces(libId!, finals!.id),
   );
@@ -451,8 +554,64 @@ export default function FinalsPage() {
   const reading = !!finals && !trashView && !lists;
   const error = failed ?? ((libraries ? null : libs.error) || (finals === undefined && collections.error) || (!lists && shown.error) || null);
 
+  const actions = useMemo<PieceActions | undefined>(() => {
+    if (!library || library.readOnly) return undefined;
+    return {
+      zipUrl: (p) => pieceZipUrl(library.id, p.id),
+      onShare: setSharing,
+      onPostLink: setPosting,
+      onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),
+      onKind: (p, kind) => {
+        const was = p.kind ?? null;
+        void setPieceKind(library.id, p.id, kind).then(
+          () => {
+            void refreshShown();
+            undoable("type changed", () => setPieceKind(library.id, p.id, was).then(() => refreshShown(), (e: unknown) => setError(message(e))));
+          },
+          (e: unknown) => setError(message(e)),
+        );
+      },
+      onMerge: (p, from) =>
+        void mergePiece(library.id, p.id, from.id).then(
+          () => {
+            void refreshShown();
+            undoable("pieces merged", () => restorePiece(library.id, from.id).then(() => refreshShown(), (e: unknown) => setError(message(e))));
+          },
+          (e: unknown) => setError(message(e)),
+        ),
+      onTrash: (p) =>
+        void trashPiece(library.id, p.id).then(
+          () => {
+            void refreshShown();
+            undoable("piece moved to trash", () => restorePiece(library.id, p.id).then(() => refreshShown(), (e: unknown) => setError(message(e))));
+          },
+          (e: unknown) => setError(message(e)),
+        ),
+    };
+  }, [library, post, refreshShown]);
+
+  const canPageDrop = !!library && !library.readOnly && !trashView && !upload;
+
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div
+      className="relative flex min-h-dvh flex-col"
+      onDragOver={(e) => {
+        if (!canPageDrop || !Array.from(e.dataTransfer.types).includes("Files")) return;
+        if (document.querySelector('[data-slot="dialog-content"]')) return;
+        e.preventDefault();
+        setDropOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropOver(false);
+      }}
+      onDrop={(e) => {
+        setDropOver(false);
+        if (!canPageDrop || !e.dataTransfer.files.length) return;
+        if (document.querySelector('[data-slot="dialog-content"]')) return;
+        e.preventDefault();
+        setUpload({ files: [...e.dataTransfer.files] });
+      }}
+    >
       <AppBar tool="Finals" trail={library?.name} />
 
       <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 py-4 sm:px-6">
@@ -461,13 +620,19 @@ export default function FinalsPage() {
         {(libraries === null || (library && finals === undefined) || reading) && !error && <FinalsFrame />}
         {library && finals !== undefined && !reading && (
           <>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2">
               <Button size="sm" variant={trashView ? "outline" : "default"} aria-pressed={!trashView} onClick={() => setTrashView(false)}>
                 Pieces
               </Button>
               <Button size="sm" variant={trashView ? "default" : "outline"} aria-pressed={trashView} onClick={() => setTrashView(true)}>
                 Trash{trashView ? ` (${trashed.length})` : ""}
               </Button>
+              <div className="flex-1" />
+              {!library.readOnly && (
+                <Button size="sm" variant="default" onClick={() => setUpload({ files: [] })}>
+                  <Upload className="h-4 w-4" /> Upload
+                </Button>
+              )}
             </div>
             {trashView ? (
               <TrashList
@@ -479,35 +644,43 @@ export default function FinalsPage() {
                 }
               />
             ) : (
-              <FinalsView hasFinals={!!finals} pieces={lists?.pieces ?? []} cards={lists?.cards ?? []} picked={picked} onFacets={setPicked} workshop={lists?.workshop ?? {}}
-                actions={library.readOnly ? undefined : {
-                  zipUrl: (p) => pieceZipUrl(library.id, p.id),
-                  onShare: setSharing,
-                  onPostLink: setPosting,
-                  onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),
-                  onKind: (p, kind) => {
-                    const was = p.kind ?? null;
-                    void setPieceKind(library.id, p.id, kind).then(() => {
-                      void shown.refresh();
-                      undoable("type changed", () => setPieceKind(library.id, p.id, was).then(() => shown.refresh(), (e: unknown) => setError(message(e))));
-                    }, (e: unknown) => setError(message(e)));
-                  },
-                  onMerge: (p, from) =>
-                    void mergePiece(library.id, p.id, from.id).then(() => {
-                      void shown.refresh();
-                      undoable("pieces merged", () => restorePiece(library.id, from.id).then(() => shown.refresh(), (e: unknown) => setError(message(e))));
-                    }, (e: unknown) => setError(message(e))),
-                  onTrash: (p) =>
-                    void trashPiece(library.id, p.id).then(() => {
-                      void shown.refresh();
-                      undoable("piece moved to trash", () => restorePiece(library.id, p.id).then(() => shown.refresh(), (e: unknown) => setError(message(e))));
-                    }, (e: unknown) => setError(message(e))),
-                }}
+              <FinalsView
+                hasFinals={!!finals}
+                pieces={lists?.pieces ?? []}
+                cards={lists?.cards ?? []}
+                picked={picked}
+                onFacets={setPicked}
+                workshop={lists?.workshop ?? {}}
+                actions={actions}
               />
             )}
           </>
         )}
       </main>
+      {dropOver && (
+        <div className="pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-violet-500 bg-background/85 backdrop-blur-xs">
+          <div className="flex flex-col items-center gap-2 text-center">
+            <UploadCloud className="h-8 w-8 text-violet-500" />
+            <p className="text-base font-semibold">Drop files to upload to Finals</p>
+            <p className="text-xs text-zinc-500">Pick a project or piece next</p>
+          </div>
+        </div>
+      )}
+      {library && upload && (
+        <FinalsUploadDialog
+          libraryId={library.id}
+          finalsId={finals?.id ?? null}
+          pieces={lists?.pieces ?? []}
+          initialFiles={upload.files}
+          onClose={() => setUpload(null)}
+          onUploaded={() => {
+            void collections.refresh();
+            void refreshShown();
+          }}
+          onOpenPiece={(id) => nav?.navigator.push(`/finals/${id}`, FROM_LIST)}
+          onOpenSession={(path) => nav?.navigator.push(path)}
+        />
+      )}
       {library && sharing && (
         <ClipShare
           libraryId={library.id}
@@ -521,7 +694,7 @@ export default function FinalsPage() {
         />
       )}
       <Dialog open={!!posting} onOpenChange={(o) => !o && setPosting(null)}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="sm:max-w-md" onCloseAutoFocus={(e) => e.preventDefault()}>
           <DialogTitle>Add post link</DialogTitle>
           {library && posting && (
             <PostingForm

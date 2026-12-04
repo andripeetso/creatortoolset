@@ -148,4 +148,56 @@ describe("Finals pieces: merge, split, trash", () => {
     await call("owner-a", "POST", "/api/library/lib_a/pieces/pc_link/trash");
     expect(finalsLinkedTo("sess-1", "doc-main", "doc-main")).toEqual([]);
   });
+
+  it("creates a piece with an optional kind and rejects an invalid kind", async () => {
+    const ok = await call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Promo Ad", kind: "ad" });
+    expect(ok.status).toBe(201);
+    const created: any = await ok.json();
+    expect(created.label).toBe("Promo Ad");
+    expect(created.kind).toBe("ad");
+
+    const bad = await call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Bad", kind: "invalid" });
+    expect(bad.status).toBe(400);
+  });
+
+  it("resolves a single Finals collection idempotently when finals: true and files added items into it", async () => {
+    const a = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Launch A", finals: true, kind: "reel" }));
+    const b = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Launch B", finals: true }));
+    expect(a.collectionId).toBeTruthy();
+    expect(b.collectionId).toBe(a.collectionId);
+    const finalsRows = libraryDb()
+      .prepare("SELECT id FROM collections WHERE library_id = 'lib_a' AND parent_id IS NULL AND kind = 'manual' AND name = 'Finals'")
+      .all();
+    expect(finalsRows).toHaveLength(1);
+
+    const added = await call("owner-a", "POST", `/api/library/lib_a/pieces/${a.id}/items`, { versionId: "m1-v1" });
+    expect(added.status).toBe(201);
+    const filed = libraryDb()
+      .prepare("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_id = 'm1'")
+      .get(a.collectionId);
+    expect(filed).toBeTruthy();
+  });
+
+  it("reorders piece items atomically in one PUT /order call and preserves unmentioned items", async () => {
+    for (const v of ["o1", "o2", "o3"]) seedVideo(v);
+    seedPiece("pc_order", "Order", ["o1", "o2", "o3"]);
+    let told = 0;
+    const stop = onEvent("library.changed", () => void told++);
+    const r = await call("owner-a", "PUT", "/api/library/lib_a/pieces/pc_order/order", {
+      ids: ["pc_order-i2", "foreign-id", "pc_order-i0"],
+    });
+    stop();
+    expect(r.status).toBe(200);
+    expect(told).toBe(1);
+    const updated: any = await r.json();
+    expect(updated.items.map((i: any) => [i.id, i.position])).toEqual([
+      ["pc_order-i2", 1],
+      ["pc_order-i0", 2],
+      ["pc_order-i1", 3],
+    ]);
+
+    const bad = await call("owner-a", "PUT", "/api/library/lib_a/pieces/pc_order/order", { ids: "nope" });
+    expect(bad.status).toBe(400);
+  });
 });
+

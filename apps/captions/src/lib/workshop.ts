@@ -520,14 +520,18 @@ const sleepAbortable = (ms: number, signal?: AbortSignal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 /** A library video/image (one just uploaded) into Finals as this project's final. Asked again while the library reads its size. */
-export async function putFinal(id: string, assetId: string, opts?: { docId?: string; signal?: AbortSignal }): Promise<void> {
+export async function putFinal(
+  id: string,
+  assetId: string,
+  opts?: { docId?: string; signal?: AbortSignal },
+): Promise<{ linked?: boolean; pieceId?: string } | undefined> {
   const signal = opts?.signal;
   const body = opts?.docId ? { assetId, docId: opts.docId } : { assetId };
   // ponytail: five minutes of asking; past that the file stays in the library to link from Finals
   for (let i = 0; i < 150; i++) {
     signal?.throwIfAborted();
     const r = await fetch(`/api/workshop/sessions/${id}/finals`, { ...jsonInit(body), signal });
-    if (r.status !== 202) return void (await json(r));
+    if (r.status !== 202) return json<{ linked?: boolean; pieceId?: string }>(r);
     await sleepAbortable(2000, signal);
   }
   throw new Error("The library is still reading this file. It is in the Media Library: link it from Finals.");

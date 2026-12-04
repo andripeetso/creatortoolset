@@ -641,6 +641,9 @@ const itemUrl = (libraryId: string, pieceId: string, itemId: string) => `${piece
 /** Save all: the piece's visible versions as one ZIP, in drag order (a download link, not a call). */
 export const pieceZipUrl = (libraryId: string, pieceId: string) => `${pieceUrl(libraryId, pieceId)}/zip`;
 
+export const createPiece = (libraryId: string, input: { label: string; collectionId?: string; finals?: boolean; kind?: PieceKind | null }) =>
+  send<Piece>(`/api/library/${libraryId}/pieces`, "POST", input);
+
 export const renamePiece = (libraryId: string, pieceId: string, label: string) => send<Piece>(pieceUrl(libraryId, pieceId), "PATCH", { label });
 /** The piece's type set by hand; null: Automatic (from its files). */
 export const setPieceKind = (libraryId: string, pieceId: string, kind: PieceKind | null) => send<Piece>(pieceUrl(libraryId, pieceId), "PATCH", { kind });
@@ -656,6 +659,10 @@ export const setPieceCover = (libraryId: string, pieceId: string, versionId: str
 
 /** Back to the automatic cover: the winner's frame. */
 export const clearPieceCover = (libraryId: string, pieceId: string) => send<Piece>(`${pieceUrl(libraryId, pieceId)}/cover`, "DELETE");
+
+/** Sets the order of a piece's items atomically in one request; returns the updated piece. */
+export const reorderPieceItems = (libraryId: string, pieceId: string, ids: string[]) =>
+  send<Piece>(`${pieceUrl(libraryId, pieceId)}/order`, "PUT", { ids });
 
 /** The item's label, its position, the winner flag (setting it clears the old winner) and its post description ("" removes it). */
 export const patchPieceItem = (

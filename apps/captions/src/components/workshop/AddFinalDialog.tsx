@@ -139,10 +139,50 @@ export async function copyIn(file: File, folder: string, signal: AbortSignal, on
   }
 }
 
-const isVideo = (f: File) => f.type.startsWith("video/") || VIDEO.test(f.name);
-const isImage = (f: File) => f.type.startsWith("image/") || IMAGE.test(f.name);
-const isMedia = (f: File) => isImage(f) || isVideo(f);
-const byName = new Intl.Collator(undefined, { numeric: true }).compare;
+export const mediaKindOf = (f: File): "video" | "image" | "other" =>
+  f.type.startsWith("video/") || VIDEO.test(f.name) ? "video" : f.type.startsWith("image/") || IMAGE.test(f.name) ? "image" : "other";
+const isMedia = (f: File) => mediaKindOf(f) !== "other";
+export const byName = new Intl.Collator(undefined, { numeric: true }).compare;
+
+/** Whether a project upload can copy into the project's local Finals folder on this Mac without losing multi-piece targeting. */
+export const canCopyFinal = (finals: SessionFinals, pieceCount: number) =>
+  onMac(finals) && !(finals.reads && pieceCount > 1);
+
+/**
+ * Phase 1 for one project final file: copy into the project's folder on this Mac where possible, then send to the server.
+ * Returns null when the server watches that local folder itself (nothing more to upload or link), else the uploaded assetId.
+ */
+export async function uploadProjectFinalFile(
+  file: File,
+  opts: {
+    libraryId: string;
+    finals: SessionFinals;
+    finalsId?: string;
+    canCopy: boolean;
+    signal: AbortSignal;
+    onStage: (stage: "copy" | "upload" | "link") => void;
+    onBytes: (bytes: number) => void;
+  },
+): Promise<string | null> {
+  const { libraryId, finals, finalsId, canCopy, signal, onStage, onBytes } = opts;
+  let copied: string | null = null;
+  if (canCopy) {
+    onStage("copy");
+    onBytes(0);
+    // in the Mac app with the project's folder on this Mac: a copy goes there, and the folder is where it is read from
+    copied = await copyIn(file, finals.folder!, signal, onBytes);
+    signal.throwIfAborted();
+    if (copied && finals.reads) return null; // the server reads the folder itself
+  }
+  // the copy on this Mac is extra: the server still gets the final, under Upload none too (uploadFinal)
+  onBytes(0);
+  onStage(copied && !hostsOriginals(finals.upload) && !hostsProxies(finals.upload) ? "link" : "upload");
+  const up = await uploadFinal(libraryId, file, copied, finals.upload, finalsId, onBytes, signal);
+  signal.throwIfAborted();
+  const id = up.assetId ?? up.duplicateOf;
+  if (!id) throw new Error("The upload did not finish");
+  return id;
+}
 
 /**
  * Any number of final videos/images in natural name order (2.png before 10.mp4, v1 before v20):
@@ -217,24 +257,18 @@ export function AddFinalDialog({ ask, activeDocId, onClose }: { ask: Ask; active
   /** Phase 1 for one file: copy into the project's folder on this Mac where possible, then send to the server. */
   const uploadOne = async (f: File, i: number, n: number, signal: AbortSignal): Promise<string | null> => {
     const { finals } = ask;
-    const finalsId = finals.finalsId ?? undefined;
     setAt({ i, n });
     setFile(f);
     setSent(0);
-    // When the server watches the local Finals folder itself, a file copied there auto-links to the main piece without docId.
-    // Skip the watched-folder shortcut on multi-piece projects so uploadFinal + putFinal can link to the chosen piece tab.
-    const canCopy = onMac(finals) && !(finals.reads && pieces.length > 1);
-    setStage(canCopy ? "copy" : "upload");
-    // in the Mac app with the project's folder on this Mac: a copy goes there, and the folder is where it is read from
-    const copied = canCopy ? await copyIn(f, finals.folder!, signal, setSent) : null;
-    if (copied && finals.reads) return null; // the server reads the folder itself
-    // the copy on this Mac is extra: the server still gets the final, under Upload none too (uploadFinal)
-    setSent(0);
-    setStage(copied && !hostsOriginals(finals.upload) && !hostsProxies(finals.upload) ? "finals" : "upload");
-    const up = await uploadFinal(ask.libraryId, f, copied, finals.upload, finalsId, (bytes) => setSent(bytes), signal);
-    const id = up.assetId ?? up.duplicateOf;
-    if (!id) throw new Error("The upload did not finish");
-    return id;
+    return uploadProjectFinalFile(f, {
+      libraryId: ask.libraryId,
+      finals,
+      finalsId: finals.finalsId ?? undefined,
+      canCopy: canCopyFinal(finals, pieces.length),
+      signal,
+      onStage: (s) => setStage(s === "link" ? "finals" : s),
+      onBytes: setSent,
+    });
   };
 
   /** Phase 2 for one file: wait for the library probe if needed and link into the chosen Finals piece. */
