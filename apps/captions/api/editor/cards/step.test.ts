@@ -951,6 +951,8 @@ describe("where a card goes", () => {
     expect(cardWindow(t, "L2")).toEqual({ rec: 138, len: 72 }); // 2.4 s at most, ending on his cut
     expect(cardWindow(t, "L3")).toEqual({ rec: 234, len: 36 }); // 1.2 s at least
     expect(cardWindow(t, "L4")).toBeNull(); // the last line
+    const last = t.tracks.V1.items.at(-1)!;
+    expect(cardWindow(t, "L4", true)).toEqual({ rec: last.rec, len: last.len }); // unless a note asks for the whole line
     t.tracks.V1.items[2]!.len = 59; // one frame short of his face (0.8 s) and the shortest card (1.2 s)
     expect(cardWindow(t, "L3")).toBeNull();
   });
@@ -958,7 +960,7 @@ describe("where a card goes", () => {
 
 describe.skipIf(rootReplaced)("the caps", () => {
   it("6 cards a version and 60 characters a card, whatever the AI answers", () => {
-    const lines = Array.from({ length: 9 }, (_, k) => ({ n: k + 1, text: `Line ${k + 1}`, ok: k !== 3, seconds: k === 3 ? 0 : 2.4 }));
+    const lines = Array.from({ length: 9 }, (_, k) => ({ n: k + 1, text: `Line ${k + 1}`, ok: k !== 3, seconds: k === 3 ? 0 : 2.4, whole: 3 }));
     const picked = parsePlan(JSON.stringify({ cards: [{ line: 4, text: "no room there" }, { line: 1, text: "w".repeat(80) }, { line: 1, text: "twice" }, { line: 99, text: "no such line" }, ...lines.slice(1).map((l) => ({ line: l.n, text: `Card ${l.n}` }))] }), lines);
     expect(picked).toHaveLength(MAX_CARDS);
     expect(picked.map((c) => c.line)).toEqual([1, 2, 3, 5, 6, 7]);

@@ -9,7 +9,7 @@ import { aiFor, completeWithFallback } from "../../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../../ai-vision";
 import { isOnline, listDevices } from "../../lib/devices";
 import { packInstructions } from "../../lib/packs";
-import { workspaceSetup } from "../plan";
+import { notesPrompt, workspaceSetup } from "../plan";
 import { libraryDb } from "../../library/db";
 import { whoFor } from "../../library/describe";
 import { enqueueJob } from "../../library/jobs";
@@ -120,11 +120,13 @@ function linesOf(editId: string, variant: string, tl: Timeline): (PlanLine & { i
   const lines = readStep(editId, "plan")?.plans.find((p) => p.name === variant)?.lines ?? [];
   return lines.map((l, k) => {
     const room = cardWindow(tl, l.line);
+    const all = cardWindow(tl, l.line, true);
     return {
       n: k + 1,
       text: sentences.filter((s) => s.n >= l.take.first && s.n <= l.take.last).map((s) => s.text).join(" ").slice(0, 600),
       ok: !!room,
       seconds: room ? room.len / tl.fps : 0,
+      whole: all ? all.len / tl.fps : 0,
       id: l.line,
       first: l.take.first,
       last: l.take.last,
@@ -227,15 +229,17 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
   try {
     if (!st.cards) {
       const lines = linesOf(edit.id, variant, tl);
-      if (!lines.some((l) => l.ok)) return end("no line of this cut has room for one");
+      const feedback = edit.feedback ?? [];
+      if (!feedback.length && !lines.some((l) => l.ok)) return end("no line of this cut has room for one");
       if (!(await spend())) return end();
-      const picked = await answer(actor, planPrompt({ lines, brief, packText: [await workspaceSetup(edit, 6000), await planPackText(actor)].filter(Boolean).join("\n\n") }), [], (t) => parsePlan(t, lines), signal);
+      const packText = [await workspaceSetup(edit, 6000), await planPackText(actor)].filter(Boolean).join("\n\n");
+      const picked = await answer(actor, planPrompt({ lines, brief, packText, ...(feedback.length ? { notes: notesPrompt(feedback) } : {}) }), [], (t) => parsePlan(t, lines), signal);
       const { w, h } = previewSize(tl);
       const cards = picked.map((p, k) => {
         const l = lines[p.line - 1]!;
-        return { id: `c${k + 1}`, text: p.text, first: l.first, last: l.last, line: l.text, seconds: Math.round(l.seconds * 1000) / 1000 };
+        return { id: `c${k + 1}`, text: p.text, first: l.first, last: l.last, line: l.text, seconds: Math.round((p.whole ? l.whole : l.seconds) * 1000) / 1000, ...(p.whole ? { whole: true as const } : {}) };
       });
-      await save({ ...st, cards, width: w, height: h, fps: Math.min(tl.fps, MAX_FPS) });
+      await save({ ...st, cards, notes: feedback.length, width: w, height: h, fps: Math.min(tl.fps, MAX_FPS) });
       if (!cards.length) return end("the AI found no line that needs one");
     }
     const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: st.cards! };
@@ -288,7 +292,7 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     }
     const key = `card-${c.id}`;
     const line = lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null;
-    clips.push({ key, text: c.text, line, source: { ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
+    clips.push({ key, text: c.text, line, ...(c.whole ? { whole: true } : {}), source: { ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
   }
   const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
   if (clips.length || had) {
@@ -346,8 +350,12 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
   try {
     let st = readCards(edit.id, variant);
     // the edit was given another style since: its cards are that style's no more
-    if (st && st.style !== styleId) await clearCards(edit.id, variant);
-    if (!st || st.style !== styleId) st = { style: styleId, calls: 0, draws: 0, drawn: [], liked: [] };
+    // a note sent since these cards were planned (chat or Review) plans them again with it, as the cut is made again with it
+    if (st && (st.style !== styleId || (st.cards && (st.notes ?? 0) < (edit.feedback?.length ?? 0)))) {
+      await clearCards(edit.id, variant);
+      st = null;
+    }
+    if (!st) st = { style: styleId, calls: 0, draws: 0, drawn: [], liked: [] };
     if (!st.done) st = await make(ctx, draft.timeline, st);
     if (signal.aborted) return;
     // an edit in passes: the drawn cards wait on a look sheet for the person's go or note (todo.ts, POST …/jobs/:job/go)

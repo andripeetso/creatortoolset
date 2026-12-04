@@ -3,9 +3,9 @@ import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
 import { lookPrompt, makePrompt, parsePlan, planPrompt, type FrameInput } from "./prompts";
 
 const lines = [
-  { n: 1, text: "Here is the thing about rolling.", ok: true, seconds: 1.2 }, // 3 words
-  { n: 2, text: "First, tuck your chin all the way.", ok: true, seconds: 2.4 }, // 7 words
-  { n: 3, text: "Follow for the next one.", ok: false, seconds: 0 },
+  { n: 1, text: "Here is the thing about rolling.", ok: true, seconds: 1.2, whole: 3 }, // 3 words
+  { n: 2, text: "First, tuck your chin all the way.", ok: true, seconds: 2.4, whole: 3 }, // 7 words
+  { n: 3, text: "Follow for the next one.", ok: false, seconds: 0, whole: 6 },
 ];
 
 describe("the card plan", () => {
@@ -21,6 +21,15 @@ describe("the card plan", () => {
     const picked = parsePlan(JSON.stringify({ cards: [{ line: 1, text: "Tuck your chin in" }, { line: 2, text: "Tuck your chin all the way in" }, { line: 3, text: "Follow" }] }), lines);
     expect(picked).toEqual([{ line: 2, text: "Tuck your chin all the way in" }]);
     expect(parsePlan(JSON.stringify({ cards: [{ line: 1, text: "Tuck your chin" }] }), lines)).toEqual([{ line: 1, text: "Tuck your chin" }]);
+  });
+
+  it("puts the person's notes in, and takes a card over a whole line, the last one too, in the whole line's words", () => {
+    const asked = planPrompt({ lines, brief: "", notes: "What the person said: cover the last shot" });
+    expect(asked.user).toContain("cover the last shot");
+    expect(asked.user).toMatch(/\n3 \[whole line: \d+ words at most\] Follow for/);
+    expect(asked.system).toContain('"whole":true');
+    const said = "Follow for more rolls every single week from us";
+    expect(parsePlan(JSON.stringify({ cards: [{ line: 3, text: said, whole: true }] }), lines)).toEqual([{ line: 3, text: said, whole: true }]);
   });
 });
 

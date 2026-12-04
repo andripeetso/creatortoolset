@@ -43,6 +43,8 @@ export interface PlannedCard {
   line: string;
   /** how long it shows */
   seconds: number;
+  /** a person's note asked for it over the whole line (the last one too): it covers the line's whole shot */
+  whole?: true;
 }
 
 export interface CardsState {
@@ -52,6 +54,8 @@ export interface CardsState {
   calls: number;
   /** what the plan call gave; absent until it has run */
   cards?: PlannedCard[];
+  /** how many of the edit's notes (EditMeta.feedback) the plan was made with: a newer note plans the cards again */
+  notes?: number;
   /** the size and rate the Mac draws at */
   width?: number;
   height?: number;

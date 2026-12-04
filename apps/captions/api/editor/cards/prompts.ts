@@ -17,6 +17,8 @@ export interface PlanLine {
   text: string;
   ok: boolean;
   seconds: number;
+  /** the line's whole shot, in seconds: room for a card a note asks to cover the whole line */
+  whole: number;
 }
 
 const PLAN = `You pick the moments of a short video that get an animated card: a few words on screen, filling the frame for about two seconds while the speaker's voice goes on. You are given the video's lines as spoken, in order, and the look the author wants, in the author's own words.
@@ -26,16 +28,24 @@ Pick at most ${MAX_CARDS} of the lines marked *, the ones where words on screen 
 Answer with JSON only, in this shape:
 {"cards":[{"line":2,"text":"the card's words"}]}`;
 
+/** Added when the person sent notes on the edit: they come first, and may ask for a line covered whole (cardWindow `whole`). */
+const NOTES = `The person's notes on the versions so far come before everything above. When a note asks for a line covered whole (for example the last line, where they read from a phone), give that line a card with "whole":true, whether or not it is marked *: it fills the frame for the whole line, in no more words than the whole line allows. Only a note asks for that, as in {"line":5,"text":"the card's words","whole":true}.`;
+
 const look = (brief: string) => `The look, in the author's own words:\n${brief.trim() || "(none)"}`;
 
 /** `packText`: the installed packs' instructions for editor.cards (api/lib/packs.ts), added after the app's own text, as the script step adds its own. */
-export function planPrompt(i: { lines: PlanLine[]; brief: string; packText?: string }): { system: string; user: string } {
-  const lines = i.lines.map((l) => `${l.n}${l.ok ? `* (${wordBudget(l.seconds)} words at most)` : ""} ${l.text}`).join("\n");
-  return { system: i.packText ? `${PLAN}\n\n${i.packText}` : PLAN, user: `${look(i.brief)}\n\nThe lines (a line marked * can carry a card, in the words it allows):\n${lines}` };
+/** `notes`: the person's notes on the edit's versions (plan.ts notesPrompt), when there are any. */
+export function planPrompt(i: { lines: PlanLine[]; brief: string; packText?: string; notes?: string }): { system: string; user: string } {
+  const lines = i.lines.map((l) => `${l.n}${l.ok ? `* (${wordBudget(l.seconds)} words at most)` : ""}${i.notes && l.whole ? ` [whole line: ${wordBudget(l.whole)} words at most]` : ""} ${l.text}`).join("\n");
+  const system = i.notes ? `${PLAN}\n\n${NOTES}` : PLAN;
+  return {
+    system: i.packText ? `${system}\n\n${i.packText}` : system,
+    user: `${look(i.brief)}${i.notes ? `\n\n${i.notes}` : ""}\n\nThe lines (a line marked * can carry a card, in the words it allows):\n${lines}`,
+  };
 }
 
 /** The plan's cards, checked: a line that can carry one, in no more words than its seconds can be read in, each line once, words cut to the cap, at most MAX_CARDS. */
-export function parsePlan(text: string, lines: PlanLine[]): { line: number; text: string }[] {
+export function parsePlan(text: string, lines: PlanLine[]): { line: number; text: string; whole?: true }[] {
   let o: Record<string, unknown> = {};
   try {
     o = parseJsonObject(text);
@@ -43,14 +53,15 @@ export function parsePlan(text: string, lines: PlanLine[]): { line: number; text
     /* no JSON in it: the same as no list */
   }
   if (!Array.isArray(o.cards)) throw new Error("the AI's answer was not a list of cards");
-  const out: { line: number; text: string }[] = [];
-  for (const c of o.cards as { line?: unknown; text?: unknown }[]) {
+  const out: { line: number; text: string; whole?: true }[] = [];
+  for (const c of o.cards as { line?: unknown; text?: unknown; whole?: unknown }[]) {
     const line = Number(c?.line);
+    const whole = c?.whole === true;
     const said = typeof c?.text === "string" ? c.text.replace(/\s+/g, " ").trim() : "";
     const words = said.slice(0, CARD_TEXT_MAX).trim();
-    const l = lines.find((x) => x.n === line && x.ok);
-    if (!words || !l || wordCount(said) > wordBudget(l.seconds) || out.some((x) => x.line === line)) continue;
-    if (out.push({ line, text: words }) === MAX_CARDS) break;
+    const l = lines.find((x) => x.n === line && (whole ? x.whole > 0 : x.ok));
+    if (!words || !l || wordCount(said) > wordBudget(whole ? l.whole : l.seconds) || out.some((x) => x.line === line)) continue;
+    if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === MAX_CARDS) break;
   }
   return out;
 }

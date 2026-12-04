@@ -13,11 +13,13 @@ export interface Window {
   len: number;
 }
 
-/** The room a card has over the line `lineId` (a marker's name), in timeline frames; null when there is none. */
-export function cardWindow(tl: Timeline, lineId: string): Window | null {
+/** The room a card has over the line `lineId` (a marker's name), in timeline frames; null when there is none.
+ * `whole`: a person's note asked for the whole line covered, so the card takes its whole shot, hook and last line too. */
+export function cardWindow(tl: Timeline, lineId: string, whole = false): Window | null {
   const at = tl.markers.find((m) => m.name === lineId)?.rec;
   const shot = tl.tracks.V1.items.find((i) => i.rec === at);
   if (!shot) return null;
+  if (whole) return { rec: shot.rec, len: shot.len };
   // the last line is the call to action: from its marker on, nothing covers his face
   const ctaFrom = Math.max(...tl.markers.map((m) => m.rec));
   const r = rulesAt(tl.fps);
@@ -34,6 +36,7 @@ export interface CardClip {
   /** the line it sits on, by the marker's name; null when the version no longer has its take */
   line: string | null;
   source: TimelineSource;
+  whole?: boolean;
 }
 
 /**
@@ -50,7 +53,7 @@ export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timelin
   const min = rulesAt(out.fps).min;
   const cover = noPicture(out);
   for (const c of cards) {
-    const w = c.line ? cardWindow(out, c.line) : null;
+    const w = c.line ? cardWindow(out, c.line, c.whole) : null;
     // the clip is as long as its room was when it was drawn: it ends on his cut, as a cutaway does, however long the room is now
     // (a hair added before the floor: at 29.97 and 23.976 frames a second, n * fps / fps comes out just under n)
     const len = Math.min(w?.len ?? 0, Math.floor((c.source.dur * out.fps) / c.source.fps + 1e-6));
