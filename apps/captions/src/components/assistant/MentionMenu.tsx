@@ -42,6 +42,7 @@ function matchRank(query: string, title: string, subtitle?: string): number {
 }
 
 const CAT_BY_ID = Object.fromEntries(MENTION_CATEGORIES.map((c) => [c.id, c])) as Record<MentionCategoryId, (typeof MENTION_CATEGORIES)[number]>;
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
 /**
  * Floating picker directly above the assistant composer:
@@ -236,27 +237,42 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
         }
 
         if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
           if (inLeftRail) {
-            e.preventDefault();
             setPane("right");
             setRightIdx(0);
             return true;
           }
           if (mode === "skill") {
             const pick = filteredSkills[rightIdx];
-            if (!pick) return false;
-            e.preventDefault();
-            onPickRef(pick.ref);
+            if (pick) onPickRef(pick.ref);
             return true;
           }
           const cur = rightChoices[rightIdx];
-          if (!cur) return false;
-          e.preventDefault();
-          pickChoice(cur);
+          if (cur) pickChoice(cur);
           return true;
         }
 
         if (mode !== "ref") return false;
+
+        const wantCatDigit =
+          !isSearch &&
+          !currentDrill &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          ((e.altKey && !e.shiftKey) || (inLeftRail && !e.altKey));
+        if (wantCatDigit) {
+          const m = e.altKey
+            ? /^(?:Digit|Numpad)([1-9])$/.exec(e.code) ?? /^([1-9])$/.exec(e.key)
+            : /^([1-9])$/.exec(e.key);
+          const target = m ? categories[Number(m[1]) - 1] : undefined;
+          if (target) {
+            e.preventDefault();
+            switchCategory(target.id, Number(m![1]) - 1);
+            setPane("right");
+            return true;
+          }
+        }
 
         if (e.key === "ArrowRight") {
           if (inLeftRail) {
@@ -369,10 +385,10 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
       data-wheel-own
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.preventDefault()}
-      className="absolute right-0 bottom-full left-0 z-[60] mb-1.5 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg shadow-black/25 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-150"
+      className="absolute inset-x-6 bottom-[calc(100%-1px)] z-[60] overflow-hidden rounded-t-2xl border border-b-0 bg-background text-popover-foreground shadow-[0_-8px_24px_-12px_rgba(0,0,0,0.12)] transition-[border-color] duration-200 group-focus-within/composer:border-[color-mix(in_srgb,var(--tint)_60%,transparent)] dark:shadow-[0_-8px_24px_-12px_rgba(0,0,0,0.45)] motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-150"
     >
       {mode === "skill" ? (
-        <div ref={listRef} className="max-h-60 overflow-y-auto p-1">
+        <div ref={listRef} className="max-h-60 overflow-y-auto p-1.5">
           {loading && !skills.length ? (
             <div className="flex items-center gap-2 px-2.5 py-3 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" aria-hidden />
@@ -410,7 +426,7 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
           )}
         </div>
       ) : isSearch ? (
-        <div ref={listRef} className="max-h-64 overflow-y-auto p-1">
+        <div ref={listRef} className="max-h-64 overflow-y-auto p-1.5">
           {searchChoices.length > 0 ? (
             searchChoices.map((choice, i) => renderChoiceRow(choice, i, true))
           ) : loading || searchingClips ? (
@@ -429,9 +445,9 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
           )}
         </div>
       ) : (
-        <div className="flex max-h-64 min-h-[11rem]">
+        <div className="flex h-[min(16rem,50vh)]">
           {/* Left column: types at root, or Back + sibling folders/projects when drilled in */}
-          <div className="flex w-[40%] max-w-[10.5rem] shrink-0 flex-col overflow-y-auto border-r bg-muted/20 p-1">
+          <div className="my-1.5 flex w-[min(45%,10.5rem)] shrink-0 flex-col overflow-y-auto border-r border-border/60 px-1.5">
             {currentDrill ? (
               <>
                 <button
@@ -480,16 +496,17 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
               <div className="space-y-0.5">
                 {categories.map((cat, idx) => {
                   const active = cat.id === activeCat;
-                  const loaded = !!loadedCats[cat.id];
-                  const count = catalog.items[cat.id].length;
+                  const num = idx < 9 ? idx + 1 : undefined;
+                  const shortcutLabel = num ? (IS_MAC ? `⌥${num}` : `Alt+${num}`) : undefined;
                   return (
                     <button
                       key={cat.id}
                       type="button"
                       tabIndex={-1}
+                      aria-keyshortcuts={num ? `Alt+${num}` : undefined}
                       data-active={pane === "left" && active ? "true" : undefined}
                       onMouseEnter={() => {
-                        switchCategory(cat.id, idx);
+                        if (cat.id !== activeCat) switchCategory(cat.id, idx);
                         setPane("right");
                       }}
                       onMouseDown={(e) => e.preventDefault()}
@@ -498,14 +515,18 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
                         setPane("right");
                       }}
                       className={cn(
-                        "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                        "flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
                         active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
                         pane === "left" && active && "ring-1 ring-[var(--tint)]/50",
                       )}
                     >
                       <cat.icon className={cn("size-3.5 shrink-0", active && "text-[var(--tint)]")} aria-hidden />
                       <span className="min-w-0 flex-1 truncate">{cat.label}</span>
-                      {loaded && <span className="shrink-0 text-[10px] tabular-nums opacity-65">{count}</span>}
+                      {shortcutLabel && (
+                        <kbd className="shrink-0 rounded border border-border/70 bg-background/80 px-1 py-px font-sans text-[10px] leading-tight tabular-nums text-muted-foreground">
+                          {shortcutLabel}
+                        </kbd>
+                      )}
                     </button>
                   );
                 })}
@@ -514,7 +535,7 @@ export const MentionMenu = forwardRef<MentionMenuHandle, MentionMenuProps>(funct
           </div>
 
           {/* Right column: items in the selected category, or contents of the drilled-in folder/project */}
-          <div ref={listRef} className="min-w-0 flex-1 overflow-y-auto p-1">
+          <div ref={listRef} className="min-w-0 flex-1 overflow-y-auto p-1.5">
             {!currentDrill && !loadedCats[activeCat] && loading ? (
               <div className="flex items-center gap-2 px-2.5 py-3 text-xs text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin" aria-hidden />

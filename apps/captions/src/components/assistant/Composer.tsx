@@ -318,7 +318,7 @@ export function Composer({
         <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/60 p-2 font-sans text-[11px] whitespace-pre-wrap text-muted-foreground">{draft.pasted[openPaste].text}</pre>
       )}
 
-      <div ref={menuWrap} className="relative">
+      <div ref={menuWrap} className="group/composer relative">
         {menuOpen && trigger && (
           <MentionMenu
             ref={mentionRef}
@@ -334,7 +334,11 @@ export function Composer({
         )}
       <div
         // The field gets the whole width; its buttons sit on a row under it: attach on the left, the model and Send on the right.
-        className={cn(boxClass(recording), "cursor-text flex-col items-stretch gap-1 pl-1.5")}
+        className={cn(
+          boxClass(recording),
+          "cursor-text flex-col items-stretch gap-1 pl-1.5",
+          menuOpen && "focus-within:shadow-sm focus-within:shadow-black/5",
+        )}
         onKeyDown={(e) => recording && e.key === "Escape" && voice.cancel()}
         onMouseDown={(e) => {
           // a click on the box's padding or the button row's gaps puts you in the field

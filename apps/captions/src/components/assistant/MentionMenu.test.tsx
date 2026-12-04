@@ -298,4 +298,83 @@ describe("Composer @ and / MentionMenu", () => {
     });
     expect(host!.querySelector('[role="listbox"]')).toBeNull();
   });
+
+  it("supports Alt+1..6 (and left-rail 1..6) category jumps, keeps Enter from sending while empty/loading, and leaves digit search and other modifiers untouched", async () => {
+    const { textarea, getDraft, onSend } = mountBox();
+    typeIn(textarea, "@");
+    await flush();
+
+    const listbox = host!.querySelector('[role="listbox"]')!;
+    const leftRail = listbox.querySelector(".border-r")!;
+    const keys = Array.from(leftRail.querySelectorAll("button[aria-keyshortcuts]")).map((el) => el.getAttribute("aria-keyshortcuts"));
+    expect(keys).toEqual(["Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5", "Alt+6"]);
+    expect(leftRail.querySelectorAll("kbd").length).toBe(6);
+    expect(listbox.className).toContain("inset-x-6");
+    expect(listbox.className).toContain("border-b-0");
+
+    // Plain digits right after @ pass through so searching names like @2026 works
+    const plain2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(plain2);
+    });
+    expect(plain2.defaultPrevented).toBe(false);
+
+    // Cmd+2 and out-of-range Alt+7 are ignored
+    const cmd2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", metaKey: true, bubbles: true, cancelable: true });
+    const alt7 = new KeyboardEvent("keydown", { key: "7", code: "Digit7", altKey: true, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(cmd2);
+      textarea.dispatchEvent(alt7);
+    });
+    expect(cmd2.defaultPrevented).toBe(false);
+    expect(alt7.defaultPrevented).toBe(false);
+
+    // Alt+4 (simulating macOS Option+4 where e.key is "¢" and e.code is "Digit4") jumps to Visual styles
+    const alt4 = new KeyboardEvent("keydown", { key: "¢", code: "Digit4", altKey: true, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(alt4);
+    });
+    expect(alt4.defaultPrevented).toBe(true);
+    expect(textarea.value).toBe("@");
+
+    // Pressing Enter while Visual styles is still loading does NOT send the raw "@" message
+    const earlyEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(earlyEnter);
+    });
+    expect(earlyEnter.defaultPrevented).toBe(true);
+    expect(onSend).not.toHaveBeenCalled();
+
+    await flush();
+    expect(listbox.textContent).toContain("Bold Cards");
+
+    // Moving to the left rail with ArrowLeft lets plain "2" jump to Projects, and Enter picks its first item
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+    });
+    const rail2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(rail2);
+    });
+    expect(rail2.defaultPrevented).toBe(true);
+    await flush();
+    expect(listbox.textContent).toContain("WinterPromoLaunch");
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(getDraft().refs).toEqual([{ kind: "workshop", id: "ses_1", title: "WinterPromoLaunch", detail: "Project" }]);
+
+    // Reopen @, drill into A-roll, and verify Alt+2 is not hijacked while drilled in
+    typeIn(textarea, "@");
+    await flush();
+    act(() => host!.querySelector<HTMLButtonElement>('button[aria-label="Open A-roll"]')!.click());
+    await flush();
+    const drillAlt2 = new KeyboardEvent("keydown", { key: "™", code: "Digit2", altKey: true, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(drillAlt2);
+    });
+    expect(drillAlt2.defaultPrevented).toBe(false);
+  });
 });
