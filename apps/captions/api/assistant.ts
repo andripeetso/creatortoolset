@@ -49,6 +49,7 @@ import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
+import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
 
 /**
@@ -974,25 +975,9 @@ export function workResumed(username: string, idStart: string, waited: string): 
 /** A work card's id start (workEnded), as a report names the tool. */
 const WORK_NAMES: Record<string, string> = { export: "Export", captions: "Caption Studio", notes: "Video Notes", edit: "AI Editor", cut: "AI Editor", workshop: "Content Workshop writer", "library-save": "Media Library save" };
 
-export type WorkEnd = { status: "done" | "failed" | "stopped"; detail?: string };
-/** A card's work, asked by its card id: null while it still runs, its end once it is over, undefined when the card is not this check's. */
-export type WorkCheck = (id: string, username: string) => WorkEnd | null | undefined | Promise<WorkEnd | null | undefined>;
-type Check = { idStart: string; check: WorkCheck };
-/** Kept on checkWork itself, not in a module const: a module in an import cycle can register before this file has run. */
-function checksOf(): Check[] {
-  return ((checkWork as { checks?: Check[] }).checks ??= []);
-}
+export { checkWork, type WorkCheck, type WorkEnd };
 /** Cards whose work was not running at the last sweep: one more miss ends them. */
 const suspects = new Set<string>();
-
-/**
- * One rule for every card in every chat (owner, 2026-11-16: "if the process isn't running it shouldn't be spinning,
- * it should have a stopped state"): each kind of work says here whether a card of it still runs. A card whose work
- * ended without telling the chat (a restart, a crash, a stop or delete on another path) gets its end from sweepWork.
- */
-export function checkWork(idStart: string, check: WorkCheck): void {
-  checksOf().push({ idStart, check });
-}
 
 /**
  * Asks every running card's check and ends the ones whose work is over. Two sweeps in a row must find it over, so work
@@ -1020,7 +1005,7 @@ export async function sweepWork(): Promise<void> {
       let end: WorkEnd | null | undefined;
       let checked = false;
       let threw = false;
-      for (const c of checksOf()) {
+      for (const c of workChecks()) {
         if (!cardOf(id, c.idStart)) continue;
         checked = true;
         try {
@@ -1066,6 +1051,12 @@ function sayLater(username: string, replyId: string): void {
   const conv = load(username);
   const chat = chatWith(conv, replyId);
   if (!chat) return;
+  const nextThinking = [...chat.messages].reverse().find((m) => m.status === "thinking");
+  if (nextThinking) {
+    // another reply is still thinking in this chat: hand off any items waiting on this reply and keep pendingResume/pendingWake until it finishes
+    if (items?.length) later.set(nextThinking.id, [...items, ...(later.get(nextThinking.id) ?? [])]);
+    return;
+  }
   const pendingResume = chat.pendingResume;
   const pendingWake = chat.pendingWake;
   if (!items?.length && !pendingResume && !pendingWake) return;
@@ -2362,7 +2353,7 @@ export function picturesInChat(username: string, turn: string): Array<{ id: stri
   const list = everyChat(load(username)).find((l) => l.some((m) => m.id === turn && m.status === "thinking"));
   if (!list || unattended(username, turn)) return null;
   return list
-    .filter((m) => m.role === "user" && !m.task)
+    .filter((m) => m.role === "user" && !m.task && !m.internal)
     .flatMap((m) => m.images ?? [])
     .flatMap((im) => {
       const found = imageFile(username, im.id);
@@ -2717,6 +2708,14 @@ export interface StartEditTurnOpts {
   images?: AssistantImage[];
   pasted?: AssistantPaste[];
   files?: string[];
+}
+
+/** True when startEditTurn can immediately launch a turn on this edit's chat (AI route exists and chat is not busy). */
+export function canStartEditTurn(username: string, editId: string, admin: boolean): boolean {
+  if (!toolsUrl() || !routeOf(username, admin)) return false;
+  const existing = editChat(username, editId);
+  if (existing && chatBusy(username, existing.id)) return false;
+  return true;
 }
 
 /**

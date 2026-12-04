@@ -16,6 +16,7 @@ import { CONTEXT_CAPACITY_CHARS } from "../contracts/knowledge";
 import { limitResetAt } from "../contracts/plans";
 import { MAC_MISS, MacClaudeError, streamMacClaude, type MacErrorKind, type MacOpts, type MacSession, type MacUsage } from "./lib/mac-claude";
 import { env } from "./lib/env";
+import { checkWork } from "./lib/work-checks";
 import { noteFailure } from "./lib/failures";
 import type { SessionUser, UserRecord } from "./users";
 import { findOwnPost, findPostsForUser, libraryCountFor, libraryForWorkshop, mineAccountId, scopeOldAnalyzer, ownAccountContextFor, ownPostComments, ownPostsForWorkshop, storedOwnComments, loadGraphStats, packPostsForUser, postsForUser, sourceIndexForUser, transcribeForUser } from "./instagram";
@@ -1273,13 +1274,13 @@ async function writerEnded(session: SessionMeta, user: SessionUser, docId: strin
 }
 
 // the writer's card runs while a reply of its session is being written here (assistant.ts sweepWork)
-void import("./assistant").then(({ checkWork }) => checkWork("workshop", async (id) => {
+checkWork("workshop", async (id) => {
   const messages = (await readChat(id.slice("workshop:".length))).messages;
   if (messages.some(turnRunning)) return null;
   const last = messages.filter((m) => m.role === "assistant").at(-1);
   if (last?.status !== "error") return { status: "done", detail: "The writer is done" };
   return last.error === TURN_STOPPED ? { status: "stopped", detail: TURN_STOPPED } : { status: "failed", detail: last.error ?? "The writer stopped" };
-}));
+});
 
 async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage, assistantId: string): Promise<void> {
   const progress = progressWriter(session.id, assistantId);

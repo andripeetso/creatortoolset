@@ -61,6 +61,7 @@ export function sourceOf(versionId: string, name: string, p: ProbeSummary, kind?
     dur: still ? 0 : Math.round(p.duration * fps),
     w,
     h,
+    ...(still || !mayHaveAudio(p) ? { sound: false } : {}),
     ...(still ? { mediaKind: "image" as const } : {}),
   };
 }

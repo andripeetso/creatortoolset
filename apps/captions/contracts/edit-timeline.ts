@@ -179,7 +179,8 @@ export function cleanEdits(v: unknown): ItemEdit[] {
     // the voice (A1) alone: cut, its edges, moved
     // along its lane, a piece out (silence); never onto another lane, slipped or copied
     const voice = e.key.startsWith("A1:");
-    const x: ItemEdit = { key: e.key, label: typeof e.label === "string" && e.label.trim() ? e.label.trim().slice(0, 120) : e.key };
+    const rawLabel = typeof e.label === "string" ? e.label.replace(/[\r\n]+/g, " ").trim() : "";
+    const x: ItemEdit = { key: e.key, label: rawLabel ? rawLabel.slice(0, 120) : e.key };
     if (e.add !== undefined) {
       const a = cleanAdd(e.add);
       // a sound effect's level (dB) comes with the add: applyEdits puts it on the clip as gainDb (audio tracks only)
@@ -241,7 +242,7 @@ export function mergeEdit(list: ItemEdit[], key: string, label: string, patch: P
   const next: ItemEdit = { ...(list.find((e) => e.key === key) ?? { key, label }), ...patch };
   for (const k of Object.keys(next) as (keyof ItemEdit)[]) {
     const v = next[k];
-    if (v === undefined || (v === 0 && k !== "pan" && k !== "tilt") || v === false || (Array.isArray(v) && !v.length)) delete next[k];
+    if (v === undefined || (v === 0 && k !== "pan" && k !== "tilt" && k !== "gain") || v === false || (Array.isArray(v) && !v.length)) delete next[k];
   }
   if (next.zoom === undefined) {
     delete next.pan;

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -9,14 +10,16 @@ import type { Device } from "../../contracts/providers";
 import { WORK_V, type TaskPackage } from "../../contracts/work";
 import { offOf } from "../lib/balance";
 import { deviceForToken, isOnline, listDevices, touchDevice } from "../lib/devices";
-import { env } from "../lib/env";
+import { env, serverKind } from "../lib/env";
+import { inside, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
+import { homeOf } from "../library/access";
 import { libraryDb } from "../library/db";
 import { MAX_ATTEMPTS, WAITS_FOR_COMPUTER } from "../library/jobs";
 import type { WorkerOptions } from "./computer";
+import { machineDisks } from "./disks";
 import { mayRunHere } from "./may-run";
 import { takeTurn, TURN_LINE } from "./turn";
 import { serverWeight, serverWorks } from "./server-work";
-import { serverKind } from "../lib/env";
 
 /**
  * Computer tasks (local-first plan D7, P3): the processing a tool does outside the Media Library and the AI Editor (a
@@ -80,6 +83,8 @@ export interface TaskKind<I = unknown, R = unknown> {
   calls?: Record<string, (t: TaskRow & { input: I }, body: unknown) => Promise<unknown>>;
   /** which of the asker's computers may take it (default: any whose worker runs this kind) */
   can?(d: Device, t: TaskRow & { input: I }): boolean;
+  /** server: whether the server itself may run this task (default: true; false routes to a computer or wait) */
+  canRunOnServer?(t: TaskRow & { input: I }): boolean;
 }
 
 const kinds = new Map<string, TaskKind>();
@@ -131,11 +136,11 @@ function takers(t: TaskRow): Device[] {
   return listDevices((d) => d.owner === t.actor && isOnline(d.id) && !off.has(d.id) && works(d, t.kind) && (def?.can?.(d, t) ?? true));
 }
 
-/** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here, except tasks that write to a named computer's folder (`onComputer`). */
+/** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here, except tasks that write to a named computer's folder (`onComputer`) or cannot run on this server (`canRunOnServer`). */
 export function placeTask(t: Pick<TaskRow, "kind" | "actor" | "workspace"> & Partial<TaskRow>): "server" | "computer" | "wait" {
   const def = kinds.get(t.kind);
   const row = { id: 0, ref: "", input: null, state: "queued", attempts: 0, held_by: null, claim_id: null, error: null, line: null, ...t } as TaskRow;
-  if (def?.onComputer) return takers(row).length > 0 ? "computer" : "wait";
+  if (def?.onComputer || def?.canRunOnServer?.(row) === false) return takers(row).length > 0 ? "computer" : "wait";
   if (serverKind() === "mac") return "server";
   return mayRunHere({
     reads: def?.reads !== false,
@@ -512,14 +517,137 @@ type Client = {
   post<T>(p: string, body: unknown, signal?: AbortSignal): Promise<T>;
 };
 
-/** An input's file where the task names it on this computer (`paths`), when it is there and, with its size given
- *  (`sizes`), still that size: a later render can take the path of the one the task is about. Else the server's copy. */
-export function localInput(input: unknown, name: string): string | undefined {
+export const MEDIA_EXT =
+  /\.(?:mp4|mov|m4v|mkv|webm|avi|mts|m2ts|mxf|r3d|braw|ts|mpg|mpeg|wmv|flv|3gp|mp3|wav|m4a|aac|flac|ogg|opus|aiff?|wma|png|jpe?g|webp|heic|heif|bmp|tiff?|gif|svg|prores|dng|exr|dpx|crm|ari)$/i;
+const DATA_MEDIA_DIRS = ["library/blobs", "review", "editor", "projects", "clips", "enhance"];
+const expandHome = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? path.join(homedir(), p.slice(2)) : p);
+
+function realOrResolved(dir: string): string {
+  const r = path.resolve(dir);
+  try {
+    return realpathSync(r);
+  } catch {
+    return r;
+  }
+}
+
+function actorStorageRoots(actor: string): string[] {
+  if (!actor) return [];
+  const roots: string[] = [];
+  try {
+    const raw = readFileSync(storageFilePath(env.dataDir, actor), "utf-8");
+    const folders = withMounts(
+      parseStorageFile(raw).folders,
+      listDevices((d) => d.owner === actor),
+    );
+    for (const f of folders) {
+      if (f.origin?.path) roots.push(expandHome(f.origin.path));
+      if (f.mountPath) roots.push(expandHome(f.mountPath));
+      for (const r of Object.values(f.reach ?? {})) {
+        if (r?.path) roots.push(expandHome(r.path));
+      }
+    }
+  } catch {
+    /* actor has no storage config on this host */
+  }
+  return roots;
+}
+
+function insideAnyRoot(resolved: string, real: string | undefined, roots: string[]): boolean {
+  for (const root of roots) {
+    if (!root || !path.isAbsolute(root)) continue;
+    const dirResolved = path.resolve(root);
+    if (dirResolved === path.parse(dirResolved).root) continue;
+    if (real !== undefined) {
+      const dirReal = realOrResolved(dirResolved);
+      if (dirReal === path.parse(dirReal).root) continue;
+      if (inside(real, dirReal)) return true;
+    } else if (inside(resolved, dirResolved)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isRegisteredLibraryPath(resolved: string, real: string | undefined, actor: string): boolean {
+  if (!actor) return false;
+  if (real !== undefined) {
+    try {
+      if (lstatSync(resolved).isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const ws = homeOf(actor);
+    const row = libraryDb()
+      .prepare(
+        `SELECT 1 FROM asset_versions v
+         JOIN assets a ON a.id = v.asset_id
+         JOIN libraries l ON l.id = a.library_id
+         WHERE l.workspace_id = ? AND (v.mac_path = ? OR v.source_path = ? OR (? IS NOT NULL AND (v.mac_path = ? OR v.source_path = ?)))
+         LIMIT 1`,
+      )
+      .get(ws, resolved, resolved, real ?? null, real ?? null, real ?? null);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates that a caller-supplied local path is an authorized media file owned by `actor` (either registered in the
+ * actor's Media Library or strictly inside one of the actor's configured storage folders). Resolves symlinks when the
+ * file exists locally to block traversal and symlink-swap escapes.
+ */
+export function authorizedLocalPath(rawPath: string, actor: string, opts?: { requireExists?: boolean }): string | undefined {
+  if (typeof rawPath !== "string" || !rawPath || rawPath.includes("\0") || !path.isAbsolute(rawPath)) return undefined;
+  const resolved = path.resolve(rawPath);
+  let real: string | undefined;
+  try {
+    real = realpathSync(resolved);
+  } catch {
+    if (opts?.requireExists) return undefined;
+  }
+  if (real !== undefined) {
+    try {
+      if (!statSync(real).isFile()) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const target = real ?? resolved;
+  if (!MEDIA_EXT.test(target)) return undefined;
+  if (isRegisteredLibraryPath(resolved, real, actor)) return target;
+  if (insideAnyRoot(resolved, real, actorStorageRoots(actor))) return target;
+  return undefined;
+}
+
+/** An input's file where the task names it on this computer (`paths`), when it is there, authorized as a media file,
+ *  and with its size given (`sizes`), still that size: a later render can take the path of the one the task is about.
+ *  Else the server's copy. */
+export function localInput(input: unknown, name: string, actor?: string): string | undefined {
   const i = (input ?? {}) as { paths?: Record<string, unknown>; sizes?: Record<string, unknown> };
   const here = i.paths?.[name];
   const size = i.sizes?.[name];
-  if (typeof here !== "string" || !existsSync(here)) return undefined;
-  return typeof size !== "number" || statSync(here).size === size ? here : undefined;
+  if (typeof here !== "string" || !here || here.includes("\0") || !path.isAbsolute(here)) return undefined;
+  const resolved = path.resolve(here);
+  let real: string;
+  let st: ReturnType<typeof statSync>;
+  try {
+    real = realpathSync(resolved);
+    st = statSync(real);
+  } catch {
+    return undefined;
+  }
+  if (!st.isFile() || !MEDIA_EXT.test(real)) return undefined;
+  if (typeof size === "number" && st.size !== size) return undefined;
+  const dataMediaRoots = DATA_MEDIA_DIRS.map((sub) => path.join(env.dataDir, sub));
+  const diskRoots = machineDisks().map((d) => d.path);
+  const allowed = actor
+    ? authorizedLocalPath(here, actor, { requireExists: true }) !== undefined || insideAnyRoot(resolved, real, [...dataMediaRoots, ...diskRoots])
+    : insideAnyRoot(resolved, real, [tmpdir(), ...dataMediaRoots, ...diskRoots]);
+  return allowed ? here : undefined;
 }
 
 /** Runs a claimed task on this computer: inputs read where they are or downloaded, made files sent, then done. */
@@ -560,7 +688,7 @@ export async function runTaskJob(p: TaskPackage, c: Client, o: Pick<WorkerOption
         line = l;
       },
       file: async (name) => {
-        const here = localInput(p.input, name);
+        const here = localInput(p.input, name, p.task.actor);
         if (here) return here;
         const res = await raw(`${base}/file?name=${encodeURIComponent(name)}`, { signal: ac.signal });
         if (!res.ok || !res.body) throw new Error(`Could not get the ${name} from the server (${res.status})`);

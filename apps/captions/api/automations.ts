@@ -7,6 +7,7 @@ import { aiOfTurn, chatBusy, chatOfTurn, hasTools, isAdminHere, routeOf, runInCh
 import { announceSoon } from "./lib/announce-soon";
 import { deviceName, isOnline } from "./lib/devices";
 import { env } from "./lib/env";
+import { checkWork } from "./lib/work-checks";
 import { MODEL_RE, type Route } from "./lib/providers";
 import { notifyWorkshopOwner } from "./review";
 import { listUsers, USERNAME_RE } from "./users";
@@ -45,7 +46,7 @@ const running = new Set<string>();
 /** Each running task's Stop (POST /:id/stop, and Delete): aborting it ends its chat turn. */
 const stops = new Map<string, AbortController>();
 // "Run it now"'s card runs while the task does (assistant.ts sweepWork): its answer is in the task's own chat
-void import("./assistant").then(({ checkWork }) => checkWork("automation", (id) => (running.has(id.slice("automation:".length)) ? null : { status: "done", detail: "Ran: the answer is in its chat" })));
+checkWork("automation", (id) => (running.has(id.slice("automation:".length)) ? null : { status: "done", detail: "Ran: the answer is in its chat" }));
 
 /* ---- the store: sync read, sync write, so a read-modify-write can't interleave with another in this process ---- */
 

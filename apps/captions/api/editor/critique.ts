@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
@@ -319,7 +319,7 @@ function talkingCut(tl: Timeline, words: Record<string, { w: string; s: number; 
 }
 
 /** Video file to inspect: rendered preview if present, else for on-demand critique the already-filed Review video. */
-function critiqueVideoFile(editId: string, variant: string, critiqueOnly?: boolean): string | null {
+export function critiqueVideoFile(editId: string, variant: string, critiqueOnly?: boolean): string | null {
   const prev = previewFile(editId, variant);
   if (existsSync(prev)) return prev;
   if (critiqueOnly) {
@@ -388,12 +388,18 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     await fileInReview(edit, variant, d.timeline, saidOf(kept), job.actor);
     enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "file", job.actor, true, "edit_jobs");
   };
-  // on-demand critique: save verdict on the draft (clearing critiqueOnly) without filing a duplicate Review version
+  // on-demand critique: save verdict on the draft (clearing critiqueOnly, preserving due if present) without filing a duplicate Review version
   const finish = critiqueOnly
     ? async (c: Critique | undefined, skipped?: string) => {
         const { unchecked: _u, ...base } = looked;
-        const kept: DraftFile = { ...base, ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
+        const kept: DraftFile = { ...base, ...(due ? { due } : {}), ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
         await markDraft(edit.id, variant, kept);
+        const prev = previewFile(edit.id, variant);
+        const rev = readStep(edit.id, "review")?.[variant];
+        const filed = rev ? sourcePath(rev.assetId, rev.n) : null;
+        if (filed && existsSync(filed) && path.resolve(filed) !== path.resolve(prev)) {
+          rmSync(prev, { force: true });
+        }
       }
     : file;
   // Why a look or a fix can't be made, in the person's words, or null while it is to be tried again. A rendered cut

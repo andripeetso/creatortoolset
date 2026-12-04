@@ -194,22 +194,51 @@ function refusals(tl: Timeline, items: TimelineItem[], edits: ItemEdit[]): strin
       continue;
     }
     const it = items.find((i) => i.key === e.key);
-    if (!it) why.push(`${e.label} is not on this version's timeline`);
-    else if (!(TRACKS as readonly string[]).includes(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || e.track === "V1" || e.track === "A1")))
-      why.push(`${e.label}: this editor has no layer ${e.track ?? it.track}`);
-    else if (e.zoom !== undefined && (it.track !== "V1" || pieceOf(e)?.window)) why.push(`${e.label}: a reframe can't be made into a version here`);
-    // the draft's render plays no speed (preview.ts rendersOf): said, never dropped
-    else if (e.speed) why.push(`${e.label}: a speed change can't be made into a version here; change its speed in the editor`);
-    else if (e.grade) why.push(`${e.label}: a colour change can't be made into a version here`);
-    else if (e.take) {
-      const w = pieceOf(e)?.window ? `${e.label}: a reframed shot can't get a new take here` : takeWhy(tl, items, edits, e);
-      if (w) why.push(w);
+    if (!it) {
+      why.push(`${e.label} is not on this version's timeline`);
+      continue;
     }
-    else if (e.crop && !pieceOf(e)?.window) why.push(`${e.label} is not reframed`);
-    else if (e.crop && "speaker" in e.crop && !pieceOf(e)!.window!.follow[e.crop.speaker])
-      why.push(`${e.label}: ${e.crop.speaker ? `Speaker ${e.crop.speaker}` : "who talks"} can't be followed in this shot`);
-    else if (it.track === "A1" && (e.move || (e.head ?? 0) > 0 || (e.tail ?? 0) > 0)) why.push(`${e.label}: a voice stays with its picture, it can only be cut or removed`);
-    else if (!e.remove && it.len + (e.head ?? 0) + (e.tail ?? 0) < 1) why.push(`${e.label} is trimmed to nothing: remove it`);
+    if (!(TRACKS as readonly string[]).includes(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || e.track === "V1" || e.track === "A1"))) {
+      why.push(`${e.label}: this editor has no layer ${e.track ?? it.track}`);
+      continue;
+    }
+    if (e.zoom !== undefined && (it.track !== "V1" || pieceOf(e)?.window)) {
+      why.push(`${e.label}: a reframe can't be made into a version here`);
+      continue;
+    }
+    // the draft's render plays no speed (preview.ts rendersOf): said, never dropped
+    if (e.speed) {
+      why.push(`${e.label}: a speed change can't be made into a version here; change its speed in the editor`);
+      continue;
+    }
+    if (e.grade) {
+      why.push(`${e.label}: a colour change can't be made into a version here`);
+      continue;
+    }
+    if (e.take) {
+      const w = pieceOf(e)?.window ? `${e.label}: a reframed shot can't get a new take here` : takeWhy(tl, items, edits, e);
+      if (w) {
+        why.push(w);
+        continue;
+      }
+    }
+    if (e.crop) {
+      if (!pieceOf(e)?.window) {
+        why.push(`${e.label} is not reframed`);
+        continue;
+      }
+      if ("speaker" in e.crop && !pieceOf(e)!.window!.follow[e.crop.speaker]) {
+        why.push(`${e.label}: ${e.crop.speaker ? `Speaker ${e.crop.speaker}` : "who talks"} can't be followed in this shot`);
+        continue;
+      }
+    }
+    if (it.track === "A1" && (e.move || (e.head ?? 0) > 0 || (e.tail ?? 0) > 0)) {
+      why.push(`${e.label}: a voice stays with its picture, it can only be cut or removed`);
+      continue;
+    }
+    if (!e.remove && it.len + (e.head ?? 0) + (e.tail ?? 0) < 1) {
+      why.push(`${e.label} is trimmed to nothing: remove it`);
+    }
   }
   return why;
 }

@@ -7,6 +7,7 @@ import { enqueueJob } from "../../library/jobs";
 import { addPicture, findAnimation } from "../animation-styles";
 import { rulesAt } from "../broll";
 import { previewSize } from "../preview";
+import { markPasses, passesDone } from "../passes";
 import { animationOf, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, seesEdit, viewOf } from "../store";
 import { anchorOf, cardWindow, placeAt } from "./place";
 import { CARD_TEXT_MAX, cardFile, clearCards, MAX_CARD_SECONDS, MAX_CARDS, notesKeyOf, readCards, saveCards, type PlannedCard } from "./state";
@@ -184,6 +185,11 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       cards: [...keep, ...fresh],
       kept: keep.map((x) => x.id),
       drawn: keep.map((x) => x.id),
+      ...(same?.placed
+        ? { placed: same.placed.filter((cid) => keep.some((x) => x.id === cid)) }
+        : same?.done
+          ? { placed: keep.map((x) => x.id) }
+          : {}),
       liked: same?.liked ?? [],
       notes: e.feedback?.length ?? 0,
       notesKey: notesKeyOf(e.feedback),
@@ -208,6 +214,9 @@ cardsApp.post("/:id/cards/:variant/again", async (c) => {
     const vid = `${id}:${variant}`;
     if (busy(id, variant)) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    }
+    if (e.style?.passes && !passesDone(id, variant).includes("cards")) {
+      await markPasses(id, { [variant]: "cards" });
     }
     withdraw(db, vid);
     await clearCards(id, variant);

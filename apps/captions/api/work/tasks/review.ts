@@ -5,7 +5,7 @@ import path from "node:path";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 import { serverKind } from "../../lib/env";
 import { ffmpegSlot } from "../../library/media/run";
-import { keep, taskKind } from "../tasks";
+import { authorizedLocalPath, keep, taskKind } from "../tasks";
 
 /**
  * Review frames (local-first P3c): the frame a comment is on, its drawing painted in, and the JPEG an AI reads of a
@@ -184,13 +184,17 @@ async function refLook(file: string, kind: "image" | "video", signal?: AbortSign
 }
 
 taskKind<FrameInput, null>(REVIEW_FRAME, {
-  serve: (t, name) => (name === "src" ? (t.input as FrameInput).src || undefined : undefined),
+  serve: (t, name) => {
+    if (name !== "src") return undefined;
+    const inp = t.input as FrameInput;
+    if (inp.src) return inp.src;
+    if (serverKind() === "mac" && inp.paths?.src) return authorizedLocalPath(inp.paths.src, t.actor, { requireExists: true });
+    return undefined;
+  },
+  canRunOnServer: (t) => Boolean(t.input.src) || serverKind() === "mac",
   can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
   async run(input, ctx) {
-    const src =
-      ctx.where === "server" && !input.src && serverKind() === "mac" && input.paths?.src && existsSync(input.paths.src)
-        ? input.paths.src
-        : await ctx.file("src");
+    const src = await ctx.file("src");
     const jpeg = input.look
       ? await refLook(src, input.look, ctx.signal)
       : await frameJpeg(src, input.at ?? 0, input.width ?? 540, input.strokes, { still: input.still, signal: ctx.signal });

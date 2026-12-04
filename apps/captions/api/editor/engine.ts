@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { libraryDb } from "../library/db";
 import { MAX_ATTEMPTS, type JobRow, type JobTable } from "../library/jobs";
-import { CARDS_DRAW_KIND, LOOKAWAY_KIND, RESOLVE_KIND } from "../../contracts/devices";
+import { deviceKindSpecs, registerDeviceKinds as registerDeviceKindSpecs, usesFootage } from "./device-kinds";
 import { announce } from "../lib/sync";
 import { analyzeStep, energyFile, pairsLeft } from "./analyze";
 import { brollStep } from "./broll";
@@ -54,16 +54,22 @@ export interface EditKind {
 export type Place = "server" | "computer";
 
 /** Probe of a library version, or null. */
-const probeOf = (id: string): { vcodec?: string } | null => {
+function probeOf(id: string): { vcodec?: string } | null {
   const r = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?").get(id) as { probe: string | null } | undefined;
   return r?.probe ? (JSON.parse(r.probe) as { vcodec?: string }) : null;
-};
+}
 /** A source whose loudness (and, with a picture, eye line) analyze has not measured yet. */
-const unmeasured = (id: string, eyes: boolean) => !existsSync(energyFile(id)) || (eyes && !!probeOf(id)?.vcodec && !existsSync(eyelineFile(id)));
-const computerIf = (yes: boolean): Place => (yes ? "computer" : "server");
+function unmeasured(id: string, eyes: boolean): boolean {
+  return !existsSync(energyFile(id)) || (eyes && !!probeOf(id)?.vcodec && !existsSync(eyelineFile(id)));
+}
+function computerIf(yes: boolean): Place {
+  return yes ? "computer" : "server";
+}
 
 /** analyze reads the footage only for an edit cut around speech, and only for a source not measured or paired yet (analyze.ts). */
-const analyzePlace = (edit: EditMeta): Place => computerIf(!edit.plan && !allBroll(edit) && (edit.sources.some((id) => unmeasured(id, true)) || pairsLeft(edit).length > 0));
+function analyzePlace(edit: EditMeta): Place {
+  return computerIf(!edit.plan && !allBroll(edit) && (edit.sources.some((id) => unmeasured(id, true)) || pairsLeft(edit).length > 0));
+}
 
 /**
  * One version's draft: a planned one with a generated shot, one cut around speech from a source not measured yet, or a
@@ -85,45 +91,45 @@ function draftPlace(edit: EditMeta, variant: string): Place {
   }));
 }
 
-const KINDS: Record<string, EditKind> = {
-  analyze: { source: "core", next: ["script"], run: analyzeStep, place: analyzePlace },
-  // a planned edit's script indexes its footage, looks at sheets and the song's beats (plan.ts)
-  script: { source: "core", next: ["draft"], run: scriptStep, place: (e) => computerIf(isPlanned(e, readStep(e.id, "analysis")?.sentences ?? [])) },
-  draft: { source: "core", next: ["broll"], run: draftStep, place: draftPlace },
-  // B-roll picks clips by what the library knows of them (probe, descriptions): it reads no video or sound
-  broll: { source: "core", next: ["post"], run: brollStep, place: () => "server" },
-  // the cards of an edit whose style names an animation style: queued after its B-roll by nextFor, and for no other edit
-  // it tiles the cards a computer drew (cards-draw) into one sheet: pictures, no footage or sound
-  cards: { source: "core", next: ["post"], run: cardsStep, place: () => "server" },
-  // the post-processing steps the edit uses (plug-ins, Settings → AI Editor); with none it only clears its notes
-  // with plug-in steps it rewrites the originals, on the computer that has them
-  post: { source: "core", next: ["preview"], run: postStep, place: (e) => computerIf(!!e.steps?.length) },
-  // queued after post only for an edit that has something for it (nextFor, voice-mix.ts soundDue): a cut around speech's
-  // music bed and sound effects, and its voice through the enhancer the person picked. The enhancing is the Audio
-  // Enhancer's own session (its own task and engines); the parts for Review are sound only
-  sound: { source: "core", next: ["preview"], run: soundStep, place: () => "server" },
-  preview: { source: "core", next: ["file"], run: previewStep, place: () => "computer" },
-  // the look at a planned cut the AI made, after its preview (nextFor): it files the cut itself, failing shots named on it
-  // a missing preview file stays on the server so it queues preview again at once, even with an older Mac app online
-  critique: { source: "core", next: [], run: critiqueStep, place: (e, v) => computerIf(!!v && existsSync(previewFile(e.id, v))) },
-  // a cut revised from its Review comments: an AI reads them, timeline edits are cut in (no decoding); it queues post itself
-  revise: { source: "core", next: [], run: reviseStep, place: () => "server" },
-  // marks the cut's library version as made from its sources: rows only, no decoding
-  file: { source: "core", next: [], run: fileStep, place: () => "server" },
-  // the Resolve bridge (Mac app): handed out only with a Resolve pack installed (api/devices.ts)
-  [RESOLVE_KIND]: { source: "device", next: [] },
-  // a Mac draws an edit's cards in its sandbox (cards/step.ts asks, cards/device.ts answers)
-  [CARDS_DRAW_KIND]: { source: "device", next: [], footage: false },
-  // a Mac finds where the eyes leave the lens in a version's camera takes (broll.ts asks and waits, lookaway.ts answers)
-  [LOOKAWAY_KIND]: { source: "device", next: [] },
-};
+export { usesFootage };
 
-/** A device kind that reads the edit's footage: it goes only to a computer that can get at the files (api/editor/reach.ts). */
-export const usesFootage = (kind: string): boolean => KINDS[kind]?.source === "device" && KINDS[kind]!.footage !== false;
+function coreKindsMap(): Record<string, EditKind> {
+  // Stored on the hoisted function rather than a module let/const so a circular caller can never hit TDZ.
+  return ((coreKindsMap as { map?: Record<string, EditKind> }).map ??= {
+    analyze: { source: "core", next: ["script"], run: analyzeStep, place: analyzePlace },
+    // a planned edit's script indexes its footage, looks at sheets and the song's beats (plan.ts)
+    script: { source: "core", next: ["draft"], run: scriptStep, place: (e) => computerIf(isPlanned(e, readStep(e.id, "analysis")?.sentences ?? [])) },
+    draft: { source: "core", next: ["broll"], run: draftStep, place: draftPlace },
+    // B-roll picks clips by what the library knows of them (probe, descriptions): it reads no video or sound
+    broll: { source: "core", next: ["post"], run: brollStep, place: () => "server" },
+    // the cards of an edit whose style names an animation style: queued after its B-roll by nextFor, and for no other edit
+    // it tiles the cards a computer drew (cards-draw) into one sheet: pictures, no footage or sound
+    cards: { source: "core", next: ["post"], run: cardsStep, place: () => "server" },
+    // the post-processing steps the edit uses (plug-ins, Settings → AI Editor); with none it only clears its notes
+    // with plug-in steps it rewrites the originals, on the computer that has them
+    post: { source: "core", next: ["preview"], run: postStep, place: (e) => computerIf(!!e.steps?.length) },
+    // queued after post only for an edit that has something for it (nextFor, voice-mix.ts soundDue): a cut around speech's
+    // music bed and sound effects, and its voice through the enhancer the person picked. The enhancing is the Audio
+    // Enhancer's own session (its own task and engines); the parts for Review are sound only
+    sound: { source: "core", next: ["preview"], run: soundStep, place: () => "server" },
+    preview: { source: "core", next: ["file"], run: previewStep, place: () => "computer" },
+    // the look at a planned cut the AI made, after its preview (nextFor): it files the cut itself, failing shots named on it
+    // a missing preview file stays on the server so it queues preview again at once, even with an older Mac app online
+    critique: { source: "core", next: [], run: critiqueStep, place: (e, v) => computerIf(!!v && existsSync(previewFile(e.id, v))) },
+    // a cut revised from its Review comments: an AI reads them, timeline edits are cut in (no decoding); it queues post itself
+    revise: { source: "core", next: [], run: reviseStep, place: () => "server" },
+    // marks the cut's library version as made from its sources: rows only, no decoding
+    file: { source: "core", next: [], run: fileStep, place: () => "server" },
+  });
+}
+
+function kinds(): Record<string, EditKind> {
+  return { ...deviceKindSpecs(), ...coreKindsMap() };
+}
 
 /** Where a queued core step goes: "computer" when it reads video or sound (KINDS place). A gone edit: the server, which fails it. */
 export function placeOf(job: Pick<JobRow, "kind" | "version_id">): Place {
-  const k = KINDS[job.kind];
+  const k = coreKindsMap()[job.kind];
   if (k?.source !== "core" || !k.place) return "server";
   const vid = job.version_id ?? "";
   const cut = vid.indexOf(":");
@@ -132,23 +138,23 @@ export function placeOf(job: Pick<JobRow, "kind" | "version_id">): Place {
 }
 
 /** The kinds the server runs (a computer may run them too, through the work package: api/work/routes.ts). */
-export const coreKinds = (): string[] => Object.keys(KINDS).filter((k) => KINDS[k]!.source === "core");
+export const coreKinds = (): string[] => Object.keys(coreKindsMap());
 
 /** Registers kinds that a device runs. Called once per kind (at boot, or by tests). */
-export function registerDeviceKinds(kinds: string[]): void {
-  for (const k of kinds) if (!KINDS[k]) KINDS[k] = { source: "device", next: [] };
+export function registerDeviceKinds(kindsList: string[]): void {
+  registerDeviceKindSpecs(kindsList, new Set(Object.keys(coreKindsMap())));
 }
 
 /** Handler per core kind. The worker's STEPS is this object, so a test can swap one kind's handler. */
 export function coreSteps(): Record<string, StepRun> {
   const out: Record<string, StepRun> = {};
-  for (const [k, v] of Object.entries(KINDS)) if (v.source === "core" && v.run) out[k] = v.run;
+  for (const [k, v] of Object.entries(coreKindsMap())) if (v.source === "core" && v.run) out[k] = v.run;
   return out;
 }
 
 /** What each kind queues next, for the worker. */
 export function nextKinds(): Record<string, string[]> {
-  return Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [k, v.next]));
+  return Object.fromEntries(Object.entries(kinds()).map(([k, v]) => [k, v.next]));
 }
 
 /**
@@ -173,14 +179,15 @@ export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" |
     ? ["post"]
     : kind === "broll" && animationOf(edit) && !edit.moments ? ["cards"] : (next[kind] ?? []);
 
-const deviceKinds = (): string[] => Object.keys(KINDS).filter((k) => KINDS[k]!.source === "device");
+const deviceKinds = (): string[] => Object.keys(kinds()).filter((k) => kinds()[k]!.source === "device");
 
 /**
  * The kinds one device may claim: the ones it declares that are registered as device kinds. A core kind named by a
  * device is ignored, so a device cannot take server work.
  */
 export function claimableBy(declared: string[]): string[] {
-  return declared.filter((k) => KINDS[k]?.source === "device");
+  const all = kinds();
+  return declared.filter((k) => all[k]?.source === "device");
 }
 
 /**

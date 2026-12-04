@@ -1097,7 +1097,11 @@ describe.skipIf(rootReplaced)("4. Work Cards, Teammate Actor, Branched Chats & D
   });
 
   it("in-app chat edit (directorPending: true) fires Director's pass via ended.ts AFTER file completes, marks asked internal: true, and clears directorPending via serial()", async () => {
+    // Plain session-cookie POST /api/editor must NOT arm directorPending (C-F5)
     const id = await createEditWithDraft("ana", { name: "In-App Director Edit", directorPending: true });
+    expect(readEdit(id)?.directorPending).toBeUndefined();
+    // Arm directorPending as interactive in-app editor_create does
+    await saveEdit({ ...readEdit(id)!, directorPending: true });
     const edit = readEdit(id)!;
     expect(edit.directorPending).toBe(true);
     expect(directorDue(edit)).toBe(true);
@@ -1144,7 +1148,8 @@ describe.skipIf(rootReplaced)("4. Work Cards, Teammate Actor, Branched Chats & D
     expect(askedMsg).toMatchObject({ woke: true, internal: true });
 
     // 4) Concurrent directorPass() calls on a fresh edit serialize cleanly via serial() (only 1 turn starts)
-    const id2 = await createEditWithDraft("ana", { name: "Concurrent Director", directorPending: true });
+    const id2 = await createEditWithDraft("ana", { name: "Concurrent Director" });
+    await saveEdit({ ...readEdit(id2)!, directorPending: true });
     const e2 = readEdit(id2)!;
     newEditChat("ana", id2, e2.name, e2.projectId);
     await Promise.all([directorPass(e2, "v1"), directorPass(e2, "v2")]);

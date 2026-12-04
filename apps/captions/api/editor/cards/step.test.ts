@@ -332,7 +332,7 @@ describe.skipIf(rootReplaced)("the card step", () => {
       { src: "card-c1", in: 0, len: 72, rec: 138 },
       { src: "card-c2", in: 0, len: 36, rec: 234 },
     ]);
-    expect(tl.sources["card-c1"]).toEqual({ versionId: "card-c1", name: "Card 1", fps: 30, tc: 0, dur: 72, w: 360, h: 640, file: "cards/v1/c1.mp4" });
+    expect(tl.sources["card-c1"]).toEqual({ versionId: "card-c1", name: "Card 1", fps: 30, tc: 0, dur: 72, w: 360, h: 640, file: "cards/v1/c1.mp4", sound: false });
     expect(tl.tracks.V1.items).toEqual(timeline().tracks.V1.items); // his own track is not touched
     expect(readCards(id, "v1")).toMatchObject({ calls: 3, draws: 1, drawn: ["c1", "c2"], done: true });
     expect((await view(id)).cards).toEqual({ v1: { cards: [{ id: "c1", text: "Tuck your chin", liked: false }, { id: "c2", text: "Push both hands", liked: false }] } });

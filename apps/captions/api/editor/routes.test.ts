@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ const { createUser, findUser, newApiKey, setOff } = await import("../users");
 const app = (await import("../boot")).default;
 // A loaded plug-in that replaces /api/editor answers the root itself, so these tests (which drive the built-in root) run only without one.
 const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor");
+const { storageFilePath } = await import("../lib/storage");
 const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { NeedsKey } = await import("../library/transcribe");
@@ -748,6 +749,15 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
       JSON.stringify({ duration: 10, width: 1920, height: 1080, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" }),
     );
     const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Instant local edit" }));
+    const sf = storageFilePath(dir, "maker");
+    mkdirSync(path.dirname(sf), { recursive: true });
+    writeFileSync(
+      sf,
+      JSON.stringify({
+        schemaVersion: 3,
+        folders: [{ id: "f-desktop", role: "footage", workspace: "*", origin: { device: "mac-1", path: "/Users/maker/Desktop" } }],
+      }),
+    );
 
     const localTimeline = {
       timeline: { name: "Instant local edit v1", fps: 30, width: 1920, height: 1080 },
@@ -841,6 +851,13 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const strippedSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: fileSmuggle });
     expect(strippedSave.status).toBe(200);
     expect(readDraft(id, "v1")!.timeline.sources.local_abc?.file).toBeUndefined();
+
+    // Unauthorized localPath outside configured storage folders is stripped (B-F1)
+    const pathSmuggle = structuredClone(localTimeline);
+    pathSmuggle.sources.local_still = { ...pathSmuggle.sources.local_still, localPath: "/etc/passwd" } as typeof pathSmuggle.sources.local_still & { localPath: string };
+    const strippedPathSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: pathSmuggle });
+    expect(strippedPathSave.status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.sources.local_still?.localPath).toBeUndefined();
 
     // 4. Relink local clips to real library versions (including a still image asset) -> saves, queues post, unblocks export
     db.exec(`

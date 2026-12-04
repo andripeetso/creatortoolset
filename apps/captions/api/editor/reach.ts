@@ -13,7 +13,7 @@ import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
 import type { ProbeSummary } from "../library/media/probe";
 import { heldBy, type JobRow } from "../library/jobs";
-import { usesFootage } from "./engine";
+import { usesFootage } from "./device-kinds";
 import { readDraft, readEdit } from "./store";
 import { serverOpen, workWaitLine } from "../work/place";
 import { downloadsAllowFor } from "../work/offline";

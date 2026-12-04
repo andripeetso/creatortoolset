@@ -960,6 +960,9 @@ async function cleanRefs(assetId: string, n: number, raw: unknown): Promise<Ref[
 const cleanText = (raw: unknown, max: number) =>
   typeof raw === "string" ? raw.replace(/\r\n/g, "\n").trim().slice(0, max) : "";
 
+const cleanLine = (raw: unknown, max: number) =>
+  typeof raw === "string" ? raw.replace(/[\r\n]+/g, " ").trim().slice(0, max) : "";
+
 /** A timeline item a comment points at (track V1..A3, record frame, length in frames). */
 type Anchor = { track: string; rec: number; len: number; label: string };
 
@@ -969,7 +972,7 @@ function cleanAnchor(v: unknown): Anchor | undefined {
   const rec = Number(a.rec);
   const len = Number(a.len);
   if (!Number.isInteger(rec) || rec < 0 || !Number.isInteger(len) || len <= 0) return undefined;
-  return { track: a.track, rec, len, label: cleanText(a.label, 120) || a.track };
+  return { track: a.track, rec, len, label: cleanLine(a.label, 120) || a.track };
 }
 
 const cleanTime = (raw: unknown, duration: number) => {
@@ -2652,7 +2655,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if ((await readdir(dir)).filter((f) => f.endsWith(".json")).length >= REFS_PER_VERSION) {
       return c.json({ error: "This version has too many references" }, 400);
     }
-    const ref: Ref = { id: randomUUID(), name: cleanText(c.req.query("name"), 120) || "reference", mime, bytes: 0, kind };
+    const ref: Ref = { id: randomUUID(), name: cleanLine(c.req.query("name"), 120) || "reference", mime, bytes: 0, kind };
     const file = path.join(dir, ref.id);
     try {
       await writeBody(c, file);
@@ -2700,7 +2703,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const refs = parentId ? [] : await cleanRefs(v.meta.id, version.n, body?.refs);
     // plug-in data rides only on a top-level comment (a reply keeps none of it), so it doesn't count as a reply's text
     if (!text && !drawing && !refs.length && !(plugins && !parentId)) return c.json({ error: "Write a comment first" }, 400);
-    const author = v.user ?? cleanText(body?.author, 60);
+    const author = v.user ?? cleanLine(body?.author, 60);
     if (!author) return c.json({ error: "Add your name first" }, 400);
     if (!v.user && (!v.guestKey || v.guestKey.length < 16)) {
       return c.json({ error: "Missing reviewer key" }, 400);
@@ -2809,7 +2812,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if (!v) return c.json({ error: "Not found" }, 404);
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     const status = APPROVALS.find((a) => a === body?.status);
-    const by = v.user ?? cleanText(body?.author, 60);
+    const by = v.user ?? cleanLine(body?.author, 60);
     if (!status || (!v.manage && !REVIEWER_APPROVALS.includes(status)) || !by) {
       return c.json({ error: "Invalid status" }, 400);
     }

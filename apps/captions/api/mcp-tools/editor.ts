@@ -69,7 +69,7 @@ export function cutEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
     // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB)
     if (x.add != null) given.add = x.add;
     if (x.take != null) given.take = x.take;
-    if (x.gain != null && x.gain !== 0) given.gain = x.gain;
+    if (x.gain != null && (x.add == null || x.gain !== 0)) given.gain = x.gain;
     const kept = cleanEdits([{ ...given, key, label }])[0] as (ItemEdit & Args) | undefined;
     const lost = Object.keys(given).filter((k) => JSON.stringify(given[k]) !== JSON.stringify(kept?.[k]));
     if (!kept || lost.length) throw new ToolError(`${label || "An edit"}: ${lost.length ? `${lost.map((k) => (k === "copyOf" ? "copy_of" : k)).join(", ")} can't be used on this clip as written` : "this edit changes nothing, or its key is not a clip's"}. Read the timeline (leave edits out) for the keys and how each kind of clip is edited.`);

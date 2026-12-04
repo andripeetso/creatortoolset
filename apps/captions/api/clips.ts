@@ -26,6 +26,7 @@ import type { Selection } from "../contracts/providers";
 import { deviceStatus, deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import { env } from "./lib/env";
+import { checkWork } from "./lib/work-checks";
 import { FILE_HEADERS, sendFile, servedType } from "./lib/send-file";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { videoLanguages } from "./lib/video-languages";
@@ -43,7 +44,6 @@ import {
   plainWords,
 } from "./lib/clip-cleanup";
 import { announceSoon } from "./lib/announce-soon";
-import { workEnded } from "./assistant";
 import { capChapters, chapterCountRange, timedTranscript } from "./lib/timed-transcript";
 import { canSee, findUser, LOCAL_USER, type SessionUser } from "./users";
 import { okId } from "./lib/ids";
@@ -189,7 +189,7 @@ const writeQ = new Map<string, Promise<unknown>>();
 const generating = new Map<string, Set<BlockKind>>();
 
 // a note's card runs while it is made (assistant.ts sweepWork); one a restart cut off is picked up first, as before a page read
-void import("./assistant").then(({ checkWork }) => checkWork("notes", async (id) => {
+checkWork("notes", async (id) => {
   await resumeStoppedClips();
   const noteId = id.slice("notes:".length);
   const meta = active.has(noteId) ? null : await readMeta(noteId);
@@ -197,7 +197,7 @@ void import("./assistant").then(({ checkWork }) => checkWork("notes", async (id)
   if (!meta) return { status: "stopped", detail: "Deleted" };
   if (meta.status === "ready") return { status: "done", detail: "Ready" };
   return meta.status === "error" ? { status: "failed", detail: (meta.error ?? "").trim().split("\n").at(-1)!.slice(0, 160) } : { status: "stopped", detail: "Stopped" };
-}));
+});
 
 /** This account's notes being made and sections being written, for Home (api/activity.ts); with `keep`, one workspace's. */
 export async function notesWork(username: string, keep?: ((own?: string) => boolean) | null) {
@@ -850,6 +850,8 @@ async function noteEnded(meta: Meta): Promise<void> {
   if (meta.status !== "processing" && meta.owner) {
     // an encoder's own words can run to pages: the chat gets their last line, the note's page keeps all of them
     const why = (meta.error ?? "").trim().split("\n").at(-1)!.slice(0, 160);
+    // loaded here, not at the top: assistant.ts reaches this file through assistant-files.ts
+    const { workEnded } = await import("./assistant");
     workEnded(
       meta.owner,
       `notes:${meta.id}`,

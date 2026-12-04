@@ -1036,7 +1036,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       if (gate) return { [ACTION_NEEDED]: gate };
       const sources = Array.isArray(a.sources) ? a.sources.map(String) : [];
       if (!sources.length) throw new ToolError("Give sources: the footage's version_id (media_search or media_import_folder).");
-      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "versions", "languages", "moments", "plan", "song"]), ...(turn ? { directorPending: true } : {}) };
+      const body: Args = { sources, ...pick(a, ["name", "brief", "script", "versions", "languages", "moments", "plan", "song"]), ...(turn && !unattended(user.username, turn) ? { directorPending: true } : {}) };
       if (a.target_s != null) body.targetS = a.target_s;
       if (a.broll_folder) body.brollCollectionId = a.broll_folder;
       // the style by its id or name, as editor_style_use takes it

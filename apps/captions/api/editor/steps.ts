@@ -76,6 +76,18 @@ export function stepsView(user: string): StepsView {
   const mine = canAdd ? folderPluginRows().filter((r) => r.id && r.folder) : [];
   const folderOf = (id: string) => mine.find((r) => r.id === id)?.folder;
   for (const r of rows) r.folder = folderOf(r.pluginId!);
+  for (const s of availableSteps(user)) {
+    if (!s.onComputer || rows.some((r) => r.id === s.id)) continue;
+    rows.push({
+      id: s.id,
+      title: s.title,
+      about: "",
+      state: "on",
+      onComputer: true,
+      use: saved[s.id]?.use === true,
+      values: { ...(saved[s.id]?.values ?? {}) },
+    } as StepRow);
+  }
   if (canAdd) {
     const running = new Set(plugins.map((p) => p.id));
     for (const b of bundledPlugins()) {
@@ -96,12 +108,20 @@ export function stepsView(user: string): StepsView {
   return { steps: rows, canAdd };
 }
 
-/** The steps a new edit of this account uses: loaded, in use, with their values (lowest order first); none from a plug-in in `off` (off in the edit's workspace). */
+/** The steps a new edit of this account uses: loaded or on a paired computer, in use, with their values (lowest order first); none from a plug-in in `off` (off in the edit's workspace). */
 export function chosenSteps(user: string, off: ReadonlyArray<string> = []): EditStepChoice[] {
   const saved = readSaved(user);
-  return pluginEditorSteps()
+  const local = pluginEditorSteps();
+  const localIds = new Set(local.map((s) => s.id));
+  const chosen: EditStepChoice[] = local
     .filter((s) => (saved[s.id]?.use ?? true) && !off.includes(s.pluginId))
     .map((s) => ({ id: s.id, values: valuesOf(s, saved[s.id]?.values) }));
+  for (const s of availableSteps(user)) {
+    if (!s.onComputer || localIds.has(s.id) || off.includes(s.id)) continue;
+    if (saved[s.id]?.use !== true) continue;
+    chosen.push({ id: s.id, values: { ...(saved[s.id]?.values ?? {}) } });
+  }
+  return chosen;
 }
 
 const MAX_STEPS = 20;

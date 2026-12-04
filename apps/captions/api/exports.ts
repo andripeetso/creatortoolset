@@ -31,6 +31,7 @@ import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import type { ExportInput } from "./work/tasks/export";
 import { okId } from "./lib/ids";
 import { renameAtomic } from "./lib/write-json";
+import { checkWork } from "./lib/work-checks";
 
 /** The computer task kind that renders an export (work/tasks/export.ts). */
 const EXPORT_TASK = "export";
@@ -152,14 +153,14 @@ async function tellChat(job: Job, stopped = false): Promise<void> {
   if (!tell()) setTimeout(tell, 2000).unref();
 }
 const chatHears = (job: Job, stopped = false) => void tellChat(job, stopped).catch((e: unknown) => console.error("[exports] the chat was not told:", e));
-// a render's card runs while it renders (assistant.ts sweepWork); a removed one stopped. Loaded late, as tellChat does.
-void import("./assistant").then(({ checkWork }) => checkWork("export", async (id) => {
+// a render's card runs while it renders (assistant.ts sweepWork); a removed one stopped.
+checkWork("export", async (id) => {
   await loaded;
   const job = jobs.get(id.slice("export:".length));
   if (!job) return { status: "stopped", detail: "Stopped" };
   if (job.status === "queued" || job.status === "running") return null;
   return job.status === "done" ? { status: "done", detail: "Ready to download" } : { status: "failed", detail: exportFailure(job.error) };
-}));
+});
 
 const jobs = new Map<string, Job>();
 /** An account's renders still to finish, for Home's list and the menu bar (api/activity.ts). */

@@ -5,6 +5,7 @@ import { sessionOf, type AuthVars } from "./auth";
 import { captionLayoutApp } from "./caption-layout";
 import { announceSoon } from "./lib/announce-soon";
 import { env } from "./lib/env";
+import { checkWork } from "./lib/work-checks";
 import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { captioning, clipReadyToEdit, clipSourceFile, projectsApp } from "./projects";
@@ -216,11 +217,11 @@ export function stopCaptioning(username: string, projectId: string, name: string
 }
 // a transcription's card runs while it is captioned here (assistant.ts sweepWork), or while its sound task waits for a
 // computer or runs on one (a restart keeps that)
-void import("./assistant").then(({ checkWork }) => checkWork("captions", (id) => {
+checkWork("captions", (id) => {
   const projectId = id.slice("captions:".length);
   const t = taskFor("caption-sound", projectId);
   return captioning.has(projectId) || started.has(projectId) || t?.state === "queued" || t?.state === "running" ? null : { status: "stopped", detail: "Stopped" };
-}));
+});
 /** Caption jobs a restart of the server would drop: a deploy waits for 0 (/api/health). */
 export const captionJobsAtRisk = (): number => started.size;
 /** The person's jobs in the workspace the request works in. */

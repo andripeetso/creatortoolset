@@ -445,6 +445,8 @@ export interface TimelineSource {
   /** picture size as shown (rotation applied); 0 for sound only */
   w: number;
   h: number;
+  /** false when the source has no audio stream (still image or silent video); absent/true when it may have sound */
+  sound?: boolean;
   /** a clip that is the edit's own file and not footage from the library (a card): its path inside the edit's folder */
   file?: string;
   /** true while edited straight from this computer before being ingested into the Media Library */

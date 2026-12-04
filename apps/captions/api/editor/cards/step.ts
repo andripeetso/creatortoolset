@@ -346,10 +346,16 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
 }
 
 /**
- * Syncs `CardsState` after a timeline edit (`POST /cut`): updates each `at` card's `at` & `anchor` to match `afterTl`,
- * and removes cards whose V2 clip was explicitly deleted on `afterTl` (never deleting undrawn or unplaced cards).
+ * Syncs `CardsState` after a timeline edit (`POST /cut`) or restore (`POST /restore`): updates each `at` card's `at` & `anchor`
+ * to match `afterTl`, removes cards whose V2 clip was explicitly deleted on `afterTl` (leaving `.mp4` files intact for
+ * rollback), and when `opts.dropUndrawn` is true also drops abandoned undrawn staged cards.
  */
-export async function syncCardsAfterCut(editId: string, variant: string, afterTl: Timeline): Promise<void> {
+export async function syncCardsAfterCut(
+  editId: string,
+  variant: string,
+  afterTl: Timeline,
+  opts?: { dropUndrawn?: boolean },
+): Promise<void> {
   const st = readCards(editId, variant);
   if (!st?.cards?.length) return;
   const v2Srcs = new Set(afterTl.tracks.V2.items.map((i) => i.src));
@@ -365,6 +371,10 @@ export async function syncCardsAfterCut(editId: string, variant: string, afterTl
   const nextCards: PlannedCard[] = [];
   const removed = new Set<string>();
   for (const c of st.cards) {
+    if (opts?.dropUndrawn && !st.drawn.includes(c.id)) {
+      removed.add(c.id);
+      continue;
+    }
     const wasPlaced = st.drawn.includes(c.id) && placedSet.has(c.id);
     if (wasPlaced && !v2Srcs.has(`card-${c.id}`)) {
       removed.add(c.id);
@@ -377,9 +387,6 @@ export async function syncCardsAfterCut(editId: string, variant: string, afterTl
     } else {
       nextCards.push(c);
     }
-  }
-  for (const id of removed) {
-    for (const s of [undefined, ...STILLS]) await rm(cardFile(editId, variant, id, s)!, { force: true });
   }
   const nextDrawn = st.drawn.filter((id) => !removed.has(id));
   const nextKept = st.kept?.filter((id) => !removed.has(id));
@@ -468,6 +475,11 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
           cards: keepAt,
           kept: keepIds,
           drawn: keepIds,
+          ...(st.placed
+            ? { placed: st.placed.filter((cid) => keepIds.includes(cid)) }
+            : st.done
+              ? { placed: keepIds }
+              : {}),
           liked: st.liked.filter((id) => keepIds.includes(id)),
           notes: st.notes,
           notesKey: st.notesKey,

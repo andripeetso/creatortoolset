@@ -2,15 +2,17 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLocalSource, isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { offOf } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
+import { homeOf } from "../library/access";
 import { libraryDb, playOf } from "../library/db";
 import { clock } from "../library/look";
 import type { FrameInput } from "../work/tasks/review";
 import { pictureShots, shotFrames } from "./critique";
 import { localFiles } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
-import { readDraft, readEdit, type EditMeta } from "./store";
+import { ownerOf, readDraft, readEdit, type EditMeta } from "./store";
 
 /**
  * What the viewer sees at chosen times of a draft's current timeline, as labelled contact sheets, without a full render:
@@ -243,29 +245,43 @@ async function waitForTask(
 }
 
 /** Resolves a Mac-local-only clip (not on this server) to its clip/version ref and computer path so a paired Mac can extract it. */
-function resolveMacTarget(id: string, s: TimelineSource | undefined, actor: string, taskKindName: string): SourceTarget | undefined {
+function resolveMacTarget(
+  id: string,
+  s: TimelineSource | undefined,
+  actor: string,
+  edit: EditMeta | null,
+  taskKindName: string,
+  authorizePath: (rawPath: string, owner: string) => string | undefined,
+): SourceTarget | undefined {
   const still = isStillSource(s);
   if (s && isLocalSource(s)) {
-    return s.localPath
-      ? { src: "", still, clipId: id, versionId: s.versionId || id, paths: { src: s.localPath } }
-      : undefined;
+    if (!edit || actor !== ownerOf(edit) || !s.localPath) return undefined;
+    const safe = authorizePath(s.localPath, actor);
+    return safe ? { src: "", still, clipId: id, versionId: s.versionId || id, paths: { src: safe } } : undefined;
   }
   if (!s || s.file) return undefined;
   const play = playOf(id);
+  const owner = edit ? ownerOf(edit) : actor;
   const row = libraryDb()
     .prepare(
       `SELECT v.id, v.source_key, v.source_path, v.mac_path, v.mac_device, v.probe, a.library_id,
          (SELECT storage_key FROM derivatives WHERE version_id = v.id AND kind = 'proxy') AS proxy
-       FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
+       FROM asset_versions v
+       JOIN assets a ON a.id = v.asset_id
+       JOIN libraries l ON l.id = a.library_id
+       WHERE v.id = ? AND l.workspace_id = ?`,
     )
-    .get(play) as FileRow | undefined;
+    .get(play, homeOf(owner)) as FileRow | undefined;
   if (!row) return undefined;
   const folders = foldersOf(actor);
-  const on = listDevices((d) => d.owner === actor && isOnline(d.id) && !!d.work?.tasks?.includes(taskKindName))
+  const off = offOf(actor);
+  const on = listDevices(
+    (d) => d.owner === actor && isOnline(d.id) && !off.has(d.id) && !d.work?.libraryOnly && !!d.work?.tasks?.includes(taskKindName),
+  )
     .map((d) => ({ d, at: fileFor(row, d.id, folders, isThisMachine) }))
     .flatMap((x) => (x.at && "path" in x.at ? [{ device: x.d.id, path: x.at.path }] : []))[0];
   if (on) return { src: "", still, clipId: id, versionId: play, device: on.device, paths: { src: on.path } };
-  if (row.mac_path) {
+  if (row.mac_path && actor === owner) {
     return {
       src: "",
       still,
@@ -301,7 +317,7 @@ export async function lookAt(
   if (!times.length) return { images: [], tiles: [], note: "Nothing plays on the cut to look at" };
   const deadline = Date.now() + LOOK_BUDGET_MS;
 
-  const { startTask, awaitTask, dropTask } = await import("../work/tasks");
+  const { authorizedLocalPath, startTask, awaitTask, dropTask } = await import("../work/tasks");
   const { REVIEW_FRAME } = await import("../work/tasks/review");
   const seen = times.map((t) => visibleItemAt(tl, t));
 
@@ -314,7 +330,7 @@ export async function lookAt(
       const file = (await localFiles({ ...tl, sources: { [id]: s! } }, editId, true))[id]!;
       targets[id] = { src: file, still: isStillSource(s) };
     } catch (e) {
-      const mac = resolveMacTarget(id, s, opts.actor, REVIEW_FRAME);
+      const mac = resolveMacTarget(id, s, opts.actor, edit, REVIEW_FRAME, authorizedLocalPath);
       if (mac) targets[id] = mac;
       else why.push(`${s?.name ?? id}: ${(e as Error).message.slice(0, 200)}`);
     }
