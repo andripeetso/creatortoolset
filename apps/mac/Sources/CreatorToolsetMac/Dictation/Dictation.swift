@@ -631,6 +631,7 @@ final class Dictation: ObservableObject {
         guard let action = router.route(input, recording: controller.state == .recording) else { return }
         switch action {
         case .start(let quiet):
+            MicTest.stop(wait: true)   // release the Settings level meter before HALInput opens the mic
             refreshLanguages()
             controller.press(announce: !quiet)
             presses += 1
@@ -1007,8 +1008,9 @@ final class Dictation: ObservableObject {
             },
             "keep": prefs.keep,
             "sounds": prefs.sounds,
-            // the microphone dictation records ("" = the default input), and the ones connected now
+            // the microphone dictation records ("" = the default input), the current default, and the ones connected now
             "mic": UserDefaults.standard.string(forKey: InputDevice.micKey) ?? "",
+            "defaultMic": AVCaptureDevice.default(for: .audio)?.uniqueID ?? "",
             "mics": InputDevice.inputs().map { ["id": $0.id, "name": $0.name] },
             "server": prefs.server,
             "serverAnswers": serverAnswers() ?? NSNull(),

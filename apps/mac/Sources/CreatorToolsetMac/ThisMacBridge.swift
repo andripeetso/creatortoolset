@@ -115,8 +115,12 @@ extension Shell {
         // dictation:<what>:<value> (Dictation.swift `command`)
         // dictation:test:1|0 runs Settings' microphone level as `mac-mic-level` events
         case "dictation" where arg == "test":
-            MicTest.run(parts.count > 2 && parts[2] == "1") { [weak self] level, name in
-                let detail: [String: Any] = ["level": level.map { Double($0) } ?? NSNull(), "name": name ?? NSNull()]
+            MicTest.run(parts.count > 2 && parts[2] == "1") { [weak self] level, name, error in
+                let detail: [String: Any] = [
+                    "level": level.map { Double($0) } ?? NSNull(),
+                    "name": name ?? NSNull(),
+                    "error": error ?? NSNull(),
+                ]
                 guard let data = try? JSONSerialization.data(withJSONObject: detail), let json = String(data: data, encoding: .utf8) else { return }
                 self?.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-mic-level', {detail: \(json)}))")
             }
@@ -401,22 +405,114 @@ final class AiInstall: @unchecked Sendable {
 }
 
 /// Settings → Dictation's microphone test: the microphone dictation would record (Settings' choice while connected, else
-/// the default input) and its level, 0...1, about 20 times a second; a nil level when it cannot start or stops by itself.
+/// the default input) and its level, 0...1, about 20 times a second; a nil level when it stops or cannot start (with
+/// `error` explaining why it could not start).
 @MainActor enum MicTest {
-    private static let meter = MicMeter()
-    private static var stopper: Task<Void, Never>?
+    enum StartPlan<Device: Equatable>: Equatable {
+        case ask
+        case use(Device)
+        case fail(String)
+    }
 
-    static func run(_ on: Bool, send: @escaping @MainActor (Float?, String?) -> Void) {
+    private nonisolated static let deniedMessage = "Allow microphone access in System Settings."
+    private nonisolated static let meter = MicMeter()
+    private nonisolated static let queue = DispatchQueue(label: "mic-test")
+    private nonisolated static let lock = NSLock()
+    private nonisolated(unsafe) static var latestID = 0
+    private static var active = false
+    private static var stopper: Task<Void, Never>?
+    private static var activeSend: (@MainActor (Float?, String?, String?) -> Void)?
+
+    /// Pure decision for starting the test: ask for mic permission, pick the chosen/default device, or say why it cannot start.
+    nonisolated static func plan<Device: Equatable>(
+        status: AVAuthorizationStatus, chosen: Device?, fallback: Device?
+    ) -> StartPlan<Device> {
+        switch status {
+        case .notDetermined: return .ask
+        case .authorized:
+            if let device = chosen ?? fallback { return .use(device) }
+            return .fail("No microphone found.")
+        default:
+            return .fail(deniedMessage)
+        }
+    }
+
+    private static func nextID() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        latestID += 1
+        return latestID
+    }
+
+    private nonisolated static func isCurrent(_ id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return latestID == id
+    }
+
+    static func run(_ on: Bool, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
+        guard on else { return stop(notify: false) }
         stopper?.cancel()
         stopper = nil
-        meter.stop()
-        guard on else { return }
+        active = true
+        activeSend = send
+        begin(id: nextID(), send: send)
+    }
+
+    /// Stops any running test. `wait: true` drains the capture queue so the device is released before dictation or
+    /// screen recording opens it, even if an earlier async stop is still finishing.
+    static func stop(wait: Bool = false, notify: Bool = true, error: String? = nil, ifCurrent id: Int? = nil) {
+        if let id, !isCurrent(id) { return }
+        if !active {
+            if wait { queue.sync {} }
+            return
+        }
+        active = false
+        _ = nextID()
+        stopper?.cancel()
+        stopper = nil
+        let send = activeSend
+        activeSend = nil
+        if notify || error != nil { send?(nil, nil, error) }
+        if wait { queue.sync { meter.stop() } } else { queue.async { meter.stop() } }
+    }
+
+    private static func begin(id: Int, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
         let uid = UserDefaults.standard.string(forKey: InputDevice.micKey) ?? ""
-        guard let device = (uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)) ?? AVCaptureDevice.default(for: .audio),
-              (try? meter.start(device: device, level: { level in Task { @MainActor in send(level, device.localizedName) } })) != nil
-        else { return send(nil, nil) }
-        send(0, device.localizedName)
-        // the microphone is never left open when the page goes away without saying so
-        stopper = Task { try? await Task.sleep(for: .seconds(60)); if !Task.isCancelled { run(false, send: send); send(nil, nil) } }
+        let chosen = uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)
+        let fallback = AVCaptureDevice.default(for: .audio)
+        switch plan(status: AVCaptureDevice.authorizationStatus(for: .audio), chosen: chosen, fallback: fallback) {
+        case .ask:
+            Task { @MainActor in
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                guard isCurrent(id) else { return }
+                if granted { begin(id: id, send: send) }
+                else { stop(error: deniedMessage, ifCurrent: id) }
+            }
+        case .fail(let message):
+            stop(error: message, ifCurrent: id)
+        case .use(let device):
+            let name = device.localizedName
+            queue.async {
+                guard isCurrent(id) else { return }
+                do {
+                    try meter.start(device: device) { level in
+                        Task { @MainActor in
+                            guard isCurrent(id) else { return }
+                            send(level, name, nil)
+                        }
+                    }
+                    Task { @MainActor in
+                        guard isCurrent(id) else { return }
+                        send(0, name, nil)
+                        // the microphone is never left open when the page goes away without saying so
+                        stopper = Task {
+                            try? await Task.sleep(for: .seconds(60))
+                            if !Task.isCancelled { stop(ifCurrent: id) }
+                        }
+                    }
+                } catch {
+                    Task { @MainActor in stop(error: "Could not open the microphone.", ifCurrent: id) }
+                }
+            }
+        }
     }
 }

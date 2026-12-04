@@ -689,6 +689,7 @@ final class Recorder: ObservableObject {
         // the device's panel goes, its session stays: the device keeps sending through the count-in
         if case .device(let id) = source { phone = PhonePreview.handOver(id) }
         RecordToolbar.close()   // stops the level meter before the stream opens the same microphone
+        MicTest.stop(wait: true)
         cameraWatch = nil
         var micDevice = setup.micDevice
         if micDevice != nil, AVCaptureDevice.authorizationStatus(for: .audio) != .authorized,

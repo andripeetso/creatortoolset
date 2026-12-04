@@ -16,4 +16,14 @@ final class MicMeterTests: XCTestCase {
         XCTAssertEqual(MicLevel.fromRMS(0.0316), 0.5, accuracy: 0.01) // about -30 dB
         XCTAssertEqual(MicLevel.fromRMS(0), 0)                        // silence, no log of zero
     }
+
+    func testMicTestPlanChecksPermissionAndFallsBackToDefault() {
+        XCTAssertEqual(MicTest.plan(status: .notDetermined, chosen: "ssl", fallback: "builtin"), .ask)
+        XCTAssertEqual(MicTest.plan(status: .denied, chosen: "ssl", fallback: "builtin"), .fail("Allow microphone access in System Settings."))
+        XCTAssertEqual(MicTest.plan(status: .restricted, chosen: "ssl", fallback: "builtin"), .fail("Allow microphone access in System Settings."))
+        XCTAssertEqual(MicTest.plan(status: .authorized, chosen: "ssl", fallback: "builtin"), .use("ssl"))
+        // chosen mic unplugged: falls back to the system default input, same as dictation
+        XCTAssertEqual(MicTest.plan(status: .authorized, chosen: nil, fallback: "builtin"), .use("builtin"))
+        XCTAssertEqual(MicTest.plan(status: .authorized, chosen: String?.none, fallback: nil), .fail("No microphone found."))
+    }
 }

@@ -1,0 +1,119 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, expect, it, vi } from "vitest";
+import { Dictation } from "./DictationSettings";
+import type { DictationState, ThisMacState } from "./ThisMacSection";
+
+// Settings → Dictation → Test microphone: live level updates, error reporting, mic plug/unplug restart, and unmount stop.
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const posted: string[] = [];
+const mounts: Array<{ unmount: () => void; host: HTMLDivElement }> = [];
+
+afterEach(() => {
+  for (const m of mounts.splice(0)) {
+    act(() => m.unmount());
+    m.host.remove();
+  }
+  posted.length = 0;
+  delete (window as unknown as { webkit?: unknown }).webkit;
+});
+
+const macState = (over: Partial<DictationState> = {}): ThisMacState =>
+  ({
+    answer: "",
+    aiOn: true,
+    running: 0,
+    lastError: null,
+    notice: null,
+    paired: true,
+    problem: null,
+    servers: [],
+    dictation: {
+      on: true,
+      keys: { talk: "Hold fn", history: "", file: "", cancel: "F16" },
+      picking: null,
+      model: "whisper-large-v3-turbo",
+      models: [{ id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", size: "1.6 GB", here: true, removable: false, progress: null }],
+      keep: 10,
+      sounds: true,
+      mic: "ssl",
+      mics: [{ id: "ssl", name: "SSL 2+" }, { id: "builtin", name: "MacBook Pro Microphone" }],
+      test: true,
+      needs: null,
+      ...over,
+    },
+  }) as ThisMacState;
+
+const mount = (over: Partial<DictationState> = {}) => {
+  (window as unknown as { webkit: { messageHandlers: { window: { postMessage: (m: string) => void } } } }).webkit = {
+    messageHandlers: { window: { postMessage: vi.fn((m: string) => posted.push(m)) } },
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const render = (next: Partial<DictationState> = over) => act(() => root.render(<Dictation mac={macState(next)} />));
+  render(over);
+  mounts.push({ unmount: () => root.unmount(), host });
+  const row = () => host.querySelector('[data-settings-row="dictation-mic-test"]')!;
+  const button = () => row().querySelector("button")!;
+  return { row, button, render, unmount: () => act(() => root.unmount()) };
+};
+
+const emitLevel = (detail: { level: number | null; name: string | null; error?: string | null }) =>
+  act(() => {
+    window.dispatchEvent(new CustomEvent("mac-mic-level", { detail }));
+  });
+
+it("starts on click, updates the meter and name, restarts on unplug without double-stop, and stops on unmount", () => {
+  const s = mount();
+  expect(s.button().textContent).toBe("Test");
+
+  act(() => s.button().click());
+  expect(posted).toEqual(["thismac-dictation:test:1"]);
+  expect(s.row().textContent).toContain("Starting…");
+  expect(s.button().textContent).toBe("Stop");
+
+  emitLevel({ level: 0.42, name: "SSL 2+" });
+  expect(s.row().textContent).toContain("Listening to SSL 2+");
+  expect(s.row().querySelector('[role="meter"]')?.getAttribute("aria-valuenow")).toBe("0.42");
+
+  // unplugging the chosen mic changes d.mics while d.mic stays "ssl": restarts directly without a redundant test:0
+  s.render({ mic: "ssl", mics: [{ id: "builtin", name: "MacBook Pro Microphone" }] });
+  expect(posted).toEqual(["thismac-dictation:test:1", "thismac-dictation:test:1"]);
+  expect(s.row().textContent).toContain("Starting…");
+
+  emitLevel({ level: 0.25, name: "MacBook Pro Microphone" });
+  expect(s.row().textContent).toContain("Listening to MacBook Pro Microphone");
+
+  s.unmount();
+  expect(posted).toEqual(["thismac-dictation:test:1", "thismac-dictation:test:1", "thismac-dictation:test:0"]);
+});
+
+it("shows why the microphone test could not start and clears the error on retry", () => {
+  const s = mount();
+  act(() => s.button().click());
+  emitLevel({ level: null, name: null, error: "Allow microphone access in System Settings." });
+
+  expect(s.button().textContent).toBe("Test");
+  expect(s.row().textContent).toContain("Allow microphone access in System Settings.");
+
+  // clicking Test again clears the error and starts a new attempt
+  act(() => s.button().click());
+  expect(s.row().textContent).not.toContain("Allow microphone access in System Settings.");
+  expect(s.button().textContent).toBe("Stop");
+});
+
+it("restarts when System default is chosen and macOS switches the default input", () => {
+  const s = mount({ mic: "", defaultMic: "builtin" });
+  act(() => s.button().click());
+  emitLevel({ level: 0.2, name: "MacBook Pro Microphone" });
+  expect(s.row().textContent).toContain("Listening to MacBook Pro Microphone");
+
+  // user switches macOS default input without plugging/unplugging any device
+  s.render({ mic: "", defaultMic: "ssl" });
+  expect(posted).toEqual(["thismac-dictation:test:1", "thismac-dictation:test:1"]);
+  expect(s.row().textContent).toContain("Starting…");
+});

@@ -67,6 +67,8 @@ export type DictationState = {
   sounds: boolean;
   /** the microphone dictation records, a device id ("" = the system's default input); missing in older Mac apps */
   mic?: string;
+  /** macOS's current default input device id ("" = none); missing in older Mac apps */
+  defaultMic?: string;
   /** the microphones connected now; missing in older Mac apps */
   mics?: Array<{ id: string; name: string }>;
   /** the person's own speech server, tried before this Mac's model ("" = none); missing in older Mac apps */

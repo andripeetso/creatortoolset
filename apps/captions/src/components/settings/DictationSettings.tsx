@@ -65,30 +65,42 @@ function ServerField({ value, save }: { value: string; save: (v: string) => void
  * Listens to the microphone dictation would record (ThisMacBridge.swift MicTest) and shows its name and level, so the
  * right one is picked up. The Mac stops it after a minute; leaving the page stops it at once.
  */
-function MicTest({ mic }: { mic?: string }) {
+function MicTest({ watch }: { watch: string }) {
   const [on, setOn] = useState(false);
   const [heard, setHeard] = useState<{ level: number; name: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     if (!on) return;
     const handle = (e: Event) => {
-      const { level, name } = (e as CustomEvent<{ level: number | null; name: string | null }>).detail ?? {};
-      if (level == null) setOn(false);
-      else setHeard({ level, name: name ?? "" });
+      const { level, name, error } = (e as CustomEvent<{ level: number | null; name: string | null; error?: string | null }>).detail ?? {};
+      if (level == null) {
+        setOn(false);
+        if (error) setProblem(error);
+      } else {
+        setProblem(null);
+        setHeard({ level, name: name ?? "" });
+      }
     };
     window.addEventListener("mac-mic-level", handle);
-    // a new choice of microphone restarts the test on it
-    tell("dictation:test:1");
     return () => {
       window.removeEventListener("mac-mic-level", handle);
       tell("dictation:test:0");
       setHeard(null);
     };
-  }, [on, mic]);
+  }, [on]);
+  // a new choice of microphone (or plugging/unplugging it) restarts the test on it without a redundant stop first
+  useEffect(() => {
+    if (!on) return;
+    setHeard(null);
+    tell("dictation:test:1");
+  }, [on, watch]);
+  useEffect(() => setProblem(null), [watch]);
   return (
     <Row
       id="dictation-mic-test"
       title="Test microphone"
       description={on ? (heard ? `Listening to ${heard.name}` : "Starting…") : "Shows the level of what the microphone hears."}
+      status={!on && problem ? <Status tone="attention">{problem}</Status> : undefined}
       control={
         <div className="flex items-center gap-3">
           {on && (
@@ -103,7 +115,7 @@ function MicTest({ mic }: { mic?: string }) {
               <div className="h-full bg-primary transition-[width] duration-75" style={{ width: `${Math.round((heard?.level ?? 0) * 100)}%` }} />
             </div>
           )}
-          <Button size="sm" variant="outline" onClick={() => setOn(!on)}>{on ? "Stop" : "Test"}</Button>
+          <Button size="sm" variant="outline" onClick={() => { setProblem(null); setOn((v) => !v); }}>{on ? "Stop" : "Test"}</Button>
         </div>
       }
     />
@@ -172,7 +184,17 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                   }
                 />
               )}
-              {d.test && <MicTest mic={d.mic} />}
+              {d.test && (
+                <MicTest
+                  watch={
+                    d.mic && d.mics?.some((m) => m.id === d.mic)
+                      ? `c:${d.mic}`
+                      : d.defaultMic !== undefined
+                        ? `d:${d.defaultMic}`
+                        : `d:${(d.mics ?? []).map((m) => m.id).sort().join("\0")}`
+                  }
+                />
+              )}
               <Row id="dictation-file" title="File transcription" description="Transcribes an audio or video file on this Mac." control={open("file", "Open file transcription")} />
               <Row
                 id="dictation-sounds"

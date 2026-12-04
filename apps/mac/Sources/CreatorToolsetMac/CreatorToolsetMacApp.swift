@@ -507,6 +507,9 @@ struct WebWindow: View {
             // the first window shown: the login item is on for a copy in /Applications, and that is said once
             if LoginItem.setOnce() { Task { @MainActor in LoginItem.explainOnce() } }
         }
+        .onDisappear {
+            MicTest.stop()
+        }
     }
 }
 
