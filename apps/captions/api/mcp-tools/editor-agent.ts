@@ -1,5 +1,5 @@
 import type { TimelineView } from "../../contracts/edit-timeline";
-import type { Draft, Edit, LineTakes } from "../../contracts/editor";
+import type { Draft, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
 import { timelineDiff } from "../editor/edits";
 import { cutEditsOf } from "./editor";
 import { clock, pick, str, ToolError, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
@@ -68,7 +68,8 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   out.push(`Edit "${e.name}" (${e.id}). Versions: ${e.drafts.join(", ") || "none yet"}. Showing ${draft}${d ? "" : " (not made yet)"}.`);
   out.push(`Brief: ${e.brief || "none"}`);
   if (e.script) out.push(`Script: ${e.script.slice(0, 4000)}`);
-  const notes = e.feedback ?? [];
+  // the route's view carries the notes, which the shared Edit type leaves out
+  const notes = (e as Edit & { feedback?: EditFeedback[] }).feedback ?? [];
   out.push(notes.length ? `Notes (${notes.length}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
   notes.slice(-20).forEach((f, i, all) => out.push(`- "${f.text}"${i === all.length - 1 ? "   <- newest" : ""}`));
   const last = (d?.notes as string[] | undefined)?.at(-1);

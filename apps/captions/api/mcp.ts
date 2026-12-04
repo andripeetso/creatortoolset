@@ -1399,7 +1399,7 @@ const kindTitle = (kind: unknown) => String(kind ?? "job").replace(/^./, (c) => 
  * can look at: a Workshop session and its writer, an AI Editor job, a share link, an automation. Same thing = same
  * id, so following it updates its card. only = update a card that's there, add none.
  */
-export function workFor(name: string, a: Args, r: Args): { card: AssistantWork; only?: boolean } | null {
+export function workFor(name: string, a: Args, r: Args): { card: AssistantWork; only?: boolean; resume?: string } | null {
   // doc: the piece the card is about, which the session opens on
   const session = (id: unknown, title: string, status: AssistantWork["status"], detail?: string, doc?: unknown): AssistantWork => ({
     id: `workshop:${id}`, kind: "workshop", title, href: `/workshop/sessions/${id}${doc ? `?doc=${doc}` : ""}`, status, ...(detail ? { detail } : {}),

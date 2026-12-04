@@ -1046,7 +1046,7 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     const id = await newEdit("maker", null);
     const r = await askCards(id, { cards: [{ text: "Tuck your chin", from: 0.5, to: 4.5 }] });
     expect(r.status).toBe(400);
-    expect((await r.json()).error).toContain("editor_update, animation_style");
+    expect(((await r.json()) as { error: string }).error).toContain("editor_update, animation_style");
   });
 
   it("a card is checked before anything is queued: its text, its range inside the cut, its length, and the count", async () => {
