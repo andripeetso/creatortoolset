@@ -1542,7 +1542,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     if (turn && result && typeof result === "object" && !Array.isArray(result)) {
       const cards = plug ? plugged.work : MODULES.filter((m) => name in m.handlers).map((m) => m.work).filter((w) => !!w);
       const work = cards.map((w) => w(name, args ?? {}, result as Args)).find((c) => !!c) ?? workFor(name, args ?? {}, result as Args);
-      if (work) noteWork(user.username, turn, work.card, work.only);
+      if (work) noteWork(user.username, turn, work.card, work.only, work.resume);
     }
     // a tool's pictures for the AI to look at (`_images`: a line saying what each is, and its JPEG): after its answer, each as a picture
     const { _images: images, ...said } = (result && typeof result === "object" && !Array.isArray(result) ? result : {}) as Args & { _images?: Array<{ text: string; jpeg: string }> };

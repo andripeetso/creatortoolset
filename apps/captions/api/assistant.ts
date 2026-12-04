@@ -613,11 +613,13 @@ export function noteStep(username: string, turn: string, step: string): void {
 
 /**
  * Something the reply started or opened, as a card under it (mcp.ts): the same id updates its card (status and
- * detail; the title it first showed stays). onlyUpdate = change a card that's there, never add one.
+ * detail; the title it first showed stays). onlyUpdate = change a card that's there, never add one. `resume`: what the chat
+ * says and does once the work ends, done or failed (workEnded).
  */
-export function noteWork(username: string, turn: string, card: NonNullable<AssistantMessage["work"]>[number], onlyUpdate = false): void {
+export function noteWork(username: string, turn: string, card: NonNullable<AssistantMessage["work"]>[number], onlyUpdate = false, resume?: string): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
+  if (resume) resumes.set(card.id, resume);
   const work = (m.work ??= []);
   const had = work.find((w) => w.id === card.id);
   // this reply has just read work that ended while it was being written: it says so itself, so the waiting line is dropped
@@ -777,7 +779,7 @@ export const unattended = (username: string, turn: string): boolean => !!taskOf(
  * Lines waiting for a reply that is still being written in their chat, by that reply's id (said when it ends).
  * ponytail: in memory, so a line waiting for a reply that goes on after a restart is never said; the work's own card still shows its end. Kept in the conversation file if that is missed.
  */
-const later = new Map<string, Array<{ line: AssistantMessage; idStart: string }>>();
+const later = new Map<string, Array<{ line: AssistantMessage; idStart: string; resume?: string }>>();
 const cardOf = (id: string, idStart: string) => id === idStart || id.startsWith(`${idStart}:`);
 
 /**
@@ -790,7 +792,7 @@ const cardOf = (id: string, idStart: string) => id === idStart || id.startsWith(
  * its own words, once. With `wake` (work that failed), the chat then answers that line by itself (wake). Returns
  * whether a card was running.
  */
-export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; redone?: boolean; error?: string }): boolean {
+export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; resume?: string; redone?: boolean; error?: string }): boolean {
   // every tool's work ends here, started in the chat or not: a failure is kept for the person's next report
   // (`error`: what failed as a program printed it, where the card's `detail` leaves that out)
   if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.error ?? end.detail, ref: idStart });
@@ -798,6 +800,10 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
   let hit = false;
   let said = false;
   let woke = false;
+  // the resume text its tool gave the card (noteWork), taken once the work is over
+  const cardIds = everyChat(conv).flat().flatMap((m) => m.work ?? []).filter((w) => w.status === "running" && cardOf(w.id, idStart)).map((w) => w.id);
+  const cardResume = cardIds.map((id) => resumes.get(id)).find((r) => r !== undefined);
+  for (const id of cardIds) resumes.delete(id);
   for (const list of everyChat(conv)) {
     const mine = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && cardOf(w.id, idStart);
     const holders = list.filter((m) => m.work?.some(mine));
@@ -812,19 +818,30 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
       for (const m of list.slice(0, list.indexOf(holders[0]!)))
         for (const w of m.work ?? []) if (w.status === "failed" && cardOf(w.id, root)) Object.assign(w, { status: "done", detail: "Done on a later try" });
     }
-    if (!end.say || said) continue;
-    said = true;
-    // the line carries the card it is about, so it has a page to open however far back the work was started; `media`: the cuts it made, to play in the chat
-    const about = holders.flatMap((m) => m.work!.filter((w) => cardOf(w.id, idStart)))[0];
-    const id = randomUUID();
-    const line: AssistantMessage = { id, role: "assistant", text: end.say, at: Date.now(), status: "done", ...(about ? { work: [{ ...about }] } : {}), ...(end.choices?.length ? { choices: end.choices.slice(0, 4) } : {}), ...(end.media?.length ? { media: end.media.slice(0, 4) } : {}), ...(end.action ? { action: stepped(id, end.action) } : {}) };
+    // the chat goes on by itself after the work (`resume`: from the caller, else the card's); not for a stopped one or a scheduled run
+    const resume = end.status !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
+    const capped = !!resume && resumesInRow(list) >= RESUME_MAX;
+    const say = end.say ?? (capped ? (end.status === "failed" ? STOPPED : READY) : undefined);
     const last = list.at(-1);
-    // a reply being written there keeps the last word until it ends
-    if (last?.status === "thinking") later.set(last.id, [...(later.get(last.id) ?? []), { line, idStart }]);
-    else {
-      list.push(line);
-      woke = !!end.wake && wake(username, conv, list);
+    // the resume starts now, or (behind a line that waits for the reply being written) once that line is in: sayLater
+    let lineLater = false;
+    if (say && !said) {
+      said = true;
+      // the line carries the card it is about, so it has a page to open however far back the work was started; `media`: the cuts it made, to play in the chat
+      const about = holders.flatMap((m) => m.work!.filter((w) => cardOf(w.id, idStart)))[0];
+      const id = randomUUID();
+      const line: AssistantMessage = { id, role: "assistant", text: say, at: Date.now(), status: "done", ...(about ? { work: [{ ...about }] } : {}), ...(end.choices?.length ? { choices: end.choices.slice(0, 4) } : {}), ...(end.media?.length ? { media: end.media.slice(0, 4) } : {}), ...(end.action ? { action: stepped(id, end.action) } : {}) };
+      // a reply being written there keeps the last word until it ends
+      if (last?.status === "thinking") {
+        lineLater = true;
+        later.set(last.id, [...(later.get(last.id) ?? []), { line, idStart, ...(resume && !capped ? { resume } : {}) }]);
+      } else {
+        list.push(line);
+        if (!resume && end.wake && wake(username, conv, list)) woke = true;
+      }
     }
+    // a resume waits behind a reply being written there, like any turn sent meanwhile (pump)
+    if (resume && !capped && !lineLater && resumeChat(username, conv, list, resume)) woke = true;
   }
   if (hit) {
     save(username);
@@ -853,12 +870,46 @@ export const WAKE = "That stopped on an error. Fix it with your tools if you can
  */
 function wake(username: string, conv: Conv, list: AssistantMessage[]): boolean {
   if ([...list].reverse().find((m) => m.role === "user")?.woke) return false;
+  return carryFor(username, conv, list, { text: WAKE, woke: true });
+}
+
+/** The chat's own address and AI for a turn the app starts there (wake, resume). False when the tools can't be reached. */
+function carryFor(username: string, conv: Conv, list: AssistantMessage[], ask: Pick<AssistantMessage, "text" | "woke">): boolean {
   const admin = isAdminHere(username);
   const ai = list === conv.messages ? conv.ai : conv.past?.find((c) => c.messages === list)?.ai;
   const url = toolsUrl();
   if (!url || !routeOf(username, admin, ai)) return false;
-  carryOn(conv, list, { text: WAKE, woke: true }, { url, admin, ...(ai ? { ai } : {}) });
+  carryOn(conv, list, ask, { url, admin, ...(ai ? { ai } : {}) });
   return true;
+}
+
+/** A chat takes at most this many turns in a row that the app starts after work ended (workEnded `resume`); the person's message resets it. */
+export const RESUME_MAX = 3;
+/** What a chat that has used up its RESUME_MAX turns says instead: the work is ready, and it waits for the person. */
+const READY = "The work is ready.";
+const STOPPED = "That work stopped on an error.";
+/** Resume text a tool gave its work card (noteWork, by card id), taken when the work ends. */
+const resumes = new Map<string, string>();
+
+/** The app-started turns at the end of a chat: those since the person last wrote. */
+const resumesInRow = (list: AssistantMessage[]): number => {
+  let n = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]!;
+    if (m.role !== "user") continue;
+    if (!m.woke) break;
+    n++;
+  }
+  return n;
+};
+
+/**
+ * Work ended and its chat goes on by itself, `text` as the app's own ask (like WAKE). One already waiting or running in
+ * the chat is enough: a second one would be a second turn beside it. False when none was started.
+ */
+function resumeChat(username: string, conv: Conv, list: AssistantMessage[], text: string): boolean {
+  if (list.some((m, i) => m.role === "user" && m.woke && list[i + 1]?.status === "thinking")) return false;
+  return carryFor(username, conv, list, { text, woke: true });
 }
 
 /**
@@ -975,9 +1026,12 @@ function sayLater(username: string, replyId: string): void {
   const lines = later.get(replyId);
   if (!lines) return;
   later.delete(replyId);
-  const list = everyChat(load(username)).find((l) => l.some((m) => m.id === replyId));
+  const conv = load(username);
+  const list = everyChat(conv).find((l) => l.some((m) => m.id === replyId));
   const now = Date.now();
   list?.push(...lines.map((l, i) => ({ ...l.line, at: now + i })));
+  // a resume held back behind this reply starts after its line is in the chat; the caller saves and pumps
+  if (list && lines.some((l) => l.resume) && resumeChat(username, conv, list, lines.find((l) => l.resume)!.resume!)) void pump(username);
 }
 
 /* ---- what the reply asks to do on the user's Mac (MacOpts.onAsk) ---- */

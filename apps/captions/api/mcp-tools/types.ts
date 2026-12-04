@@ -46,7 +46,8 @@ export type ToolContext = {
 export type ToolHandler = (args: Args, ctx: ToolContext) => Promise<unknown>;
 
 /** The card a call leaves under the assistant's reply: the same id updates its card; only = never add one. */
-export type WorkCard = { card: AssistantWork; only?: boolean };
+/** `resume`: what the chat says and does once the work ends, done or failed (assistant.ts workEnded). */
+export type WorkCard = { card: AssistantWork; only?: boolean; resume?: string };
 
 export type ToolModule = {
   defs: ToolDef[];
