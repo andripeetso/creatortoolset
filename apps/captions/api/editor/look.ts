@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { createCanvas, loadImage } from "@napi-rs/canvas";
 import type { Timeline } from "../../contracts/editor";
 import { env } from "../lib/env";
 import { clock } from "../library/look";
@@ -82,6 +81,8 @@ export function tileLabel(tl: Timeline, t: number, v: ReturnType<typeof visibleA
 
 /** Draws labelled tiles in sheets of up to 24, as base64 JPEG; a tile without a picture is grey, a gap black. */
 export async function sheetsOf(cells: { label: string; jpg?: Buffer; gap?: boolean }[]): Promise<string[]> {
+  // loaded here: a native package the server bundle leaves outside (package.json "build"); a missing one fails only this tool
+  const { createCanvas, loadImage } = await import("@napi-rs/canvas");
   const out: string[] = [];
   for (let s = 0; s < cells.length; s += PER_SHEET) {
     const part = cells.slice(s, s + PER_SHEET);

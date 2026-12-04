@@ -30,6 +30,9 @@ importers:
       '@huggingface/transformers':
         specifier: ^4.2.0
         version: 4.2.0
+      '@napi-rs/canvas':
+        specifier: 1.1.0
+        version: 1.1.0
       '@radix-ui/react-alert-dialog':
         specifier: ^1.1.15
         version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.7))(@types/react@19.2.7)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
@@ -160,9 +163,6 @@ importers:
       '@hono/vite-dev-server':
         specifier: ^0.19.0
         version: 0.19.1(hono@4.12.31)
-      '@napi-rs/canvas':
-        specifier: 1.1.0
-        version: 1.1.0
       '@types/node':
         specifier: ^24.10.1
         version: 24.10.4

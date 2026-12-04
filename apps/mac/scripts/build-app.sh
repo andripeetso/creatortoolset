@@ -152,13 +152,13 @@ tar -xzf "$node_tar" -C "$server/bin" --strip-components 2 "node-$NODE_VERSION-d
 tar -xzf "$node_tar" -C "$server" --strip-components 1 "node-$NODE_VERSION-darwin-arm64/LICENSE"
 mv "$server/LICENSE" "$server/NODE-LICENSE"
 
-# the two packages the bundle leaves outside (package.json "build"), at the versions the app pins, and the plug-in
+# the three packages the bundle leaves outside (package.json "build"), at the versions the app pins, and the plug-in
 # builder's four (esbuild, Tailwind and what it needs), at the versions this checkout has installed.
 # --ignore-scripts: playwright-chromium's install would download Chromium (the server does that on the first export)
 pin() { node -p "require('$captions/package.json').dependencies['$1']"; }
 has() { node -p "require('$captions/node_modules/$1/package.json').version"; }
 npm install --prefix "$server" --omit=dev --no-package-lock --no-save --ignore-scripts --no-audit --no-fund \
-  "onnxruntime-node@$(pin onnxruntime-node)" "playwright-chromium@$(pin playwright-chromium)" \
+  "onnxruntime-node@$(pin onnxruntime-node)" "playwright-chromium@$(pin playwright-chromium)" "@napi-rs/canvas@$(pin @napi-rs/canvas)" \
   "esbuild@$(has esbuild)" "tailwindcss@$(has tailwindcss)" "tailwindcss-animate@$(has tailwindcss-animate)" "postcss@$(has postcss)"
 [ -x "$server/node_modules/@esbuild/darwin-arm64/bin/esbuild" ] || { echo "esbuild's program is missing" >&2; exit 1; }
 rm -rf "$server/node_modules/fsevents"   # a file watcher's native part: the builder never watches
