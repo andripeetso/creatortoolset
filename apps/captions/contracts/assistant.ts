@@ -110,6 +110,8 @@ export interface AssistantWork {
   /** stopped: it ended before it finished (a Stop, a cancel, a delete, a server restart), so nothing runs any more. */
   status: "running" | "done" | "failed" | "stopped";
   detail?: string;
+  /** What the chat does once this work ends done (workEnded): the tool's text. Kept on the saved card; the page never gets it. */
+  resume?: string;
 }
 
 /**

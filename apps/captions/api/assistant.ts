@@ -619,20 +619,19 @@ export function noteStep(username: string, turn: string, step: string): void {
 /**
  * Something the reply started or opened, as a card under it (mcp.ts): the same id updates its card (status and
  * detail; the title it first showed stays). onlyUpdate = change a card that's there, never add one. `resume`: what the chat
- * says and does once the work ends, done or failed (workEnded).
+ * says and does once the work ends done (workEnded); it is kept on the card, so a restart keeps it.
  */
 export function noteWork(username: string, turn: string, card: NonNullable<AssistantMessage["work"]>[number], onlyUpdate = false, resume?: string): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
-  if (resume) resumes.set(card.id, resume);
   const work = (m.work ??= []);
   const had = work.find((w) => w.id === card.id);
   // this reply has just read work that ended while it was being written: it says so itself, so the waiting line is dropped
   const waiting = later.get(turn)?.filter((x) => !cardOf(card.id, x.idStart));
   if (waiting && !waiting.length) later.delete(turn);
   else if (waiting) later.set(turn, waiting);
-  if (had) Object.assign(had, { status: card.status, detail: card.detail });
-  else if (!onlyUpdate && work.length < 20) work.push(card);
+  if (had) Object.assign(had, { status: card.status, detail: card.detail, ...(resume ? { resume } : {}) });
+  else if (!onlyUpdate && work.length < 20) work.push(resume ? { ...card, resume } : card);
   else return;
   saveSoon(username, turn);
 }
@@ -805,17 +804,18 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
   let hit = false;
   let said = false;
   let woke = false;
-  // the resume text its tool gave the card (noteWork), taken once the work is over
-  const cardIds = everyChat(conv).flat().flatMap((m) => m.work ?? []).filter((w) => w.status === "running" && cardOf(w.id, idStart)).map((w) => w.id);
-  const cardResume = cardIds.map((id) => resumes.get(id)).find((r) => r !== undefined);
-  for (const id of cardIds) resumes.delete(id);
   for (const list of everyChat(conv)) {
     const mine = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && cardOf(w.id, idStart);
     const holders = list.filter((m) => m.work?.some(mine));
     if (!holders.length) continue;
     hit = true;
-    // href: where the card leads once the work is there (a card may lead elsewhere while it runs)
-    for (const w of holders.flatMap((m) => m.work!.filter(mine))) Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
+    // href: where the card leads once the work is there (a card may lead elsewhere while it runs). The card's resume text (noteWork) is taken off it here: once the work is over it is said, or dropped.
+    const ended = holders.flatMap((m) => m.work!.filter(mine));
+    const texts = ended.flatMap((w) => (w.resume ? [w.resume] : []));
+    for (const w of ended) {
+      Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
+      delete w.resume;
+    }
     // `redone`: the caller made what was asked, nothing failed or waits: the same thing's ("edit:<id>") failed tries
     // further up stop showing as failures (owner, 2026-11-20: a chat whose edit got made was still all red cards)
     if (end.redone && end.status === "done") {
@@ -823,7 +823,8 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
       for (const m of list.slice(0, list.indexOf(holders[0]!)))
         for (const w of m.work ?? []) if (w.status === "failed" && cardOf(w.id, root)) Object.assign(w, { status: "done", detail: "Done on a later try" });
     }
-    // the chat goes on by itself after the work (`resume`: from the caller, else the card's); not for a stopped one or a scheduled run
+    // the chat goes on by itself after the work (`resume`: from the caller, else the cards', joined, and only once the work is done); not for a stopped one or a scheduled run
+    const cardResume = end.status === "done" && texts.length ? texts.join("\n\n") : undefined;
     const resume = end.status !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
     const capped = !!resume && resumesInRow(list) >= RESUME_MAX;
     const say = end.say ?? (capped ? (end.status === "failed" ? STOPPED : READY) : undefined);
@@ -893,8 +894,6 @@ export const RESUME_MAX = 3;
 /** What a chat that has used up its RESUME_MAX turns says instead: the work is ready, and it waits for the person. */
 const READY = "The work is ready.";
 const STOPPED = "That work stopped on an error.";
-/** Resume text a tool gave its work card (noteWork, by card id), taken when the work ends. */
-const resumes = new Map<string, string>();
 
 /** The app-started turns at the end of a chat: those since the person last wrote. */
 const resumesInRow = (list: AssistantMessage[]): number => {
@@ -940,7 +939,7 @@ export function workResumed(username: string, idStart: string, waited: string): 
 
 /** How a card ends: what it says once its work is over. */
 /** A work card's id start (workEnded), as a report names the tool. */
-const WORK_NAMES: Record<string, string> = { export: "Export", captions: "Caption Studio", notes: "Video Notes", edit: "AI Editor", workshop: "Content Workshop writer", "library-save": "Media Library save" };
+const WORK_NAMES: Record<string, string> = { export: "Export", captions: "Caption Studio", notes: "Video Notes", edit: "AI Editor", cut: "AI Editor", workshop: "Content Workshop writer", "library-save": "Media Library save" };
 
 export type WorkEnd = { status: "done" | "failed" | "stopped"; detail?: string };
 /** A card's work, asked by its card id: null while it still runs, its end once it is over, undefined when the card is not this check's. */
@@ -1035,8 +1034,9 @@ function sayLater(username: string, replyId: string): void {
   const list = everyChat(conv).find((l) => l.some((m) => m.id === replyId));
   const now = Date.now();
   list?.push(...lines.map((l, i) => ({ ...l.line, at: now + i })));
-  // a resume held back behind this reply starts after its line is in the chat; the caller saves and pumps
-  if (list && lines.some((l) => l.resume) && resumeChat(username, conv, list, lines.find((l) => l.resume)!.resume!)) void pump(username);
+  // the resumes held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
+  const texts = lines.flatMap((l) => (l.resume ? [l.resume] : []));
+  if (list && texts.length && resumeChat(username, conv, list, texts.join("\n\n"))) void pump(username);
 }
 
 /* ---- what the reply asks to do on the user's Mac (MacOpts.onAsk) ---- */
@@ -1188,8 +1188,8 @@ function editBusy(editId: string, variant?: string): boolean {
 
 /** True when a running work card in a later message belongs to this edit (and not solely to another variant's review card). */
 function workForCut(w: AssistantWork, editId: string, variant?: string): boolean {
-  if (w.status !== "running" || !cardOf(w.id, `edit:${editId}`)) return false;
-  const rev = /^edit:[^:]+:review:(.+)$/.exec(w.id);
+  if (w.status !== "running" || !(cardOf(w.id, `edit:${editId}`) || cardOf(w.id, `cut:${editId}`))) return false;
+  const rev = /^(?:edit:[^:]+:review|cut:[^:]+):(.+)$/.exec(w.id);
   return !rev || !variant || rev[1] === variant;
 }
 
@@ -1197,7 +1197,9 @@ function workForCut(w: AssistantWork, editId: string, variant?: string): boolean
  * Computes live state (`replaced`, `updating`, `rejected`, `changes`, `approved`, `removed`) on every ready cut card
  * without mutating the stored chat messages. Reads Review metadata and edit_jobs lazily and memoizes per call.
  */
-export function enrichMessages(messages: AssistantMessage[]): AssistantMessage[] {
+export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
+  // a card's resume text is the chat's own (workEnded), never the page's
+  const messages = stored.map((m) => (m.work?.some((w) => w.resume !== undefined) ? { ...m, work: m.work!.map(({ resume: _resume, ...w }) => w) } : m));
   if (!messages.some((m) => m.media?.some((v) => v.cut))) return messages;
   const metas = new Map<string, ReturnType<typeof readMetaSync>>();
   const metaOf = (asset: string) => {

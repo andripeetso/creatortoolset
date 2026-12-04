@@ -69,14 +69,16 @@ export function runEnded(job: JobRow): void {
     if (!row || row.state === "queued" || row.state === "running" || row.error === "Stopped") return;
     const who = edit.createdBy;
     const variant = variantOf(row);
-    // a draft someone sent to Review: its own card ends when its preview is there, whatever else still runs
+    // a draft someone sent to Review: its version's card (cut:<editId>:<variant>) ends when its preview is there, whatever
+    // else still runs. The line is said once: an older edit:<id>:review card of this version says it only when no cut card did.
+    const filedEnd = { status: "done" as const, detail: "In Review", say: `${cutName(edit, variant)} of “${edit.name}” is in Review.`, media: cutsOf(edit, [variant]) };
+    const cutFiled = row.kind === "file" && row.state === "done" && workEnded(who, `cut:${edit.id}:${variant}`, filedEnd);
     const filed =
       row.kind === "file" && row.state === "done" &&
-      workEnded(who, `edit:${edit.id}:review:${variant}`, { status: "done", detail: "In Review", say: `${cutName(edit, variant)} of “${edit.name}” is in Review.`, media: cutsOf(edit, [variant]) });
-    if (rows.some((r) => r.state === "queued" || r.state === "running")) return;
-
+      (workEnded(who, `edit:${edit.id}:review:${variant}`, cutFiled ? { status: "done", detail: "In Review" } : filedEnd) || cutFiled);
     let end: Parameters<typeof workEnded>[2] = { status: "done", detail: "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
+    let ownFailed = false; // the version's own card ended with the failure (and said it), so the edit's card says none
     if (bad(row)) {
       // the step's own line; what a program printed (an encoder's lines, a path) is never said, and goes in the person's next report only
       const why = plainWhy(row.error)?.slice(0, 200);
@@ -84,7 +86,11 @@ export function runEnded(job: JobRow): void {
       const said = row.state === "needs_key" ? "needs setup" : "did not finish";
       end = { status: "failed", detail: why ?? "Failed", say: `${what} ${said}${why ? `: ${why}` : "."}`, ...(row.error ? { error: row.error } : {}) };
       waits = `${said[0]!.toUpperCase()}${said.slice(1)}${why ? `: ${why}` : ""}`;
-    } else if (row.kind === "file") {
+      // a version's own job failed for good: its cut card ends failed now, whatever its siblings still do
+      if (variant) ownFailed = workEnded(who, `cut:${edit.id}:${variant}`, end);
+    }
+    if (rows.some((r) => r.state === "queued" || r.state === "running")) return;
+    if (!bad(row) && row.kind === "file") {
       // ready = a planned version whose preview is filed and none of whose own steps failed (a file step done before a
       // step above it failed is from an earlier run)
       const planned = (readStep(edit.id, "plan")?.plans ?? []).map((p) => p.name);
@@ -111,7 +117,7 @@ export function runEnded(job: JobRow): void {
     // the person's phones hear of a run that failed or left cuts in Review, wherever it was started
     if (waits) emitEvent("waiting", { owner: who, kind: end.status === "failed" ? "failed" : "review", title: edit.name ?? "Edit", headline: waits, path: `/editor/${edit.id}`, ...(edit.projectId ? { workspace: edit.projectId } : {}) });
     // said already for the draft that went to Review: the other cards end without a second line
-    workEnded(who, `edit:${edit.id}`, filed ? { status: end.status, detail: end.detail, redone: end.redone } : end);
+    workEnded(who, `edit:${edit.id}`, filed || ownFailed ? { status: end.status, detail: end.detail, redone: end.redone } : end);
     emitEvent("editor.changed", { edit: edit.id });
   } catch (e) {
     console.error("[editor] ending:", e);
@@ -121,7 +127,11 @@ export function runEnded(job: JobRow): void {
 /** Stop (the person's own press, or the edit going to the trash): the edit's cards end, and nothing is said. */
 export function editStopped(editId: string): void {
   const edit = readEdit(editId);
-  if (edit) workEnded(edit.createdBy, `edit:${editId}`, { status: "stopped", detail: "Stopped" });
+  if (edit) {
+    workEnded(edit.createdBy, `edit:${editId}`, { status: "stopped", detail: "Stopped" });
+    // every version's card (cut:<editId>:<variant>) too
+    workEnded(edit.createdBy, `cut:${editId}`, { status: "stopped", detail: "Stopped" });
+  }
   emitEvent("editor.changed", { edit: editId });
 }
 

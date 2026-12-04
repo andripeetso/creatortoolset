@@ -14,14 +14,17 @@ MODULES.push({
   defs: [
     { name: "tiny_resume", description: "Starts tiny work that resumes the chat.", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
     { name: "tiny_plain", description: "Starts tiny work that does not resume the chat.", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    { name: "tiny_cut", description: "Starts one version's tiny work.", inputSchema: { type: "object", properties: { id: { type: "string" }, variant: { type: "string" } } } },
   ],
-  handlers: { tiny_resume: async (a) => ({ id: a.id }), tiny_plain: async (a) => ({ id: a.id }) },
+  handlers: { tiny_resume: async (a) => ({ id: a.id }), tiny_plain: async (a) => ({ id: a.id }), tiny_cut: async (a) => ({ id: a.id }) },
   work: (name, a) =>
     name === "tiny_resume"
       ? { card: card(String(a.id), "running"), resume: "The edit ended. Look at it and fix what is wrong." }
       : name === "tiny_plain"
         ? { card: card(String(a.id), "running") }
-        : null,
+        : name === "tiny_cut"
+          ? { card: { id: `cut:${a.id}:${a.variant}`, kind: "edit" as const, title: "Tiny edit", href: `/editor/${a.id}`, status: "running" as const } }
+          : null,
 });
 
 const { createUser } = await import("./users");
@@ -53,8 +56,8 @@ const sent = async (cookie: string, text: string) => {
   return { id: job.id, token: `Bearer ${job.mcp.token}` };
 };
 /** A tool call from a running turn: its work card appears under the reply. */
-const work = async (token: string, tool: "tiny_resume" | "tiny_plain", id: string) => {
-  const r = await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: { id } } }, { authorization: token }) });
+const work = async (token: string, tool: "tiny_resume" | "tiny_plain" | "tiny_cut", id: string, variant?: string) => {
+  const r = await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: { id, ...(variant ? { variant } : {}) } } }, { authorization: token }) });
   expect(((await r.json()) as { result: { isError?: boolean } }).result.isError).toBeFalsy();
 };
 /** The app's own asks (woke), in order. */
@@ -78,16 +81,48 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     expect((await messagesOf(cookie)).at(-1)).toMatchObject({ text: "Looked, it is fine.", status: "done" });
   });
 
-  it("after failed: the resume text goes on instead of WAKE", async () => {
+  it("after failed: the card's resume text is not said; the failure wakes the chat with WAKE", async () => {
     const cookie = await cookieOf("rita");
     const t = await sent(cookie, "Render the tiny edit");
     await work(t.token, "tiny_resume", "f1");
     await finish(t.id);
-    expect(workEnded("rita", "edit:f1", { status: "failed", detail: "The encoder stopped", wake: true })).toBe(true);
+    const before = appAsks(await messagesOf(cookie)).length;
+    expect(workEnded("rita", "edit:f1", { status: "failed", detail: "The encoder stopped", say: "It did not finish.", wake: true })).toBe(true);
+    const next = await claim();
+    expect(appAsks(await messagesOf(cookie)).slice(before)).toEqual([WAKE]);
+    await finish(next.id);
+  });
+
+  it("the page never gets a card's resume text", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Look at the hidden text");
+    await work(t.token, "tiny_resume", "h1");
+    await finish(t.id);
+    const card = (await messagesOf(cookie)).flatMap((m) => m.work ?? []).find((w) => w.id === "edit:h1");
+    expect(card).toBeDefined();
+    expect(card).not.toHaveProperty("resume");
+    // the card still ends and resumes from its stored text
+    expect(workEnded("rita", "edit:h1", { status: "done" })).toBe(true);
+    const next = await claim();
+    expect(appAsks(await messagesOf(cookie)).at(-1)).toBe(RESUME_TEXT);
+    await finish(next.id);
+  });
+
+  it("resumes that wait behind one reply are joined into one turn", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Start two tiny edits");
+    const before = appAsks(await messagesOf(cookie)).length;
+    await work(t.token, "tiny_resume", "j1");
+    await work(t.token, "tiny_resume", "j2");
+    // both end while the reply is still being written: each line waits for it
+    expect(workEnded("rita", "edit:j1", { status: "done", say: "First is ready." })).toBe(true);
+    expect(workEnded("rita", "edit:j2", { status: "done", say: "Second is ready." })).toBe(true);
+    expect(appAsks(await messagesOf(cookie))).toHaveLength(before);
+    await finish(t.id);
     const next = await claim();
     const messages = await messagesOf(cookie);
-    expect(appAsks(messages).at(-1)).toBe(RESUME_TEXT);
-    expect(messages.some((m) => m.text === WAKE)).toBe(false);
+    expect(messages.filter((m) => m.role === "assistant" && m.status === "done").map((m) => m.text)).toEqual(expect.arrayContaining(["First is ready.", "Second is ready."]));
+    expect(appAsks(messages).slice(before)).toEqual([`${RESUME_TEXT}\n\n${RESUME_TEXT}`]);
     await finish(next.id);
   });
 
@@ -153,5 +188,24 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     const next = await claim();
     expect((await messagesOf(cookie)).at(-2)).toMatchObject({ role: "user", woke: true, text: RESUME_TEXT });
     await finish(next.id);
+  });
+
+  it("a version's cut card ends only by its own id: the edit's end leaves it, the cut's end takes every version", async () => {
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Cut two versions");
+    await work(t.token, "tiny_cut", "k1", "A");
+    await work(t.token, "tiny_cut", "k1", "B");
+    await finish(t.id);
+    const running = async () => (await messagesOf(cookie)).flatMap((m) => m.work ?? []).filter((w) => w.status === "running").map((w) => w.id).sort();
+    expect(await running()).toEqual(["cut:k1:A", "cut:k1:B"]);
+    // an edit's job ends (edit:<id>) does not end another version's card
+    expect(workEnded("rita", "edit:k1", { status: "done" })).toBe(false);
+    expect(await running()).toEqual(["cut:k1:A", "cut:k1:B"]);
+    // version A is filed: only its card ends
+    expect(workEnded("rita", "cut:k1:A", { status: "done", detail: "In Review" })).toBe(true);
+    expect(await running()).toEqual(["cut:k1:B"]);
+    // the edit is stopped: the rest end
+    expect(workEnded("rita", "cut:k1", { status: "stopped", detail: "Stopped" })).toBe(true);
+    expect(await running()).toEqual([]);
   });
 });
