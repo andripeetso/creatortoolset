@@ -9,7 +9,7 @@ import { rulesAt } from "../broll";
 import { previewSize } from "../preview";
 import { markPasses, passesDone } from "../passes";
 import { animationOf, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, seesEdit, viewOf } from "../store";
-import { anchorOf, cardWindow, placeAt } from "./place";
+import { anchorOf, cardWindow, cutEndOf, placeAt } from "./place";
 import { CARD_TEXT_MAX, cardFile, clearCards, MAX_CARD_SECONDS, MAX_CARDS, notesKeyOf, readCards, saveCards, type PlannedCard } from "./state";
 import { MAX_FPS, withdraw } from "./step";
 
@@ -109,11 +109,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
 
     if (!Array.isArray(raw.cards) || !raw.cards.length || raw.cards.length > MAX_CARDS) return bad(`Send from 1 to ${MAX_CARDS} cards`);
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
-    const v1 = tl.tracks.V1.items;
-    const endFrames = v1.length
-      ? Math.max(0, ...v1.map((i) => i.rec + i.len))
-      : Math.max(0, ...Object.values(tl.tracks).flatMap((t) => t.items.map((i) => i.rec + i.len)));
-    const dur = endFrames / tl.fps;
+    const dur = cutEndOf(tl) / tl.fps;
     const shortest = rulesAt(tl.fps).min / tl.fps;
     const asked: { text: string; from: number; to: number }[] = [];
     for (const x of raw.cards as unknown[]) {
@@ -142,11 +138,16 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     }
 
     if (busy(id, variant)) return bad("This version is still being made", "conflict");
-    // what is drawn stays, in the same style, unless `replace`; the ids the new cards take are the ones it leaves free
+    // what is drawn or already staged as an explicit `at` card stays, in the same style, unless `replace`; new cards take free ids
     const prev = raw.replace === true ? null : readCards(id, variant);
     const same = prev?.style === style ? prev : null;
-    const keep = (same?.cards ?? []).filter((x) => same?.drawn.includes(x.id));
-    if (keep.length + asked.length > MAX_CARDS) return bad(`A version has ${MAX_CARDS} cards at most: ${keep.length} drawn already`);
+    const keep = (same?.cards ?? []).filter((x) => same!.drawn.includes(x.id) || !!x.at);
+    const keepDrawn = (same?.drawn ?? []).filter((cid) => keep.some((x) => x.id === cid));
+    if (keep.length + asked.length > MAX_CARDS) {
+      const stagedCount = keep.length - keepDrawn.length;
+      const why = stagedCount && keepDrawn.length ? `${keepDrawn.length} drawn and ${stagedCount} staged already` : stagedCount ? `${stagedCount} staged already` : `${keep.length} drawn already`;
+      return bad(`A version has ${MAX_CARDS} cards at most: ${why}`);
+    }
 
     if (keep.length) {
       const planLines = readStep(id, "plan")?.plans.find((p) => p.name === variant)?.lines ?? [];
@@ -183,14 +184,14 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       calls: 0,
       draws: 0,
       cards: [...keep, ...fresh],
-      kept: keep.map((x) => x.id),
-      drawn: keep.map((x) => x.id),
+      kept: keepDrawn,
+      drawn: keepDrawn,
       ...(same?.placed
-        ? { placed: same.placed.filter((cid) => keep.some((x) => x.id === cid)) }
+        ? { placed: same.placed.filter((cid) => keepDrawn.includes(cid)) }
         : same?.done
-          ? { placed: keep.map((x) => x.id) }
+          ? { placed: keepDrawn }
           : {}),
-      liked: same?.liked ?? [],
+      liked: (same?.liked ?? []).filter((cid) => keepDrawn.includes(cid)),
       notes: e.feedback?.length ?? 0,
       notesKey: notesKeyOf(e.feedback),
       width: w,

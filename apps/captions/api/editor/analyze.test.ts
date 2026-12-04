@@ -100,7 +100,10 @@ describe("AI Editor analyze", () => {
     const { job } = await analyze(["ver_late", "ver_new"], now);
     expect(transcribeJob("ver_late")).toEqual({ state: "queued", actor: "mem-a" });
     expect(transcribeJob("ver_new")).toBeUndefined();
-    expect(job()).toMatchObject({ state: "queued", attempts: 0, run_after: now + 30_000 });
+    const j = job() as { state: string; attempts: number; run_after: number };
+    expect(j).toMatchObject({ state: "queued", attempts: 0 });
+    expect(j.run_after).toBeGreaterThanOrEqual(now + 30_000);
+    expect(j.run_after).toBeLessThanOrEqual(Date.now() + 30_000);
   });
 
   it("a transcribe parked for the creator's missing key parks the edit with the same message", async () => {

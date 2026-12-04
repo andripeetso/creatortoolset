@@ -201,4 +201,76 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(releaseQuietDevices(db, () => false, runEnded)).toBe(1);
     expect(await cardsOf(cookie, id)).toEqual([["A", "failed"]]);
   });
+
+  it("expired leased job exhausting attempts via requeueExpired invokes runEnded and ends its cut card", async () => {
+    const { requeueExpired } = await import("../library/jobs");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Leased job expires");
+    await cutWork(t.token, id, "A");
+    await finish(t.id);
+    const db = libraryDb();
+    enqueueJob(db, "lib", `${id}:A`, "post", "rita", false, "edit_jobs");
+    db.prepare("UPDATE edit_jobs SET state = 'running', attempts = ?, lease_until = 100 WHERE version_id = ? AND kind = 'post'").run(MAX_ATTEMPTS, `${id}:A`);
+    expect(requeueExpired(db, 500, "edit_jobs", runEnded)).toBe(1);
+    expect(await cardsOf(cookie, id)).toEqual([["A", "failed"]]);
+  });
+
+  it("checkWork('edit') reports stopped for trashed edits", async () => {
+    const { noteWork } = await import("../assistant");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita", { trashedAt: Date.now() });
+    const t = await sent(cookie, "Trashed edit card");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork("rita", reply, { id: `edit:${id}:new`, kind: "edit", title: "Trashed edit", href: `/editor/${id}`, status: "running" });
+    await finish(t.id);
+    jobFor(id, "A", "file", "done");
+    await sweepWork();
+    await sweepWork();
+    const card = (await messagesOf(cookie)).flatMap((m) => m.work ?? []).find((w) => w.id === `edit:${id}:new`);
+    expect(card).toMatchObject({ status: "stopped", detail: "Stopped" });
+  });
+
+  it("checkWork('cut') and checkWork('edit') report done when a newer file step succeeded after an older Stopped row", async () => {
+    const { noteWork } = await import("../assistant");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Stopped earlier then re-filed");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork("rita", reply, { id: `edit:${id}:new`, kind: "edit", title: "Re-filed edit", href: `/editor/${id}`, status: "running" });
+    await cutWork(t.token, id, "A");
+    await finish(t.id);
+    const db = libraryDb();
+    // Simulate a re-run where file's row has an older id (re-enqueued in place) but newer done_at than the older Stopped broll row
+    jobFor(id, "A", "file", "done");
+    jobFor(id, "A", "broll", "failed", "Stopped");
+    db.prepare("UPDATE edit_jobs SET started_at = 1000, done_at = NULL WHERE version_id = ? AND kind = 'broll'").run(`${id}:A`);
+    db.prepare("UPDATE edit_jobs SET started_at = 2000, done_at = 2500 WHERE version_id = ? AND kind = 'file'").run(`${id}:A`);
+    await sweepWork();
+    await sweepWork();
+    const editCard = (await messagesOf(cookie)).flatMap((m) => m.work ?? []).find((w) => w.id === `edit:${id}:new`);
+    expect(editCard).toMatchObject({ status: "done", detail: "Done" });
+    expect(await cardsOf(cookie, id)).toEqual([["A", "done"]]);
+  });
+
+  it("directorPending is cleared when chat is busy on the first cut so a later manual cut never triggers the first-cut director pass", async () => {
+    const { startEditTurn } = await import("../assistant");
+    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
+    newEditChat("rita", id, "Tiny edit");
+    // Occupy the edit's chat so startEditTurn inside directorPass returns null
+    expect(startEditTurn("rita", { id, name: "Tiny edit" }, "User is already chatting", true)).toBeTruthy();
+    const busyTurn = await claim();
+
+    runEnded(jobFor(id, "A", "file", "done"));
+    for (let i = 0; i < 20 && readEdit(id)?.directorPending; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(readEdit(id)?.directorPending).toBeUndefined();
+    expect(readEdit(id)?.directed).toBeUndefined();
+
+    // Free the edit chat, then simulate a later manual cut filing
+    await finish(busyTurn.id);
+    runEnded(jobFor(id, "A", "file", "done"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(readEdit(id)?.directorPending).toBeUndefined();
+  });
 });

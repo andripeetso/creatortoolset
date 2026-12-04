@@ -125,10 +125,9 @@ export async function directorPass(edit: EditMeta, variant: string): Promise<voi
   await serial(async () => {
     const now = readEdit(edit.id);
     if (!now || !directorDue(now)) return;
-    if (startEditTurn(now.createdBy, now, directorPrompt(now.name, variant), isAdminHere(now.createdBy))) {
-      const next: EditMeta = { ...now, directed: true };
-      delete next.directorPending;
-      await saveEdit(next);
-    }
+    const started = startEditTurn(now.createdBy, now, directorPrompt(now.name, variant), isAdminHere(now.createdBy));
+    const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };
+    delete next.directorPending;
+    await saveEdit(next);
   });
 }

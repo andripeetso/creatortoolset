@@ -235,7 +235,10 @@ describe.skipIf(rootReplaced)("a usage limit holds the step", () => {
     try {
       enqueueJob(libraryDb(), "maker", `${id}:`, "script", "maker", true, "edit_jobs");
       await tick(T);
-      expect(libraryDb().prepare("SELECT state, attempts, run_after, error FROM edit_jobs WHERE edit_id = ?").get(id)).toEqual({ state: "queued", attempts: 0, run_after: until, error: "Your Claude plan's 5-hour limit is reached; it resets 5pm." });
+      const held = libraryDb().prepare("SELECT state, attempts, run_after, error FROM edit_jobs WHERE edit_id = ?").get(id) as { state: string; attempts: number; run_after: number; error: string };
+      expect(held).toMatchObject({ state: "queued", attempts: 0, error: "Your Claude plan's 5-hour limit is reached; it resets 5pm." });
+      expect(held.run_after).toBeGreaterThanOrEqual(until);
+      expect(held.run_after).toBeLessThan(until + 1000);
     } finally {
       STEPS.script = was;
       await call("POST", `/api/editor/${id}/stop`);
@@ -243,7 +246,47 @@ describe.skipIf(rootReplaced)("a usage limit holds the step", () => {
     // no reset time given: 15 minutes; any other error is not a limit
     expect(limitWait(new AiProviderError("AI is rate limited — try again in a minute", "RATE_LIMIT", true), T)?.seconds).toBe(LIMIT_WAIT_S);
     expect(limitWait(new Error("wrapped", { cause: new MacClaudeError("Your Claude plan's limit is reached.", "limit") }), T)).toEqual({ seconds: LIMIT_WAIT_S, line: "Your Claude plan's limit is reached." });
-    expect(limitWait(new Error("ffmpeg exited 1"), T)).toBeNull();
+    expect(limitWait(new Error("encoder exited 1"), T)).toBeNull();
+  });
+
+  it("Waiting deferral after elapsed step execution time advances run_after past actual completion time", async () => {
+    const id = await create(["ver_1"]);
+    const T = 10 ** 13;
+    const was = STEPS.script!;
+    STEPS.script = async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      throw new Waiting(10, "Still transcribing");
+    };
+    try {
+      enqueueJob(libraryDb(), "maker", `${id}:`, "script", "maker", true, "edit_jobs");
+      await tick(T);
+      const row = libraryDb().prepare("SELECT state, attempts, run_after, error FROM edit_jobs WHERE edit_id = ?").get(id) as { state: string; attempts: number; run_after: number; error: string };
+      expect(row).toMatchObject({ state: "queued", attempts: 0, error: "Still transcribing" });
+      expect(row.run_after).toBeGreaterThanOrEqual(T + 10_000 + 50);
+    } finally {
+      STEPS.script = was;
+      await call("POST", `/api/editor/${id}/stop`);
+    }
+  });
+
+  it("requeueExpired and releaseQuietDevices invoke onFailed when a leased job exhausts MAX_ATTEMPTS", async () => {
+    const { CARDS_DRAW_KIND } = await import("../../contracts/devices");
+    const { MAX_ATTEMPTS, requeueExpired } = await import("../library/jobs");
+    const { releaseQuietDevices } = await import("./engine");
+    const db = libraryDb();
+    const id = await create(["ver_1"]);
+    const failedRows: Array<{ kind: string; state: string }> = [];
+    enqueueJob(db, "maker", `${id}:v1`, "post", "maker", true, "edit_jobs");
+    db.prepare("UPDATE edit_jobs SET state = 'running', attempts = ?, lease_until = 100 WHERE version_id = ? AND kind = 'post'").run(MAX_ATTEMPTS, `${id}:v1`);
+    expect(requeueExpired(db, 500, "edit_jobs", (r) => failedRows.push({ kind: r.kind, state: r.state }))).toBe(1);
+    expect(failedRows).toEqual([{ kind: "post", state: "failed" }]);
+
+    failedRows.length = 0;
+    enqueueJob(db, "maker", `${id}:v2`, CARDS_DRAW_KIND, "maker", true, "edit_jobs");
+    db.prepare("UPDATE edit_jobs SET state = 'running', attempts = ?, device = 'quiet-mac' WHERE version_id = ? AND kind = ?").run(MAX_ATTEMPTS, `${id}:v2`, CARDS_DRAW_KIND);
+    expect(releaseQuietDevices(db, () => false, (r) => failedRows.push({ kind: r.kind, state: r.state }))).toBe(1);
+    expect(failedRows).toEqual([{ kind: CARDS_DRAW_KIND, state: "failed" }]);
+    await call("POST", `/api/editor/${id}/stop`);
   });
 });
 

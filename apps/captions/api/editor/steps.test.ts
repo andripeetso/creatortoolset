@@ -111,4 +111,42 @@ describe("Settings → AI Editor's steps", () => {
       rmSync(appFolder, { recursive: true, force: true });
     }
   });
+
+  it("maps paired-computer steps to their pluginId and respects workspace-disabled plugin IDs in chosenSteps", async () => {
+    const { pairDevice, setDeviceWork, touchDevice } = await import("../lib/devices");
+    const { WORK_V } = await import("../../contracts/work");
+    const pc = pairDevice("me", "Studio Mac");
+    setDeviceWork(pc.device.id, { v: WORK_V, steps: ["face-refine", "voice", "s"] });
+    touchDevice(pc.device.id);
+
+    expect((await put("face-refine", { use: true })).status).toBe(200);
+    expect((await put("voice", { use: true })).status).toBe(200);
+    expect((await put("s", { use: true })).status).toBe(200);
+
+    // Bundled editor-steps resolve face-refine → editor-face-refine and voice → editor-voice
+    const view = (await (await app.request("/")).json()) as StepsView;
+    expect(view.steps.find((r) => r.id === "face-refine")).toMatchObject({ onComputer: true, pluginId: "editor-face-refine", use: true });
+    expect(view.steps.find((r) => r.id === "voice")).toMatchObject({ onComputer: true, pluginId: "editor-voice", use: true });
+
+    expect(chosenSteps("me").map((c) => c.id)).toEqual(["face-refine", "voice", "s"]);
+    expect(chosenSteps("me", ["editor-face-refine"]).map((c) => c.id)).toEqual(["voice", "s"]);
+    expect(chosenSteps("me", ["voice"]).map((c) => c.id)).toEqual(["face-refine", "s"]);
+
+    // Non-"editor-" custom plugin declaring step "s" (and nested option "o"): resolves step "s" → "tiny-step" without confusing options
+    const customDir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "edit-steps-custom-"));
+    mkdirSync(path.join(customDir, "tiny-step"), { recursive: true });
+    writeFileSync(
+      path.join(customDir, "tiny-step", "plugin.ts"),
+      `export default definePlugin({ id: "tiny-step", name: "Tiny step", editor: { steps: [{ id: "s", options: [{ id: "o", kind: "choice" }] }] } });`,
+    );
+    process.env.CT_EDITOR_STEPS = customDir;
+    try {
+      const customView = (await (await app.request("/")).json()) as StepsView;
+      expect(customView.steps.find((r) => r.id === "s")).toMatchObject({ onComputer: true, pluginId: "tiny-step" });
+      expect(chosenSteps("me", ["tiny-step"]).map((c) => c.id)).toEqual(["face-refine", "voice"]);
+    } finally {
+      process.env.CT_EDITOR_STEPS = path.resolve("editor-steps");
+      rmSync(customDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -266,6 +266,10 @@ export function readDraft(id: string, name: string): DraftFile | null {
   }
 }
 
+/** Max revisions read by handCut and listDraftHistory, and max Review snapshots read by listDraftHistory. */
+const MAX_HISTORY_REVS = 40;
+const MAX_HISTORY_FILED = 20;
+
 /**
  * Saves a version's draft. A draft already there is kept, not overwritten: it moves to the next revision (`<name>.r<n>.json`,
  * which draftNames and readDraft do not list), so a re-run's result is a new revision and the one it replaced survives.
@@ -275,8 +279,15 @@ export async function saveDraft(id: string, name: string, d: DraftFile): Promise
   await mkdir(dir, { recursive: true });
   const cur = path.join(dir, `${name}.json`);
   if (existsSync(cur)) {
-    const n = readdirSync(dir).filter((f) => f.startsWith(`${name}.r`)).length + 1;
-    await rename(cur, path.join(dir, `${name}.r${n}.json`));
+    const revRe = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.r(\\d+)\\.json$`);
+    let maxRev = 0;
+    for (const f of readdirSync(dir)) {
+      const m = revRe.exec(f);
+      if (!m) continue;
+      const r = Number(m[1]);
+      if (Number.isInteger(r) && r > maxRev) maxRev = r;
+    }
+    await rename(cur, path.join(dir, `${name}.r${maxRev + 1}.json`));
   }
   await writeJsonAtomic(cur, d);
 }
@@ -304,8 +315,8 @@ export function handCut(id: string, name: string, d: DraftFile): number | null {
   if (!DRAFT.test(name) || cutByHand(d)) return null;
   const file = new RegExp(`^${name}\\.r(\\d+)\\.json$`);
   const revisions = readdirSync(path.join(editDir(id), "drafts")).flatMap((f) => (file.test(f) ? [Number(file.exec(f)![1])] : [])).sort((a, b) => b - a);
-  // shortcut: the newest 40 revisions (a run saves about five for a version); an older hand cut stays on disk, list them all if one is missed
-  return revisions.slice(0, 40).find((n) => cutByHand(readRevision(id, name, n))) ?? null;
+  // shortcut: the newest MAX_HISTORY_REVS revisions (a run saves about five for a version); an older hand cut stays on disk, list them all if one is missed
+  return revisions.slice(0, MAX_HISTORY_REVS).find((n) => cutByHand(readRevision(id, name, n))) ?? null;
 }
 
 /**
@@ -365,21 +376,27 @@ function timelineDurationS(tl: Timeline | undefined): number {
 }
 
 /**
- * Lists all restorable historical points for `variant`: archived draft revisions (`drafts/<variant>.r<k>.json`)
+ * Lists restorable historical points for `variant`: newest archived draft revisions (`drafts/<variant>.r<k>.json`)
  * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), sorted newest first (`b.at - a.at`).
  */
 export function listDraftHistory(id: string, variant: string): DraftHistoryEntry[] {
   if (!DRAFT.test(variant)) return [];
   const entries: DraftHistoryEntry[] = [];
 
+  // shortcut: cap reads to newest MAX_HISTORY_REVS revisions and MAX_HISTORY_FILED Review snapshots so large histories stay fast
   const draftsDir = path.join(editDir(id), "drafts");
   const revRe = new RegExp(`^${variant}\\.r(\\d+)\\.json$`);
   try {
-    for (const f of readdirSync(draftsDir)) {
-      const m = revRe.exec(f);
-      if (!m) continue;
-      const rev = Number(m[1]);
-      if (!Number.isInteger(rev) || rev < 1) continue;
+    const revFiles = readdirSync(draftsDir)
+      .flatMap((f) => {
+        const m = revRe.exec(f);
+        const rev = m ? Number(m[1]) : 0;
+        return Number.isInteger(rev) && rev >= 1 ? [{ f, rev }] : [];
+      })
+      .sort((a, b) => b.rev - a.rev);
+    let revCount = 0;
+    for (const { f, rev } of revFiles) {
+      if (revCount >= MAX_HISTORY_REVS) break;
       const filePath = path.join(draftsDir, f);
       try {
         const at = Math.round(statSync(filePath).mtimeMs);
@@ -392,6 +409,7 @@ export function listDraftHistory(id: string, variant: string): DraftHistoryEntry
           notes: Array.isArray(d.notes) ? d.notes : [],
           handCut: cutByHand(d),
         });
+        revCount++;
       } catch {
         /* skip unreadable or mid-write revision */
       }
@@ -401,13 +419,18 @@ export function listDraftHistory(id: string, variant: string): DraftHistoryEntry
   }
 
   const filedDir = path.join(editDir(id), "filed");
+  const currentAssetId = readStep(id, "review")?.[variant]?.assetId;
   try {
-    for (const f of readdirSync(filedDir)) {
-      const m = FILED_FILE.exec(f);
-      if (!m) continue;
-      const assetId = m[1]!;
-      const n = Number(m[2]);
-      if (!Number.isInteger(n) || n < 1) continue;
+    const filedFiles = readdirSync(filedDir)
+      .flatMap((f) => {
+        const m = FILED_FILE.exec(f);
+        const n = m ? Number(m[2]) : 0;
+        return m && Number.isInteger(n) && n >= 1 ? [{ f, assetId: m[1]!, n }] : [];
+      })
+      .sort((a, b) => Number(b.assetId === currentAssetId) - Number(a.assetId === currentAssetId) || b.n - a.n);
+    let filedCount = 0;
+    for (const { f, assetId, n } of filedFiles) {
+      if (filedCount >= MAX_HISTORY_FILED) break;
       const filePath = path.join(filedDir, f);
       try {
         const at = Math.round(statSync(filePath).mtimeMs);
@@ -421,6 +444,7 @@ export function listDraftHistory(id: string, variant: string): DraftHistoryEntry
           durationS: timelineDurationS(filed.timeline),
           notes: Array.isArray(filed.notes) ? filed.notes : [],
         });
+        filedCount++;
       } catch {
         /* skip unreadable filed snapshot */
       }

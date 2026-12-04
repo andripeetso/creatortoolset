@@ -20,7 +20,7 @@ const linkOf = (ctx: ToolContext, e: Args) => `${ctx.origin}/editor/${String(e.i
 const edit = { type: "string", description: "the edit's id" };
 
 /** What an edit on the timeline may hold, as the tool names it (copy_of is the route's copyOf). */
-const CUT_FIELDS = ["key", "label", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of", "add", "take", "gain"];
+const CUT_FIELDS = ["key", "label", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of", "add", "take", "gain", "zoom", "pan", "tilt", "off"];
 /** How the edits are written. It rides in the timeline's answer, so a turn that cuts nothing carries none of it. */
 const HOW_TO_CUT = [
   "Each clip has key (<track>:<the frame it starts at>), at (that start as a time), frames (its length), label (its first words, or its file's name) and more ([frames of its footage before its start, after its end]: how far head and tail can make it longer). V1 is the speaker, A1 the speaker's voice, V2 the B-roll.",
@@ -31,12 +31,41 @@ const HOW_TO_CUT = [
   "The order things happen in: every edit is made on this version first, and only then does what V1 lost or gained move everything after it, on every track, up or later. So B-roll that should stay on the same words needs no move when a shot before it goes: it moves up with them. Give move only to shift it against the words, in this version's frames. B-roll lying wholly over frames that go is taken out with them, and one lying partly over them gets shorter at its end.",
   "Use A1 only to silence a voice while its picture stays: remove: true, a negative head or tail, or split it around the words and remove that piece. A voice never moves or gets longer by itself.",
   "words lists [word, its first frame, the frame after its last]: cut on those.",
-  "add: {track, src, in, rec, len} puts a library clip on V2, A2 or A3 (key <track>:new<n>; src is its version_id, in and len are source frames, rec a timeline frame); take: {src, in, len} cuts a V1 shot from another take of its speaker (source frames); gain: dB on a sound clip (-12 is the house sound level).",
+  "add: {track, src, in, rec, len} puts a library clip on V2, A2 or A3 (key <track>:new<n>; src is its version_id, in and len are source frames, rec a timeline frame); take: {src, in, len} cuts a V1 shot from another take of its speaker (source frames); gain: dB on a sound clip (-12 is the house sound level); zoom (1–3, with optional pan/tilt in px) punches in on a V1 shot; off: true disables an overlay clip (V2/A2/A3) without removing it.",
   "All the edits are made or none: one that can't be made is refused by its clip's label. The answer lists the cut as it now stands (now): check it against what was asked. editor_get says when the new version is in Review, and this tool then reads that version.",
 ].join(" ");
 
 /** What the tool calls a field → the route's name for it. */
 const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", animation_style: "animation", intro: "intro", flags: "flags", steps: "steps", add_sources: "addSources" } as const;
+
+/** Structural equality for JSON-like values, independent of object key order. */
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => deepEqual(x, b[i]));
+  }
+  const oa = a as Args;
+  const ob = b as Args;
+  const ak = Object.keys(oa).filter((k) => oa[k] !== undefined);
+  const bk = Object.keys(ob).filter((k) => ob[k] !== undefined);
+  return ak.length === bk.length && ak.every((k) => Object.hasOwn(ob, k) && deepEqual(oa[k], ob[k]));
+}
+
+/** True when `cleanEdits` kept `given[k]` whole (accounting for key order, numeric rounding, and `cuts`-derived take bounds). */
+function sameValue(k: string, g: unknown, v: unknown): boolean {
+  if (v === undefined) return false;
+  if (k === "zoom") return typeof g === "number" && typeof v === "number" && Math.round(g * 1000) / 1000 === v;
+  if (k === "pan" || k === "tilt" || k === "gain") return typeof g === "number" && typeof v === "number" && Math.round(g * 10) / 10 === v;
+  if (k === "take" && g && typeof g === "object" && !Array.isArray(g) && v && typeof v === "object" && !Array.isArray(v)) {
+    const gt = g as Args;
+    const vt = v as Args;
+    if (gt.cuts !== undefined && gt.in === undefined && gt.len === undefined) {
+      return deepEqual({ ...gt, in: vt.in, len: vt.len }, vt);
+    }
+  }
+  return deepEqual(g, v);
+}
 
 /**
  * editor_cut's edits, read against the clips of the version they cut (`items`): each one names its clip, and what it asks
@@ -66,12 +95,16 @@ export function cutEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
     if (x.track != null) given.track = x.track;
     if (Array.isArray(x.split) ? x.split.length : x.split != null) given.split = Array.isArray(x.split) ? [...new Set(x.split as number[])].sort((p, q) => p - q) : x.split;
     if (x.copy_of != null) given.copyOf = String(x.copy_of);
-    // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB)
+    // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB), V1 zoom/pan/tilt, overlay off
     if (x.add != null) given.add = x.add;
     if (x.take != null) given.take = x.take;
     if (x.gain != null && (x.add == null || x.gain !== 0)) given.gain = x.gain;
+    if (x.zoom != null) given.zoom = x.zoom;
+    if (x.pan != null) given.pan = x.pan;
+    if (x.tilt != null) given.tilt = x.tilt;
+    if (x.off != null && x.off !== false) given.off = x.off;
     const kept = cleanEdits([{ ...given, key, label }])[0] as (ItemEdit & Args) | undefined;
-    const lost = Object.keys(given).filter((k) => JSON.stringify(given[k]) !== JSON.stringify(kept?.[k]));
+    const lost = Object.keys(given).filter((k) => !sameValue(k, given[k], kept?.[k]));
     if (!kept || lost.length) throw new ToolError(`${label || "An edit"}: ${lost.length ? `${lost.map((k) => (k === "copyOf" ? "copy_of" : k)).join(", ")} can't be used on this clip as written` : "this edit changes nothing, or its key is not a clip's"}. Read the timeline (leave edits out) for the keys and how each kind of clip is edited.`);
     return kept;
   });

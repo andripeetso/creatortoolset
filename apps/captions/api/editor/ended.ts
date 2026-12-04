@@ -162,15 +162,34 @@ export function editStopped(editId: string): void {
   emitEvent("editor.changed", { edit: editId });
 }
 
+type CheckRow = Row & { started_at: number | null; done_at: number | null };
+const rowTime = (r: CheckRow) => r.done_at ?? r.started_at ?? 0;
+const newerThan = (a: CheckRow, b: CheckRow) => {
+  const ta = rowTime(a);
+  const tb = rowTime(b);
+  if (ta && tb && ta !== tb) return ta > tb;
+  return a.id > b.id;
+};
+const activeRows = (editId: string, rows: CheckRow[]) => {
+  const variantOf = (r: CheckRow) => r.version_id.slice(editId.length + 1);
+  const superseded = (r: CheckRow) => {
+    const v = variantOf(r);
+    return rows.some((f) => f.kind === "file" && f.state === "done" && (!v || variantOf(f) === v) && newerThan(f, r));
+  };
+  return rows.filter((r) => !(bad(r) && superseded(r)));
+};
+
 // an edit's cards run while a step of it is queued or running (assistant.ts sweepWork). An edit this store doesn't
 // have is another editor's (a plug-in's own AI Editor answers for its edits).
 checkWork("edit", (id) => {
   const edit = readEdit(id.split(":")[1] ?? "");
   if (!edit) return undefined;
-  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as Row[];
+  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
   if (rows.some((r) => r.state === "queued" || r.state === "running")) return null;
-  if (rows.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
-  const failed = rows.find(bad);
+  if (edit.trashedAt) return { status: "stopped", detail: "Stopped" };
+  const active = activeRows(edit.id, rows);
+  if (active.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
+  const failed = active.find(bad);
   return failed ? { status: "failed", detail: plainWhy(failed.error)?.slice(0, 200) ?? "Failed" } : { status: "done", detail: "Done" };
 });
 checkWork("cut", (id) => {
@@ -178,7 +197,7 @@ checkWork("cut", (id) => {
   const edit = readEdit(parts[1] ?? "");
   if (!edit) return undefined;
   const variant = parts.slice(2).join(":");
-  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as Row[];
+  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
   const relevant = variant
     ? rows.filter((r) => {
         const v = r.version_id.slice(edit.id.length + 1);
@@ -186,8 +205,10 @@ checkWork("cut", (id) => {
       })
     : rows;
   if (relevant.some((r) => r.state === "queued" || r.state === "running")) return null;
-  if (edit.trashedAt || relevant.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
-  const failed = relevant.find(bad);
+  if (edit.trashedAt) return { status: "stopped", detail: "Stopped" };
+  const active = activeRows(edit.id, relevant);
+  if (active.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
+  const failed = active.find(bad);
   if (failed) return { status: "failed", detail: plainWhy(failed.error)?.slice(0, 200) ?? "Failed" };
   return { status: "done", detail: variant && readStep(edit.id, "review")?.[variant] ? "In Review" : "Done" };
 });

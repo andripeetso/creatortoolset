@@ -306,14 +306,17 @@ export async function saveToLibrary(
   if (serverKind() !== "mac" && hostsNone(upload)) {
     // a member's computer is not where the owner keeps this library's files: refused, as a member's upload is (startUpload)
     if (as === "member") return { error: REFUSED_COMPUTER_OFF, code: "failed" };
-    return saveOnComputer(username, lib, file, filename, from, footage, sound, opts.after, opts.importName, opts.blur, blurredOf);
+    return saveOnComputer(username, lib, file, filename, from, footage, sound, opts.after, opts.importName, opts.blur, blurredOf, opts.probe);
   }
   const staged = path.join(stagingDir(), `save-${randomUUID()}`);
   try {
     await copyFile(file, staged);
     const sha256 = await sha256File(staged);
     const dup = copyIn(lib, sha256);
-    if (dup) return { duplicateOf: dup };
+    if (dup) {
+      if (opts.probe) backfillDuplicateProbe(db(), dup, opts.probe);
+      return { duplicateOf: dup };
+    }
     const versionId = randomUUID();
     const sourceKey = `libraries/${lib}/v/${versionId}/source`;
     await blobs.put(sourceKey, staged);
@@ -325,6 +328,7 @@ export async function saveToLibrary(
       if (again) {
         d.exec("ROLLBACK");
         await blobs.delete(sourceKey).catch(() => {});
+        if (opts.probe) backfillDuplicateProbe(d, again, opts.probe);
         return { duplicateOf: again };
       }
       const collectionId = sound ? soundFolder(d, lib, sound, username) : undefined;
@@ -341,6 +345,15 @@ export async function saveToLibrary(
   } finally {
     await rm(staged, { force: true });
   }
+}
+
+/** Backfills a duplicate asset's current version with a synchronous probe when its probe is still NULL. */
+function backfillDuplicateProbe(d: DatabaseSync, assetId: string, probed: ProbeSummary): void {
+  d.prepare(
+    `UPDATE asset_versions
+     SET probe = ?, state = CASE WHEN state = 'processing' THEN 'ready' ELSE state END
+     WHERE id = (SELECT current_version_id FROM assets WHERE id = ?) AND probe IS NULL`,
+  ).run(JSON.stringify(probed), assetId);
 }
 
 export type SavedTo =
@@ -395,7 +408,7 @@ export const COMPUTER_SAVE = { ms: 30_000 };
  * Source media folder (the import rule, importTarget; a finished file: its Final exports folder) on whichever of the asker's computers takes the task (work/tasks/library-save.ts), which
  * indexes it there in place. With none online it waits for one, and the answer is the one line naming the folder.
  */
-async function saveOnComputer(username: string, lib: string, file: string, filename: string, sources: string[], footage: boolean, sound?: Sound, after?: SaveAfter, importName?: string, blur?: Blur, blurredOf?: string): Promise<SavedTo> {
+async function saveOnComputer(username: string, lib: string, file: string, filename: string, sources: string[], footage: boolean, sound?: Sound, after?: SaveAfter, importName?: string, blur?: Blur, blurredOf?: string, probe?: ProbeSummary): Promise<SavedTo> {
   const { awaitTask, startTask, taskOf } = await import("../work/tasks");
   const use = footage || sound ? "media" : "exports";
   const label = FOLDER_LABELS[use === "media" ? "footage" : "library"];
@@ -412,7 +425,10 @@ async function saveOnComputer(username: string, lib: string, file: string, filen
     // it there (on-mac.ts: a place of that clip, shown again)
     .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ((v.quick = ? AND v.bytes = ?) OR v.sha256 = ?) LIMIT 1")
     .get(lib, quick, size, `mac:${quick}`) as { id: string } | undefined;
-  if (dup) return { duplicateOf: dup.id };
+  if (dup) {
+    if (probe) backfillDuplicateProbe(db(), dup.id, probe);
+    return { duplicateOf: dup.id };
+  }
   // held here only until a computer has fetched it (the task removes it)
   const staged = path.join(stagingDir(), `computer-${lib}-${quick}`);
   await copyFile(file, staged);

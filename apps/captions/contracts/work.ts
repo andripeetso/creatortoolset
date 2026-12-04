@@ -117,6 +117,10 @@ export interface TaskPackage {
   v: number;
   task: { id: number; kind: string; claim: string; actor: string };
   input: unknown;
+  /** server-approved storage roots for this actor (raw ~/... kept for the worker to expand against its own home) */
+  localRoots?: string[];
+  /** server-authorized exact local paths by input name (e.g. registered library asset_versions for this actor) */
+  localAllowed?: Record<string, string>;
 }
 
 export type WorkClaim = ({ pkg: WorkPackage } | { pkg: null; update?: true; lib?: LibraryPackage; pics?: PicturePackage; task?: TaskPackage }) & {

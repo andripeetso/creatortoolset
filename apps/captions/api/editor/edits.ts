@@ -43,7 +43,7 @@ function coverZoom(src: TimelineSource, tl: Pick<Timeline, "width" | "height">):
   return z > 1.001 ? { zoom: Math.ceil(z * 1e4) / 1e4 } : {};
 }
 /** Keeps fade_in and fade_out non-negative and within `len` so render filters never receive out-of-range fades. */
-function clampFades(item: Item, len: number): void {
+export function clampFades(item: Item, len: number): void {
   let fi = item.fade_in && item.fade_in > 0 ? Math.min(item.fade_in, len) : 0;
   let fo = item.fade_out && item.fade_out > 0 ? Math.min(item.fade_out, len) : 0;
   if (fi + fo > len) {
@@ -160,9 +160,12 @@ function takeWhy(tl: Timeline, items: TimelineItem[], edits: ItemEdit[], e: Item
   if (!(src.w > 0 && src.h > 0) || src.mediaKind === "audio") return `${e.label}: source ${t.src} has no picture for a new take`;
   const sfps = src.fps || tl.fps;
   if (t.cuts?.length) {
+    let prevB = 0;
     for (const [a, b] of t.cuts) {
       if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b <= a || b > src.dur) return `${e.label}: no more footage there`;
+      if (a < prevB) return `${e.label}: take cuts must be in order without overlapping`;
       if (recFrames(b - a, sfps, tl.fps) < 1) return `${e.label}: new take is too short to show`;
+      prevB = b;
     }
   } else {
     if (t.in < 0 || t.len < 1 || t.in + t.len > src.dur) return `${e.label}: no more footage there`;

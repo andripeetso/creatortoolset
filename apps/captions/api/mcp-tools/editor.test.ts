@@ -527,7 +527,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     // an edit the route would drop or half-read is refused here, and one it refuses comes back in its own words
     const cut = (edits: unknown) => tool(anaKey, "editor_cut", { edit: id, draft: "v1", edits });
     expect((await cut([])).text).toContain("edits is a list with one edit per clip");
-    expect((await cut([{ key: "V1:30", trim: -5 }])).text).toBe("Take 1: an edit has no trim. It takes key, label, remove, head, tail, move, slip, split, track, copy_of, add, take, gain.");
+    expect((await cut([{ key: "V1:30", trim: -5 }])).text).toBe("Take 1: an edit has no trim. It takes key, label, remove, head, tail, move, slip, split, track, copy_of, add, take, gain, zoom, pan, tilt, off.");
     expect((await cut([{ key: "V1:0", move: 12 }])).text).toContain("Hello there: move can't be used on this clip as written.");
     expect((await cut([{ key: "V1:0", head: -2.5 }])).text).toContain("Hello there: head can't be used on this clip as written.");
     expect((await cut([{ key: "V1:0", remove: true }, { key: "V1:0", tail: -3 }])).text).toBe("Hello there: two edits name this clip. Give one edit per clip.");

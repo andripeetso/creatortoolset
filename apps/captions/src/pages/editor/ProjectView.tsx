@@ -460,8 +460,7 @@ function VersionCard({ e, n, d, state, editor, editable, header, footer, onEdit,
         openChat(res.chatId);
       }
     } catch (x) {
-      const status = (x as { status?: number })?.status;
-      const msg = x instanceof Error && x.message ? x.message : status === 409 ? "The AI Editor is already busy — try again in a moment" : message(x);
+      const msg = message(x);
       toast.error(msg);
       onError(msg);
       refresh();

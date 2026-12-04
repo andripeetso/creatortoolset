@@ -395,6 +395,7 @@ describe("still image detection & lookAt integration", () => {
 
     expect(claimed).not.toBeNull();
     expect(claimed!.task.kind).toBe(REVIEW_FRAME);
+    expect(claimed!.localAllowed).toEqual({ src: macPath });
     expect(claimed!.input).toMatchObject({
       src: "",
       clipId: verId,

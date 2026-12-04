@@ -154,11 +154,6 @@ export async function makeVoice(
     if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
     const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
     const a = libraryDb().prepare("SELECT library_id, current_version_id FROM assets WHERE id = ?").get(assetId) as { library_id: string; current_version_id: string };
-    if ("duplicateOf" in saved && probed) {
-      libraryDb()
-        .prepare("UPDATE asset_versions SET probe = ?, state = CASE WHEN state = 'processing' THEN 'ready' ELSE state END WHERE id = ? AND probe IS NULL")
-        .run(JSON.stringify(probed), a.current_version_id);
-    }
     change(user.username, (f) => void (f.voice = voice.id));
     return { versionId: a.current_version_id, assetId, libraryId: a.library_id, name: title, voice: { id: voice.id, name: voice.name } };
   } finally {

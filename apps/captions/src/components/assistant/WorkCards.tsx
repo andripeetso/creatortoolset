@@ -17,6 +17,12 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
   const navigate = useNavigate();
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (w.status !== "running") {
+      setStopping(false);
+      setError("");
+    }
+  }, [w.status]);
   const Icon = WORK_ICONS[w.kind] ?? Link2;
   const external = /^https?:\/\//.test(w.href);
   const editId = runningEditId(w);

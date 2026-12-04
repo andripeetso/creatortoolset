@@ -15,7 +15,7 @@ export interface Window {
 }
 
 /** Cut end in timeline frames: from V1 items when present, else max end across all tracks (for voice-only timelines). */
-function cutEndOf(tl: Timeline): number {
+export function cutEndOf(tl: Timeline): number {
   const v1 = tl.tracks.V1.items;
   if (v1.length) return Math.max(0, ...v1.map((i) => i.rec + i.len));
   const all = Object.values(tl.tracks).flatMap((t) => t.items);

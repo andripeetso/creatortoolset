@@ -55,6 +55,93 @@ export function bundledPlugins(): { folder: string; pluginId: string; title: str
   });
 }
 
+/** Step ids declared inside a plugin.ts `steps: [...]` array, read as text without running it. */
+function stepIdsInPluginText(text: string): string[] {
+  const at = text.search(/\bsteps:\s*\[/);
+  if (at < 0) return [];
+  const start = text.indexOf("[", at);
+  let depth = 0;
+  let objDepth = 0;
+  let inStr: string | null = null;
+  let escaped = false;
+  let chunk = "";
+  const ids: string[] = [];
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inStr) {
+      if (objDepth === 1 && depth === 1) chunk += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      if (objDepth === 1 && depth === 1) chunk += ch;
+      continue;
+    }
+    if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) break;
+    } else if (ch === "{") {
+      objDepth++;
+      if (objDepth === 1 && depth === 1) chunk = "";
+    } else if (ch === "}") {
+      if (objDepth === 1 && depth === 1) {
+        const m = /\bid:\s*["']([^"']+)["']/.exec(chunk);
+        if (m?.[1]) ids.push(m[1]);
+      }
+      objDepth--;
+    } else if (objDepth === 1 && depth === 1) {
+      chunk += ch;
+    }
+  }
+  return ids;
+}
+
+/** Maps step id → pluginId across bundled editor-steps/ and (on This Mac) the user's plug-ins folder, without running any code. */
+function stepPluginsInDir(root: string, map: Map<string, string>): void {
+  if (!root || !existsSync(root)) return;
+  for (const d of readdirSync(root, { withFileTypes: true })) {
+    if (!d.isDirectory() || d.name.startsWith(".")) continue;
+    const file = path.join(root, d.name, "plugin.ts");
+    if (!existsSync(file)) continue;
+    try {
+      const text = readFileSync(file, "utf8");
+      const at = text.search(/\bid:\s*"/);
+      const pluginId = at < 0 ? undefined : /\bid:\s*"([^"]+)"/.exec(text.slice(at, at + 200))?.[1];
+      if (!pluginId) continue;
+      for (const stepId of stepIdsInPluginText(text)) if (!map.has(stepId)) map.set(stepId, pluginId);
+    } catch {
+      /* unreadable plugin folder */
+    }
+  }
+}
+
+/** Resolves the plugin id that provides `stepId`, if known from loaded, bundled, or folder plug-ins. */
+function stepPluginMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const s of pluginEditorSteps()) map.set(s.id, s.pluginId);
+  stepPluginsInDir(bundledDir(), map);
+  if (folderPluginsEnabled()) stepPluginsInDir(pluginsFolder(), map);
+  return map;
+}
+
+function pluginIdForStep(stepId: string, map: Map<string, string>, plugins: ReturnType<typeof loadedPluginInfo>): string | undefined {
+  return map.get(stepId) ?? plugins.find((p) => p.id === stepId || p.id === `editor-${stepId}`)?.id;
+}
+
 /**
  * The loaded steps, then the plug-ins that come with the app (on the Mac app's own server): each one not loaded, and each
  * loaded one that adds no step; then, on every server, any other loaded plug-in that adds no step. Settings → AI Editor shows the "on" rows, Community all of them, each under its tool.
@@ -72,18 +159,21 @@ export function stepsView(user: string): StepsView {
   }));
   const withSteps = new Set(loaded.map((s) => s.pluginId));
   const plugins = loadedPluginInfo();
+  const stepPlugins = stepPluginMap();
   // the person's own folder (the Mac app's own server): a plug-in from there has its folder, so its row gets the Mac app's switch
   const mine = canAdd ? folderPluginRows().filter((r) => r.id && r.folder) : [];
   const folderOf = (id: string) => mine.find((r) => r.id === id)?.folder;
   for (const r of rows) r.folder = folderOf(r.pluginId!);
   for (const s of availableSteps(user)) {
     if (!s.onComputer || rows.some((r) => r.id === s.id)) continue;
+    const pluginId = pluginIdForStep(s.id, stepPlugins, plugins);
     rows.push({
       id: s.id,
       title: s.title,
       about: "",
       state: "on",
       onComputer: true,
+      ...(pluginId ? { pluginId } : {}),
       use: saved[s.id]?.use === true,
       values: { ...(saved[s.id]?.values ?? {}) },
     } as StepRow);
@@ -116,10 +206,16 @@ export function chosenSteps(user: string, off: ReadonlyArray<string> = []): Edit
   const chosen: EditStepChoice[] = local
     .filter((s) => (saved[s.id]?.use ?? true) && !off.includes(s.pluginId))
     .map((s) => ({ id: s.id, values: valuesOf(s, saved[s.id]?.values) }));
-  for (const s of availableSteps(user)) {
-    if (!s.onComputer || localIds.has(s.id) || off.includes(s.id)) continue;
-    if (saved[s.id]?.use !== true) continue;
-    chosen.push({ id: s.id, values: { ...(saved[s.id]?.values ?? {}) } });
+  const remote = availableSteps(user).filter((s) => s.onComputer && !localIds.has(s.id));
+  if (remote.length) {
+    const plugins = loadedPluginInfo();
+    const stepPlugins = stepPluginMap();
+    for (const s of remote) {
+      const pluginId = pluginIdForStep(s.id, stepPlugins, plugins);
+      if (off.includes(s.id) || (pluginId && off.includes(pluginId)) || off.includes(`editor-${s.id}`)) continue;
+      if (saved[s.id]?.use !== true) continue;
+      chosen.push({ id: s.id, values: { ...(saved[s.id]?.values ?? {}) } });
+    }
   }
   return chosen;
 }

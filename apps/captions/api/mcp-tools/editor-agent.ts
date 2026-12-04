@@ -333,11 +333,7 @@ export const editorAgentTools: ToolModule = {
           const totalF = Math.floor(h.seconds * fps);
           const avail = Math.max(0, totalF - inF);
           const spanF = span ? Math.round((span[1] - span[0]) * fps) : avail;
-          const len = Math.min(
-            avail,
-            Math.round(2.4 * fps),
-            span ? Math.max(Math.min(Math.round(1.2 * fps), spanF), Math.min(spanF, avail)) : Math.min(Math.round(1.2 * fps), avail),
-          );
+          const len = Math.min(avail, Math.round(2.4 * fps), span ? spanF : Math.round(1.2 * fps));
           return {
             id: h.id,
             title: h.title,

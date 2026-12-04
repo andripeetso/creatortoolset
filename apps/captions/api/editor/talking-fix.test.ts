@@ -441,4 +441,92 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
       expect(v2[i]!.rec).toBe(v2[i - 1]!.rec + v2[i - 1]!.len);
     }
   });
+
+  it("prevents adjacent V2 cards from overlapping and re-slices cV.path + clamps fades when trimming a duplicated word", async () => {
+    createUser("fix_u11", "pw123456");
+    const edit = (await createEdit("fix_u11", { sources: ["spk"], brief: "Card overlap & path test" }))!;
+    const tracks = emptyTracks();
+    // V1/A1: [0..50) + [50..125) (25fps -> 5.0s total). Second clip has a reframed path and large fades.
+    tracks.V1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      {
+        src: "spk",
+        in: 100,
+        len: 75,
+        rec: 50,
+        link: "c2",
+        zoom: 1.78,
+        path: [
+          { t: 0, x: 0.2 },
+          { t: 1.0, x: 0.8 },
+          { t: 3.0, x: 0.5 },
+        ],
+        fade_in: 40,
+        fade_out: 40,
+      },
+    ];
+    tracks.A1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2", fade_in: 40, fade_out: 40 },
+    ];
+    // Card 1 starts inside trimmed region [50..64) -> snaps to 50 with len 30 -> [50..80).
+    // Card 2 starts after trimmed region at 82 -> shifts left by ~14 to 68 -> would overlap Card 1 [50..80) near timeline end!
+    tracks.V2.items = [
+      { src: "card_a", in: 0, len: 30, rec: 54 },
+      { src: "card_b", in: 0, len: 43, rec: 82 },
+    ];
+    const tl: Timeline = {
+      name: "Card overlap v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        spk: src("spk", "Speaker", 1920, 1080, 500, 25),
+        card_a: src("card_a", "Card A", 1080, 1920, 100, 25, "/tmp/card_a.mov"),
+        card_b: src("card_b", "Card B", 1080, 1920, 100, 25, "/tmp/card_b.mov"),
+      },
+      tracks,
+      markers: [],
+    };
+    const words = {
+      spk: [
+        { w: "Owners", s: 0.1, e: 0.6 },
+        { w: "buy", s: 0.7, e: 1.0 },
+        { w: "toys", s: 1.2, e: 1.7 },
+        { w: "toys", s: 4.05, e: 4.45 },
+        { w: "every", s: 4.6, e: 5.0 },
+        { w: "year", s: 5.2, e: 5.8 },
+      ],
+    };
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 2, why: "said twice across a cut: “toys | toys”", at: 2, dur: 3 }],
+    };
+
+    const fixed = await fixTalkingCut(edit, "fix_u11", { timeline: tl, notes: [] }, verdict, words);
+    expect(fixed).not.toBeNull();
+    const outTl = fixed!.timeline;
+
+    // V2 cards must NEVER overlap and must stay within new V1 end
+    const v1End = Math.max(...outTl.tracks.V1.items.map((i) => i.rec + i.len));
+    const v2 = outTl.tracks.V2.items;
+    expect(v2).toHaveLength(2);
+    expect(v2[0]!.rec + v2[0]!.len).toBeLessThanOrEqual(v2[1]!.rec);
+    expect(v2[1]!.rec + v2[1]!.len).toBeLessThanOrEqual(v1End);
+
+    // cV.path was re-sliced to start at t=0 and end at cV.len / fps (with interior key shifted left)
+    const v1Trimmed = outTl.tracks.V1.items[1]!;
+    const a1Trimmed = outTl.tracks.A1.items[1]!;
+    const trimS = (75 - v1Trimmed.len) / outTl.fps;
+    expect(v1Trimmed.path).toBeDefined();
+    expect(v1Trimmed.path![0]!.t).toBe(0);
+    expect(v1Trimmed.path![0]!.x).toBeGreaterThan(0.2); // interpolated past t=0
+    expect(v1Trimmed.path!.at(-1)!.t).toBeCloseTo(v1Trimmed.len / outTl.fps, 2);
+    expect(v1Trimmed.path!.some((k) => Math.abs(k.t - (1.0 - trimS)) < 0.01 && k.x === 0.8)).toBe(true);
+
+    // Fades on both trimmed V1 and A1 are clamped to fit within the shortened length
+    expect((v1Trimmed.fade_in ?? 0) + (v1Trimmed.fade_out ?? 0)).toBeLessThanOrEqual(v1Trimmed.len);
+    expect((a1Trimmed.fade_in ?? 0) + (a1Trimmed.fade_out ?? 0)).toBeLessThanOrEqual(a1Trimmed.len);
+  });
 });

@@ -138,6 +138,7 @@ const stillReadable = async (actor: string, edit: EditMeta) =>
   (!edit.sources.length || sourcesWorkspace(ownerOf(edit), edit.sources) === edit.workspaceId) && !!(await editRole(actor, edit)) && (await seesEdit(actor, edit));
 
 async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<boolean> {
+  const started = Date.now();
   const vid = job.version_id ?? "";
   const cut = vid.indexOf(":");
   const edit = readEdit(vid.slice(0, cut));
@@ -172,16 +173,17 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
     queueNext(db, job, edit, variant);
   } catch (e) {
     if (ctl.signal.aborted) return true;
+    const at = now + Math.max(0, Date.now() - started);
     if (e instanceof Waiting) {
       // still going: it runs again in e.seconds, its line beside the step says what it waits for
       if (e.line) db.prepare(`UPDATE ${T} SET error = ? WHERE id = ?`).run(e.line, job.id);
-      return defer(db, job.id, e.seconds, now, T), true;
+      return defer(db, job.id, e.seconds, at, T), true;
     }
-    const hold = limitWait(e, now);
+    const hold = limitWait(e, at);
     if (hold) {
       // a usage limit is a wait, not a failed try: it runs again when the limit opens (PLAN.md 3.3)
       db.prepare(`UPDATE ${T} SET error = ? WHERE id = ?`).run(hold.line, job.id);
-      return defer(db, job.id, hold.seconds, now, T), true;
+      return defer(db, job.id, hold.seconds, at, T), true;
     }
     if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
     else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T);
@@ -239,16 +241,18 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
     }
     const gate = gates[job.kind];
     if (!gate) return { job };
+    const started = Date.now();
     try {
       return { job, gate: await gate({ edit, job, variant, signal: new AbortController().signal }) };
     } catch (e) {
       // Only mutate if this device still owns the running claim (another worker may have reclaimed after lease expiry)
       const owned = db.prepare(`UPDATE ${T} SET device = NULL WHERE id = ? AND state = 'running' AND device = ?`).run(job.id, d.id).changes;
       if (!owned) continue;
-      const hold = e instanceof Waiting ? { seconds: e.seconds, line: e.line } : limitWait(e, now);
+      const at = now + Math.max(0, Date.now() - started);
+      const hold = e instanceof Waiting ? { seconds: e.seconds, line: e.line } : limitWait(e, at);
       if (hold) {
         if (hold.line) db.prepare(`UPDATE ${T} SET error = ? WHERE id = ? AND state = 'running' AND device IS NULL`).run(hold.line, job.id);
-        defer(db, job.id, hold.seconds, now, T);
+        defer(db, job.id, hold.seconds, at, T);
       } else if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
       else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T);
       moved(job);

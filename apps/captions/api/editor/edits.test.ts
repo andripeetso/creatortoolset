@@ -502,6 +502,15 @@ describe("clips added and takes swapped by hand", () => {
     expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "B", in: 100, len: 61, cuts: [[100, 160], [200, 201]] } })]))
       .toThrow("Take A: new take is too short to show");
 
+    // Overlapping or unsorted take.cuts are refused even when bypassing cleanTake
+    expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "B", in: 100, len: 100, cuts: [[100, 160], [150, 200]] } })]))
+      .toThrow("Take A: take cuts must be in order without overlapping");
+    expect(() => applyEdits(t, [edit({ key: "V1:30", label: "Take A", take: { src: "B", in: 100, len: 100, cuts: [[200, 260], [100, 160]] } })]))
+      .toThrow("Take A: take cuts must be in order without overlapping");
+    // Abutting segments (a === prevB) are accepted
+    const abutting = make(t, { key: "V1:30", take: { src: "B", in: 100, len: 100, cuts: [[100, 160], [160, 200]] } });
+    expect(at(abutting, "V1")).toEqual([[0, 30, 100], [30, 30, 100], [60, 20, 160], [80, 30, 300]]);
+
     // Fade clamping on short take: fade_in (12) + fade_out (12) > 15 -> scaled down to fit within 15
     const shortTake = make(t, { key: "V1:30", take: { src: "B", in: 100, len: 30 } });
     const sv = shortTake.tracks.V1.items[1]!;

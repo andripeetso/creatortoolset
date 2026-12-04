@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
+import { isThisMachine } from "../../lib/devices";
 import { serverKind } from "../../lib/env";
 import { ffmpegSlot } from "../../library/media/run";
 import { authorizedLocalPath, keep, taskKind } from "../tasks";
@@ -188,10 +189,12 @@ taskKind<FrameInput, null>(REVIEW_FRAME, {
     if (name !== "src") return undefined;
     const inp = t.input as FrameInput;
     if (inp.src) return inp.src;
-    if (serverKind() === "mac" && inp.paths?.src) return authorizedLocalPath(inp.paths.src, t.actor, { requireExists: true });
+    if (serverKind() === "mac" && (!inp.device || isThisMachine(inp.device)) && inp.paths?.src) {
+      return authorizedLocalPath(inp.paths.src, t.actor, { requireExists: true });
+    }
     return undefined;
   },
-  canRunOnServer: (t) => Boolean(t.input.src) || serverKind() === "mac",
+  canRunOnServer: (t) => Boolean(t.input.src) || (serverKind() === "mac" && (!t.input.device || isThisMachine(t.input.device))),
   can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
   async run(input, ctx) {
     const src = await ctx.file("src");

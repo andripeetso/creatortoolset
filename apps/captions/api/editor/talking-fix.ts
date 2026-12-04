@@ -9,6 +9,8 @@ import { ask, onComputer } from "../work/on-computer";
 import { wordSlips } from "./checks";
 import { coverZoom, freeMoment, loadBrollCandidates, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
 import { pictureShots, type PictureShot } from "./critique";
+import { clampFades } from "./edits";
+import { pathIn } from "./framing";
 import { introLength } from "./intro";
 import { noPicture, sourceOf } from "./timeline";
 import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
@@ -339,8 +341,11 @@ function fixDuplicateWordSlips(
     if (!cA || !cV) continue;
     cA.in += aSrcTrimF;
     cA.len -= trimF;
+    clampFades(cA, cA.len);
     cV.in += vSrcTrimF;
     cV.len -= trimF;
+    if (cV.path?.length) cV.path = pathIn(cV.path, vSrcTrimF / vSrc.fps, cV.len / cand.fps);
+    clampFades(cV, cV.len);
 
     for (const item of cand.tracks.A1.items) if (item !== cA && item.rec > cutRec) item.rec -= trimF;
     for (const item of cand.tracks.V1.items) if (item !== cV && item.rec > cutRec) item.rec -= trimF;
@@ -363,6 +368,7 @@ function fixDuplicateWordSlips(
             item.rec = cutRec;
             if (newV1End > cutRec && item.rec + item.len > newV1End) {
               item.len = Math.max(1, newV1End - item.rec);
+              clampFades(item, item.len);
             }
             next.push(item);
           } else if (item.len - overlap >= minLen) {
@@ -370,6 +376,7 @@ function fixDuplicateWordSlips(
             if (src && !isStillSource(src)) item.in += Math.round((overlap * src.fps) / cand.fps);
             item.rec = cutRec;
             item.len -= overlap;
+            clampFades(item, item.len);
             next.push(item);
           }
         } else if (item.rec + item.len > cutRec) {
@@ -377,6 +384,7 @@ function fixDuplicateWordSlips(
           const shrink = Math.min(trimF, item.rec + item.len - cutRec);
           if (isCard(cand, item) || item.len - shrink >= minLen) {
             item.len = Math.max(1, item.len - shrink);
+            clampFades(item, item.len);
             next.push(item);
           }
         } else {
@@ -384,20 +392,66 @@ function fixDuplicateWordSlips(
         }
       }
       if (!isV2) return next;
-      // If a protected card kept its full length at `cutRec`, trim any following non-card B-roll it would now overlap
+      // Resolve any V2 overlap (card/B-roll or card/card) so V2 items stay strictly non-overlapping
       next.sort((a, b) => a.rec - b.rec);
       const resolved: Item[] = [];
       for (const item of next) {
-        const prev = resolved.at(-1);
-        if (prev && prev.rec + prev.len > item.rec && !isCard(cand, item)) {
-          const cut = prev.rec + prev.len - item.rec;
-          if (item.len - cut < minCutF) continue;
-          const src = cand.sources[item.src];
-          if (src && !isStillSource(src)) item.in += Math.round((cut * src.fps) / cand.fps);
-          item.rec += cut;
-          item.len -= cut;
+        let drop = false;
+        while (resolved.length) {
+          const prev = resolved.at(-1)!;
+          if (prev.rec + prev.len <= item.rec) break;
+          if (!isCard(cand, item)) {
+            const cut = prev.rec + prev.len - item.rec;
+            if (item.len - cut < minCutF) {
+              drop = true;
+              break;
+            }
+            const src = cand.sources[item.src];
+            if (src && !isStillSource(src)) item.in += Math.round((cut * src.fps) / cand.fps);
+            item.rec += cut;
+            item.len -= cut;
+            clampFades(item, item.len);
+            break;
+          }
+          if (!isCard(cand, prev)) {
+            const keepLen = item.rec - prev.rec;
+            if (keepLen < minCutF) {
+              resolved.pop();
+              continue;
+            }
+            prev.len = keepLen;
+            clampFades(prev, prev.len);
+            break;
+          }
+          // Both prev and item are protected cards: keep them non-overlapping and within newV1End
+          const prevEnd = prev.rec + prev.len;
+          if (!newV1End || prevEnd + item.len <= newV1End) {
+            item.rec = prevEnd;
+            break;
+          }
+          if (prev.rec < item.rec) {
+            prev.len = item.rec - prev.rec;
+            clampFades(prev, prev.len);
+            break;
+          }
+          if (prevEnd < newV1End) {
+            item.rec = prevEnd;
+            item.len = Math.max(1, newV1End - item.rec);
+            clampFades(item, item.len);
+            break;
+          }
+          if (newV1End - prev.rec >= 2) {
+            prev.len = Math.max(1, Math.min(prev.len - 1, Math.floor((newV1End - prev.rec) / 2)));
+            clampFades(prev, prev.len);
+            item.rec = prev.rec + prev.len;
+            item.len = Math.max(1, newV1End - item.rec);
+            clampFades(item, item.len);
+            break;
+          }
+          drop = true;
+          break;
         }
-        resolved.push(item);
+        if (!drop) resolved.push(item);
       }
       return resolved;
     };

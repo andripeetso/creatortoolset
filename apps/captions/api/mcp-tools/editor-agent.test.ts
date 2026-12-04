@@ -378,12 +378,71 @@ describe("the sound effects, the cut's card, the new clips", () => {
 
     const fullRestore = (await handler("editor_restore")({ edit: EDIT, version: "v1", rev: 2 }, ctx)) as Record<string, unknown>;
     expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/restore`, method: "POST", body: { rev: 2 } });
-    expect(fullRestore).toMatchObject({ draft: "v1", queued: true, rev: 2 });
+    expect(fullRestore).toMatchObject({ draft: "v1", restored: true, queued: true, rev: 2 });
     expect(editorAgentTools.work!("editor_restore", {}, fullRestore)?.card.id).toBe(`cut:${EDIT}:v1`);
 
     const rendered = (await handler("editor_render")({ edit: EDIT, version: "v1" }, ctx)) as Record<string, unknown>;
     expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/render`, method: "POST", body: {} });
-    expect(rendered).toMatchObject({ id: EDIT, draft: "v1", queued: true, link: "http://test/review/ast_cut" });
+    expect(rendered).toMatchObject({ id: EDIT, draft: "v1", step: "preview", queued: true, link: "http://test/review/ast_cut" });
     expect(editorAgentTools.work!("editor_render", {}, rendered)?.card.id).toBe(`cut:${EDIT}:v1`);
+  });
+
+  it("cutEditsOf accepts V1 zoom/pan/tilt and overlay off, and rejects invalid values cleanly", () => {
+    const items = [
+      { key: "V1:0", track: "V1", rec: 0, len: 300, label: "Hello" },
+      { key: "V2:10", track: "V2", rec: 10, len: 60, label: "Overlay" },
+    ];
+    const framed = cutEditsOf([{ key: "V1:0", zoom: 1.25, pan: 0.1, tilt: -0.05 }], items);
+    expect(framed).toHaveLength(1);
+    expect(framed[0]).toMatchObject({ key: "V1:0", zoom: 1.25, pan: 0.1 });
+    expect(Math.abs(framed[0]!.tilt!)).toBe(0);
+
+    const disabled = cutEditsOf([{ key: "V2:10", off: true }], items);
+    expect(disabled).toEqual([{ key: "V2:10", label: "Overlay", off: true }]);
+
+    // off: false alone is a no-op and rejected as changing nothing
+    expect(() => cutEditsOf([{ key: "V2:10", off: false }], items)).toThrow(/changes nothing/);
+    // invalid zoom / pan without zoom / off on V1 / wrong types are rejected
+    expect(() => cutEditsOf([{ key: "V1:0", zoom: 5 }], items)).toThrow(/zoom can't be used/);
+    expect(() => cutEditsOf([{ key: "V2:10", zoom: 1.25 }], items)).toThrow(/zoom can't be used/);
+    expect(() => cutEditsOf([{ key: "V1:0", pan: 10 }], items)).toThrow(/pan can't be used/);
+    expect(() => cutEditsOf([{ key: "V1:0", off: true }], items)).toThrow(/off can't be used/);
+    expect(() => cutEditsOf([{ key: "V2:10", off: "yes" }], items)).toThrow(/off can't be used/);
+  });
+
+  it("cutEditsOf accepts key-order-shuffled add/take and cuts-only take, while rejecting invalid add/take fields", () => {
+    const items = [{ key: "V1:0", track: "V1", rec: 0, len: 300, label: "Hello" }];
+
+    // Key-order-shuffled add
+    const shuffledAdd = cutEditsOf(
+      [{ key: "V2:new1", label: "B-roll", add: { src: "ver_broll", len: 45, rec: 15, in: 10, track: "V2" } }],
+      items,
+    );
+    expect(shuffledAdd[0]?.add).toEqual({ track: "V2", src: "ver_broll", in: 10, rec: 15, len: 45 });
+
+    // Key-order-shuffled take
+    const shuffledTake = cutEditsOf(
+      [{ key: "V1:0", take: { len: 60, src: "ver_cam2", in: 120 } }],
+      items,
+    );
+    expect(shuffledTake[0]?.take).toEqual({ src: "ver_cam2", in: 120, len: 60 });
+
+    // cuts-only take (cleanTake derives in and len)
+    const cutsOnly = cutEditsOf(
+      [{ key: "V1:0", take: { cuts: [[30, 60], [75, 95]], src: "ver_cam2" } }],
+      items,
+    );
+    expect(cutsOnly[0]?.take).toEqual({ src: "ver_cam2", in: 30, len: 50, cuts: [[30, 60], [75, 95]] });
+
+    // Unknown/extra fields or malformed add/take still throw ToolError
+    expect(() =>
+      cutEditsOf([{ key: "V2:new1", add: { src: "ver_broll", track: "V2", in: 0, rec: 0, len: 30, extra: true } }], items),
+    ).toThrow(/add can't be used/);
+    expect(() =>
+      cutEditsOf([{ key: "V1:0", take: { src: "ver_cam2", cuts: [[30, 60]], bogus: 1 } }], items),
+    ).toThrow(/take can't be used/);
+    expect(() =>
+      cutEditsOf([{ key: "V1:0", take: { src: "ver_cam2", cuts: [[75, 95], [30, 60]] } }], items),
+    ).toThrow(/take can't be used/);
   });
 });

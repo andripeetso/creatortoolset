@@ -641,13 +641,27 @@ export function noteWork(username: string, turn: string, card: NonNullable<Assis
   const prev = later.get(turn);
   if (prev) {
     const waiting = prev.filter((x) => !cardOf(card.id, x.idStart));
-    if (!waiting.length) later.delete(turn);
-    else later.set(turn, waiting);
-    const chat = chatWith(load(username), turn);
-    if (chat) {
-      const rem = waiting.flatMap((x) => (x.resume ? [x.resume] : []));
-      chat.pendingResume = rem.length ? rem.join("\n\n") : undefined;
-      chat.pendingWake = waiting.some((x) => x.wake) ? true : undefined;
+    if (waiting.length < prev.length) {
+      if (!waiting.length) later.delete(turn);
+      else later.set(turn, waiting);
+      const chat = chatWith(load(username), turn);
+      if (chat) {
+        const dropped = prev.filter((x) => cardOf(card.id, x.idStart));
+        const prevInMem = prev.flatMap((x) => (x.resume ? [x.resume] : [])).join("\n\n");
+        const remInMem = waiting.flatMap((x) => (x.resume ? [x.resume] : [])).join("\n\n");
+        if (chat.pendingResume) {
+          const persisted = !prevInMem
+            ? chat.pendingResume
+            : chat.pendingResume === prevInMem
+              ? ""
+              : chat.pendingResume.endsWith(`\n\n${prevInMem}`)
+                ? chat.pendingResume.slice(0, -(prevInMem.length + 2))
+                : chat.pendingResume;
+          const next = [persisted, remInMem].filter(Boolean).join("\n\n");
+          chat.pendingResume = next || undefined;
+        }
+        if (dropped.some((x) => x.wake) && !waiting.some((x) => x.wake)) chat.pendingWake = undefined;
+      }
     }
   }
   if (had) Object.assign(had, { status: card.status, detail: card.detail, ...(resume ? { resume } : {}) });
@@ -1067,8 +1081,14 @@ function sayLater(username: string, replyId: string): void {
   const lines = (items ?? []).flatMap((l) => (l.line ? [l.line] : []));
   if (lines.length) list.push(...lines.map((line, i) => ({ ...line, at: now + i })));
   // the resumes or wake held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
-  const texts = items ? items.flatMap((l) => (l.resume ? [l.resume] : [])) : (pendingResume ? [pendingResume] : []);
-  const shouldWake = items ? items.some((l) => l.wake) : !!pendingWake;
+  const itemResumes = (items ?? []).flatMap((l) => (l.resume ? [l.resume] : []));
+  const inMem = itemResumes.join("\n\n");
+  const texts = pendingResume
+    ? !inMem || pendingResume === inMem || pendingResume.endsWith(`\n\n${inMem}`)
+      ? [pendingResume]
+      : [pendingResume, ...itemResumes]
+    : itemResumes;
+  const shouldWake = Boolean(pendingWake) || Boolean(items?.some((l) => l.wake));
   if (texts.length) {
     if (resumeChat(username, conv, list, texts.join("\n\n"))) void pump(username);
   } else if (shouldWake) {

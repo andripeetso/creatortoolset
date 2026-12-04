@@ -310,7 +310,32 @@ export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
          WHERE id = ? AND state = 'queued' RETURNING id`,
       )
       .get(d.id, claim, now + LEASE_MS, t.id);
-    if (got) return { v: WORK_V, task: { id: t.id, kind: t.kind, claim, actor: t.actor }, input: t.input };
+    if (got) {
+      const localRoots = actorStorageRoots(t.actor, { keepTilde: true });
+      const localAllowed: Record<string, string> = {};
+      const paths = (t.input as { paths?: Record<string, unknown> } | null)?.paths;
+      if (paths && typeof paths === "object") {
+        for (const [name, rawPath] of Object.entries(paths)) {
+          if (typeof rawPath !== "string" || !rawPath || rawPath.includes("\0") || !path.isAbsolute(rawPath)) continue;
+          const resolved = path.resolve(rawPath);
+          let real: string | undefined;
+          try {
+            real = realpathSync(resolved);
+          } catch {
+            // path lives on the remote computer, not on this server
+          }
+          if (!MEDIA_EXT.test(real ?? resolved)) continue;
+          if (isRegisteredLibraryPath(resolved, real, t.actor)) localAllowed[name] = resolved;
+        }
+      }
+      return {
+        v: WORK_V,
+        task: { id: t.id, kind: t.kind, claim, actor: t.actor },
+        input: t.input,
+        localRoots,
+        ...(Object.keys(localAllowed).length ? { localAllowed } : {}),
+      };
+    }
   }
   return null;
 }
@@ -531,31 +556,57 @@ function realOrResolved(dir: string): string {
   }
 }
 
-function actorStorageRoots(actor: string): string[] {
+const REMOTE_HOME = /^(\/(?:Users|home)\/[^/]+)\//;
+
+function actorStorageRoots(actor: string, opts?: { keepTilde?: boolean }): string[] {
   if (!actor) return [];
-  const roots: string[] = [];
+  const roots = new Set<string>();
+  const add = (p?: string) => {
+    if (!p) return;
+    if (opts?.keepTilde && (p === "~" || p.startsWith("~/"))) roots.add(p);
+    else roots.add(expandHome(p));
+  };
   try {
     const raw = readFileSync(storageFilePath(env.dataDir, actor), "utf-8");
     const folders = withMounts(
       parseStorageFile(raw).folders,
-      listDevices((d) => d.owner === actor),
+      listDevices((d) => d.owner === actor).map((d) => ({ id: d.id, disks: d.report?.machine?.disks })),
     );
     for (const f of folders) {
-      if (f.origin?.path) roots.push(expandHome(f.origin.path));
-      if (f.mountPath) roots.push(expandHome(f.mountPath));
-      for (const r of Object.values(f.reach ?? {})) {
-        if (r?.path) roots.push(expandHome(r.path));
-      }
+      add(f.origin?.path);
+      add(f.mountPath);
+      for (const r of Object.values(f.reach ?? {})) add(r?.path);
     }
   } catch {
     /* actor has no storage config on this host */
   }
-  return roots;
+  return [...roots];
 }
 
 function insideAnyRoot(resolved: string, real: string | undefined, roots: string[]): boolean {
   for (const root of roots) {
-    if (!root || !path.isAbsolute(root)) continue;
+    if (!root) continue;
+    if (root === "~" || root.startsWith("~/")) {
+      const sub = root.startsWith("~/") ? root.slice(2) : "";
+      const expanded = path.resolve(expandHome(root));
+      if (real !== undefined) {
+        if (expanded === path.parse(expanded).root) continue;
+        const dirReal = realOrResolved(expanded);
+        if (dirReal === path.parse(dirReal).root) continue;
+        if (inside(real, dirReal)) return true;
+      } else {
+        if (expanded !== path.parse(expanded).root && inside(resolved, expanded)) return true;
+        if (sub) {
+          const home = REMOTE_HOME.exec(resolved)?.[1];
+          if (home) {
+            const remoteDir = path.resolve(home, sub);
+            if (inside(remoteDir, home) && inside(resolved, remoteDir)) return true;
+          }
+        }
+      }
+      continue;
+    }
+    if (!path.isAbsolute(root)) continue;
     const dirResolved = path.resolve(root);
     if (dirResolved === path.parse(dirResolved).root) continue;
     if (real !== undefined) {
@@ -585,10 +636,18 @@ function isRegisteredLibraryPath(resolved: string, real: string | undefined, act
         `SELECT 1 FROM asset_versions v
          JOIN assets a ON a.id = v.asset_id
          JOIN libraries l ON l.id = a.library_id
-         WHERE l.workspace_id = ? AND (v.mac_path = ? OR v.source_path = ? OR (? IS NOT NULL AND (v.mac_path = ? OR v.source_path = ?)))
+         WHERE l.workspace_id = ? AND (
+           v.mac_path = ? OR v.source_path = ?
+           OR (? IS NOT NULL AND (v.mac_path = ? OR v.source_path = ?))
+           OR EXISTS (
+             SELECT 1 FROM version_places vp
+             WHERE vp.version_id = v.id AND vp.kind = 'original' AND vp.state <> 'gone'
+               AND (vp.path = ? OR (? IS NOT NULL AND vp.path = ?))
+           )
+         )
          LIMIT 1`,
       )
-      .get(ws, resolved, resolved, real ?? null, real ?? null, real ?? null);
+      .get(ws, resolved, resolved, real ?? null, real ?? null, real ?? null, resolved, real ?? null, real ?? null);
     return Boolean(row);
   } catch {
     return false;
@@ -619,14 +678,20 @@ export function authorizedLocalPath(rawPath: string, actor: string, opts?: { req
   const target = real ?? resolved;
   if (!MEDIA_EXT.test(target)) return undefined;
   if (isRegisteredLibraryPath(resolved, real, actor)) return target;
-  if (insideAnyRoot(resolved, real, actorStorageRoots(actor))) return target;
+  if (insideAnyRoot(resolved, real, actorStorageRoots(actor, { keepTilde: true }))) return target;
   return undefined;
 }
 
 /** An input's file where the task names it on this computer (`paths`), when it is there, authorized as a media file,
  *  and with its size given (`sizes`), still that size: a later render can take the path of the one the task is about.
  *  Else the server's copy. */
-export function localInput(input: unknown, name: string, actor?: string): string | undefined {
+export function localInput(
+  input: unknown,
+  name: string,
+  actor?: string,
+  localRoots?: string[],
+  localAllowed?: Record<string, string>,
+): string | undefined {
   const i = (input ?? {}) as { paths?: Record<string, unknown>; sizes?: Record<string, unknown> };
   const here = i.paths?.[name];
   const size = i.sizes?.[name];
@@ -644,6 +709,19 @@ export function localInput(input: unknown, name: string, actor?: string): string
   if (typeof size === "number" && st.size !== size) return undefined;
   const dataMediaRoots = DATA_MEDIA_DIRS.map((sub) => path.join(env.dataDir, sub));
   const diskRoots = machineDisks().map((d) => d.path);
+  if (localRoots !== undefined || localAllowed !== undefined) {
+    const exact = localAllowed?.[name];
+    let exactOk = false;
+    if (typeof exact === "string" && path.isAbsolute(exact) && resolved === path.resolve(exact)) {
+      try {
+        exactOk = !lstatSync(resolved).isSymbolicLink();
+      } catch {
+        exactOk = false;
+      }
+    }
+    const rootOk = insideAnyRoot(resolved, real, [...(localRoots ?? []), ...dataMediaRoots, ...diskRoots]);
+    return exactOk || rootOk ? here : undefined;
+  }
   const allowed = actor
     ? authorizedLocalPath(here, actor, { requireExists: true }) !== undefined || insideAnyRoot(resolved, real, [...dataMediaRoots, ...diskRoots])
     : insideAnyRoot(resolved, real, [tmpdir(), ...dataMediaRoots, ...diskRoots]);
@@ -688,7 +766,7 @@ export async function runTaskJob(p: TaskPackage, c: Client, o: Pick<WorkerOption
         line = l;
       },
       file: async (name) => {
-        const here = localInput(p.input, name, p.task.actor);
+        const here = localInput(p.input, name, p.task.actor, p.localRoots, p.localAllowed);
         if (here) return here;
         const res = await raw(`${base}/file?name=${encodeURIComponent(name)}`, { signal: ac.signal });
         if (!res.ok || !res.body) throw new Error(`Could not get the ${name} from the server (${res.status})`);

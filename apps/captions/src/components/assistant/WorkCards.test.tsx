@@ -63,6 +63,25 @@ describe("WorkCards stop control", () => {
     expect(btn.disabled).toBe(false);
     expect(el.textContent).toContain("Already finished");
   });
+
+  it("resets Stopping back to Stop when the same card id stops and restarts", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
+    const runningCard: AssistantWork = { id: "edit:e1", kind: "edit", title: "Tiny tumbles — Video 1", href: "/editor/e1", status: "running" };
+    const el = show([runningCard]);
+    await act(async () => {
+      el.querySelector("button")!.click();
+    });
+    expect(el.querySelector("button")!.textContent).toBe("Stopping");
+    expect(el.querySelector("button")!.disabled).toBe(true);
+
+    act(() => root!.render(<MemoryRouter><WorkCards work={[{ ...runningCard, status: "stopped" }]} /></MemoryRouter>));
+    expect(el.querySelector("button")).toBeNull();
+
+    act(() => root!.render(<MemoryRouter><WorkCards work={[runningCard]} /></MemoryRouter>));
+    const restarted = el.querySelector("button")!;
+    expect(restarted.textContent).toBe("Stop");
+    expect(restarted.disabled).toBe(false);
+  });
 });
 
 describe("servedWork", () => {

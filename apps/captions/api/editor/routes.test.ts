@@ -1,14 +1,52 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { Edit, EditSummary } from "../../contracts/editor";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Edit, EditSummary, Timeline } from "../../contracts/editor";
+import { toNle } from "../../src/lib/nle/draft";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-routes-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-routes-test-secret";
 
-const { createUser, findUser, newApiKey, setOff } = await import("../users");
+const SHARED_PROJECT_ID = "22222222-0000-4000-8000-000000000002";
+mkdirSync(path.join(dir, "workshop", "projects"), { recursive: true });
+writeFileSync(
+  path.join(dir, "workshop", "projects", `${SHARED_PROJECT_ID}.json`),
+  JSON.stringify({ id: SHARED_PROJECT_ID, owner: "maker", name: "Shared Brand", createdAt: 1, updatedAt: 1 }),
+);
+writeFileSync(
+  path.join(dir, "workspaces.json"),
+  JSON.stringify({
+    workspaces: [
+      {
+        id: "maker",
+        name: "Maker Team",
+        plan: "team",
+        comped: false,
+        createdAt: 0,
+        members: [
+          { username: "maker", role: "owner", ai: "own", budgetUsd: 0, joinedAt: 0 },
+          { username: "teammate", role: "member", ai: "own", budgetUsd: 0, joinedAt: 0, workspaces: [SHARED_PROJECT_ID] },
+        ],
+      },
+    ],
+    invites: [],
+    spend: {},
+  }),
+);
+
+vi.mock("../assistant", async (real) => {
+  const m = await real<typeof import("../assistant")>();
+  return {
+    ...m,
+    canStartEditTurn: vi.fn(m.canStartEditTurn),
+    startEditTurn: vi.fn(m.startEditTurn),
+  };
+});
+
+const { createUser, findUser, newApiKey, setOff, setRead } = await import("../users");
+const { canStartEditTurn, startEditTurn } = await import("../assistant");
 const app = (await import("../boot")).default;
 // A loaded plug-in that replaces /api/editor answers the root itself, so these tests (which drive the built-in root) run only without one.
 const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor");
@@ -17,8 +55,9 @@ const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { NeedsKey } = await import("../library/transcribe");
 const { STEPS, tick } = await import("./worker");
-const { readDraft, readStep, saveDraft, saveFiled, saveStep } = await import("./store");
+const { editDir, readDraft, readStep, saveDraft, saveFiled, saveStep } = await import("./store");
 const { emptyTracks } = await import("./timeline");
+const { readCards, saveCards } = await import("./cards/state");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -852,12 +891,24 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(strippedSave.status).toBe(200);
     expect(readDraft(id, "v1")!.timeline.sources.local_abc?.file).toBeUndefined();
 
-    // Unauthorized localPath outside configured storage folders is stripped (B-F1)
+    // localPath hygiene: non-media paths and `..` traversal are stripped, while owner valid media NLE paths are accepted for metadata
     const pathSmuggle = structuredClone(localTimeline);
     pathSmuggle.sources.local_still = { ...pathSmuggle.sources.local_still, localPath: "/etc/passwd" } as typeof pathSmuggle.sources.local_still & { localPath: string };
     const strippedPathSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: pathSmuggle });
     expect(strippedPathSave.status).toBe(200);
     expect(readDraft(id, "v1")!.timeline.sources.local_still?.localPath).toBeUndefined();
+
+    const traversalSmuggle = structuredClone(localTimeline);
+    traversalSmuggle.sources.local_still = { ...traversalSmuggle.sources.local_still, localPath: "/Users/maker/Desktop/../secret.mp4" } as typeof traversalSmuggle.sources.local_still & { localPath: string };
+    const strippedTraversalSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: traversalSmuggle });
+    expect(strippedTraversalSave.status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.sources.local_still?.localPath).toBeUndefined();
+
+    const ownerMediaPath = structuredClone(localTimeline);
+    ownerMediaPath.sources.local_still = { ...ownerMediaPath.sources.local_still, localPath: "/Users/maker/Movies/Outside.mp4" } as typeof ownerMediaPath.sources.local_still & { localPath: string };
+    const acceptedOwnerSave = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: ownerMediaPath });
+    expect(acceptedOwnerSave.status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.sources.local_still?.localPath).toBe("/Users/maker/Movies/Outside.mp4");
 
     // 4. Relink local clips to real library versions (including a still image asset) -> saves, queues post, unblocks export
     db.exec(`
@@ -961,3 +1012,190 @@ describe.skipIf(rootReplaced)("AI Editor: a start over while a run is going", ()
     await call("maker", "POST", `/api/editor/${id}/stop`);
   });
 });
+
+describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and timeline card sync", () => {
+  const sampleTl = (len = 150, v2: Timeline["tracks"]["V2"]["items"] = [], extraSources: Timeline["sources"] = {}): Timeline => ({
+    name: "Cut v1",
+    fps: 30,
+    width: 1080,
+    height: 1920,
+    sources: {
+      ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 },
+      ...extraSources,
+    },
+    tracks: {
+      ...emptyTracks(),
+      V1: { name: "Speaker", items: [{ src: "ver_a1", in: 0, len, rec: 0, link: "c1" }] },
+      A1: { name: "Voice", items: [{ src: "ver_a1", in: 0, len, rec: 0, link: "c1" }] },
+      V2: { name: "B-roll", items: v2 },
+    },
+    markers: [],
+  });
+
+  const settle = (id: string) =>
+    void libraryDb().prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+  const queuedKinds = (id: string) =>
+    (libraryDb().prepare("SELECT kind FROM edit_jobs WHERE edit_id = ? AND state = 'queued' ORDER BY id").all(id) as { kind: string }[]).map((r) => r.kind);
+
+  it("GET /history and POST /restore work by rev and by reviewVersion and return restored metadata", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const tl1 = sampleTl(150);
+    const tl2 = sampleTl(90);
+    await saveDraft(id, "v1", { timeline: tl1, notes: ["initial"] });
+    await saveStep(id, "review", { v1: { assetId: "rev_hist1", n: 1 } });
+    await saveFiled(id, "rev_hist1", 1, { variant: "v1", timeline: tl1 });
+    await saveDraft(id, "v1", { timeline: tl2, notes: ["shorter"] }); // rotates tl1 to r1
+
+    const histRes = await call("maker", "GET", `/api/editor/${id}/drafts/v1/history`);
+    expect(histRes.status).toBe(200);
+    const hist = await json<{ history: { kind: string; rev?: number; reviewVersion?: number; assetId?: string }[] }>(histRes);
+    expect(hist.history.some((h) => h.kind === "revision" && h.rev === 1)).toBe(true);
+    expect(hist.history.some((h) => h.kind === "review" && h.reviewVersion === 1 && h.assetId === "rev_hist1")).toBe(true);
+
+    // Restore by rev (staged)
+    const byRev = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1, render: false });
+    expect(byRev.status).toBe(200);
+    expect(await json(byRev)).toMatchObject({ restored: true, rev: 1, staged: true, queued: false });
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(150);
+
+    // Restore by reviewVersion (rendered)
+    const byReview = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { reviewVersion: 1, render: true });
+    expect(byReview.status).toBe(200);
+    expect(await json(byReview)).toMatchObject({ restored: true, reviewVersion: 1, queued: true });
+    expect(queuedKinds(id)).toEqual(["post"]);
+    settle(id);
+  });
+
+  it("POST /revise enforces read-only Review 403, skips fast path for drawn/ref/reply-only comments, and rolls back via markDraft without rotating an extra revision", async () => {
+    const seedRevise = async (assetId: string, comments: unknown[]) => {
+      const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+      const tl = sampleTl(150);
+      await saveDraft(id, "v1", { timeline: tl, notes: [] });
+      await saveStep(id, "review", { v1: { assetId, n: 1 } });
+      await saveFiled(id, assetId, 1, { variant: "v1", timeline: tl });
+      const revDir = path.join(dir, "review", assetId);
+      mkdirSync(revDir, { recursive: true });
+      writeFileSync(path.join(revDir, "comments.json"), JSON.stringify(comments));
+      return id;
+    };
+
+    const editPlugin = { "timeline-edits": { edits: [{ key: "V1:0", label: "Shot 1", tail: -30 }] } };
+
+    // 1. Read-only Review user gets 403 READ_ONLY
+    const roId = await seedRevise("rev_ro", [{ id: "c1", version: 1, t: 0.5, text: "", author: "Reviewer", plugins: editPlugin, createdAt: 1000 }]);
+    const maker = findUser("maker")!;
+    setRead(maker, ["review"]);
+    try {
+      const roRes = await call("maker", "POST", `/api/editor/${roId}/drafts/v1/revise`, {});
+      expect(roRes.status).toBe(403);
+      expect(await json(roRes)).toMatchObject({ code: "READ_ONLY" });
+    } finally {
+      setRead(maker, []);
+    }
+
+    // 2. Pure timeline-edits-only comment (no text, drawing, refs, or replies) takes fast path ("step" -> queues "post")
+    const fastId = await seedRevise("rev_fast", [{ id: "c1", version: 1, t: 0.5, text: "", author: "Reviewer", plugins: editPlugin, createdAt: 1000 }]);
+    const fastRes = await call("maker", "POST", `/api/editor/${fastId}/drafts/v1/revise`, {});
+    expect(fastRes.status).toBe(200);
+    expect(await json(fastRes)).toMatchObject({ revisedBy: "step" });
+    expect(queuedKinds(fastId)).toEqual(["post"]);
+    expect(readDraft(fastId, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(120);
+    settle(fastId);
+
+    // 3. Drawing-only, ref-only, and reply-only comments with empty text MUST skip the fast path (fall through to "revise" job)
+    const cases: [string, unknown[]][] = [
+      ["rev_drawn", [{ id: "c1", version: 1, t: 0.5, text: "", author: "Reviewer", drawing: [{ color: "#f00", points: [[0.1, 0.1], [0.5, 0.5]] }], plugins: editPlugin, createdAt: 1000 }]],
+      ["rev_refs", [{ id: "c1", version: 1, t: 0.5, text: "", author: "Reviewer", refs: [{ id: "r1", name: "ref.jpg", mime: "image/jpeg", bytes: 10, kind: "image" }], plugins: editPlugin, createdAt: 1000 }]],
+      ["rev_reply", [
+        { id: "c1", version: 1, t: 0.5, text: "", author: "Reviewer", plugins: editPlugin, createdAt: 1000 },
+        { id: "c2", version: 1, parentId: "c1", text: "Actually make it warmer", author: "Reviewer", createdAt: 1500 },
+      ]],
+    ];
+    for (const [assetId, cmList] of cases) {
+      const cid = await seedRevise(assetId, cmList);
+      const res = await call("maker", "POST", `/api/editor/${cid}/drafts/v1/revise`, {});
+      expect(res.status, assetId).toBe(200);
+      const body = await json<Edit & { revisedBy?: string }>(res);
+      expect(body.revisedBy, assetId).toBeUndefined();
+      expect(queuedKinds(cid), assetId).toEqual(["revise"]);
+      // Draft remains unmodified when falling through to revise job
+      expect(readDraft(cid, "v1")!.timeline.tracks.V1.items[0]!.len, assetId).toBe(150);
+      settle(cid);
+    }
+
+    // 4. Rollback when startEditTurn returns null restores draft via markDraft (no extra .r2.json created)
+    const rbId = await seedRevise("rev_rb", [{ id: "c1", version: 1, t: 0.5, text: "Also tighten pacing", author: "Reviewer", plugins: editPlugin, createdAt: 1000 }]);
+    vi.mocked(canStartEditTurn).mockReturnValueOnce(true);
+    vi.mocked(startEditTurn).mockReturnValueOnce(null);
+    const rbRes = await call("maker", "POST", `/api/editor/${rbId}/drafts/v1/revise`, {});
+    expect(rbRes.status).toBe(200);
+    expect(queuedKinds(rbId)).toEqual(["revise"]);
+    expect(readDraft(rbId, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(150);
+    const revs = readdirSync(path.join(editDir(rbId), "drafts")).filter((f) => /^v1\.r\d+\.json$/.test(f)).sort();
+    // saveCutDraft created v1.r1.json, and markDraft rollback MUST NOT rotate a bogus v1.r2.json
+    expect(revs).toEqual(["v1.r1.json"]);
+    settle(rbId);
+  });
+
+  it("PUT /timeline syncs CardsState when a V2 card clip is deleted and strips localPath for non-owner workspace members", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const tlWithCard = sampleTl(150, [{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+    tlWithCard.sources["card-c1"] = {
+      versionId: "card-c1",
+      name: "Card 1",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 1080,
+      h: 1920,
+      file: "cards/v1/c1.mp4",
+      sound: false,
+    };
+    await saveDraft(id, "v1", { timeline: tlWithCard, notes: [] });
+    await saveCards(id, "v1", {
+      style: "anim_1",
+      calls: 2,
+      draws: 1,
+      done: true,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      drawn: ["c1"],
+      placed: ["c1"],
+      liked: ["c1"],
+      cards: [{ id: "c1", text: "Card 1", seconds: 2, at: { from: 1, to: 3 }, anchor: { src: "ver_a1", in: 30 } }],
+    });
+
+    // Save timeline via PUT /timeline with V2 card-c1 deleted
+    const nle = toNle(tlWithCard);
+    nle.tracks.V2.items = [];
+    delete nle.sources["card-c1"];
+    const putRes = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: nle });
+    expect(putRes.status).toBe(200);
+    expect(readCards(id, "v1")).toMatchObject({ cards: [], drawn: [], placed: [], liked: [] });
+    settle(id);
+
+    // Non-owner workspace member's localPath on PUT /timeline is stripped/ignored
+    await login("teammate");
+    const shared = await json<{ id: string }>(call("maker", "POST", "/api/editor/empty", { name: "Shared Local", projectId: SHARED_PROJECT_ID }));
+    const nleMember = toNle(readDraft(shared.id, "v1")!.timeline);
+    nleMember.sources.local_tm = {
+      versionId: "local_tm",
+      name: "Teammate.mp4",
+      path: "Teammate.mp4",
+      fps: 25,
+      tc: 0,
+      dur: 150,
+      w: 1080,
+      h: 1920,
+      local: true,
+      localPath: "/Users/teammate/Movies/Teammate.mp4",
+      mediaKind: "video",
+    };
+    nleMember.tracks.V1.items = [{ src: "local_tm", in: 0, len: 100, rec: 0 }];
+    const memberPut = await call("teammate", "PUT", `/api/editor/${shared.id}/drafts/v1/timeline`, { timeline: nleMember });
+    expect(memberPut.status).toBe(200);
+    expect(readDraft(shared.id, "v1")!.timeline.sources.local_tm?.localPath).toBeUndefined();
+  });
+});
+

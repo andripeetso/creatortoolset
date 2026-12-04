@@ -460,6 +460,56 @@ describe("work the assistant started ends", () => {
       delete process.env.PUBLIC_ORIGIN;
     }
   });
+
+  it("persisted pendingResume and pendingWake survive a simulated restart even when another job ends with say only or noteWork touches a different card", async () => {
+    const { readFileSync, utimesSync, writeFileSync } = await import("node:fs");
+    const convFile = path.join(process.env.DATA_DIR!, "assistant", "ana.json");
+    const patchDisk = (patch: { pendingResume?: string; pendingWake?: boolean }) => {
+      const data = JSON.parse(readFileSync(convFile, "utf8")) as Record<string, unknown>;
+      Object.assign(data, patch);
+      writeFileSync(convFile, JSON.stringify(data));
+      // bump mtime so load() reloads from disk as after a process restart while in-memory `later` is empty
+      const future = Date.now() / 1000 + 5;
+      utimesSync(convFile, future, future);
+    };
+    process.env.PUBLIC_ORIGIN = "https://tiny.example";
+    try {
+      const cookie = await cookieOf("ana");
+      // 1) pendingResume persisted before restart survives a say-only workEnded + noteWork for a different card
+      const setup1 = await turn(cookie, "Start jobs before restart");
+      await tool(setup1.token, "tiny_card", { id: "rstA" });
+      await setup1.end();
+      const thinking1 = await turn(cookie, "Still replying across restart");
+      const reply1 = (await viewOf(cookie)).messages.at(-1)!.id;
+      patchDisk({ pendingResume: "Carry on with the pre-restart cut." });
+      expect(workEnded("ana", "edit:rstA", { status: "done", detail: "Ready", say: "rstA is ready." })).toBe(true);
+      noteWork("ana", reply1, { id: "edit:other1:new", kind: "edit", title: "Other 1", href: "/editor/other1", status: "running" });
+      await thinking1.end();
+      const resumed = await claim();
+      const msgs1 = (await viewOf(cookie)).messages;
+      expect(msgs1.some((m: AssistantMessage) => m.role === "assistant" && m.text === "rstA is ready.")).toBe(true);
+      expect(msgs1.at(-2)).toMatchObject({ role: "user", woke: true, text: "Carry on with the pre-restart cut." });
+      await finish(resumed.id, "Resumed cleanly.");
+
+      // 2) pendingWake persisted before restart survives a say-only workEnded + noteWork for a different card
+      const setup2 = await turn(cookie, "Start failing job before restart");
+      await tool(setup2.token, "tiny_card", { id: "rstW" });
+      await setup2.end();
+      const thinking2 = await turn(cookie, "Still replying when wake waits");
+      const reply2 = (await viewOf(cookie)).messages.at(-1)!.id;
+      patchDisk({ pendingWake: true });
+      expect(workEnded("ana", "edit:rstW", { status: "done", detail: "Ready", say: "rstW is ready." })).toBe(true);
+      noteWork("ana", reply2, { id: "edit:other2:new", kind: "edit", title: "Other 2", href: "/editor/other2", status: "running" });
+      await thinking2.end();
+      const woken = await claim();
+      const msgs2 = (await viewOf(cookie)).messages;
+      expect(msgs2.some((m: AssistantMessage) => m.role === "assistant" && m.text === "rstW is ready.")).toBe(true);
+      expect(msgs2.at(-2)).toMatchObject({ role: "user", woke: true, text: WAKE });
+      await finish(woken.id, "Woken cleanly.");
+    } finally {
+      delete process.env.PUBLIC_ORIGIN;
+    }
+  });
 });
 
 describe("a Video Note read back", () => {

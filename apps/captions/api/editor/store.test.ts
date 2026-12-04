@@ -56,6 +56,45 @@ describe("AI Editor draft revisions", () => {
     // the cut it replaced is a revision in turn
     expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r5.json"), "utf8")).timeline.name).toBe("the run's second");
   });
+
+  it("saveDraft numbers the next revision as max + 1 even when earlier revisions were deleted", async () => {
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c7";
+    await saveDraft(id, "v1", { timeline: draft("first"), notes: [] });
+    await saveDraft(id, "v1", { timeline: draft("second"), notes: [] });
+    await saveDraft(id, "v1", { timeline: draft("third"), notes: [] });
+    await saveDraft(id, "v1", { timeline: draft("fourth"), notes: [] });
+    // Delete r1 so a gap exists (only r2 and r3 remain)
+    rmSync(path.join(editDir(id), "drafts", "v1.r1.json"));
+    await saveDraft(id, "v1", { timeline: draft("fifth"), notes: [] });
+
+    expect(readdirSync(path.join(editDir(id), "drafts")).sort()).toEqual(["v1.json", "v1.r2.json", "v1.r3.json", "v1.r4.json"]);
+    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r2.json"), "utf8")).timeline.name).toBe("second");
+    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r3.json"), "utf8")).timeline.name).toBe("third");
+    expect(JSON.parse(readFileSync(path.join(editDir(id), "drafts", "v1.r4.json"), "utf8")).timeline.name).toBe("fourth");
+    expect(readDraft(id, "v1")!.timeline.name).toBe("fifth");
+  });
+
+  it("listDraftHistory caps to newest 40 revisions and 20 Review snapshots, newest first", async () => {
+    const { listDraftHistory, saveFiled } = await import("./store");
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c8";
+    // Create 46 saves -> 45 archived revisions (r1..r45)
+    for (let i = 1; i <= 46; i++) {
+      await saveDraft(id, "v1", { timeline: draft(`rev-${i}`), notes: [`Note ${i}`] });
+    }
+    // Create 25 filed Review snapshots for v1 (n=1..25)
+    for (let n = 1; n <= 25; n++) {
+      await saveFiled(id, "ast_cap", n, { variant: "v1", timeline: draft(`filed-${n}`), notes: [`Filed ${n}`] });
+    }
+    const history = listDraftHistory(id, "v1");
+    const revs = history.filter((h) => h.kind === "revision");
+    const reviews = history.filter((h) => h.kind === "review");
+    expect(revs).toHaveLength(40);
+    expect(revs[0]!.rev).toBe(45);
+    expect(revs.at(-1)!.rev).toBe(6);
+    expect(reviews).toHaveLength(20);
+    expect(reviews[0]!.reviewVersion).toBe(25);
+    expect(reviews.at(-1)!.reviewVersion).toBe(6);
+  });
 });
 
 describe("why a step failed, as a person reads it", () => {

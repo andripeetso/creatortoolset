@@ -30,8 +30,7 @@ import { ensureLibraryProxies } from "../library/places";
 import { PLACES_MAX } from "../../contracts/places";
 import { isId } from "../lib/ids";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, link, mkdir, readFile, rm } from "node:fs/promises";
-import { homedir } from "node:os";
+import { copyFile, link, mkdir, readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
@@ -51,15 +50,14 @@ import { fromNle, toNle } from "../../src/lib/nle/draft";
 import type { NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
 import { previewFile, rendersOf } from "./preview";
-import { foldersOf } from "./reach";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
 import { editorChatApp, revisePrompt } from "./chat";
 import { cardsApp, withVersionLock } from "./cards/routes";
 import { nativeSessionApp } from "./native-session";
 import { editorCleanupApp } from "./cleanup";
-import { cardFile, clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile, STILLS } from "./cards/state";
-import { syncCardsAfterCut } from "./cards/step";
+import { clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile } from "./cards/state";
+import { resetCardsForReplan, syncCardsAfterCut } from "./cards/step";
 import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } from "./todo";
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
@@ -68,7 +66,6 @@ import { markRead as markFeedbackRead, stopEdit } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
 import { answerComments, readComments, readMeta } from "../review";
 import { inProjectOf, projectOf } from "../lib/project-of";
-import { inside } from "../lib/storage";
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
 import { currentWorkspaceId, listWorkspaceId } from "../lib/workspace-scope";
@@ -854,29 +851,7 @@ editorApp.post("/:id/jobs/:job/go", async (c) => {
       if (notes > MAX_SHEET_NOTES) return c.json({ error: `That is ${MAX_SHEET_NOTES} notes on these cards: give the go, or Make cards again`, code: "conflict" }, 409);
       const keepAt = (st.cards ?? []).filter((x) => x.at && st.drawn.includes(x.id));
       if (keepAt.length) {
-        const keepIds = keepAt.map((x) => x.id);
-        for (const card of st.cards ?? []) {
-          if (keepIds.includes(card.id)) continue;
-          for (const s of [undefined, ...STILLS]) await rm(cardFile(r.e.id, variant, card.id, s)!, { force: true });
-        }
-        await rm(sheetFile(r.e.id, variant), { force: true });
-        await saveCards(r.e.id, variant, {
-          style: st.style,
-          calls: 0,
-          draws: 0,
-          cards: keepAt,
-          kept: keepIds,
-          drawn: keepIds,
-          ...(st.placed
-            ? { placed: st.placed.filter((cid) => keepIds.includes(cid)) }
-            : st.done
-              ? { placed: keepIds }
-              : {}),
-          liked: st.liked.filter((id) => keepIds.includes(id)),
-          replan: true,
-          sheetNote: note,
-          sheetNotes: notes,
-        });
+        await resetCardsForReplan(r.e.id, variant, st, { sheetNote: note, sheetNotes: notes });
       } else {
         // made again from nothing with the note: a new plan, script and draw, then a new sheet
         await clearCards(r.e.id, variant);
@@ -985,6 +960,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   if (!r) return notFound(c);
+  if (!mayChange(c.get("user"), "review")) return c.json({ error: "Review is read-only for your account", code: "READ_ONLY" }, 403);
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
@@ -998,7 +974,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
     // each comment (chat.ts revisePrompt); else the revise step does it
     const comments = [...got.open].sort((a, b) => a.createdAt - b.createdAt).map((x) => reviseComment(x, got.all));
     const applied = applyCommentEdits(d.timeline, comments);
-    if (applied.changed && !comments.some((cm) => cm.text)) {
+    if (applied.changed && !comments.some((cm) => cm.text || cm.drawn || cm.refs > 0 || cm.replies.length)) {
       const count = `${applied.appliedCount} timeline edit${applied.appliedCount === 1 ? "" : "s"}`;
       await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, d.timeline.fps)})`);
       await syncCardsAfterCut(r.e.id, name, applied.timeline);
@@ -1032,7 +1008,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
       const chatId = startEditTurn(r.user, r.e, prompt, admin, attachments.images.length ? { images: attachments.images } : undefined);
       if (chatId) return c.json({ ...viewFor(r), chatId, revisedBy: "chat" as const });
       if (applied.changed) {
-        await saveDraft(r.e.id, name, d);
+        await markDraft(r.e.id, name, d);
         if (prevCards) await saveCards(r.e.id, name, prevCards);
       }
     }
@@ -1040,6 +1016,12 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
     return c.json(viewFor(r));
   });
 });
+
+/** Which step to queue when rendering a cut: `cards` if undrawn staged cards await drawing, else `post`. */
+const renderKind = (editId: string, name: string): "cards" | "post" => {
+  const st = readCards(editId, name);
+  return st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
+};
 
 /**
  * Timeline edits cut into the draft with no AI: the edits as made, or none of them (edits.ts). With `asset` and `n`: made
@@ -1101,7 +1083,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
         if (updated) r.e = updated;
       }
     }
-    if (render) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+    if (render) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
     return c.json({ ...viewFor(r), ...(render ? {} : { staged: true }) });
   });
 });
@@ -1116,10 +1098,9 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-    const st = readCards(r.e.id, name);
-    const kind = st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
+    const kind = renderKind(r.e.id, name);
     enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, kind, r.user, true, "edit_jobs");
-    return c.json(viewFor(r));
+    return c.json({ ...viewFor(r), step: kind });
   });
 });
 
@@ -1165,22 +1146,25 @@ editorApp.post("/:id/sfx", async (c) => {
 editorApp.post("/:id/drafts/:name/critique", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
-  if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before critiquing", code: "local_unprocessed" }, 409);
-  if (d.due) return c.json({ error: "This version is still awaiting its initial Review filing", code: "conflict" }, 409);
-  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-  const prev = previewFile(r.e.id, name);
-  if (!existsSync(prev)) {
-    const filedMp4 = critiqueVideoFile(r.e.id, name, true);
-    if (filedMp4 && path.resolve(filedMp4) !== path.resolve(prev)) {
-      await mkdir(path.dirname(prev), { recursive: true });
-      await link(filedMp4, prev).catch(() => copyFile(filedMp4, prev));
+  if (!r) return notFound(c);
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before critiquing", code: "local_unprocessed" }, 409);
+    if (d.due) return c.json({ error: "This version is still awaiting its initial Review filing", code: "conflict" }, 409);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    const prev = previewFile(r.e.id, name);
+    if (!existsSync(prev)) {
+      const filedMp4 = critiqueVideoFile(r.e.id, name, true);
+      if (filedMp4 && path.resolve(filedMp4) !== path.resolve(prev)) {
+        await mkdir(path.dirname(prev), { recursive: true });
+        await link(filedMp4, prev).catch(() => copyFile(filedMp4, prev));
+      }
     }
-  }
-  await markDraft(r.e.id, name, { ...d, critiqueOnly: true });
-  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "critique", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+    await markDraft(r.e.id, name, { ...d, critiqueOnly: true });
+    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "critique", r.user, true, "edit_jobs");
+    return c.json(viewFor(r));
+  });
 });
 
 /**
@@ -1275,160 +1259,151 @@ async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<Return
 editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
+  if (!r) return notFound(c);
   const b = await body(c);
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const nle = b.timeline as NleTimeline | undefined;
   if (!nle || typeof nle !== "object" || typeof nle.tracks !== "object" || typeof nle.sources !== "object" || typeof nle.timeline !== "object") return bad("timeline is the editor's whole timeline");
-  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
-  // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
-  // local sources stay draft-local until ingested via the editor's Process & ingest funnel.
-  // Never accept `file` from the client: only server-owned card sources already in `d.timeline.sources` may carry `file`.
-  const sourceKeys = Object.keys(nle.sources);
-  const addedLib = sourceKeys.filter((k) => {
-    const s = nle.sources[k];
-    if (!s || isLocalSource(s)) return false;
-    const prev = d.timeline.sources[k];
-    if (prev?.file) return false;
-    return !prev || isLocalSource(prev);
-  });
-  const localKeys = sourceKeys.filter((k) => isLocalSource(nle.sources[k]));
-  if (addedLib.length && (await editSources(r.user, addedLib)) !== r.e.workspaceId) return bad("A clip on the timeline isn't in this edit's workspace's Media Library");
-  const db = libraryDb();
-  const sources: NleTimeline["sources"] = {};
-  for (const k of sourceKeys) {
-    const raw = nle.sources[k];
-    if (!raw) continue;
-    const prev = d.timeline.sources[k];
-    const { file: _droppedFile, localPath: _droppedLocalPath, ...rest } = stripSourceCachePaths(raw);
-    sources[k] = !isLocalSource(raw) && prev?.file ? { ...rest, file: prev.file } : rest;
-  }
-  const probeReady = (row: { kind?: string } | undefined, probe: ProbeSummary | null) =>
-    !!row && !!probe && (probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0));
-  for (const k of addedLib) {
-    const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(k) as { title: string; kind: string; probe: string | null } | undefined;
-    const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-    if (!probeReady(row, probe)) return bad(`${row?.title ?? "A clip"} is not ready yet`, "conflict");
-    const { file: _ignoredFile, local: _l, localPath: _lp, localSize: _ls, mediaKind: _mk, ...rest } = sources[k]!;
-    sources[k] = { ...rest, ...sourceOf(k, row!.title, probe!, row!.kind) };
-  }
-  const isOwner = r.user === ownerOf(r.e);
-  const authorizedRoots = isOwner
-    ? foldersOf(r.user).flatMap((f) => {
-        const dirs = [f.origin.path, ...(f.mountPath ? [f.mountPath] : []), ...Object.values(f.reach ?? {}).map((x) => x.path)];
-        return dirs.flatMap((dir) => {
-          if (!dir || dir.includes("\0")) return [];
-          const expanded = dir === "~" || dir.startsWith("~/") ? path.join(homedir(), dir.slice(1)) : dir;
-          if (!path.isAbsolute(expanded)) return [];
-          const resolved = path.resolve(expanded);
-          return resolved === "/" ? [] : [resolved];
-        });
-      })
-    : [];
-  const libPathRow = db.prepare(
-    "SELECT v.mac_path, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ? AND l.workspace_id = ?",
-  );
-  const validateLocalPath = (k: string, versionId: string | undefined, rawPath: unknown): string | undefined => {
-    const prevSrc = d.timeline.sources[k];
-    const prevPath = prevSrc && isLocalSource(prevSrc) && typeof prevSrc.localPath === "string" && prevSrc.localPath ? prevSrc.localPath : undefined;
-    if (!isOwner) return prevPath;
-    if (typeof rawPath !== "string" || !rawPath.trim()) return undefined;
-    if (rawPath.length > 1024 || rawPath.includes("\0")) return undefined;
-    const candidate = rawPath.trim();
-    if (prevPath && candidate === prevPath) return prevPath;
-    for (const id of new Set([k, ...(versionId ? [versionId] : [])])) {
-      const row = libPathRow.get(id, r.e.workspaceId) as { mac_path: string | null; source_path: string | null } | undefined;
-      if (!row) continue;
-      if (row.mac_path && (candidate === row.mac_path || (path.isAbsolute(candidate) && path.isAbsolute(row.mac_path) && path.resolve(candidate) === path.resolve(row.mac_path)))) {
-        return row.mac_path;
-      }
-      if (row.source_path && (candidate === row.source_path || (path.isAbsolute(candidate) && path.isAbsolute(row.source_path) && path.resolve(candidate) === path.resolve(row.source_path)))) {
-        return row.source_path;
-      }
-    }
-    if (!path.isAbsolute(candidate) || candidate.split(/[\\/]/).includes("..")) return undefined;
-    const resolved = path.resolve(candidate);
-    if (!MEDIA_EXT.test(resolved)) return undefined;
-    if (authorizedRoots.some((root) => inside(resolved, root) !== null)) return resolved;
-    // Owner's native NLE may reference local media clips outside configured Storage folders (e.g. ~/Movies, ~/Desktop)
-    // before upload; server/paired-Mac reads (look.ts, work/tasks.ts) still strictly enforce authorizedLocalPath.
-    return resolved;
-  };
-  for (const k of localKeys) {
-    const s = sources[k] ?? {};
-    const raw = nle.sources[k];
-    const fps = Number(s.fps);
-    const dur = Number(s.dur ?? 0);
-    const w = Number(s.w ?? 0);
-    const h = Number(s.h ?? 0);
-    const nameStr = typeof s.name === "string" && s.name.trim() ? s.name.trim().slice(0, 300) : typeof s.path === "string" && s.path.trim() ? s.path.trim().slice(0, 300) : "";
-    if (!nameStr || !Number.isFinite(fps) || fps <= 0 || !Number.isFinite(dur) || dur < 0 || !Number.isFinite(w) || w < 0 || !Number.isFinite(h) || h < 0) {
-      return bad("A local clip on the timeline has missing or invalid metadata");
-    }
-    const kind = s.mediaKind === "video" || s.mediaKind === "audio" || s.mediaKind === "image" ? s.mediaKind : undefined;
-    const safeLocalPath = validateLocalPath(k, typeof raw?.versionId === "string" ? raw.versionId : undefined, raw?.localPath);
-    const { file: _ignoredFile, localPath: _ignoredLocalPath, ...clean } = s;
-    sources[k] = {
-      ...clean,
-      versionId: k,
-      name: nameStr,
-      path: typeof s.path === "string" && s.path ? s.path.slice(0, 500) : nameStr,
-      fps,
-      tc: Number.isFinite(Number(s.tc)) ? Number(s.tc) : 0,
-      dur: Math.round(dur),
-      w: Math.round(w),
-      h: Math.round(h),
-      local: true,
-      ...(safeLocalPath ? { localPath: safeLocalPath } : {}),
-      ...(typeof s.localSize === "number" && Number.isFinite(s.localSize) && s.localSize >= 0 ? { localSize: Math.round(s.localSize) } : {}),
-      ...(kind ? { mediaKind: kind } : {}),
-    };
-  }
-  // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
-  // The start and end snap on their own, so clips that touched still touch.
-  const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
-  for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) {
-    if (!it || ![it.rec, it.in, it.len].every(Number.isFinite) || [it.rec, it.in, it.len].every(Number.isInteger)) continue;
-    if (it.rec < 0 || it.in < 0 || it.len < 1) continue;
-    const origIn = it.in;
-    const origLen = it.len;
-    const end = Math.round(it.rec + origLen);
-    it.rec = Math.round(it.rec);
-    it.len = end - it.rec;
-    it.in = Math.round(origIn);
-    const src = sources[it.src];
-    const dur = typeof src?.dur === "number" && Number.isFinite(src.dur) ? src.dur : 0;
-    if (tlFps && src && dur > 0 && src.mediaKind !== "image" && !it.freeze) {
-      const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
-      const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
-      const rate = (srcFps / tlFps) * spd;
-      if (origIn + origLen * rate <= dur + 1e-3) {
-        const need = (l: number) => Math.ceil(l * rate - 1e-6);
-        if (it.in + need(it.len) > dur) it.in = Math.floor(origIn);
-        if (it.in + need(it.len) > dur && it.len > Math.floor(origLen)) it.len--;
-      }
-    }
-  }
-  // what the draft already had that the renders don't draw (a planned edit's speeds) stays; nothing new is added
-  const problems = handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
-  if (problems.length) return bad(refusal(problems));
-  const timeline = fromNle({ ...nle, sources });
-  // a draft keeps its five tracks, whatever the editor sent
-  for (const t of TRACKS) timeline.tracks[t] ??= { name: t, items: [] };
-  await saveCutDraft(c, r, name, d, timeline, "on the timeline: the whole timeline saved");
-  if (addedLib.length) {
-    const updated = await serial(async () => {
-      const now = readEdit(r.e.id);
-      if (!now) return null;
-      const next = { ...now, sources: [...new Set([...now.sources, ...addedLib])] };
-      await saveEdit(next);
-      return next;
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
+    // local sources stay draft-local until ingested via the editor's Process & ingest funnel.
+    // Never accept `file` from the client: only server-owned card sources already in `d.timeline.sources` may carry `file`.
+    const sourceKeys = Object.keys(nle.sources);
+    const addedLib = sourceKeys.filter((k) => {
+      const s = nle.sources[k];
+      if (!s || isLocalSource(s)) return false;
+      const prev = d.timeline.sources[k];
+      if (prev?.file) return false;
+      return !prev || isLocalSource(prev);
     });
-    if (updated) r.e = updated;
-  }
-  if (!hasLocalSources(timeline)) enqueueJob(db, r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+    const localKeys = sourceKeys.filter((k) => isLocalSource(nle.sources[k]));
+    if (addedLib.length && (await editSources(r.user, addedLib)) !== r.e.workspaceId) return bad("A clip on the timeline isn't in this edit's workspace's Media Library");
+    const db = libraryDb();
+    const sources: NleTimeline["sources"] = {};
+    for (const k of sourceKeys) {
+      const raw = nle.sources[k];
+      if (!raw) continue;
+      const prev = d.timeline.sources[k];
+      const { file: _droppedFile, localPath: _droppedLocalPath, ...rest } = stripSourceCachePaths(raw);
+      sources[k] = !isLocalSource(raw) && prev?.file ? { ...rest, file: prev.file } : rest;
+    }
+    const probeReady = (row: { kind?: string } | undefined, probe: ProbeSummary | null) =>
+      !!row && !!probe && (probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0));
+    for (const k of addedLib) {
+      const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(k) as { title: string; kind: string; probe: string | null } | undefined;
+      const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+      if (!probeReady(row, probe)) return bad(`${row?.title ?? "A clip"} is not ready yet`, "conflict");
+      const { file: _ignoredFile, local: _l, localPath: _lp, localSize: _ls, mediaKind: _mk, ...rest } = sources[k]!;
+      sources[k] = { ...rest, ...sourceOf(k, row!.title, probe!, row!.kind) };
+    }
+    const isOwner = r.user === ownerOf(r.e);
+    const libPathRow = db.prepare(
+      "SELECT v.mac_path, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ? AND l.workspace_id = ?",
+    );
+    const validateLocalPath = (k: string, versionId: string | undefined, rawPath: unknown): string | undefined => {
+      const prevSrc = d.timeline.sources[k];
+      const prevPath = prevSrc && isLocalSource(prevSrc) && typeof prevSrc.localPath === "string" && prevSrc.localPath ? prevSrc.localPath : undefined;
+      if (!isOwner) return prevPath;
+      if (typeof rawPath !== "string" || !rawPath.trim()) return undefined;
+      if (rawPath.length > 1024 || rawPath.includes("\0")) return undefined;
+      const candidate = rawPath.trim();
+      if (prevPath && candidate === prevPath) return prevPath;
+      for (const id of new Set([k, ...(versionId ? [versionId] : [])])) {
+        const row = libPathRow.get(id, r.e.workspaceId) as { mac_path: string | null; source_path: string | null } | undefined;
+        if (!row) continue;
+        if (row.mac_path && (candidate === row.mac_path || (path.isAbsolute(candidate) && path.isAbsolute(row.mac_path) && path.resolve(candidate) === path.resolve(row.mac_path)))) {
+          return row.mac_path;
+        }
+        if (row.source_path && (candidate === row.source_path || (path.isAbsolute(candidate) && path.isAbsolute(row.source_path) && path.resolve(candidate) === path.resolve(row.source_path)))) {
+          return row.source_path;
+        }
+      }
+      if (!path.isAbsolute(candidate) || candidate.split(/[\\/]/).includes("..")) return undefined;
+      const resolved = path.resolve(candidate);
+      if (!MEDIA_EXT.test(resolved)) return undefined;
+      // Owner's native NLE may reference local media clips outside configured Storage folders (e.g. ~/Movies, ~/Desktop)
+      // before upload; server/paired-Mac reads (look.ts, work/tasks.ts) still strictly enforce authorizedLocalPath.
+      return resolved;
+    };
+    for (const k of localKeys) {
+      const s = sources[k] ?? {};
+      const raw = nle.sources[k];
+      const fps = Number(s.fps);
+      const dur = Number(s.dur ?? 0);
+      const w = Number(s.w ?? 0);
+      const h = Number(s.h ?? 0);
+      const nameStr = typeof s.name === "string" && s.name.trim() ? s.name.trim().slice(0, 300) : typeof s.path === "string" && s.path.trim() ? s.path.trim().slice(0, 300) : "";
+      if (!nameStr || !Number.isFinite(fps) || fps <= 0 || !Number.isFinite(dur) || dur < 0 || !Number.isFinite(w) || w < 0 || !Number.isFinite(h) || h < 0) {
+        return bad("A local clip on the timeline has missing or invalid metadata");
+      }
+      const kind = s.mediaKind === "video" || s.mediaKind === "audio" || s.mediaKind === "image" ? s.mediaKind : undefined;
+      const safeLocalPath = validateLocalPath(k, typeof raw?.versionId === "string" ? raw.versionId : undefined, raw?.localPath);
+      const { file: _ignoredFile, localPath: _ignoredLocalPath, ...clean } = s;
+      sources[k] = {
+        ...clean,
+        versionId: k,
+        name: nameStr,
+        path: typeof s.path === "string" && s.path ? s.path.slice(0, 500) : nameStr,
+        fps,
+        tc: Number.isFinite(Number(s.tc)) ? Number(s.tc) : 0,
+        dur: Math.round(dur),
+        w: Math.round(w),
+        h: Math.round(h),
+        local: true,
+        ...(safeLocalPath ? { localPath: safeLocalPath } : {}),
+        ...(typeof s.localSize === "number" && Number.isFinite(s.localSize) && s.localSize >= 0 ? { localSize: Math.round(s.localSize) } : {}),
+        ...(kind ? { mediaKind: kind } : {}),
+      };
+    }
+    // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
+    // The start and end snap on their own, so clips that touched still touch.
+    const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
+    for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) {
+      if (!it || ![it.rec, it.in, it.len].every(Number.isFinite) || [it.rec, it.in, it.len].every(Number.isInteger)) continue;
+      if (it.rec < 0 || it.in < 0 || it.len < 1) continue;
+      const origIn = it.in;
+      const origLen = it.len;
+      const end = Math.round(it.rec + origLen);
+      it.rec = Math.round(it.rec);
+      it.len = end - it.rec;
+      it.in = Math.round(origIn);
+      const src = sources[it.src];
+      const dur = typeof src?.dur === "number" && Number.isFinite(src.dur) ? src.dur : 0;
+      if (tlFps && src && dur > 0 && src.mediaKind !== "image" && !it.freeze) {
+        const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+        const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+        const rate = (srcFps / tlFps) * spd;
+        if (origIn + origLen * rate <= dur + 1e-3) {
+          const need = (l: number) => Math.ceil(l * rate - 1e-6);
+          if (it.in + need(it.len) > dur) it.in = Math.floor(origIn);
+          if (it.in + need(it.len) > dur && it.len > Math.floor(origLen)) it.len--;
+        }
+      }
+    }
+    // what the draft already had that the renders don't draw (a planned edit's speeds) stays; nothing new is added
+    const problems = handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
+    if (problems.length) return bad(refusal(problems));
+    const timeline = fromNle({ ...nle, sources });
+    // a draft keeps its five tracks, whatever the editor sent
+    for (const t of TRACKS) timeline.tracks[t] ??= { name: t, items: [] };
+    await saveCutDraft(c, r, name, d, timeline, "on the timeline: the whole timeline saved");
+    await syncCardsAfterCut(r.e.id, name, timeline);
+    if (addedLib.length) {
+      const updated = await serial(async () => {
+        const now = readEdit(r.e.id);
+        if (!now) return null;
+        const next = { ...now, sources: [...new Set([...now.sources, ...addedLib])] };
+        await saveEdit(next);
+        return next;
+      });
+      if (updated) r.e = updated;
+    }
+    if (!hasLocalSources(timeline)) enqueueJob(db, r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+    return c.json(viewFor(r));
+  });
 });
 
 /** Lists restorable draft revisions and Review-filed snapshots for this version, newest first. */
@@ -1464,6 +1439,8 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    let restoredRev: number | undefined;
+    let restoredReviewVersion: number | undefined;
     if (b.reviewVersion !== undefined) {
       const reviewVersion = b.reviewVersion as number;
       const assetId = typeof b.assetId === "string" && b.assetId.trim() ? b.assetId.trim() : readStep(r.e.id, "review")?.[name]?.assetId;
@@ -1473,6 +1450,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
         return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
       }
       if (!(await restoreFiledVersion(r.e.id, name, assetId!, reviewVersion))) return notFound(c);
+      restoredReviewVersion = reviewVersion;
     } else {
       const rev = b.rev !== undefined ? (b.rev as number) : handCut(r.e.id, name, d);
       if (rev === null) return notFound(c);
@@ -1482,12 +1460,20 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
         return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
       }
       if (!(await restoreRevision(r.e.id, name, rev))) return notFound(c);
+      restoredRev = rev;
     }
     const restored = readDraft(r.e.id, name);
-    if (restored?.timeline) await syncCardsAfterCut(r.e.id, name, restored.timeline, { dropUndrawn: true });
+    if (restored?.timeline) await syncCardsAfterCut(r.e.id, name, restored.timeline, { dropUndrawn: true, reattachFromTimeline: true });
     const queued = render && !hasLocalSources(restored?.timeline);
     if (queued) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
-    return c.json({ ...viewFor(r), queued, ...(render ? {} : { staged: true }) });
+    return c.json({
+      ...viewFor(r),
+      restored: true,
+      ...(restoredRev !== undefined ? { rev: restoredRev } : {}),
+      ...(restoredReviewVersion !== undefined ? { reviewVersion: restoredReviewVersion } : {}),
+      queued,
+      ...(render ? {} : { staged: true }),
+    });
   });
 });
 
@@ -1621,29 +1607,34 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
 editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
-  if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending a timeline back", code: "local_unprocessed" }, 409);
+  if (!r) return notFound(c);
   const b = await body(c);
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const file = typeof b.file === "string" && b.file.trim() ? b.file.trim().slice(0, 200) : "timeline";
   if (typeof b.text !== "string" || !b.text.trim()) return bad("text is the timeline file's contents");
-  if (b.text.length > MAX_TIMELINE_BYTES) return bad("That timeline file is too big");
-  if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
-  const asker = c.req.query("device");
-  const m = await mediaPaths(r.e, Object.keys(d.timeline.sources), d.timeline.sources, false, asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
-  const files = { ...m.files, ...postFiles(r.e.id, name) };
-  let timeline: Timeline;
-  try {
-    const fmt = formatOf(b.text);
-    timeline = fromSentBack(d.timeline, files, importTimeline(file, b.text, d.timeline.fps), timelineSources(file, b.text, d.timeline.fps), fmt);
-  } catch (e) {
-    if (e instanceof SentBackRefused || e instanceof TimelineError) return bad(e.message);
-    throw e;
-  }
-  await saveCutDraft(c, r, name, d, timeline, `in another editing app: ${file} sent back (${sentBackSummary(d.timeline, timeline)})`);
-  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
-  return c.json(viewFor(r));
+  const text = b.text;
+  if (text.length > MAX_TIMELINE_BYTES) return bad("That timeline file is too big");
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending a timeline back", code: "local_unprocessed" }, 409);
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    const asker = c.req.query("device");
+    const m = await mediaPaths(r.e, Object.keys(d.timeline.sources), d.timeline.sources, false, asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
+    const files = { ...m.files, ...postFiles(r.e.id, name) };
+    let timeline: Timeline;
+    try {
+      const fmt = formatOf(text);
+      timeline = fromSentBack(d.timeline, files, importTimeline(file, text, d.timeline.fps), timelineSources(file, text, d.timeline.fps), fmt);
+    } catch (e) {
+      if (e instanceof SentBackRefused || e instanceof TimelineError) return bad(e.message);
+      throw e;
+    }
+    await saveCutDraft(c, r, name, d, timeline, `in another editing app: ${file} sent back (${sentBackSummary(d.timeline, timeline)})`);
+    await syncCardsAfterCut(r.e.id, name, timeline);
+    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
+    return c.json(viewFor(r));
+  });
 });
 
 /** Out of the trash again: the Undo of DELETE, for the same people. */

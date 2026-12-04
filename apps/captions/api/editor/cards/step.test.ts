@@ -40,11 +40,11 @@ const { localFiles, renderPreview } = await import("../preview");
 const { addFeedback, editDir, readDraft, readEdit, saveDraft, saveEdit, saveStep } = await import("../store");
 const { emptyTracks } = await import("../timeline");
 const { tick } = await import("../worker");
-const { CARD_TEXT_MAX, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, notesKeyOf, readCards, saveCards } = await import("./state");
+const { CARD_TEXT_MAX, cardFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, notesKeyOf, readCards, saveCards, sheetFile } = await import("./state");
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
 const { scriptThrew, scriptTimedOut } = await import("./device");
-const { clock, LOOK_PICTURES, MAKE_PICTURES, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
+const { clock, LOOK_PICTURES, MAKE_PICTURES, resetCardsForReplan, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -1333,5 +1333,94 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     // Undrawn card c3 was NOT deleted and had its `at` shifted too
     expect(synced.cards![1]!.at).toEqual({ from: 6.5, to: 8.5 });
     expect(synced.cards![1]!.anchor).toEqual({ src: "ver_a", in: 285 });
+  });
+
+  it("resetCardsForReplan preserves width, height, fps, keeps drawn at cards, and removes unkept line card files and sheet.jpg", async () => {
+    const id = await newEdit();
+    settle(id);
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 3,
+      draws: 1,
+      done: true,
+      width: 360,
+      height: 640,
+      fps: 30,
+      drawn: ["c1", "c2"],
+      placed: ["c1", "c2"],
+      liked: ["c1", "c2"],
+      cards: [
+        { id: "c1", text: "Line card", first: 2, last: 2, line: "First, tuck your chin all the way.", seconds: 2.4 },
+        { id: "c2", text: "Kept at card", seconds: 2, at: { from: 9.2, to: 11.2 } },
+      ],
+    });
+    writeFileSync(cardFile(id, "v1", "c1")!, "line-mp4");
+    writeFileSync(cardFile(id, "v1", "c1", "middle")!, "line-png");
+    writeFileSync(cardFile(id, "v1", "c2")!, "at-mp4");
+    writeFileSync(sheetFile(id, "v1"), "sheet-jpg");
+
+    const next = await resetCardsForReplan(id, "v1", readCards(id, "v1")!, { sheetNote: "bigger text", sheetNotes: 1 });
+    expect(next).toMatchObject({
+      style: anim.id,
+      calls: 0,
+      draws: 0,
+      width: 360,
+      height: 640,
+      fps: 30,
+      kept: ["c2"],
+      drawn: ["c2"],
+      placed: ["c2"],
+      liked: ["c2"],
+      replan: true,
+      sheetNote: "bigger text",
+      sheetNotes: 1,
+    });
+    expect(next.cards?.map((c) => c.id)).toEqual(["c2"]);
+    expect(existsSync(cardFile(id, "v1", "c1")!)).toBe(false);
+    expect(existsSync(cardFile(id, "v1", "c1", "middle")!)).toBe(false);
+    expect(existsSync(sheetFile(id, "v1"))).toBe(false);
+    expect(existsSync(cardFile(id, "v1", "c2")!)).toBe(true);
+    // Persisted state also preserves width/height/fps so lookSheet never computes NaN height
+    expect(readCards(id, "v1")).toMatchObject({ width: 360, height: 640, fps: 30 });
+  });
+
+  it("syncCardsAfterCut with reattachFromTimeline restores V2 card entries even when CardsState is null", async () => {
+    const id = await newEdit();
+    settle(id);
+    await clearCards(id, "v1");
+    expect(readCards(id, "v1")).toBeNull();
+
+    const tl = timeline();
+    tl.sources["card-c1"] = {
+      versionId: "card-c1",
+      name: "Card 1",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 360,
+      h: 640,
+      file: "cards/v1/c1.mp4",
+      sound: false,
+    };
+    tl.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 120 }];
+
+    await syncCardsAfterCut(id, "v1", tl, { dropUndrawn: true, reattachFromTimeline: true });
+    const restored = readCards(id, "v1")!;
+    expect(restored).not.toBeNull();
+    expect(restored.style).toBe(anim.id);
+    expect(restored.drawn).toEqual(["c1"]);
+    expect(restored.placed).toEqual(["c1"]);
+    expect(restored.width).toBe(360);
+    expect(restored.height).toBe(640);
+    expect(restored.fps).toBe(30);
+    expect(restored.cards).toEqual([
+      {
+        id: "c1",
+        text: "Card 1",
+        seconds: 2,
+        at: { from: 4, to: 6 },
+        anchor: anchorOf(tl, 4),
+      },
+    ]);
   });
 });

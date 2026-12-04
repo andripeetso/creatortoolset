@@ -142,11 +142,6 @@ export async function makeSfx(
     if ("waiting" in saved) return { waiting: saved.waiting, save: saved.save };
     const assetId = "duplicateOf" in saved ? saved.duplicateOf : saved.assetId;
     const a = libraryDb().prepare("SELECT current_version_id FROM assets WHERE id = ?").get(assetId) as { current_version_id: string };
-    if ("duplicateOf" in saved && probed) {
-      libraryDb()
-        .prepare("UPDATE asset_versions SET probe = ?, state = CASE WHEN state = 'processing' THEN 'ready' ELSE state END WHERE id = ? AND probe IS NULL")
-        .run(JSON.stringify(probed), a.current_version_id);
-    }
     return { versionId: a.current_version_id, title, seconds };
   } finally {
     await rm(dir, { recursive: true, force: true });
