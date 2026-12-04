@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Timeline } from "../../contracts/editor";
-import { cleanEdits, mergeEdit, playPlan, splitView, voicePieces, type ItemEdit } from "../../contracts/edit-timeline";
-import { applyEdits, draftView, EditRefused } from "./edits";
+import { cleanEdits, describeEdit, mergeEdit, playPlan, splitView, voicePieces, type ItemEdit } from "../../contracts/edit-timeline";
+import { applyEdits, draftView, EditRefused, timelineDiff } from "./edits";
 import { pickKey } from "./framing";
 import { emptyTracks } from "./timeline";
 
@@ -338,5 +338,110 @@ describe("timeline edits made into a cut", () => {
     reframed.sources.A = { ...reframed.sources.A!, w: 1920, h: 1080 };
     reframed.tracks.V1.items[0]!.path = [{ t: 0, x: 0.5 }];
     expect(() => make(reframed, { key: "V1:0", zoom: 1.5 })).toThrow("a reframe can't be made into a version here");
+  });
+});
+
+describe("clips added and takes swapped by hand", () => {
+  const addRoll = (rec: number, len: number, track = "V2", extra: Partial<ItemEdit> = {}) =>
+    edit({ key: `${track}:new${rec}`, label: "Logo", add: { track, src: "R", in: 0, rec, len }, ...extra });
+
+  it("adds a clip to V2, A2 and A3 from a source on the timeline", () => {
+    expect(at(applyEdits(three(), [addRoll(0, 30)]), "V2")).toEqual([[0, 30, 0], [40, 40, 0]]);
+    const t = three();
+    t.sources.M = { versionId: "M", name: "Music", fps: 60, tc: 0, dur: 9000, w: 0, h: 0 };
+    const out = applyEdits(t, [edit({ key: "A2:new0", label: "Song", add: { track: "A2", src: "M", in: 120, rec: 0, len: 120 } }),
+      edit({ key: "A3:new10", label: "Whoosh", add: { track: "A3", src: "M", in: 0, rec: 10, len: 60 } })]);
+    expect(out.tracks.A2.items).toEqual([{ src: "M", in: 120, len: 60, rec: 0 }]);
+    expect(out.tracks.A3.items).toEqual([{ src: "M", in: 0, len: 30, rec: 10 }]);
+  });
+
+  it("trims or removes the B-roll under an added clip, as the card placement does", () => {
+    // R is at 40..80 with its clip from frame 0: a new clip over 50..80 keeps 40..50 of it
+    expect(at(applyEdits(three(), [addRoll(50, 30)]), "V2")).toEqual([[40, 10, 0], [50, 30, 0]]);
+    // over 30..50: the B-roll's rest starts 20 frames into its clip
+    expect(at(applyEdits(three(), [addRoll(30, 20)]), "V2")).toEqual([[30, 20, 0], [50, 30, 10]]);
+    // over all of it: gone
+    expect(at(applyEdits(three(), [addRoll(30, 100)]), "V2")).toEqual([[30, 100, 0]]);
+  });
+
+  it("refuses an add it can't make, naming the clip", () => {
+    const refused = (...e: ItemEdit[]) => {
+      try {
+        applyEdits(three(), e);
+      } catch (err) {
+        expect(err).toBeInstanceOf(EditRefused);
+        return (err as Error).message;
+      }
+      return "";
+    };
+    expect(refused(addRoll(0, 30, "V1"))).toBe("Logo: a clip can only be added to V2, A2 or A3");
+    expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "Z", in: 0, rec: 0, len: 30 } }))).toBe("Logo: no source Z on this timeline");
+    expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "R", in: 890, rec: 0, len: 20 } }))).toBe("Logo: no more footage there");
+    expect(refused(addRoll(-5, 30))).toBe("Logo starts before the timeline or has no valid frames");
+  });
+
+  it("swaps a shot's take: the voice follows, and what comes after moves by the length difference", () => {
+    const t = applyEdits(three(), [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 120 } })]);
+    // 120 source frames at 60 fps are 60 frames of the 30 fps timeline: 30 more than the shot had
+    expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 60, 1000], [90, 30, 300]]);
+    expect(at(t, "A1")).toEqual(at(t, "V1"));
+    expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 90]);
+    expect(at(t, "V2")).toEqual([[40, 70, 0]]); // B-roll over the shot runs on through the longer take
+    // a shorter take: what follows moves up
+    const short = applyEdits(three(), [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 30 } })]);
+    expect(at(short, "V1")).toEqual([[0, 30, 100], [30, 15, 1000], [45, 30, 300]]);
+  });
+
+  it("refuses a take it can't make", () => {
+    const refused = (...e: ItemEdit[]) => {
+      try {
+        applyEdits(three(), e);
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return "";
+    };
+    const take = { src: "A", in: 1000, len: 120 };
+    expect(refused(edit({ key: "V2:40", label: "Roll", take: { src: "R", in: 0, len: 30 } }))).toBe("Roll: a new take can only replace a speaker shot");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take: { src: "Z", in: 0, len: 30 } }))).toBe("Take A: no source Z on this timeline");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 8990, len: 120 } }))).toBe("Take A: no more footage there");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take, head: -5 }))).toBe("Take A: a new take replaces the whole shot, so it can't also be trimmed");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take, remove: true }))).toBe("Take A is taken out, so it can't get a new take");
+    expect(refused(edit({ key: "V1:30", label: "Take A", take }), edit({ key: "A1:30", label: "Voice", remove: true }))).toBe("Take A: its voice is cut, so it can't get a new take");
+  });
+
+  it("keeps added clips and takes through cleanEdits, and describes them", () => {
+    const added = cleanEdits([{ key: "V2:new1", label: "Logo", add: { track: "V2", src: "R", in: 0, rec: 5, len: 30 } }]);
+    expect(added).toEqual([{ key: "V2:new1", label: "Logo", add: { track: "V2", src: "R", in: 0, rec: 5, len: 30 } }]);
+    // an added clip must sit on the layer its key names, and a take only on a speaker shot
+    expect(cleanEdits([{ key: "A2:new1", label: "Logo", add: { track: "V2", src: "R", in: 0, rec: 5, len: 30 } }])).toEqual([]);
+    expect(cleanEdits([{ key: "V2:40", label: "Roll", take: { src: "R", in: 0, len: 30 } }])).toEqual([]);
+    expect(cleanEdits([{ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 120 } }])[0]!.take).toEqual({ src: "A", in: 1000, len: 120 });
+    expect(describeEdit(added[0]!, 30)).toBe("added to V2");
+    expect(describeEdit(edit({ key: "V1:30", take: { src: "A", in: 0, len: 30 } }), 30)).toBe("a new take, what follows moves by the difference");
+  });
+
+  it("timelineDiff: what changed, and nothing else", () => {
+    expect(timelineDiff(three(), three())).toEqual([]);
+    // an added clip: the rest of the track is the same
+    expect(timelineDiff(three(), applyEdits(three(), [addRoll(0, 30)]))).toEqual(["V2 Roll: added at 0.00 s"]);
+    // a shot taken out: the shot after it moves up with its voice, the B-roll over the cut is trimmed
+    expect(timelineDiff(three(), applyEdits(three(), [edit({ key: "V1:30", remove: true })]))).toEqual([
+      "V1 Take A: moved 1.00 s earlier",
+      "V1 Take A: removed (was at 1.00 s)",
+      "V2 Roll: start 0.33 s earlier, end 1.00 s earlier",
+      "A1 Take A: moved 1.00 s earlier",
+      "A1 Take A: removed (was at 1.00 s)",
+    ]);
+    // a shot made longer: its neighbours after it move later, the others stay
+    expect(timelineDiff(three(), applyEdits(three(), [edit({ key: "V1:0", tail: 15 })]))).toEqual([
+      "V1 Take A: end 0.50 s later",
+      "V1 Take A: moved 0.50 s later",
+      "V1 Take A: moved 0.50 s later",
+      "V2 Roll: moved 0.50 s later",
+      "A1 Take A: end 0.50 s later",
+      "A1 Take A: moved 0.50 s later",
+      "A1 Take A: moved 0.50 s later",
+    ]);
   });
 });

@@ -99,11 +99,46 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
   };
 }
 
+const ADD_TRACKS = ["V2", "A2", "A3"];
+
+/** A clip added by hand: where it can't go, why; undefined when it can. */
+function addWhy(tl: Timeline, e: ItemEdit): string | undefined {
+  const a = e.add!;
+  const src = tl.sources[a.src];
+  const sfps = src?.fps || tl.fps;
+  if (!ADD_TRACKS.includes(a.track) || e.key.split(":")[0] !== a.track) return `${e.label}: a clip can only be added to V2, A2 or A3`;
+  if (!src) return `${e.label}: no source ${a.src} on this timeline`;
+  if (![a.in, a.rec, a.len].every(Number.isInteger) || a.rec < 0) return `${e.label} starts before the timeline or has no valid frames`;
+  if (a.in < 0 || a.len < 1 || (!isStillSource(src) && a.in + a.len > src.dur)) return `${e.label}: no more footage there`;
+  if (recFrames(a.len, sfps, tl.fps) < 1) return `${e.label} is too short to show`;
+  return undefined;
+}
+
+/** A new take on a speaker shot: why it can't be made; undefined when it can. `items` is the cut view. */
+function takeWhy(tl: Timeline, items: TimelineItem[], edits: ItemEdit[], e: ItemEdit): string | undefined {
+  const t = e.take!;
+  const it = items.find((i) => i.key === e.key)!;
+  const src = tl.sources[t.src];
+  if (it.track !== "V1") return `${e.label}: a new take can only replace a speaker shot`;
+  if (!src) return `${e.label}: no source ${t.src} on this timeline`;
+  if (t.in < 0 || t.len < 1 || (!isStillSource(src) && t.in + t.len > src.dur)) return `${e.label}: no more footage there`;
+  if (e.remove) return `${e.label} is taken out, so it can't get a new take`;
+  if (e.head || e.tail) return `${e.label}: a new take replaces the whole shot, so it can't also be trimmed`;
+  if (items.some((v) => v.track === "A1" && v.rec < it.rec + it.len && it.rec < v.rec + v.len && edits.some((x) => x.key === v.key)))
+    return `${e.label}: its voice is cut, so it can't get a new take`;
+  return undefined;
+}
+
 /** Why these edits can't be made on this view, one line per edit; empty when they all can. */
-function refusals(items: TimelineItem[], edits: ItemEdit[]): string[] {
+function refusals(tl: Timeline, items: TimelineItem[], edits: ItemEdit[]): string[] {
   const pieceOf = (e: ItemEdit) => items.find((i) => i.key === e.key);
   const why: string[] = [];
   for (const e of edits) {
+    if (e.add) {
+      const w = addWhy(tl, e);
+      if (w) why.push(w);
+      continue;
+    }
     const it = items.find((i) => i.key === e.key);
     if (!it) why.push(`${e.label} is not on this version's timeline`);
     else if (!(TRACKS as readonly string[]).includes(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || e.track === "V1" || e.track === "A1")))
@@ -112,6 +147,10 @@ function refusals(items: TimelineItem[], edits: ItemEdit[]): string[] {
     // the draft's render plays no speed (preview.ts rendersOf): said, never dropped
     else if (e.speed) why.push(`${e.label}: a speed change can't be made into a version here; change its speed in the editor`);
     else if (e.grade) why.push(`${e.label}: a colour change can't be made into a version here`);
+    else if (e.take) {
+      const w = pieceOf(e)?.window ? `${e.label}: a reframed shot can't get a new take here` : takeWhy(tl, items, edits, e);
+      if (w) why.push(w);
+    }
     else if (e.crop && !pieceOf(e)?.window) why.push(`${e.label} is not reframed`);
     else if (e.crop && "speaker" in e.crop && !pieceOf(e)!.window!.follow[e.crop.speaker])
       why.push(`${e.label}: ${e.crop.speaker ? `Speaker ${e.crop.speaker}` : "who talks"} can't be followed in this shot`);
@@ -121,14 +160,63 @@ function refusals(items: TimelineItem[], edits: ItemEdit[]): string[] {
   return why;
 }
 
+/**
+ * What changed between two timelines, per track, in seconds: "V2 Roll: moved 1.00 s later", "V1 Take A: removed (was at
+ * 0.00 s)", "A2 Music: added at 4.00 s". Clips are matched by source: same start in the source first, else the same
+ * source where they overlap. [] = nothing changed.
+ */
+export function timelineDiff(before: Timeline, after: Timeline): string[] {
+  const fps = after.fps || before.fps;
+  const sec = (f: number) => `${(Math.abs(f) / fps).toFixed(2)} s`;
+  const name = (tl: Timeline, i: Item) => tl.sources[i.src]?.name ?? i.src;
+  const out: string[] = [];
+  for (const t of TRACKS) {
+    const was = [...before.tracks[t].items];
+    const now = [...after.tracks[t].items];
+    const pairs: [Item, Item][] = [];
+    // each clip goes with the nearest candidate: an added clip from the same source at the same start stays apart
+    const match = (ok: (b: Item, a: Item) => boolean) => {
+      for (const b of [...was]) {
+        const near = (a: Item) => Math.abs(a.rec - b.rec);
+        const cands = now.filter((a) => a.src === b.src && ok(b, a));
+        if (!cands.length) continue;
+        const a = cands.reduce((p, q) => (near(q) < near(p) ? q : p));
+        pairs.push([b, a]);
+        now.splice(now.indexOf(a), 1);
+        was.splice(was.indexOf(b), 1);
+      }
+    };
+    match((b, a) => a.in === b.in); // same start in its source: moved, or trimmed at the end
+    match((b, a) => a.rec < b.rec + b.len && b.rec < a.rec + a.len); // else where it overlaps: trimmed at the start
+    for (const [b, a] of pairs) {
+      const [dStart, dEnd] = [a.rec - b.rec, a.rec + a.len - (b.rec + b.len)];
+      const moved = a.in === b.in && dStart !== 0;
+      const later = (d: number) => `${sec(d)} ${d < 0 ? "earlier" : "later"}`;
+      const what = [
+        moved && `moved ${later(dStart)}`,
+        !moved && dStart && `start ${later(dStart)}`,
+        !moved && dEnd && `end ${later(dEnd)}`,
+        moved && dEnd - dStart && `length ${dEnd - dStart > 0 ? "+" : "-"}${sec(dEnd - dStart)}`,
+      ].filter(Boolean);
+      if (what.length) out.push(`${t} ${name(after, a)}: ${what.join(", ")}`);
+    }
+    for (const b of was) out.push(`${t} ${name(before, b)}: removed (was at ${sec(b.rec)})`);
+    for (const a of now) out.push(`${t} ${name(after, a)}: added at ${sec(a.rec)}`);
+  }
+  return out;
+}
+
 /** `tl` with the hand edits made on its view (draftView) cut in. Throws EditRefused, naming every edit it can't make. */
 export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const cut = splitView(draftView(tl), edits);
   const items = cut.tracks.flatMap((t) => t.items);
-  const why = refusals(items, edits);
+  const why = refusals(tl, items, edits);
   if (why.length) throw new EditRefused(why.join(". "));
-  const editOf = new Map(edits.map((e) => [e.key, e]));
-  const plan = playPlan(cut, edits);
+  const sfps = (src: string) => tl.sources[src]?.fps || tl.fps;
+  // a new take is a shot whose length changes: as much as a tail edit of that length (its frames held or skipped after)
+  const made = edits.map((e): ItemEdit => (e.take ? { ...e, tail: recFrames(e.take.len, sfps(e.take.src), tl.fps) - items.find((i) => i.key === e.key)!.len } : e));
+  const editOf = new Map(made.map((e) => [e.key, e]));
+  const plan = playPlan(cut, made);
   // the window centred on a click, until its subject is followed
   const clickedAt = (i: Item, x: number) => {
     const s = tl.sources[i.src];
@@ -145,7 +233,6 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const at = (r: number) =>
     r + plan.holds.reduce((n, h) => n + (h.at < r ? h.frames : 0), 0) - skips.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, r) - a), 0);
   const muted = (r: number) => plan.mutes.some(([a, b]) => r >= a && r < b);
-  const sfps = (src: string) => tl.sources[src]?.fps || tl.fps;
   const toSrc = (frames: number, src: string) => Math.round((frames * sfps(src)) / tl.fps);
   const inOf = (i: TimelineItem) => Math.round((i.ins ?? 0) * sfps(i.src!));
   // each track as it was set (hidden, muted), its clips made below
@@ -157,8 +244,11 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   for (const p of cut.tracks.find((t) => t.id === "V1")?.items ?? []) {
     const e = editOf.get(p.key);
     if (e?.remove) continue;
-    const orig = tl.tracks.V1.items.find((i) => i.rec <= p.rec && p.rec < end(i))!;
-    const voice = voiceOf(orig);
+    const orig0 = tl.tracks.V1.items.find((i) => i.rec <= p.rec && p.rec < end(i))!;
+    // a new take: the shot and its voice are cut from it, from the frame the shot starts at (its length is the tail edit)
+    const take = e?.take;
+    const orig = take ? { ...orig0, src: take.src, in: take.in, rec: p.rec } : orig0;
+    const voice = take && voiceOf(orig0) ? { ...voiceOf(orig0)!, src: take.src, in: take.in, rec: p.rec } : voiceOf(orig0);
     const [head, tail] = [e?.head ?? 0, e?.tail ?? 0];
     const start = p.rec - head; // its first frame in the filed cut's frames (before the shot when it was made longer)
     const len = p.len + head + tail;
@@ -255,6 +345,8 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       else laid[p.track as TrackId].push(item);
     }
   }
+  // clips added by hand go on last, over what they land on (placeCards' cutaway rule: what is under them is cut or split)
+  for (const e of edits) if (e.add) lay(e.add.track as TrackId, { src: e.add.src, in: e.add.in, len: recFrames(e.add.len, sfps(e.add.src), tl.fps), rec: e.add.rec });
   // then onto the new timeline: shorter by the frames taken out under it, longer by the frames gained, as far as its clip goes
   for (const t of TRACKS) {
     for (const o of laid[t]) {

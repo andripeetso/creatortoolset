@@ -75,6 +75,15 @@ export interface TimelineView {
 // gain = a sound clip that many dB louder (< 0 quieter) than it is; off = an
 // overlay switched off (its lane hidden or muted): it stays on the timeline
 // and neither shows nor sounds.
+// add = a new clip on V2, A2 or A3 from a source on the timeline (key "<track>:new…"), laid over what it lands on;
+// take = a speaker shot (V1) cut from another take of its camera, its voice with it: the shot takes that length and
+// what follows moves by the difference.
+
+/** A clip added to B-roll (V2), music (A2) or sound effects (A3). `in` and `len` are its source's frames (from `src` in
+ *  tl.sources); `rec` is the version's timeline frame, as the keys are. */
+export interface ClipAdd { track: string; src: string; in: number; rec: number; len: number }
+/** A new take of a speaker shot: the source frames it is cut from (`in`, `len`); its voice is that take's sound. */
+export interface TakeSwap { src: string; in: number; len: number }
 
 export interface ItemEdit {
   key: string;
@@ -102,26 +111,50 @@ export interface ItemEdit {
   /** a talent shot (V1) played at this rate, its voice with it (1.5 = 150 %, 0.5 to 2): it takes its length / speed
    *  frames and everything after moves up */
   speed?: number;
+  /** a clip added to V2, A2 or A3 (key "<track>:new…") */
+  add?: ClipAdd;
+  /** V1: the shot is cut from this take instead; it replaces the whole shot */
+  take?: TakeSwap;
 }
 
-const neutral = (e: ItemEdit) => !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.split?.length && !e.copyOf && !e.slip && e.zoom === undefined && !e.grade && !e.crop && !e.gain && !e.off && !e.speed;
+const neutral = (e: ItemEdit) => !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.split?.length && !e.copyOf && !e.slip && e.zoom === undefined && !e.grade && !e.crop && !e.gain && !e.off && !e.speed && !e.add && !e.take;
 /** Layers an overlay may go to: the same kind, never the talent or its voice. */
 export const layerFor = (from: string, to: string) => to !== from && to[0] === from[0] && /^[VA][2-9]$/.test(to);
 const whole = (v: unknown) => (Number.isInteger(v) && v !== 0 && Math.abs(v as number) <= 100_000 ? (v as number) : undefined);
 const real = (v: unknown, lo: number, hi: number, per = 10) =>
   typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi ? Math.round(v * per) / per : undefined;
 
+/** A clip added or a take, as a comment keeps it: the shape only (ranges and sources are checked when it is made). */
+const cleanAdd = (v: unknown): ClipAdd | undefined => {
+  const a = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const [track, src] = [a.track, a.src];
+  const nums = [a.in, a.rec, a.len];
+  if (typeof track !== "string" || typeof src !== "string" || !src || !nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
+  return { track, src: src.slice(0, 100), in: nums[0] as number, rec: nums[1] as number, len: nums[2] as number };
+};
+const cleanTake = (v: unknown): TakeSwap | undefined => {
+  const t = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const [src, nums] = [t.src, [t.in, t.len]];
+  if (typeof src !== "string" || !src || !nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
+  return { src: src.slice(0, 100), in: nums[0] as number, len: nums[1] as number };
+};
+
 /** A comment's edits as the server keeps them (one per item, nothing on the voice track). */
 export function cleanEdits(v: unknown): ItemEdit[] {
   const out = new Map<string, ItemEdit>();
   for (const raw of Array.isArray(v) ? v.slice(0, 200) : []) {
     const e = raw as Record<string, unknown> | null;
-    if (!e || typeof e.key !== "string" || !/^[VA][1-9]:\d{1,7}$/.test(e.key)) continue;
+    if (!e || typeof e.key !== "string" || !/^[VA][1-9]:(\d{1,7}|new\w{0,12})$/.test(e.key)) continue;
     const talent = e.key.startsWith("V1:");
     // the voice (A1) alone: cut, its edges, moved
     // along its lane, a piece out (silence); never onto another lane, slipped or copied
     const voice = e.key.startsWith("A1:");
     const x: ItemEdit = { key: e.key, label: typeof e.label === "string" && e.label.trim() ? e.label.trim().slice(0, 120) : e.key };
+    if (e.add !== undefined) {
+      const a = cleanAdd(e.add);
+      if (a && e.key.startsWith(`${a.track}:new`)) out.set(x.key, { ...x, add: a });
+      continue;
+    }
     if (e.remove === true) x.remove = true;
     else {
       const [move, head, tail, slip] = [talent ? undefined : whole(e.move), whole(e.head), whole(e.tail), talent || voice ? undefined : whole(e.slip)];
@@ -150,6 +183,8 @@ export function cleanEdits(v: unknown): ItemEdit[] {
       if (e.off === true && /^[VA][2-9]:/.test(e.key)) x.off = true;
       const speed = talent ? real(e.speed, 0.5, 2, 100) : undefined;
       if (speed && speed !== 1) x.speed = speed;
+      const take = talent ? cleanTake(e.take) : undefined;
+      if (take) x.take = take;
     }
     // cuts stand whatever else the first piece gets (a removed first piece leaves the others)
     const split = Array.isArray(e.split)
@@ -218,6 +253,7 @@ export const editedSpan = (it: { rec: number; len: number }, e?: Partial<ItemEdi
 
 export function describeEdit(e: ItemEdit, fps: number): string {
   const f = (n: number) => (Math.abs(n) < fps ? `${Math.abs(n)} f` : `${(Math.abs(n) / fps).toFixed(2)} s`);
+  if (e.add) return `added to ${e.add.track}`;
   if (e.remove) return e.key.startsWith("V1:") ? "taken out with its voice, what follows moves up"
     : e.key.startsWith("A1:") ? "voice taken out (silent there, the picture stays)" : "removed";
   return [
@@ -234,6 +270,7 @@ export function describeEdit(e: ItemEdit, fps: number): string {
     e.gain && `${e.gain > 0 ? "+" : ""}${e.gain} dB`,
     e.off && "switched off",
     e.speed && `plays at ${Math.round(e.speed * 100)} % with its voice, what follows moves up`,
+    e.take && "a new take, what follows moves by the difference",
   ].filter(Boolean).join(", ");
 }
 
