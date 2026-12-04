@@ -3,7 +3,7 @@ import { EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources
 import { deviceOf } from "../lib/devices";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
-import { picturesInChat } from "../assistant";
+import { isAdminHere, picturesInChat, startEditTurn } from "../assistant";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { onUploadDone } from "../library/upload-done";
@@ -33,8 +33,12 @@ import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
 import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits } from "../../contracts/edit-timeline";
+import type { TimelineSource } from "../../contracts/editor";
 import { applyEdits, draftView, EditRefused } from "./edits";
-import { openComments, wordsFor } from "./revise";
+import { AUTHOR, openComments, reviseComment, wordsFor } from "./revise";
+import { lookAt, LOOK_MAX } from "./look";
+import { makeSfx, SfxError } from "./sfx-make";
+import { buildBrollRanker, loadBrollCandidates, loadBrollQuality } from "./broll";
 import { edlTracks, toEdl } from "./edl";
 import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent-back";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources } from "../../contracts/timeline-import";
@@ -44,7 +48,7 @@ import type { NleTimeline } from "../../src/lib/nle/model";
 import { rendersOf } from "./preview";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
-import { editorChatApp } from "./chat";
+import { editorChatApp, revisePrompt } from "./chat";
 import { cardsApp } from "./cards/routes";
 import { nativeSessionApp } from "./native-session";
 import { editorCleanupApp } from "./cleanup";
@@ -55,7 +59,7 @@ import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefau
 import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./style-proposals";
 import { stopEdit } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
-import { readComments, readMeta } from "../review";
+import { answerComments, readComments, readMeta } from "../review";
 import { inProjectOf, projectOf } from "../lib/project-of";
 import { sharedHere } from "../lib/workshop/workspace";
 import { currentWorkspaceId, listWorkspaceId } from "../lib/workspace-scope";
@@ -738,7 +742,8 @@ editorApp.post("/:id/run", async (c) => {
 editorApp.post("/:id/feedback", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
-  const text = (await body(c)).text;
+  const b = await body(c);
+  const text = b.text;
   if (typeof text !== "string" || !text.trim()) return c.json({ error: "text is what the person said about the cut", code: "invalid" }, 400);
   if (text.length > EDIT_FEEDBACK_TEXT_MAX) return c.json({ error: `A note is ${EDIT_FEEDBACK_TEXT_MAX.toLocaleString("en-US")} characters at most`, code: "invalid" }, 400);
   const variant = newestDraft(r.e.id);
@@ -750,7 +755,9 @@ editorApp.post("/:id/feedback", async (c) => {
   }
   const db = libraryDb();
   const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
-  if (!busy) queueVersion(r.e, r.user);
+  // the note is kept; a new version is queued only when `rebuild` is not false (the start-over path; the tool sends false)
+  const rebuild = b.rebuild !== false;
+  if (rebuild && !busy) queueVersion(r.e, r.user);
   // the next version is made from the script or the shot list, never from a timeline: the planned versions the person
   // cut by hand since their last run are named, so whoever sent the note can say that cut is replaced (and kept: /restore)
   const planned = new Set([
@@ -758,7 +765,7 @@ editorApp.post("/:id/feedback", async (c) => {
     ...Array.from({ length: r.e.versions }, (_, i) => `v${i + 1}`),
   ]);
   const byHand = draftNames(r.e.id).filter((n) => planned.has(n) && cutByHand(readDraft(r.e.id, n)));
-  return c.json({ ...viewFor(r, readEdit(r.e.id)!), queued: !busy, ...(byHand.length ? { byHand } : {}) });
+  return c.json({ ...viewFor(r, readEdit(r.e.id)!), queued: rebuild && !busy, ...(byHand.length ? { byHand } : {}) });
 });
 
 editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
@@ -938,6 +945,10 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
   const got = await openComments(r.e.id, name, d.timeline);
   if (typeof got === "string") return c.json({ error: got, code: "invalid" }, 400);
+  // an AI chat that can take the turn (the one a chat message needs) revises the cut with the editor's tools and answers
+  // each comment (chat.ts revisePrompt); else the revise step does it
+  const view = draftView(d.timeline, wordsFor(d.timeline));
+  if (startEditTurn(r.user, r.e, revisePrompt(r.e.name, name, view, got.open.map((x) => reviseComment(x, got.all))), isAdminHere(r.user))) return c.json(viewFor(r));
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
   return c.json(viewFor(r));
 });
@@ -973,10 +984,12 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
   const edits = cleanEdits(b.edits);
   if (!edits.length && (inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
+  const added = await libraryClips(r.user, r.e.workspaceId, b.sources);
+  if (typeof added === "string") return bad(added, "invalid");
   if (edits.length) {
     let timeline;
     try {
-      timeline = applyEdits(base, edits);
+      timeline = applyEdits({ ...base, sources: { ...base.sources, ...added } }, edits);
     } catch (e) {
       if (e instanceof EditRefused) return bad(e.message, "invalid");
       throw e;
@@ -986,6 +999,100 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   }
   enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "post", r.user, true, "edit_jobs");
   return c.json(viewFor(r));
+});
+
+/**
+ * Media Library clips named by version id, as the timeline holds them (`sources` of /cut, an `add` edit's src): in this
+ * edit's workspace and probed. A string names what is wrong with them.
+ */
+async function libraryClips(user: string, workspaceId: string, raw: unknown): Promise<Record<string, TimelineSource> | string> {
+  const ids = Array.isArray(raw) ? raw.map(String) : [];
+  if (!ids.length) return {};
+  if (ids.length > 20) return "A cut takes up to 20 new clips at once";
+  if ((await editSources(user, ids)) !== workspaceId) return "A clip isn't in this edit's workspace's Media Library";
+  const db = libraryDb();
+  const out: Record<string, TimelineSource> = {};
+  for (const id of ids) {
+    const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; kind: string; probe: string | null } | undefined;
+    const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+    if (!row || !probe || !(probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0))) return `${row?.title ?? "A clip"} is not ready yet`;
+    out[id] = sourceOf(id, row.title, probe, row.kind);
+  }
+  return out;
+}
+
+/** A sound effect for the edit's timeline (sfx-make.ts: the library's own sound for its words, else a new one); a sound that waits for a computer says so. */
+editorApp.post("/:id/sfx", async (c) => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const b = await body(c);
+  if (typeof b.prompt !== "string" || !b.prompt.trim()) return c.json({ error: "Describe the sound effect.", code: "invalid" }, 400);
+  try {
+    return c.json(await makeSfx(c.get("user"), { prompt: b.prompt, ...(typeof b.seconds === "number" ? { seconds: b.seconds } : {}), ...(r.e.projectId ? { projectId: r.e.projectId } : {}) }));
+  } catch (e) {
+    if (e instanceof SfxError) return c.json({ error: e.message, code: "invalid" }, e.status);
+    throw e;
+  }
+});
+
+/** The look at a version's cut (critique.ts): queued; its verdict is filed on the version in Review when it ends. */
+editorApp.post("/:id/drafts/:name/critique", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  const d = r && readDraft(r.e.id, name);
+  if (!r || !d) return notFound(c);
+  if (jobsOf(r.e.id).some((j) => j.variant === name && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+  enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "critique", r.user, true, "edit_jobs");
+  return c.json(viewFor(r));
+});
+
+/** Contact sheets of a version's cut as its timeline plays (look.ts), made from the sources: no render. */
+editorApp.post("/:id/drafts/:name/look", async (c) => {
+  const r = await load(c);
+  const name = c.req.param("name");
+  const d = r && readDraft(r.e.id, name);
+  if (!r || !d) return notFound(c);
+  const b = await body(c);
+  const times = Array.isArray(b.times) ? b.times.filter((t: unknown): t is number => typeof t === "number") : undefined;
+  const look = await lookAt(r.e.id, name, { actor: r.user, ...(times?.length ? { times } : {}) });
+  // each tile's contact sheet, in order (look.ts lays LOOK_MAX tiles to a sheet)
+  return c.json({ ...look, tiles: look.tiles.map((t, i) => ({ ...t, sheet: Math.floor(i / LOOK_MAX) + 1 })) });
+});
+
+/** B-roll for a phrase, best first (broll.ts): each hit's seconds, frame size and clean stretches (seconds). */
+editorApp.get("/:id/broll/search", async (c) => {
+  const r = await load(c);
+  if (!r) return notFound(c);
+  const q = (c.req.query("q") ?? "").trim();
+  if (!q) return c.json({ error: "Give q: the phrase to find B-roll for", code: "invalid" }, 400);
+  const n = Math.min(20, Math.max(1, Number(c.req.query("n")) || 5));
+  const { rows } = await loadBrollCandidates(r.e, r.user, false);
+  const { rank } = await buildBrollRanker(rows, r.user, [q]);
+  const quality = loadBrollQuality(rows);
+  const byId = new Map(rows.map((x) => [x.id, x]));
+  const hits = rank(q).slice(0, n).flatMap((id) => {
+    const row = byId.get(id);
+    if (!row) return [];
+    const p = row.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+    return [{ id, title: row.title, seconds: p ? Number(p.duration.toFixed(2)) : 0, size: p ? `${p.width}x${p.height}` : "", fps: p?.fps || 0, clean: quality.get(id)?.good ?? [] }];
+  });
+  return c.json({ hits });
+});
+
+/** The AI's answers to Review's comments on a version (review.ts answerComments; the chat's revise turn). */
+editorApp.post("/:id/drafts/:name/answers", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r) return notFound(c);
+  const at = readStep(r.e.id, "review")?.[name];
+  if (!at) return c.json({ error: "This version is not in Review: nothing to answer", code: "invalid" }, 400);
+  const b = await body(c);
+  const replies = (Array.isArray(b.answers) ? b.answers : []).flatMap((x: Record<string, unknown>) =>
+    typeof x?.id === "string" && typeof x.reply === "string" && x.reply.trim() ? [{ id: x.id, reply: x.reply.slice(0, 2000), resolve: x.resolve === true }] : [],
+  );
+  if (!replies.length) return c.json({ error: "answers is a list of {id, reply, resolve?}", code: "invalid" }, 400);
+  await answerComments(at.assetId, at.n, AUTHOR, replies);
+  return c.json({ answered: replies.length });
 });
 
 /** A cut kept as the draft (the one it replaces kept as a revision), with a note of what changed, so a later chat turn knows. */

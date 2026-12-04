@@ -34,7 +34,7 @@ const toolsOf = async (authorization: string) =>
 
 const file = path.join(import.meta.dirname, "golden", "assistant-no-style.json");
 /** The tools every account gets since: the list is main's with these in it and nothing else moved. */
-const ADDED = ["workspace_files", "workshop_project_update", "channel_posts", "find_sound_effects", "editor_feedback", "editor_cut", "editor_timeline", "editor_style_save", "editor_style_propose", "animation_style_save", "voice_make", "design_get", "design_make", "design_update", "carousel_style_save"];
+const ADDED = ["workspace_files", "workshop_project_update", "channel_posts", "find_sound_effects", "editor_feedback", "editor_cut", "editor_timeline", "editor_style_save", "editor_style_propose", "animation_style_save", "voice_make", "editor_view", "editor_takes", "broll_search", "editor_patch", "card_make", "sfx_add", "editor_look", "editor_critique", "editor_rebuild", "editor_answer", "editor_step_use", "design_get", "design_make", "design_update", "carousel_style_save"];
 /** The tools only the app's own assistant gets since: an outside AI key is never given them, so its list does not move. */
 const DOCK_ADDED = ["folder_list", "chats_list", "chat_read"];
 /** The tools only an outside AI key gets since: the dock never gets them (upload_file would upload raw files from a chat). */
@@ -123,8 +123,9 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // editor_timeline adds 378 (make a timeline directly with optional sources laid end to end on v1, no AI cut: its
     // 203-byte description, name and sources); upload_file moved to OUTSIDE_ADDED (dock drops 240 bytes)
     // editor_style_save's animation_style adds 119 (81 bytes of description + escaped quotes + the field)
-    expect(bytes(dock) - bytes(main(dock))).toBe(10934);
+    // the chat as the editor (mcp-tools/editor-agent.ts: editor_view … editor_step_use, eleven tools) adds 6006
+    expect(bytes(dock) - bytes(main(dock))).toBe(16940);
     // an outside key gets those and use_file (1427, as the dock lists it, with its sound for a song or a sound effect): a file its AI sent with upload_file goes on from there
-    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(11072);
+    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(17078);
   });
 });

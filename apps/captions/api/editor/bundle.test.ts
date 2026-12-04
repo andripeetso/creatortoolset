@@ -77,8 +77,8 @@ describe.skipIf(rootReplaced)("AI Editor: the default set and the plug-in edit f
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
     expect(e.bundle).toEqual({ designSystem: "plain", grade: "none", voiceMix: "bed", sfxSet: "none" });
-    expect(e.flags).toEqual({ "tiny-on": true, "tiny-off": false });
-    expect(e.flagDefs.map((f) => f.id)).toEqual(["tiny-on", "tiny-off"]);
+    expect(e.flags).toEqual({ director: true, "tiny-on": true, "tiny-off": false });
+    expect(e.flagDefs.map((f) => f.id)).toEqual(["director", "tiny-on", "tiny-off"]);
   });
 
   it("Settings lists each slot's items; a changed default changes new edits and leaves existing ones alone", async () => {
@@ -117,10 +117,10 @@ describe.skipIf(rootReplaced)("AI Editor: the default set and the plug-in edit f
   it("a plug-in flag is saved on the edit and reads back; a patch changes only the flags it names, and bad or undeclared values are ignored", async () => {
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
     const on = await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { flags: { "tiny-off": true, undeclared: true } }));
-    expect(on.flags).toEqual({ "tiny-on": true, "tiny-off": true });
-    expect((await json<Edit>(call("maker", "GET", `/api/editor/${id}`))).flags).toEqual({ "tiny-on": true, "tiny-off": true });
+    expect(on.flags).toEqual({ director: true, "tiny-on": true, "tiny-off": true });
+    expect((await json<Edit>(call("maker", "GET", `/api/editor/${id}`))).flags).toEqual({ director: true, "tiny-on": true, "tiny-off": true });
     expect((await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { flags: { "tiny-on": "yes" } }))).flags["tiny-on"]).toBe(true);
-    expect((await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { flags: { "tiny-on": false } }))).flags).toEqual({ "tiny-on": false, "tiny-off": true });
+    expect((await json<Edit>(call("maker", "PATCH", `/api/editor/${id}`, { flags: { "tiny-on": false } }))).flags).toEqual({ director: true, "tiny-on": false, "tiny-off": true });
   });
 
   it("the grade an edit was made with reaches the preview and the OTIO; built in and not-installed grades give none", async () => {
@@ -151,7 +151,7 @@ describe.skipIf(rootReplaced)("AI Editor: the default set and the plug-in edit f
     writeFileSync(file, JSON.stringify(old));
     const e = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
     expect(e.bundle).toEqual({ designSystem: "plain", grade: "none", voiceMix: "level", sfxSet: "none" });
-    expect(e.flags).toEqual({ "tiny-on": true, "tiny-off": false });
+    expect(e.flags).toEqual({ director: true, "tiny-on": true, "tiny-off": false });
   });
 
   // last: it leaves the pack delisted for the rest of the file

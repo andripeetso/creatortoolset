@@ -75,10 +75,16 @@ export interface EditMeta extends EditBrief {
   /** by version name: the name the person gave it and when it was deleted on the project page (PATCH versions/:name) */
   marks?: Record<string, VersionMark>;
   trashedAt?: number;
+  /** the director's pass was started for this edit (chat.ts directorDue): once per edit */
+  directed?: boolean;
 }
 
-/** Each per-edit flag a loaded plug-in declares, at its default (off when it has none). */
-export const defaultFlags = (): Record<string, boolean> => Object.fromEntries(pluginEditFlags().map((f) => [f.id, f.default === true]));
+/** The per-edit flags the app has itself: director = the first cut's check against the brief (chat.ts directorDue), on by default. */
+export const BUILT_IN_FLAGS: EditFlag[] = [{ id: "director", label: "Director's pass", default: true }];
+export const allFlags = (): EditFlag[] => [...BUILT_IN_FLAGS, ...pluginEditFlags()];
+
+/** Each per-edit flag (built-in or a loaded plug-in's) at its default (off when it has none). */
+export const defaultFlags = (): Record<string, boolean> => Object.fromEntries(allFlags().map((f) => [f.id, f.default === true]));
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const root = () => path.join(env.dataDir, "editor");
@@ -662,10 +668,10 @@ export async function cleanBrief(body: Record<string, unknown>, username: string
   if (voice) out.voice = voice;
   const punch = num((body.framing as { punch?: unknown } | undefined)?.punch, 1, 2);
   if (punch !== undefined) out.framing = { punch };
-  // only the flags a loaded plug-in declares, each one a boolean; the others are ignored
+  // only the flags the app or a loaded plug-in declares, each one a boolean; the others are ignored
   if (body.flags && typeof body.flags === "object" && !Array.isArray(body.flags)) {
     const given = body.flags as Record<string, unknown>;
-    out.flags = Object.fromEntries(pluginEditFlags().flatMap((f) => (typeof given[f.id] === "boolean" ? [[f.id, given[f.id] as boolean]] : [])));
+    out.flags = Object.fromEntries(allFlags().flatMap((f) => (typeof given[f.id] === "boolean" ? [[f.id, given[f.id] as boolean]] : [])));
   }
   if (body.steps !== undefined) {
     const steps = cleanSteps(body.steps);
@@ -936,7 +942,7 @@ export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
     ...(p?.coverage ? { coverage: p.coverage } : {}),
     previews: readStep(e.id, "review") ?? {},
     ...askedBy(e),
-    flagDefs: pluginEditFlags(),
+    flagDefs: allFlags(),
     ...(stepDefs.length ? { stepDefs } : {}),
     ...(cards ? { cards } : {}),
     ...(passes ? { passes } : {}),

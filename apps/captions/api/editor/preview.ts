@@ -539,6 +539,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     if (given.wave) await rename(given.wave, path.join(path.dirname(dest), "wave.json"));
   };
   const filed = readStep(edit.id, "review") ?? {};
+  const firstFiling = Object.keys(filed).length === 0;
   // the same Review video every time, so a re-run is its next version; one deleted from Review gets a new video
   const added = (filed[variant] && (await addVersion(filed[variant].assetId, v, place))) || (await addVersion(undefined, v, place));
   if (!added) throw new Error("Could not file the preview in Review");
@@ -555,6 +556,8 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   }));
   await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, draftView(timeline, words));
   await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(by ? { by } : {}) } });
+  // the director's pass (chat.ts): a new edit's first cut is checked against its brief by the chat that started it
+  if (firstFiling) void import("./chat").then((m) => m.directorPass(edit, variant, true)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
 }
 
 /**

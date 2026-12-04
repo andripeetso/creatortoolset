@@ -25,7 +25,7 @@ import { readDraft, readFiled, readStep, saveDraft } from "./store";
  */
 
 const LABEL = "AI Editor revise";
-const AUTHOR = "AI Editor";
+export const AUTHOR = "AI Editor";
 /** Review's own key for the timeline edits a comment carries (src/components/ReviewEdits.tsx REVIEW_TIMELINE_ID). */
 const TIMELINE_EDITS = "timeline-edits";
 const MAX_WORDS = 2500;

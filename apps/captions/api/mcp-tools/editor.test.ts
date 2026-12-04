@@ -372,7 +372,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
       // trying flags points to steps when no flags exist
       expect(await tool(anaKey, "editor_update", { edit: id, flags: { "face-refine": true } })).toMatchObject({
         error: true,
-        text: "This edit has no flags. Post-processing steps use steps: face-refine (face-refine).",
+        text: expect.stringContaining("This edit's flags: director (Director's pass)"),
       });
       // unknown step is refused with the available list
       expect(await tool(anaKey, "editor_update", { edit: id, steps: ["nope"] })).toMatchObject({
@@ -450,13 +450,13 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
 
   it("editor_update sets the flags an install's plug-ins declare, and refuses one it does not have with the list", async () => {
     const id = await edit("Tiny flags");
-    expect(await tool(anaKey, "editor_update", { edit: id, flags: { "tiny-off": true } })).toMatchObject({ error: true, text: "This edit has no flags." });
+    expect(await tool(anaKey, "editor_update", { edit: id, flags: { "tiny-off": true } })).toMatchObject({ error: true, text: expect.stringContaining("This edit's flags: director (Director's pass)") });
     mountPlugins(app, [definePlugin({ id: "tiny-flags", editFlags: [{ id: "tiny-on", label: "Tiny on", default: true }, { id: "tiny-off", label: "Tiny off" }] })]);
-    const list = "flags is {id: true or false}. This edit's flags: tiny-on (Tiny on), tiny-off (Tiny off).";
+    const list = "flags is {id: true or false}. This edit's flags: director (Director's pass), tiny-on (Tiny on), tiny-off (Tiny off).";
     expect(await tool(anaKey, "editor_update", { edit: id, flags: { "tiny-nope": true } })).toMatchObject({ error: true, text: list });
     expect(await tool(anaKey, "editor_update", { edit: id, flags: { "tiny-off": "yes" } })).toMatchObject({ error: true, text: list });
     expect((await tool(anaKey, "editor_update", { edit: id, flags: { "tiny-off": true } })).value).toMatchObject({ changed: ["flags"], flags: { "tiny-on": true, "tiny-off": true } });
-    expect((await editOf(id)).flags).toEqual({ "tiny-on": true, "tiny-off": true });
+    expect((await editOf(id)).flags).toEqual({ director: true, "tiny-on": true, "tiny-off": true });
   });
 
   it("editor_get lists a long recording's moments with what is said in each; an edit of takes has no such line", async () => {
@@ -527,7 +527,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     // an edit the route would drop or half-read is refused here, and one it refuses comes back in its own words
     const cut = (edits: unknown) => tool(anaKey, "editor_cut", { edit: id, draft: "v1", edits });
     expect((await cut([])).text).toContain("edits is a list with one edit per clip");
-    expect((await cut([{ key: "V1:30", trim: -5 }])).text).toBe("Take 1: an edit has no trim. It takes key, remove, head, tail, move, slip, split, track, copy_of.");
+    expect((await cut([{ key: "V1:30", trim: -5 }])).text).toBe("Take 1: an edit has no trim. It takes key, label, remove, head, tail, move, slip, split, track, copy_of, add, take, gain.");
     expect((await cut([{ key: "V1:0", move: 12 }])).text).toContain("Hello there: move can't be used on this clip as written.");
     expect((await cut([{ key: "V1:0", head: -2.5 }])).text).toContain("Hello there: head can't be used on this clip as written.");
     expect((await cut([{ key: "V1:0", remove: true }, { key: "V1:0", tail: -3 }])).text).toBe("Hello there: two edits name this clip. Give one edit per clip.");

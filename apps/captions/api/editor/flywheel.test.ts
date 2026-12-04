@@ -248,15 +248,16 @@ describe.skipIf(rootReplaced)("a usage limit holds the step", () => {
 });
 
 describe.skipIf(rootReplaced)("the person's notes", () => {
-  it("keeps a note from chat word for word and queues the next version (editor_feedback)", async () => {
+  it("keeps a note from chat word for word and makes no version by itself (editor_feedback)", async () => {
     const id = await create(["ver_1"]);
     const ctx = { user: findUser("maker")!, origin: "http://test", api: (p: string, m = "GET", b?: unknown) => call(m, p, b), json: (p: string, m = "GET", b?: unknown) => json(call(m, p, b)), sure: async () => {} } as never;
     const text = "No walking around town.\n  Keep the jump, it's the best bit!";
-    expect(await editorTools.handlers.editor_feedback!({ edit: id, text }, ctx)).toMatchObject({ id, kept: 1, queued: true });
+    expect(await editorTools.handlers.editor_feedback!({ edit: id, text }, ctx)).toMatchObject({ id, kept: 1, queued: false, note: expect.stringContaining("No version was made") });
     expect(readEdit(id)!.feedback).toEqual([{ at: expect.any(Number), from: "chat", by: "maker", text }]);
-    expect(jobsOf(id)).toEqual([{ kind: "analyze", state: "queued" }]);
+    // no version is queued by the note: only the edit's own run (here none, the footage is not analysed yet) is in the jobs
+    expect(jobsOf(id)).toEqual([]);
     // while it is being made: kept, and the tool says what happens to it (this run's plan, or the next version)
-    expect(await editorTools.handlers.editor_feedback!({ edit: id, text: "Shorter." }, ctx)).toMatchObject({ kept: 2, queued: false, note: expect.stringContaining("else into the next version, made when this run is done") });
+    expect(await editorTools.handlers.editor_feedback!({ edit: id, text: "Shorter." }, ctx)).toMatchObject({ kept: 2, queued: false, note: expect.stringContaining("No version was made") });
     // a note past the limit is refused with the reason, never cut
     const long = await call("POST", `/api/editor/${id}/feedback`, { text: "x".repeat(4001) });
     expect([long.status, (await json(long)).error]).toEqual([400, "A note is 4,000 characters at most"]);

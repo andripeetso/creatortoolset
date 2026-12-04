@@ -89,7 +89,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is editor_feedback on that edit, never a new edit: it keeps that edit's footage, notes and Review video. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. The user's notes on a cut go to editor_feedback in their own words, never into the brief: the next version is made from the last one. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make), look with editor_look, and take a verdict from editor_critique. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: the face on camera in the first 1.5 s, the call to action on camera, cutaways 1.2 to 2.4 s, a sound effect about every 2 s at -12 dB. A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -2641,6 +2641,39 @@ export function forgetEditChat(username: string, edit: string): void {
 
 /** A message to that chat (the body is the assistant's turn: `text`, …); `about` tells its AI which edit it means. */
 export const sendEditTurn = (c: Context<{ Variables: AuthVars }>, chatId: string, about: string) => sendTurn(c, chatId, about);
+
+/**
+ * The server starts a turn in an edit's chat, with `text` as the person's words (Review's revise, the director's pass):
+ * the same held turn a message makes, answered with the editor's tools. False when no AI is connected, no tools address
+ * is known, or the chat is answering already (nothing is started then).
+ */
+export function startEditTurn(username: string, edit: { id: string; name: string; projectId?: string }, text: string, admin: boolean): boolean {
+  const url = toolsUrl();
+  if (!url || !routeOf(username, admin)) return false;
+  const id = editChat(username, edit.id)?.id ?? newEditChat(username, edit.id, edit.name, edit.projectId);
+  if (chatBusy(username, id)) return false;
+  const conv = load(username);
+  const chat = chatOf(conv, id);
+  if (!chat) return false;
+  const now = Date.now();
+  const asked: AssistantMessage = { id: randomUUID(), role: "user", text, at: now };
+  const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
+  chat.messages.push(asked, reply);
+  (conv.held ??= {})[reply.id] = {
+    ask: asked.id,
+    files: [],
+    pasted: [],
+    url,
+    admin,
+    at: now,
+    fit: `This chat is about the AI Editor edit ${JSON.stringify(edit.name)} (edit id ${edit.id}): a message here means that edit unless it names another.`,
+    ...(chat.ai ? { ai: chat.ai } : {}),
+  };
+  save(username);
+  tell(username, reply.id);
+  void pump(username);
+  return true;
+}
 
 /** What the usage tally counts a chat's name as. */
 const TITLE_LABEL = "Chat names";

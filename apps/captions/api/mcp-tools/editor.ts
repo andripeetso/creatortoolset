@@ -1,4 +1,4 @@
-import { cleanEdits, type ItemEdit, type TimelineView } from "../../contracts/edit-timeline";
+import { cleanEdits, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { Draft } from "../../contracts/editor";
 import { editorStyleTools, resolveAnimation } from "./editor-styles";
 import { ToolError, clock, pick, str, type Args, type ToolContext, type ToolModule } from "./types";
@@ -20,7 +20,7 @@ const linkOf = (ctx: ToolContext, e: Args) => `${ctx.origin}/editor/${String(e.i
 const edit = { type: "string", description: "the edit's id" };
 
 /** What an edit on the timeline may hold, as the tool names it (copy_of is the route's copyOf). */
-const CUT_FIELDS = ["key", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of"];
+const CUT_FIELDS = ["key", "label", "remove", "head", "tail", "move", "slip", "split", "track", "copy_of", "add", "take", "gain"];
 /** How the edits are written. It rides in the timeline's answer, so a turn that cuts nothing carries none of it. */
 const HOW_TO_CUT = [
   "Each clip has key (<track>:<the frame it starts at>), at (that start as a time), frames (its length), label (its first words, or its file's name) and more ([frames of its footage before its start, after its end]: how far head and tail can make it longer). V1 is the speaker, A1 the speaker's voice, V2 the B-roll.",
@@ -31,11 +31,48 @@ const HOW_TO_CUT = [
   "The order things happen in: every edit is made on this version first, and only then does what V1 lost or gained move everything after it, on every track, up or later. So B-roll that should stay on the same words needs no move when a shot before it goes: it moves up with them. Give move only to shift it against the words, in this version's frames. B-roll lying wholly over frames that go is taken out with them, and one lying partly over them gets shorter at its end.",
   "Use A1 only to silence a voice while its picture stays: remove: true, a negative head or tail, or split it around the words and remove that piece. A voice never moves or gets longer by itself.",
   "words lists [word, its first frame, the frame after its last]: cut on those.",
+  "add: {track, src, in, rec, len} puts a library clip on V2, A2 or A3 (key <track>:new<n>; src is its version_id, in and len are source frames, rec a timeline frame); take: {src, in, len} cuts a V1 shot from another take of its speaker (source frames); gain: dB on a sound clip (-12 is the house sound level).",
   "All the edits are made or none: one that can't be made is refused by its clip's label. The answer lists the cut as it now stands (now): check it against what was asked. editor_get says when the new version is in Review, and this tool then reads that version.",
 ].join(" ");
 
 /** What the tool calls a field → the route's name for it. */
 const FIELDS = { name: "name", brief: "brief", script: "script", versions: "versions", target_s: "targetS", broll_folder: "brollCollectionId", animation_style: "animation", intro: "intro", flags: "flags", steps: "steps", add_sources: "addSources" } as const;
+
+/**
+ * editor_cut's edits, read against the clips of the version they cut (`items`): each one names its clip, and what it asks
+ * for must be one the route makes whole (or it is refused here, in words).
+ */
+export function cutEditsOf(list: unknown, items: TimelineItem[]): ItemEdit[] {
+  if (!Array.isArray(list) || !list.length) throw new ToolError("edits is a list with one edit per clip: leave it out to read the timeline and how to write them.");
+  // the route keeps what it can read of an edit and drops the rest without a word: an edit it would not keep whole is refused here
+  const seen = new Set<string>();
+  const edits = (list as unknown[]).map((raw): ItemEdit => {
+    const x = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Args) : {};
+    const key = String(x.key ?? "");
+    // a clip is named by its words, as on the page (a piece made by a cut in this list, and a copy, by its key)
+    const label = items.find((i) => i.key === key)?.label ?? (typeof x.label === "string" && x.label.trim() ? x.label.trim().slice(0, 120) : key);
+    const odd = Object.keys(x).filter((k) => !CUT_FIELDS.includes(k));
+    if (odd.length) throw new ToolError(`${label || "An edit"}: an edit has no ${odd.join(", ")}. It takes ${CUT_FIELDS.join(", ")}.`);
+    if (seen.has(key)) throw new ToolError(`${label}: two edits name this clip. Give one edit per clip.`);
+    seen.add(key);
+    // what the edit asks for (false and 0 ask for nothing), in the route's names
+    const given: Args = {};
+    if (x.remove != null && x.remove !== false) given.remove = x.remove;
+    for (const k of ["head", "tail", "move", "slip"]) if (x[k] != null && x[k] !== 0) given[k] = x[k];
+    if (x.track != null) given.track = x.track;
+    if (Array.isArray(x.split) ? x.split.length : x.split != null) given.split = Array.isArray(x.split) ? [...new Set(x.split as number[])].sort((p, q) => p - q) : x.split;
+    if (x.copy_of != null) given.copyOf = String(x.copy_of);
+    // a library clip added to V2, A2 or A3 (add: {track, src, in, rec, len}), a V1 shot's new take, a sound's gain (dB)
+    if (x.add != null) given.add = x.add;
+    if (x.take != null) given.take = x.take;
+    if (x.gain != null && x.gain !== 0) given.gain = x.gain;
+    const kept = cleanEdits([{ ...given, key, label }])[0] as (ItemEdit & Args) | undefined;
+    const lost = Object.keys(given).filter((k) => JSON.stringify(given[k]) !== JSON.stringify(kept?.[k]));
+    if (!kept || lost.length) throw new ToolError(`${label || "An edit"}: ${lost.length ? `${lost.map((k) => (k === "copyOf" ? "copy_of" : k)).join(", ")} can't be used on this clip as written` : "this edit changes nothing, or its key is not a clip's"}. Read the timeline (leave edits out) for the keys and how each kind of clip is edited.`);
+    return kept;
+  });
+  return edits;
+}
 
 export const editorTools: ToolModule = {
   defs: [
@@ -72,7 +109,7 @@ export const editorTools: ToolModule = {
     {
       name: "editor_feedback",
       description:
-        "The user's notes on an edit's cut, in their own words (text: what they said, word for word, never summed up). Kept with the edit and read by every later version, and the next version is made from the last one, changing only what the notes speak to. Use it for their notes on a cut instead of rewriting the brief.",
+        "The user's notes on an edit's cut, in their own words (text: what they said, word for word, never summed up). Kept with the edit and read by every later version. It does not make a new version: patch the last one with editor_patch (see editor_view), and use editor_rebuild only to start over.",
       inputSchema: { type: "object", properties: { edit, text: str }, required: ["edit", "text"] },
     },
     {
@@ -236,7 +273,7 @@ export const editorTools: ToolModule = {
       const path = pathOf(a.edit);
       const text = typeof a.text === "string" ? a.text : "";
       if (!text.trim()) throw new ToolError("Give text: what the user said about the cut, word for word.");
-      const e = await ctx.json(`${path}/feedback`, "POST", { text });
+      const e = await ctx.json(`${path}/feedback`, "POST", { text, rebuild: false });
       // a cut around what is said is written again with the notes (script.ts); a shot list is made from its last version
       const spoken = ((e.lines as unknown[] | undefined) ?? []).length > 0;
       // versions the person cut by hand since their last run (the route's byHand): the next one is not made from that cut
@@ -251,7 +288,7 @@ export const editorTools: ToolModule = {
         note:
           e.queued === true
             ? `The next version is being ${spoken ? "cut with" : "made from the last one with"} these notes; the chat says when it is in Review, so end your reply rather than wait.`
-            : "Kept. The edit is being made now: these notes go into this run when its plan isn't written yet, else into the next version, made when this run is done. The chat says when it is in Review, so end your reply rather than wait.",
+            : "Kept with the edit. No version was made: patch the last one with editor_patch to do what the notes ask, or editor_rebuild to start over.",
         link: linkOf(ctx, e),
       };
     },
@@ -275,30 +312,7 @@ export const editorTools: ToolModule = {
           link: `${ctx.origin}/review/${p.assetId}?v=${p.n}`,
         };
       }
-      if (!Array.isArray(a.edits) || !a.edits.length) throw new ToolError("edits is a list with one edit per clip: leave it out to read the timeline and how to write them.");
-      // the route keeps what it can read of an edit and drops the rest without a word: an edit it would not keep whole is refused here
-      const seen = new Set<string>();
-      const edits = (a.edits as unknown[]).map((raw): ItemEdit => {
-        const x = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Args) : {};
-        const key = String(x.key ?? "");
-        // a clip is named by its words, as on the page (a piece made by a cut in this list, and a copy, by its key)
-        const label = items.find((i) => i.key === key)?.label ?? key;
-        const odd = Object.keys(x).filter((k) => !CUT_FIELDS.includes(k));
-        if (odd.length) throw new ToolError(`${label || "An edit"}: an edit has no ${odd.join(", ")}. It takes ${CUT_FIELDS.join(", ")}.`);
-        if (seen.has(key)) throw new ToolError(`${label}: two edits name this clip. Give one edit per clip.`);
-        seen.add(key);
-        // what the edit asks for (false and 0 ask for nothing), in the route's names
-        const given: Args = {};
-        if (x.remove != null && x.remove !== false) given.remove = x.remove;
-        for (const k of ["head", "tail", "move", "slip"]) if (x[k] != null && x[k] !== 0) given[k] = x[k];
-        if (x.track != null) given.track = x.track;
-        if (Array.isArray(x.split) ? x.split.length : x.split != null) given.split = Array.isArray(x.split) ? [...new Set(x.split as number[])].sort((p, q) => p - q) : x.split;
-        if (x.copy_of != null) given.copyOf = String(x.copy_of);
-        const kept = cleanEdits([{ ...given, key, label }])[0] as (ItemEdit & Args) | undefined;
-        const lost = Object.keys(given).filter((k) => JSON.stringify(given[k]) !== JSON.stringify(kept?.[k]));
-        if (!kept || lost.length) throw new ToolError(`${label || "An edit"}: ${lost.length ? `${lost.map((k) => (k === "copyOf" ? "copy_of" : k)).join(", ")} can't be used on this clip as written` : "this edit changes nothing, or its key is not a clip's"}. Read the timeline (leave edits out) for the keys and how each kind of clip is edited.`);
-        return kept;
-      });
+      const edits = cutEditsOf(a.edits, items);
       const made = await ctx.json(`${path}/drafts/${encodeURIComponent(draft)}/cut`, "POST", { asset: p.assetId, n: p.n, edits });
       // the cut as it now stands, so the AI can check what its edits made (a clip that went with frames taken out is not in it)
       const tl = (await ctx.json<Draft>(`${path}/drafts/${encodeURIComponent(draft)}`)).timeline;
