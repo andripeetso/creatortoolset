@@ -161,11 +161,12 @@ describe("editor_view: what the chat reads before a note", () => {
 });
 
 describe("the director's pass and the revise turn: when, and what they say", () => {
-  const edit = (over: Record<string, unknown> = {}) => ({ id: EDIT, name: "Tiny", createdBy: "maker", byTool: ["name", "brief"], flags: { director: true }, ...over }) as never;
+  const edit = (over: Record<string, unknown> = {}) => ({ id: EDIT, name: "Tiny", createdBy: "maker", byTool: ["name", "brief"], directorPending: true, flags: { director: true }, ...over }) as never;
 
-  it("is due until it has run once, for an edit started from a chat, while its flag is on (a filing that found no free AI gets it on the next)", () => {
+  it("is due until it has run once, only when armed with directorPending, while its flag is on", () => {
     expect(directorDue(edit())).toBe(true);
-    expect(directorDue(edit({ byTool: [] }))).toBe(false); // started on the page, not from a chat
+    expect(directorDue(edit({ directorPending: undefined }))).toBe(false); // pre-existing edit or external API call without directorPending
+    expect(directorDue(edit({ directorPending: false }))).toBe(false);
     expect(directorDue(edit({ flags: { director: false } }))).toBe(false); // turned off for this edit
     expect(directorDue(edit({ directed: true }))).toBe(false); // already run once
   });
@@ -253,5 +254,136 @@ describe("the sound effects, the cut's card, the new clips", () => {
     }));
     const out = (await handler("broll_search")({ edit: EDIT, query: "harbour" }, ctx)) as { hits: { add: { key: string } }[] };
     expect(out.hits.map((h) => h.add.key)).toEqual(["V2:new1", "V2:new2"]);
+  });
+
+  it("clamps sfx_add near the end of the cut and supports render: false staging without a running card", async () => {
+    const tl = timeline({ V1: [item("V1", 0, 300, "Hello there")] }, { ver_speaker: { name: "Speaker", fps, dur: 300 } });
+    const { ctx, calls } = cutOf((path, method) => {
+      if (path.endsWith("/sfx")) return { versionId: "ver_whoosh", title: "whoosh" };
+      if (path.includes("/clips/")) return { source: { fps, dur: 90 } };
+      if (path.endsWith("/cut")) return { id: EDIT, name: "Tiny" };
+      if (path.endsWith("/drafts/v1") && method === "GET") return { timeline: tl };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const out = (await handler("sfx_add")({ edit: EDIT, version: "v1", sounds: [{ at: 9.5, prompt: "whoosh" }], render: false }, ctx)) as Record<string, unknown>;
+    const cut = calls.find((c) => c.path.endsWith("/cut"))!;
+    expect(cut.body).toMatchObject({ render: false, edits: [{ add: { track: "A3", src: "ver_whoosh", rec: 285, len: 15 } }] });
+    expect(out).toMatchObject({ staged: true, sounds: ["whoosh"] });
+    expect(editorAgentTools.work!("sfx_add", {}, out)).toBeNull();
+  });
+
+  it("propagates fast 401/500 sfx errors instead of misclassifying them as timeouts, and preserves partial successes", async () => {
+    const tl = timeline({ V1: [item("V1", 0, 300, "Hello there")] }, { ver_speaker: { name: "Speaker", fps, dur: 300 } });
+    // single sound failing with 401 rejects with that error (not not_started)
+    const authFail = cutOf((path, method) => {
+      if (path.endsWith("/sfx")) throw Object.assign(new Error("Unauthorized API key"), { status: 401 });
+      if (path.endsWith("/drafts/v1") && method === "GET") return { timeline: tl };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    await expect(handler("sfx_add")({ edit: EDIT, version: "v1", sounds: [{ at: 1, prompt: "bell" }] }, authFail.ctx)).rejects.toThrow(/Unauthorized API key/);
+
+    // partial success: one sound succeeds, one fails with 500, one times out
+    const partial = cutOf((path, method, body) => {
+      if (path.endsWith("/sfx")) {
+        const prompt = (body as Args).prompt as string;
+        if (prompt === "bell") return { versionId: "ver_bell", title: "bell" };
+        if (prompt === "boom") throw Object.assign(new Error("Upstream 500"), { status: 500 });
+        throw Object.assign(new Error("request aborted"), { name: "AbortError" });
+      }
+      if (path.includes("/clips/")) return { source: { fps, dur: 30 } };
+      if (path.endsWith("/cut")) return { id: EDIT, name: "Tiny" };
+      if (path.endsWith("/drafts/v1") && method === "GET") return { timeline: tl };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const out = (await handler("sfx_add")(
+      { edit: EDIT, version: "v1", sounds: [{ at: 1, prompt: "bell" }, { at: 2, prompt: "boom" }, { at: 3, prompt: "slow" }] },
+      partial.ctx,
+    )) as Record<string, unknown>;
+    expect(out.sounds).toEqual(["bell"]);
+    expect(out.failed).toEqual([{ at: 2, prompt: "boom", error: "Upstream 500" }]);
+    expect(out.not_started).toEqual([{ at: 3, prompt: "slow" }]);
+    const cut = partial.calls.find((c) => c.path.endsWith("/cut"))!;
+    expect(((cut.body as Args).edits as Args[]).map((e) => (e.add as Args).src)).toEqual(["ver_bell"]);
+  });
+
+  it("editor_takes includes multi-segment cuts on swap and instructs passing sources: [swap.src]", async () => {
+    const { ctx } = fakeCtx(() => ({
+      text: "Hello world",
+      sources: { ver_cam2: { name: "Cam B" } },
+      takes: [
+        { src: "ver_cam2", s: 1.0, e: 3.5, score: 0.91, cut: [[30, 60], [75, 95]] },
+        { src: "ver_cam2", s: 5.0, e: 6.0, score: 0.72, cut: [[150, 180]] },
+      ],
+    }));
+    const out = (await handler("editor_takes")({ edit: EDIT, line: "l1" }, ctx)) as {
+      takes: { swap: { src: string; in: number; len: number; cuts?: [number, number][] } }[];
+      how: string;
+    };
+    expect(out.takes[0]!.swap).toEqual({ src: "ver_cam2", in: 30, len: 50, cuts: [[30, 60], [75, 95]] });
+    expect(out.takes[1]!.swap).toEqual({ src: "ver_cam2", in: 150, len: 30 });
+    expect(out.how).toContain("sources: [swap.src]");
+  });
+
+  it("clamps broll_search add.len to available clip frames and omits add when a clip has no usable frames", async () => {
+    const { ctx } = fakeCtx(() => ({
+      hits: [
+        { id: "short_clip", title: "Short", seconds: 0.8, size: "1x1", fps, clean: [] },
+        { id: "tail_span", title: "Tail", seconds: 3.0, size: "1x1", fps, clean: [[2.5, 4.0]] },
+        { id: "long_span", title: "Long", seconds: 10.0, size: "1x1", fps, clean: [[1.0, 8.0]] },
+        { id: "empty_clip", title: "Empty", seconds: 0, size: "1x1", fps, clean: [] },
+      ],
+    }));
+    const out = (await handler("broll_search")({ edit: EDIT, query: "ocean" }, ctx)) as {
+      hits: { id: string; add?: { add: { in: number; len: number } } }[];
+    };
+    expect(out.hits.map((h) => [h.id, h.add?.add.in, h.add?.add.len])).toEqual([
+      ["short_clip", 0, 24],
+      ["tail_span", 75, 15],
+      ["long_span", 30, 72],
+      ["empty_clip", undefined, undefined],
+    ]);
+  });
+
+  it("lists history, restores revisions (staged or rendered), and renders staged changes with work cards", async () => {
+    const { ctx, calls } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}`) return { id: EDIT, name: "Tiny", drafts: ["v1"], previews };
+      if (path === `/api/editor/${EDIT}/drafts/v1/history` && method === "GET") {
+        return {
+          history: [
+            { kind: "revision", rev: 2, at: Date.UTC(2026, 0, 2, 3, 4), durationS: 10.5, handCut: true, notes: ["Tightened intro"] },
+            { kind: "review", reviewVersion: 1, assetId: "ast_cut", at: Date.UTC(2026, 0, 1, 1, 0), durationS: 12.0 },
+          ],
+        };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v1/restore` && method === "POST") {
+        const b = body as Args;
+        return { id: EDIT, name: "Tiny", restored: true, ...(b.rev != null ? { rev: b.rev } : {}), ...(b.reviewVersion != null ? { reviewVersion: b.reviewVersion } : {}) };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v1/render` && method === "POST") {
+        return { id: EDIT, name: "Tiny", step: "preview" };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const hist = (await handler("editor_history")({ edit: EDIT }, ctx)) as { history: unknown[]; summary: string };
+    expect(hist.history).toHaveLength(2);
+    expect(hist.summary).toContain("rev 2 [hand cut], 10.5s");
+    expect(hist.summary).toContain("Tightened intro");
+    expect(hist.summary).toContain("Review v1 (ast_cut), 12s");
+
+    const stagedRestore = (await handler("editor_restore")({ edit: EDIT, version: "v1", reviewVersion: 1, assetId: "ast_cut", render: false }, ctx)) as Record<string, unknown>;
+    expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/restore`, method: "POST", body: { reviewVersion: 1, assetId: "ast_cut", render: false } });
+    expect(stagedRestore).toMatchObject({ draft: "v1", staged: true, reviewVersion: 1 });
+    expect(editorAgentTools.work!("editor_restore", {}, stagedRestore)).toBeNull();
+
+    const fullRestore = (await handler("editor_restore")({ edit: EDIT, version: "v1", rev: 2 }, ctx)) as Record<string, unknown>;
+    expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/restore`, method: "POST", body: { rev: 2 } });
+    expect(fullRestore).toMatchObject({ draft: "v1", queued: true, rev: 2 });
+    expect(editorAgentTools.work!("editor_restore", {}, fullRestore)?.card.id).toBe(`cut:${EDIT}:v1`);
+
+    const rendered = (await handler("editor_render")({ edit: EDIT, version: "v1" }, ctx)) as Record<string, unknown>;
+    expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/render`, method: "POST", body: {} });
+    expect(rendered).toMatchObject({ id: EDIT, draft: "v1", queued: true, link: "http://test/review/ast_cut" });
+    expect(editorAgentTools.work!("editor_render", {}, rendered)?.card.id).toBe(`cut:${EDIT}:v1`);
   });
 });

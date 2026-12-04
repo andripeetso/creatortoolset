@@ -253,7 +253,7 @@ describe.skipIf(rootReplaced)("the person's notes", () => {
     const ctx = { user: findUser("maker")!, origin: "http://test", api: (p: string, m = "GET", b?: unknown) => call(m, p, b), json: (p: string, m = "GET", b?: unknown) => json(call(m, p, b)), sure: async () => {} } as never;
     const text = "No walking around town.\n  Keep the jump, it's the best bit!";
     expect(await editorTools.handlers.editor_feedback!({ edit: id, text }, ctx)).toMatchObject({ id, kept: 1, queued: false, note: expect.stringContaining("No version was made") });
-    expect(readEdit(id)!.feedback).toEqual([{ at: expect.any(Number), from: "chat", by: "maker", text }]);
+    expect(readEdit(id)!.feedback).toEqual([{ at: expect.any(Number), from: "chat", by: "maker", rebuild: false, text }]);
     // no version is queued by the note: only the edit's own run (here none, the footage is not analysed yet) is in the jobs
     expect(jobsOf(id)).toEqual([]);
     // while it is being made: kept, and the tool says what happens to it (this run's plan, or the next version)
@@ -271,29 +271,41 @@ describe.skipIf(rootReplaced)("the person's notes", () => {
     expect([kept[0]!.text, kept.at(-1)!.text]).toEqual(["note 0", `note ${EDIT_FEEDBACK_MAX - 1}`]);
   });
 
-  it("a note sent while the edit is being made, after its script began, makes the next version when the run ends, once", async () => {
+  it("refuses rebuild feedback with 409 while busy, allows rebuild: false without triggering a rogue rebuild, and rebuilds once idle", async () => {
     const id = await create(["ver_1"]);
     await saveStep(id, "analysis", { sentences: [], notes: [], sources: ["ver_1"] });
     const was = { script: STEPS.script!, draft: STEPS.draft! };
-    // the scripts written, each with the notes it was given; the first is still being written when the note comes
     const given: string[][] = [];
-    let sent: { queued?: boolean } = {};
+    let busyRebuildStatus = 0;
+    let busyNoteStatus = 0;
+    let busyNoteBody: { queued?: boolean } = {};
     STEPS.script = async ({ edit }) => {
       given.push((edit.feedback ?? []).map((n) => n.text));
-      if (given.length === 1) sent = await json(call("POST", `/api/editor/${id}/feedback`, { text: "Shorter." }));
+      if (given.length === 1) {
+        const conflict = await call("POST", `/api/editor/${id}/feedback`, { text: "Shorter." });
+        busyRebuildStatus = conflict.status;
+        const kept = await call("POST", `/api/editor/${id}/feedback`, { text: "Keep it snappy.", rebuild: false });
+        busyNoteStatus = kept.status;
+        busyNoteBody = await json(kept);
+      }
     };
     STEPS.draft = async () => {};
     try {
       await call("POST", `/api/editor/${id}/run`, { from: "script" });
       while (await tick());
-      // kept and not queued while the run went on; the run's end queued the version that reads it, and that one no other
-      expect(sent.queued).toBe(false);
-      expect(given).toEqual([[], ["Shorter."]]);
+      // rebuild-eligible feedback while busy is rejected with 409 (not persisted); rebuild: false is accepted and does not trigger a second run
+      expect(busyRebuildStatus).toBe(409);
+      expect(busyNoteStatus).toBe(200);
+      expect(busyNoteBody.queued).toBe(false);
+      expect(readEdit(id)!.feedback).toEqual([{ at: expect.any(Number), from: "chat", by: "maker", rebuild: false, text: "Keep it snappy." }]);
+      expect(given).toEqual([[]]);
       expect(jobsOf(id)).toEqual([{ kind: "script", state: "done" }, { kind: "draft", state: "done" }]);
-      // a note the script was given (sent before it began) makes no second version
-      await call("POST", `/api/editor/${id}/feedback`, { text: "And louder." });
+      // once idle, rebuild feedback queues the next version and reads all saved notes
+      const idle = await call("POST", `/api/editor/${id}/feedback`, { text: "And louder." });
+      expect(idle.status).toBe(200);
+      expect((await json(idle)).queued).toBe(true);
       while (await tick());
-      expect(given).toEqual([[], ["Shorter."], ["Shorter.", "And louder."]]);
+      expect(given).toEqual([[], ["Keep it snappy.", "And louder."]]);
     } finally {
       Object.assign(STEPS, was);
     }

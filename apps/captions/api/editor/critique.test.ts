@@ -408,9 +408,11 @@ describe("the look at a cut around speech before Review", () => {
 });
 
 describe("the look's parts", () => {
-  it("takes two frames inside every shot, always later than the one before", () => {
+  it("takes two frames inside every multi-frame shot and one frame for a 1-frame shot, always later than the one before", () => {
     const f = shotFrames({ fps: 30, shots: [{ at: 0, dur: 1 }, { at: 1, dur: 0.2 }, { at: 1.2, dur: 1 / 30 }, { at: 1.2 + 1 / 30, dur: 10 }] as EditPlan["shots"] });
-    expect(f).toEqual([8, 21, 32, 33, 36, 37, 67, 306]);
+    expect(f).toEqual([8, 21, 32, 33, 36, 67, 306]);
+    // a 1-frame shot at the end of a cut stays within its single frame instead of pushing past the end
+    expect(shotFrames({ fps: 30, shots: [{ at: 0, dur: 1 / 30 }] as EditPlan["shots"] })).toEqual([0]);
   });
 
   it("reads only shots of the cut, each once with a reason, and passes when none is named", () => {

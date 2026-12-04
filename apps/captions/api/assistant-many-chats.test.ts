@@ -525,7 +525,7 @@ describe("a chat's menu in the list: pin, snooze, rename, mark unread, and looki
     expect(done.unread).toBe(true);
   });
 
-  it("a new chat from a reply: the chat up to it with pictures of its own, the one it came from as it was, a work card's end in both", async () => {
+  it("a new chat from a reply: the chat up to it with pictures of its own, the one it came from as it was, running work stays on the original chat", async () => {
     const p = await person("bra");
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const a = await p.make();
@@ -546,18 +546,20 @@ describe("a chat's menu in the list: pin, snooze, rename, mark unread, and looki
     const b = await p.chat(id);
     expect(b.messages.map((m) => [m.role, m.text])).toEqual([["user", "Hooks for the barefoot reel"], ["assistant", "Three hooks."]]);
     expect(b.messages.some((m) => source.messages.some((s) => s.id === m.id))).toBe(false);
-    // the question that waits for a Yes stays in the chat it was asked in
+    // the question that waits for a Yes stays in the chat it was asked in, and running work cards are detached on branch
     expect(b.messages[1]!.confirms).toBeUndefined();
     expect(source.messages[1]!.confirms?.[0]?.status).toBe("waiting");
+    expect(b.messages[1]!.work?.[0]?.status).toBe("done");
+    expect(source.messages[1]!.work?.[0]?.status).toBe("running");
     expect(await of(p, id)).toMatchObject({ title: "Hooks for the barefoot reel", count: 2 });
     expect((await of(p, id)).unread).toBeUndefined();
     expect((await p.chat(a)).messages).toEqual(source.messages);
 
-    // the edit ends: its card says so in both chats, and the line about it is said once, in the newer chat
+    // the edit ends: the original chat completes the running card and receives the completion line; the branch does not steal or duplicate it
     workEnded("bra", "edit:9", { status: "done", say: "The edit is ready." });
     for (const c of [a, id]) expect((await p.chat(c)).messages[1]!.work?.[0]?.status).toBe("done");
-    expect((await p.chat(id)).messages.at(-1)?.text).toBe("The edit is ready.");
-    expect((await p.chat(a)).messages.some((m) => m.text === "The edit is ready.")).toBe(false);
+    expect((await p.chat(a)).messages.at(-1)?.text).toBe("The edit is ready.");
+    expect((await p.chat(id)).messages.some((m) => m.text === "The edit is ready.")).toBe(false);
 
     // its picture is its own: the chat it came from can go and take its own
     const picture = b.messages[0]!.images![0]!.id;

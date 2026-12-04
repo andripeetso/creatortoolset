@@ -188,6 +188,10 @@ ort="$server/node_modules/onnxruntime-node/bin/napi-v6"
 [ -d "$ort/darwin/arm64" ] || { echo "onnxruntime-node has no darwin/arm64 build at $ort" >&2; exit 1; }
 find "$ort" -mindepth 1 -maxdepth 1 ! -name darwin -exec rm -rf {} +
 find "$ort/darwin" -mindepth 1 -maxdepth 1 ! -name arm64 -exec rm -rf {} +
+canvas_native="$server/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node"
+[ -f "$canvas_native" ] || { echo "@napi-rs/canvas darwin-arm64 native binding is missing at $canvas_native" >&2; exit 1; }
+file -b "$canvas_native" | grep -q 'arm64' || { echo "@napi-rs/canvas native binding is not arm64: $(file -b "$canvas_native")" >&2; exit 1; }
+(cd "$server" && "$server/bin/node" -e "require('@napi-rs/canvas').createCanvas(1, 1)") || { echo "@napi-rs/canvas failed to load with bundled node" >&2; exit 1; }
 
 bash "$captions/scripts/install-ffmpeg-runtime-mac.sh" "$server/runtime" "$cache"
 bash "$captions/scripts/install-fingerprint-runtime.sh" "$server/runtime/fingerprints" "$cache/threatexchange-ec3671b.tar.gz"
