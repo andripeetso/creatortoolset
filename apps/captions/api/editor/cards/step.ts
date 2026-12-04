@@ -351,8 +351,9 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
   try {
     let st = readCards(edit.id, variant);
     // the edit was given another style since: its cards are that style's no more
-    // a note sent since these cards were planned (chat or Review) plans them again with it, as the cut is made again with it
-    if (st && (st.style !== styleId || (st.cards && (st.notes ?? 0) < (edit.feedback?.length ?? 0)))) {
+    // a note sent since these cards were planned (chat or Review) plans them again with it, as the cut is made again with
+    // it; cards asked for by time (`at`, the editor agent's) are not the plan's, so a note never clears them
+    if (st && (st.style !== styleId || (st.cards && !st.cards.some((c) => c.at) && (st.notes ?? 0) < (edit.feedback?.length ?? 0)))) {
       await clearCards(edit.id, variant);
       st = null;
     }
