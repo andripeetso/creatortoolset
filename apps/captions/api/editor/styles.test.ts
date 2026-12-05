@@ -313,7 +313,7 @@ describe.skipIf(rootReplaced)("Editing styles: an edit made with one", () => {
 
 describe.skipIf(rootReplaced)("Editing styles: what reaches the script step", () => {
   const brief = { brief: "A reel for parents of crawlers.\nWarm and slow.", script: "Do puppies need tummy time?\nYes, a little every day.", versions: 2, targetS: 45 };
-  /** The app's own prompt for this brief, as main sends it to an account with nothing installed (script.same-prompt.test.ts keeps it). */
+  /** The app's own prompt for this brief, as main sends it to an account with nothing installed. */
   const golden = JSON.parse(readFileSync(path.join(import.meta.dirname, "golden", "script-prompt.json"), "utf8")) as Record<"plain" | "pack", { system: string; user: string }>;
   const sixSentences = [1, 2, 3, 4, 5, 6].map((n) => ({ n, src: n <= 3 ? "ver_a" : "ver_b", text: `sentence ${n}`, s: n, e: n + 0.5, w0: 0, w1: 0 }));
 

@@ -63,10 +63,12 @@ const fullKey = `Bearer ${newApiKey(ana, "full")}`;
 const mac = pairDevice("ana", "Ana's Mac");
 await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: mac.device.id }] }, "ana");
 
-// tiny made-up clip: a colour and a tone (the engine is stood in for)
+// tiny made-up clip: stored lying down (640×360) with a quarter turn beside it, as a phone keeps a clip filmed upright
 const clipFile = (name: string) => {
+  const raw = path.join(dataDir, `raw-${name}`);
   const out = path.join(dataDir, name);
-  ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=360x640:r=30:d=2.4", "-f", "lavfi", "-i", "sine=frequency=220:duration=2.4", "-c:a", "aac", "-t", "2.4", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
+  ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=640x360:r=30:d=2.4", "-f", "lavfi", "-i", "sine=frequency=220:duration=2.4", "-c:a", "aac", "-t", "2.4", "-c:v", "libx264", "-pix_fmt", "yuv420p", raw]);
+  ffmpeg(["-display_rotation", "90", "-i", raw, "-c", "copy", out]);
   return readFileSync(out);
 };
 const clip = clipFile("tumbles.mp4");
@@ -146,6 +148,7 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     const cookie = await cookieOf("ana");
     const project = await tinyTumbles(cookie);
     const p = await projectOf(cookie, project);
+    expect([p.clips[0]!.srcWidth, p.clips[0]!.srcHeight]).toEqual([360, 640]);
     const letGo = held(frames);
 
     const t = await turn(cookie, "Export it with the captions burned in");

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -33,9 +33,12 @@ vi.mock("../plugins.gen", async () => {
   };
 });
 vi.mock("../lib/uploads", async (real) => ({ ...(await real<typeof import("../lib/uploads")>()), freeBytes: async () => 100 * 1024 ** 3 }));
-afterAll(() => {
+afterAll(async () => {
   delete process.env.LIBRARY_DISK_RESERVE_GB;
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); // a late background write can race the delete (ENOTEMPTY)
+  // let the fire-and-forget mac-claude-usage.json write finish before deleting DATA_DIR
+  const usageFile = path.join(dir, "mac-claude-usage.json");
+  for (let i = 0; i < 100 && !existsSync(usageFile); i++) await new Promise((r) => setTimeout(r, 5));
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
 const STORE_WS = store.ws;
@@ -44,7 +47,7 @@ const projects = path.join(dir, "workshop", "projects");
 const workspaces = () => {
   mkdirSync(projects, { recursive: true });
   for (const [id, name, at] of [[STORE_WS, "Tiny Acrobatics", 1], [OWN_WS, "Climbers", 2]] as const) {
-    writeFileSync(path.join(projects, `${id}.json`), JSON.stringify({ id, owner: "ana", name, createdAt: at, updatedAt: at }));
+    writeFileSync(path.join(projects, `${id}.json`), JSON.stringify({ id, owner: "ana", name, audience: "", voice: "", cta: "", notes: "", createdAt: at, updatedAt: at }));
   }
 };
 
@@ -160,6 +163,6 @@ describe("a chat that keeps no workspace while the person has several", () => {
       ["B.mp4", STORE_WS],
     ]);
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Done." }, { authorization: `Bearer ${mac.token}` }) });
-    await app.request(`/api/assistant/chats/${chat}/stop`, { method: "POST", headers: { cookie } });
+    expect((await app.request("/api/assistant/stop", { method: "POST", ...json({ reply }, { cookie }) })).status).toBe(200);
   });
 });

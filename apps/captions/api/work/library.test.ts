@@ -267,6 +267,32 @@ describe("library work on the computer that has the file", () => {
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(pr.versionId);
   }, 60_000);
 
+  it("claim enforces upload policy: Upload → Proxies with Generate proxies off asks for no proxy, and switching Upload off while a send waits drops upload", async () => {
+    const stub = (name: string) => {
+      const file = path.join(dir, "Movies", name);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `stub-${name}`);
+      return file;
+    };
+    const hostedOff = await send("lib_hosted_off", stub("tiny-hosted-off.mp4"));
+    const { lib: offLib } = await claim();
+    expect(offLib?.job).toMatchObject({ kind: "send", versionId: hostedOff.versionId });
+    expect(offLib).toMatchObject({ upload: "proxies", proxy: { on: false, cloud: false } });
+    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(hostedOff.versionId);
+
+    const waiting = await send("lib_all", stub("tiny-switched-off.mp4"));
+    const setUpload = (v: string) => d.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', ?) WHERE id = 'lib_all'").run(v);
+    setUpload("none");
+    try {
+      const { lib: switchedLib } = await claim();
+      expect(switchedLib?.job).toMatchObject({ kind: "send", versionId: waiting.versionId });
+      expect(switchedLib?.upload).toBeUndefined();
+    } finally {
+      setUpload("all");
+      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(waiting.versionId);
+    }
+  });
+
   it("a library that keeps originals gets the original too, and makes none of what came with it", async () => {
     puts = [];
     // over 1080 on its short side, to a library that makes proxies: the server would make one, but the computer did

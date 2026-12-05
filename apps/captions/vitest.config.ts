@@ -3,13 +3,16 @@ import path from "path";
 
 const templateRoot = path.resolve(import.meta.dirname);
 
-const optInE2e = [
-  "api/setup-ui.e2e.test.ts",
-  "api/dialog-thin-strip.e2e.test.ts",
-  "api/editor/editor-ui.e2e.test.ts",
-  "api/library/library-ui.e2e.test.ts",
+const optInUnitE2e: [string, string][] = [
+  ["SETUP_E2E", "api/setup-ui.e2e.test.ts"],
+  ["DIALOG_E2E", "api/dialog-thin-strip.e2e.test.ts"],
 ];
-const runOptInE2e = !!(process.env.SETUP_E2E || process.env.DIALOG_E2E || process.env.EDITOR_E2E || process.env.LIBRARY_E2E);
+const optInFfmpegE2e: [string, string][] = [
+  ["EDITOR_E2E", "api/editor/editor-ui.e2e.test.ts"],
+  ["LIBRARY_E2E", "api/library/library-ui.e2e.test.ts"],
+];
+const excludedE2e = [...optInUnitE2e, ...optInFfmpegE2e].filter(([k]) => process.env[k] !== "1").map(([, f]) => f);
+const includedFfmpegE2e = optInFfmpegE2e.filter(([k]) => process.env[k] === "1").map(([, f]) => f);
 
 // Test files that run ffmpeg (or the plug-in builder: lib/folder-plugins as its own program, scripts/plugin-build here). Under full-suite
 // load they hit the 5 s default timeout, so they run in their own project, after the rest: at most 4 files at once,
@@ -81,7 +84,7 @@ const ffmpegFiles = [
   "editor-steps/colour/plugin.test.ts",
   "editor-steps/face-refine/plugin.test.ts",
   "editor-steps/voice/plugin.test.ts",
-  ...(runOptInE2e ? ["api/editor/editor-ui.e2e.test.ts", "api/library/library-ui.e2e.test.ts"] : []),
+  ...includedFfmpegE2e,
 ];
 
 const include = [
@@ -123,7 +126,7 @@ export default defineConfig({
         test: {
           name: "unit",
           include,
-          exclude: [...configDefaults.exclude, ...ffmpegFiles, ...(runOptInE2e ? [] : optInE2e), "editor-steps/adobe-enhance/**"],
+          exclude: [...configDefaults.exclude, ...ffmpegFiles, ...excludedE2e, "editor-steps/adobe-enhance/**"],
           testTimeout: process.env.CI ? 15_000 : 5_000,
         }, // its own config (its README)
       },

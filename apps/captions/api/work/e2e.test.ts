@@ -143,16 +143,14 @@ function ranBy(editId: string, kind: string, from = { hits: 0, server: 0 }): str
 
 // ---- hooks the computers' traffic passes through ----
 const stopping = new Set<string>();
-const hooks: { put?: (who: string, jobId: number) => Promise<void>; done?: (who: string, jobId: number) => Promise<void>; old?: Set<string> } = {};
+const hooks: { put?: (who: string, jobId: number) => Promise<void>; done?: (who: string, jobId: number) => Promise<void> } = {};
 const fetchFor = (who: string) => async (url: string, init: RequestInit = {}): Promise<Response> => {
   const p = new URL(url).pathname;
   const m = p.match(/\/work\/(\d+)\/(file|done)$/);
   if (m?.[2] === "file") await hooks.put?.(who, Number(m[1]));
   if (m?.[2] === "done") await hooks.done?.(who, Number(m[1]));
-  // an older app: the same worker, its claim naming an older package version
   // the test is done with this computer: its worker ends (the answer an app gets when it must update ends it too)
   if (p.endsWith("/work/claim") && stopping.has(who)) return Response.json({ pkg: null, update: true });
-  if (p.endsWith("/work/claim") && hooks.old?.has(who)) init = { ...init, body: JSON.stringify({ ...JSON.parse(String(init.body)), v: 0 }) };
   return fetch(url, init);
 };
 
