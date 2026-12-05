@@ -90,6 +90,48 @@ function tagsOf(d: DatabaseSync, assetId: string): { has: Sound | null; off: Set
   return { has: has ? TAG_KIND[has.tag] : null, off: new Set(off.map((o) => o.tag)) };
 }
 
+/** Words in a filename or folder that indicate spoken voiceover/dialogue (never auto-tag as music by length alone). */
+const SPEECH_WORDS = new Set([
+  "vo",
+  "voiceover",
+  "voice",
+  "narration",
+  "narrator",
+  "script",
+  "speech",
+  "dialogue",
+  "dialog",
+  "interview",
+  "podcast",
+  "commentary",
+  "spoken",
+  "read",
+]);
+
+/** True when any path segment names a voiceover/speech recording (e.g. "video-3-vo.wav" or "Voiceovers/take1.m4a"). */
+export function looksLikeSpeechPath(paths: readonly (string | null | undefined)[]): boolean {
+  for (const p of paths) {
+    if (!p) continue;
+    for (const seg of p.split(/[\\/]/)) {
+      const stem = seg.replace(/\.[^.]+$/, "");
+      if (nameWords(stem).some((w) => SPEECH_WORDS.has(w))) return true;
+    }
+  }
+  return false;
+}
+
+/** True when this version already has a non-trivial spoken transcript (>= 5 words) in the library database. */
+function hasSpokenTranscript(d: DatabaseSync, versionId: string): boolean {
+  try {
+    const row = d.prepare("SELECT text FROM transcripts WHERE version_id = ? LIMIT 1").get(versionId) as { text?: string | null } | undefined;
+    const text = (row?.text ?? "").trim();
+    if (!text) return false;
+    return text.split(/\s+/).filter(Boolean).length >= 5;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Settles a probed version's kind (the rules above) and tags it: music or a sound effect, or null (not a sound, someone
  * talking, or the kind's tag was taken off). A video is only ever music, as a song (b). `listen` is asked only for what
@@ -113,6 +155,7 @@ export async function settleSoundKind(d: DatabaseSync, versionId: string, e: { s
       for (const t of TAGS) d.prepare("INSERT OR IGNORE INTO tag_rejections (asset_id, tag) VALUES (?, ?)").run(r.asset, t);
       return null;
     }
+    if (heard === null && (looksLikeSpeechPath(r.paths) || hasSpokenTranscript(d, versionId))) return null;
     kind = heard ?? byLength(e.seconds);
   }
   if (!kind || off.has(SOUNDS[kind].tag)) return null;

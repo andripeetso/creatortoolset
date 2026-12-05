@@ -273,4 +273,23 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(readEdit(id)?.directed).toBeUndefined();
     expect(readEdit(id)?.directorPending).toBeUndefined();
   });
+
+  it("signals Director's pass on the chat card when Draft 1 files with directorPending active", async () => {
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
+    const t = await sent(cookie, "Start edit with director pass");
+    await cutWork(t.token, id, "A");
+    await finish(t.id);
+
+    runEnded(jobFor(id, "A", "file", "done"));
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
+
+    const msgs = await messagesOf(cookie);
+    const card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
+    expect(card).toMatchObject({ status: "done", detail: "Director's pass" });
+    expect(msgs.some((m) => m.text?.includes("running Director's pass now"))).toBe(true);
+
+    const dirTurn = await claim();
+    await finish(dirTurn.id);
+  });
 });

@@ -50,6 +50,20 @@ describe("the shipped catalog", () => {
     expect(starter).toBeGreaterThanOrEqual(45);
     expect(starter).toBeLessThanOrEqual(55);
   });
+
+  it("resolveSfxDir finds public/sfx from both dev source and bundled dist/ layouts", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { resolveSfxDir } = await import("./sfx");
+    const fakeDist = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "sfx-dist-"));
+    try {
+      const bundledSfx = path.join(fakeDist, "public", "sfx");
+      mkdirSync(bundledSfx, { recursive: true });
+      writeFileSync(path.join(bundledSfx, "manifest.json"), '{"packs":[],"sounds":[]}');
+      expect(resolveSfxDir(fakeDist)).toBe(bundledSfx);
+    } finally {
+      rmSync(fakeDist, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("installing sounds into a workspace's library", () => {

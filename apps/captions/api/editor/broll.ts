@@ -2,7 +2,7 @@ import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
 import { libraryRole } from "../library/access";
 import { libraryDb } from "../library/db";
 import { savedQuery } from "../library/collections";
-import { NeedsKey, wordsOf, type Segment } from "../library/transcribe";
+import { NeedsKey, wordsOf, type Segment, type TimedWord } from "../library/transcribe";
 import { buildAssetQuery, FINISHED } from "../library/query";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
@@ -17,6 +17,7 @@ import { Waiting } from "./analyze";
 import { gazeWanted, onScreen, readGaze, stretches, subtract } from "./lookaway";
 import { allBroll } from "./plan";
 import { brollMinFrames } from "./qa";
+import { rhythmicCoverWindows } from "./rhythm";
 import { AI_NOTE, allEdits, ownerOf, plainWhy, readDraft, readStep, saveDraft, type EditMeta } from "./store";
 import { afterIntro, introAgain } from "./intro";
 import { fillZoom } from "./framing";
@@ -141,6 +142,7 @@ export interface BrollMatchOpts {
   startAt?: (text: string, versionId: string) => number | undefined;
   topic?: string;
   quality?: ReadonlyMap<string, ClipQuality>;
+  spoken?: Record<string, TimedWord[]>;
 }
 
 /** The script line spoken at timeline frame `rec`, from the latest marker at or before it. */
@@ -473,13 +475,17 @@ export interface CoverWindow extends Window {
 }
 
 /**
- * The shots of a covered picture: every frame from 0 to the end of the voice, a cut where each line starts, and a
- * line longer than COVER_SHOT_FRAMES cut into equal shots. A line shorter than the shortest cutaway shares the shot
- * of the line before it (a short first line takes the next one in).
+ * The shots of a covered picture: every frame from 0 to the end of the voice. When word timestamps (`spoken`) are
+ * available, cuts snap to breath pauses and clause boundaries with varied tempo (rhythmicCoverWindows) instead of
+ * robotic equal-length slices. Without word timestamps, falls back to marker-based slicing.
  */
-export function coverWindows(tl: Timeline): CoverWindow[] {
+export function coverWindows(tl: Timeline, spoken?: Record<string, TimedWord[]>): CoverWindow[] {
   const end = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
   const { min } = rulesAt(tl.fps);
+  if (spoken) {
+    const rhythmic = rhythmicCoverWindows(tl, spoken, min);
+    if (rhythmic?.length) return rhythmic;
+  }
   const max = Math.round((COVER_SHOT_FRAMES * tl.fps) / 25);
   const marks = tl.markers.filter((m) => m.rec < end).sort((x, y) => x.rec - y.rec);
   const lines: CoverWindow[] = [];
@@ -535,7 +541,7 @@ export function placeCover(
     turn = ((indexById.get(src.versionId) ?? 0) + 1) % clips.length;
   };
   const cachedRank = memoRank(rank);
-  const queue = coverWindows(tl);
+  const queue = coverWindows(tl, opts.spoken);
   for (let n = 0; n < queue.length; n++) {
     const w = queue[n]!;
     const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank, opts.quality);
@@ -1082,11 +1088,11 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
       : (edit.brief ?? "").trim()
   ).slice(0, 600);
   const { collectWindows, directBroll } = await import("./broll-ai");
-  const collected = collectWindows(own, look.spans, cover, said);
+  const collected = collectWindows(own, look.spans, cover, said, spoken);
   const queryTexts = [...(topic ? [topic] : []), ...collected.windows.map((w) => w.said)];
   const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
-  const opts: BrollMatchOpts = { startAt, topic: topic || undefined, ...(quality.size ? { quality } : {}) };
+  const opts: BrollMatchOpts = { startAt, topic: topic || undefined, spoken, ...(quality.size ? { quality } : {}) };
   const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover, rank, said, opts, collected, signal });
   if (signal.aborted) return;
   const placed = directed ?? (cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts));

@@ -28,6 +28,7 @@ import { saidUnder } from "./broll";
 import { macAway } from "./script";
 import { editDir, markDraft, plainWhy, readDraft, readStep, saveDraft, saveStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
+import { rhythmReport } from "./rhythm";
 
 /**
  * The look at a planned cut before the person sees it (tasks/flywheel/PLAN.md stage 4). Two frames of every shot, from
@@ -243,6 +244,7 @@ Evaluate BOTH individual shot quality AND narrative flow as a viewer watches fro
 - Visual variety: flag adjacent jump cuts, duplicate framings of the same beat or action, or jarring camera-movement clashes across cuts (e.g. a dolly-out cutting into a closer dolly-out).
 - Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
 - B-roll fit & framing (when cutaways play over speech): flag cutaways that contradict or fail to match what is being said (including showing an activity the speaker says does not happen, or wrong subject/age), black letterbox/pillarbox bars from uncropped landscape footage in a vertical frame, or jarring sub-second flashes. Use "fix": "drop" when returning to the speaker is better than forcing bad B-roll, or "fix": "replace" with a specific "want" when a different clip is needed.
+- Editing rhythm & pacing: flag flat metronomic runs where consecutive shots all have nearly identical duration, jarring mid-word visual cuts, or stretches where visuals stall while the voice moves through multiple beats.
 - Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
 
 Name only the shots that fail, by number, each with:
@@ -268,6 +270,8 @@ export interface CritiqueInput {
   sheets: number;
   seconds: number;
   song: boolean;
+  /** optional measured pacing & rhythm summary (rhythm.ts rhythmReport) */
+  rhythm?: string;
 }
 
 export function critiquePrompt(i: CritiqueInput): { system: string; user: string } {
@@ -275,6 +279,7 @@ export function critiquePrompt(i: CritiqueInput): { system: string; user: string
   if (i.workspace?.trim()) parts.push(`The workspace's setup:\n${i.workspace.trim()}`);
   if (i.notes.length) parts.push(`The person's own words on earlier versions, word for word, oldest first (the newest says what they want now):\n${noteLines(i.notes).join("\n")}`);
   if (i.style.trim()) parts.push(i.style.trim());
+  if (i.rhythm?.trim()) parts.push(`Measured pacing & rhythm: ${i.rhythm.trim()}`);
   parts.push(`The cut: ${i.seconds.toFixed(1)} s, ${i.shots.length} shots, ${i.song ? "cut to a song" : "with the footage's own sound"}. Its shots, by number:\n${i.shots.join("\n")}`);
   const sheets = Array.from({ length: i.sheets }, (_, k) => {
     const [a, b] = [k * PER_SHEET + 1, Math.min(i.shots.length, (k + 1) * PER_SHEET)];
@@ -351,7 +356,7 @@ export function critiqueVideoFile(editId: string, variant: string, critiqueOnly?
 }
 
 /** The look at one version's rendered cut. */
-async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut, round: number, signal: AbortSignal, videoFile = previewFile(edit.id, variant)): Promise<Critique> {
+async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut, round: number, signal: AbortSignal, videoFile = previewFile(edit.id, variant), rhythm?: string): Promise<Critique> {
   const who = whoFor(actor);
   const route = aiFor(who, "editor", LABEL);
   if (route.off) throw new NeedsKey(route.off);
@@ -368,6 +373,7 @@ async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut
       sheets: sheets.length,
       seconds: cut.shots.reduce((t, s) => Math.max(t, s.at + s.dur), 0),
       song: cut.song,
+      rhythm,
     });
     const c = (await completeVisionWithFallback(system, user, images, signal, (t) => parseCritique(t, cut.shots, round), who, { label: LABEL, job: "editor" })).value;
     return cut.shown ? withFlaws(c, cut.shown, cut.shots) : c;
@@ -478,7 +484,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   let c = !critiqueOnly && d.critique?.round === round ? d.critique : undefined;
   if (!c) {
     try {
-      c = await look(edit, job.actor!, variant, cut, round, signal, videoFile);
+      const rhythm = rhythmReport(d.timeline, words).summary;
+      c = await look(edit, job.actor!, variant, cut, round, signal, videoFile, rhythm);
     } catch (e) {
       if (signal.aborted) {
         await clearCritiqueOnlyIfSet();

@@ -257,4 +257,55 @@ describe("AI-directed B-roll (broll-ai)", () => {
     expect(cleared.timeline.sources["card-c1"]).toBeDefined();
     expect(cleared.due).toBe(1);
   });
+
+  it("brollDirectorPrompt includes window durations, hook tag, motion energy, and speech-synced cover windows", () => {
+    const tl = talkingTimeline();
+    tl.sources.spk_1!.w = 0;
+    tl.sources.spk_1!.h = 0;
+    const spoken = {
+      spk_1: [
+        { w: "Most", s: 0.1, e: 0.4 },
+        { w: "puppies", s: 0.45, e: 0.85 },
+        { w: "love", s: 0.9, e: 1.2 },
+        { w: "drills.", s: 1.25, e: 1.7 },
+        { w: "Watch", s: 2.1, e: 2.45 },
+        { w: "this", s: 2.5, e: 2.8 },
+        { w: "floor", s: 2.85, e: 3.25 },
+        { w: "roll.", s: 3.3, e: 3.8 },
+        { w: "Tiny", s: 4.3, e: 4.7 },
+        { w: "Acrobatics", s: 4.75, e: 5.4 },
+        { w: "builds", s: 5.45, e: 5.85 },
+        { w: "strength.", s: 5.9, e: 6.5 },
+        { w: "Try", s: 7.0, e: 7.3 },
+        { w: "it", s: 7.35, e: 7.55 },
+        { w: "at", s: 7.6, e: 7.8 },
+        { w: "home", s: 7.85, e: 8.2 },
+        { w: "every", s: 8.25, e: 8.6 },
+        { w: "single", s: 8.65, e: 9.1 },
+        { w: "morning", s: 9.15, e: 9.7 },
+        { w: "starting", s: 10.2, e: 10.8 },
+        { w: "right", s: 10.85, e: 11.2 },
+        { w: "now.", s: 11.25, e: 11.8 },
+      ],
+    };
+    const { windows } = collectWindows(tl, [], true, () => "", spoken);
+    expect(windows.length).toBeGreaterThanOrEqual(4);
+    const { system, user } = brollDirectorPrompt({
+      tl,
+      cover: true,
+      hasAnimation: true,
+      brief: "Paper cutout animation style for Tiny Acrobatics.",
+      script: "",
+      notes: [],
+      windows,
+      clips: [
+        { id: "v_pup", title: "Puppy Floor", w: 1080, h: 1920, durS: 8, tags: "puppy", description: "Floor play", stretches: ["1-5s [a4]: energetic roll"], clean: true },
+      ],
+      hints: new Map(),
+    });
+    expect(system).toMatch(/visual rhythm and momentum/i);
+    expect(user).toMatch(/W1 \([\d.]+-[\d.]+s, [\d.]+s, hook\)/);
+    expect(user).toContain("[a4]: energetic roll");
+    expect(user).toContain("animated cards/overlays will layer over this voiceover cut");
+  });
 });

@@ -3,9 +3,12 @@ import type { TimelineView } from "../../contracts/edit-timeline";
 import type { EditorChatView } from "../../contracts/editor";
 import { editChat, forgetEditChat, isAdminHere, newEditChat, sendEditTurn, startEditTurn } from "../assistant";
 import type { AuthVars } from "../auth";
+import { libraryDb } from "../library/db";
+import { wordsOf } from "../library/transcribe";
 import { HOUSE_RULES } from "./house";
 import { reviseText, type ReviseComment } from "./revise";
-import { editRole, readEdit, saveEdit, serial, type EditMeta } from "./store";
+import { formatRhythmForPrompt, rhythmReport } from "./rhythm";
+import { editRole, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
 
 /**
  * The AI Editor's chat (contracts EditorChatView): an edit's chat is one of the person's chats with the assistant, so the
@@ -81,13 +84,14 @@ export function directorDue(edit: EditMeta): boolean {
   return !!edit.directorPending && edit.flags?.director !== false && !edit.directed;
 }
 
-export function directorPrompt(name: string, variant: string): string {
+export function directorPrompt(name: string, variant: string, rhythm?: string): string {
   return [
     `Director's pass on "${name}", ${variant}: its first cut is in Review. Check it against the brief as a checklist, one line per thing the brief asks for:`,
-    "the words on screen for the key beats, B-roll on the visual lines, sound effects on the cuts, the call to action and the end card.",
+    "pacing & rhythm (fix any flat metronomic stretches or mid-word visual cuts, varying tempo across hook, lists, and holds), animations / on-screen words synced to exact spoken beats (use cohesive multi-beat scenes and transparent overlays when appropriate), fitting B-roll on visual lines, intentional sound effects on transitions and accents (check find_sound_effects / sfx_add first), the call to action, and the end card.",
     "Read the cut with editor_view, then fix each missing line with the tools (editor_patch, broll_search, sfx_add, card_make; pass render: false when chaining several edits, then finish with editor_render), looking before you report.",
     "At most two fix rounds. Then report every line as Done or Not done, and why. Never say Done without seeing it.",
     HOUSE_RULES,
+    ...(rhythm ? ["\n" + rhythm] : []),
   ].join(" ");
 }
 
@@ -120,12 +124,28 @@ export function revisePrompt(
   ].join("\n");
 }
 
+function rhythmContext(editId: string, variant: string): string | undefined {
+  try {
+    const draft = readDraft(editId, variant);
+    if (!draft?.timeline) return undefined;
+    const db = libraryDb();
+    const spoken = Object.fromEntries(
+      [...new Set((draft.timeline.tracks.A1?.items ?? []).map((i) => i.src))]
+        .filter((id) => !draft.timeline.sources[id]?.file)
+        .map((id) => [id, wordsOf(db, id) ?? []]),
+    );
+    return formatRhythmForPrompt(rhythmReport(draft.timeline, spoken));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Starts the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
 export async function directorPass(edit: EditMeta, variant: string): Promise<void> {
   await serial(async () => {
     const now = readEdit(edit.id);
     if (!now || !directorDue(now)) return;
-    const started = startEditTurn(now.createdBy, now, directorPrompt(now.name, variant), isAdminHere(now.createdBy));
+    const started = startEditTurn(now.createdBy, now, directorPrompt(now.name, variant, rhythmContext(now.id, variant)), isAdminHere(now.createdBy));
     const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };
     delete next.directorPending;
     await saveEdit(next);

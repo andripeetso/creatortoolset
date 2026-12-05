@@ -69,4 +69,17 @@ describe("settleSoundKind", () => {
     expect(await backfillSoundKinds(d)).toBe(false);
     expect([tags("talk"), tags("old")]).toEqual([[], [{ tag: "sound effect", source: "ai" }]]);
   });
+
+  it("voiceover filenames and already-transcribed speech are not mis-tagged as music when listen is unavailable", async () => {
+    sound("vo-name", "/Users/tiny/Downloads/tiny-acrobatics-voiceover-take3.m4a", 52);
+    sound("vo-transcript", "/Users/tiny/Downloads/recording-03.m4a", 52);
+    d.prepare("INSERT INTO transcripts (version_id, provider, text, segments, created_at) VALUES (?, 'whisper', ?, '[]', 1)").run(
+      "v-vo-transcript",
+      "Tiny Acrobatics builds real strength and balance every day.",
+    );
+    expect(await settleSoundKind(d, "v-vo-name", { song: false, seconds: 52 })).toBeNull();
+    expect(await settleSoundKind(d, "v-vo-transcript", { song: false, seconds: 52 })).toBeNull();
+    expect(tags("vo-name")).toEqual([]);
+    expect(tags("vo-transcript")).toEqual([]);
+  });
 });

@@ -3,6 +3,7 @@ import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
+import type { TimedWord } from "../library/transcribe";
 import {
   BROLL_NOTE,
   awayPlan,
@@ -84,7 +85,7 @@ export interface DirectBrollPromptInput {
   hints: Map<number, string[]>;
 }
 
-export const BROLL_DIRECTOR_SYSTEM = `You are the B-roll director for a short-form video edit. You receive the video's brief, script, workspace context, editing style, any user feedback notes, a numbered list of cutaway windows (W1..WN) with what is spoken under each window, and a numbered list of candidate B-roll clips (C1..CM) with their titles, orientation, duration, descriptions, tags, and clean stretches.
+export const BROLL_DIRECTOR_SYSTEM = `You are the B-roll director for a short-form video edit. You receive the video's brief, script, workspace context, editing style, any user feedback notes, a numbered list of cutaway windows (W1..WN) with what is spoken under each window, and a numbered list of candidate B-roll clips (C1..CM) with their titles, orientation, duration, descriptions, tags, and clean stretches (with motion/action energy a1=still .. a5=high motion when measured).
 
 For each window W#, pick the single best clip C# (and optional start second "atS" if a specific moment inside a multi-stretch clip fits best), OR return "clip": null to stay on the speaker.
 
@@ -94,7 +95,7 @@ Rules:
 3. For windows marked [look-away], the speaker's eyes leave the camera. Cover them with a fitting or neutral mood clip when one exists, but NEVER use a clip that contradicts what is being said — if every candidate contradicts the line, return null.
 4. Match exact subject, age group, setting, and tone. Reject tutorial graphics/GIFs, wrong subject/age group, or off-topic scenes.
 5. Respect orientation: strongly prefer clips whose orientation matches the timeline (portrait for vertical, landscape for horizontal). Only pick a mismatched orientation if it is a clear visual match whose subject survives center-cropping without losing key detail.
-6. Avoid repeating the same clip back-to-back and spread variety across the video.
+6. Edit for visual rhythm and momentum: open strong on [hook] windows (clear, active motion), match clip motion energy (a1..a5) to the spoken beat (energetic/list beats → higher action, emotional/core holds → calmer steady shots), alternate visual scale/setting across adjacent windows, and never repeat the same clip back-to-back.
 7. Obey every user feedback note word for word — they override defaults.
 
 Answer with JSON only:
@@ -105,8 +106,13 @@ const orientationOf = (w: number, h: number) => (w > h * 1.08 ? "landscape" : h 
 /** Builds the system + user prompts for the B-roll director. */
 export function brollDirectorPrompt(i: DirectBrollPromptInput): { system: string; user: string } {
   const tlOrient = orientationOf(i.tl.width, i.tl.height);
+  const animLine = i.hasAnimation
+    ? i.cover
+      ? "\nAnimation style attached: yes — animated cards/overlays will layer over this voiceover cut, so pick clean, non-clashing visual beds when the brief leans heavily animated."
+      : "\nAnimation style attached: yes — animated cards will be layered over uncovered beats (great for problem lists, stats, or abstract lines with no literal B-roll)."
+    : "";
   const parts: string[] = [
-    `Format: ${i.tl.width}x${i.tl.height} (${tlOrient}). Mode: ${i.cover ? "voiceover cover (no speaker on camera — every window MUST have a clip)" : "talking-head cutaways (return clip: null whenever no candidate genuinely fits)"}.${i.hasAnimation && !i.cover ? "\nAnimation style attached: yes — animated cards will be layered over uncovered beats (great for problem lists, stats, or abstract lines with no literal B-roll)." : ""}`,
+    `Format: ${i.tl.width}x${i.tl.height} (${tlOrient}). Mode: ${i.cover ? "voiceover cover (no speaker on camera — every window MUST have a clip)" : "talking-head cutaways (return clip: null whenever no candidate genuinely fits)"}.${animLine}`,
   ];
   if (i.brief.trim()) parts.push(`Brief:\n${i.brief.trim().slice(0, 2000)}`);
   if (i.workspace?.trim()) parts.push(`Workspace context:\n${i.workspace.trim()}`);
@@ -115,13 +121,15 @@ export function brollDirectorPrompt(i: DirectBrollPromptInput): { system: string
   if (i.notes?.length) parts.push(`User feedback notes (oldest first — follow the newest word for word):\n${noteLines(i.notes).join("\n")}`);
 
   const winLines = i.windows.map((w) => {
-    const a = (w.rec / i.tl.fps).toFixed(1);
+    const aNum = w.rec / i.tl.fps;
+    const durNum = w.len / i.tl.fps;
+    const a = aNum.toFixed(1);
     const b = ((w.rec + w.len) / i.tl.fps).toFixed(1);
-    const flags = [w.away ? "look-away" : ""].filter(Boolean).join(", ");
+    const flags = [aNum < 5 ? "hook" : "", w.away ? "look-away" : ""].filter(Boolean).join(", ");
     const hintTags = i.hints.get(w.index) ?? [];
     const lineExtra = w.line && w.line !== w.said ? ` | line: ${JSON.stringify(w.line.slice(0, 220))}` : "";
     const hintExtra = hintTags.length ? ` | hints: ${hintTags.join(", ")}` : "";
-    return `W${w.index} (${a}-${b}s${flags ? `, ${flags}` : ""}): says ${JSON.stringify((w.said || w.line).slice(0, 220))}${lineExtra}${hintExtra}`;
+    return `W${w.index} (${a}-${b}s, ${durNum.toFixed(1)}s${flags ? `, ${flags}` : ""}): says ${JSON.stringify((w.said || w.line).slice(0, 220))}${lineExtra}${hintExtra}`;
   });
   parts.push(`Windows (${i.windows.length}):\n${winLines.join("\n")}`);
 
@@ -162,15 +170,16 @@ export function parseBrollPicks(text: string, windowCount: number, clipByTag: Re
   return out;
 }
 
-/** Collects all candidate cutaway windows in timeline order (regular + look-away spans, or cover windows). */
+/** Collects all candidate cutaway windows in timeline order (regular + look-away spans, or speech-synced cover windows). */
 export function collectWindows(
   tl: Timeline,
   aways: [number, number][],
   cover: boolean,
   said: (rec: number, len: number) => string,
+  spoken?: Record<string, TimedWord[]>,
 ): { windows: BrollWindow[]; keptAways: [number, number][] } {
   if (cover) {
-    const wins = coverWindows(tl).map((w, i): BrollWindow => ({
+    const wins = coverWindows(tl, spoken).map((w, i): BrollWindow => ({
       index: i + 1,
       rec: w.rec,
       len: w.len,
@@ -203,7 +212,7 @@ export function collectWindows(
   return { windows, keptAways };
 }
 
-/** Loads search text + clean stretch summaries for the shortlisted candidate clips from SQLite. */
+/** Loads search text + clean stretch summaries (including motion energy a1..a5) for the shortlisted candidate clips from SQLite. */
 function loadClipCards(clips: TimelineSource[], quality?: ReadonlyMap<string, ClipQuality>): ClipCard[] {
   if (!clips.length) return [];
   const d = libraryDb();
@@ -228,7 +237,8 @@ function loadClipCards(clips: TimelineSource[], quality?: ReadonlyMap<string, Cl
     if (!text || /^junk\b/i.test(text) || r.action === 0) continue;
     const list = stretchesById.get(r.version_id) ?? [];
     if (list.length >= 4) continue;
-    list.push(`${r.a.toFixed(0)}-${r.b.toFixed(0)}s: ${text.slice(0, 70)}`);
+    const act = r.action !== null && r.action > 0 ? ` [a${r.action}]` : "";
+    list.push(`${r.a.toFixed(0)}-${r.b.toFixed(0)}s${act}: ${text.slice(0, 70)}`);
     stretchesById.set(r.version_id, list);
   }
 
@@ -415,7 +425,7 @@ export async function directBroll(args: {
   const route = aiFor(whoFor(actor), "editor", LABEL);
   if (route.off) return null;
 
-  const { windows, keptAways } = collected ?? collectWindows(tl, aways, cover, said);
+  const { windows, keptAways } = collected ?? collectWindows(tl, aways, cover, said, opts.spoken);
   if (!windows.length) return null;
 
   const { chosen, hints } = shortlistClips(tl, pool, windows, rank, opts.topic, opts.quality);

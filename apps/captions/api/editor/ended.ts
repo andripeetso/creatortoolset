@@ -71,29 +71,39 @@ export function runEnded(job: JobRow): void {
     const who = job.actor || edit.createdBy;
     const recipients = who !== edit.createdBy ? [who, edit.createdBy] : [who];
     const variant = variantOf(row);
+    const willDirect =
+      row.kind === "file" &&
+      row.state === "done" &&
+      !!variant &&
+      !rows.some((r) => (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running")) &&
+      !!edit.directorPending &&
+      edit.flags?.director !== false &&
+      !edit.directed;
     // a draft someone sent to Review: its version's card (cut:<editId>:<variant>) ends when its preview is there, whatever
     // else still runs. The line is said once per user: an older edit:<id>:review card of this version says it only when
     // that same user had no cut card do so.
-    const filedEnd = { status: "done" as const, detail: "In Review", say: `${cutName(edit, variant)} of “${edit.name}” is in Review.`, media: cutsOf(edit, [variant]) };
+    const filedEnd = {
+      status: "done" as const,
+      detail: willDirect ? "Director's pass" : "In Review",
+      say: willDirect
+        ? `${cutName(edit, variant)} of “${edit.name}” is in Review — running Director's pass now to polish it against your brief.`
+        : `${cutName(edit, variant)} of “${edit.name}” is in Review.`,
+      media: cutsOf(edit, [variant]),
+    };
     const filedBy = new Set<string>();
     if (row.kind === "file" && row.state === "done") {
       for (const user of recipients) {
         const cutFiled = workEnded(user, `cut:${edit.id}:${variant}`, filedEnd);
-        const reviewFiled = workEnded(user, `edit:${edit.id}:review:${variant}`, cutFiled ? { status: "done", detail: "In Review" } : filedEnd);
+        const reviewFiled = workEnded(user, `edit:${edit.id}:review:${variant}`, cutFiled ? { status: "done", detail: filedEnd.detail } : filedEnd);
         if (cutFiled || reviewFiled) filedBy.add(user);
       }
     }
     // the director's pass (chat.ts): starts only after the file step finishes and no queued/running jobs remain for this
     // variant (avoiding the 409 race with editor_patch while preview/file still runs)
-    if (
-      row.kind === "file" &&
-      row.state === "done" &&
-      variant &&
-      !rows.some((r) => (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running"))
-    ) {
+    if (willDirect) {
       void import("./chat").then((m) => m.directorPass(edit, variant)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
     }
-    let end: Parameters<typeof workEnded>[2] = { status: "done", detail: "Done" };
+    let end: Parameters<typeof workEnded>[2] = { status: "done", detail: willDirect ? "Director's pass" : "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
     const ownFailedBy = new Set<string>(); // the version's own card ended with the failure (and said it) for that user, so that user's edit card says none
     if (bad(row)) {
@@ -124,15 +134,25 @@ export function runEnded(job: JobRow): void {
       }).filter(Boolean).join(" ");
       const all = planned.length;
       const name = `“${edit.name}”`;
-      if (n) waits = n === all ? "Ready for review" : `${n} of ${all} versions ready for review`;
-      if (n)
+      // Don't send a premature "Ready for review" phone ping while Director's pass is actively polishing Draft 1
+      if (n && !willDirect) waits = n === all ? "Ready for review" : `${n} of ${all} versions ready for review`;
+      if (n) {
+        const baseSay =
+          n < all
+            ? `${n} of ${all} versions of ${name} ${n === 1 ? "is" : "are"} ready.`
+            : n === 1
+              ? willDirect
+                ? `${cutName(edit, ready[0]!)} of ${name} is in Review — running Director's pass now to polish it against your brief.`
+                : `${cutName(edit, ready[0]!)} of ${name} is ready.`
+              : `${headline(ready.map((v) => readStep(edit.id, "review")?.[v]?.n ?? 1), name)} is ready in ${n} versions.`;
         end = {
           status: "done",
-          detail: n === all ? "Done" : `${n} of ${all} versions done`,
-          say: (n < all ? `${n} of ${all} versions of ${name} ${n === 1 ? "is" : "are"} ready.` : n === 1 ? `${cutName(edit, ready[0]!)} of ${name} is ready.` : `${headline(ready.map((v) => readStep(edit.id, "review")?.[v]?.n ?? 1), name)} is ready in ${n} versions.`) + (left ? ` ${left}` : "") + (n > MAX_CUTS ? ` The chat shows ${MAX_CUTS}; the other ${n - MAX_CUTS} are in Review.` : ""),
+          detail: willDirect ? "Director's pass" : n === all ? "Done" : `${n} of ${all} versions done`,
+          say: baseSay + (left ? ` ${left}` : "") + (n > MAX_CUTS ? ` The chat shows ${MAX_CUTS}; the other ${n - MAX_CUTS} are in Review.` : ""),
           media: cutsOf(edit, ready),
           redone: n === all,
         };
+      }
     }
     // the person's phones hear of a run that failed or left cuts in Review, wherever it was started
     if (waits) emitEvent("waiting", { owner: who, kind: end.status === "failed" ? "failed" : "review", title: edit.name ?? "Edit", headline: waits, path: `/editor/${edit.id}`, ...(edit.projectId ? { workspace: edit.projectId } : {}) });
