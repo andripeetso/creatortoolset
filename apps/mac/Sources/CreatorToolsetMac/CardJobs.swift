@@ -12,10 +12,13 @@
 //   An answer to /done or /fail that carries `editor: true` says another step waits: it is claimed at once.
 // Every card that drew is sent. One that did not fails the step (the server tries a failed step again, so a card's
 // id can arrive more than once).
+import CoreGraphics
 import Foundation
 
 /// The editor step kind this Mac declares when it claims (contracts/devices.ts).
 let cardsKind = "cards-draw"
+/// Capability kind advertised when this Mac supports transparent WebM VP9+alpha cards and per-card scripts.
+let cardsAlphaKind = "cards-draw-alpha"
 
 /// A step the server handed this Mac (contracts/devices.ts DeviceJob).
 struct EditorJob: Equatable {
@@ -52,12 +55,22 @@ enum CardJobError: Error, Equatable {
     case sheet(String)
 }
 
-/// What the server asks for: one script that draws every card of a version, and each card's length and content.
+/// What the server asks for: a shared or per-card script, and each card's length, transparency, and content.
 struct CardSheet {
     struct Card {
         let id: String
         let seconds: Double
         let content: [String: Any]
+        let transparent: Bool
+        let script: String?
+
+        init(id: String, seconds: Double, content: [String: Any], transparent: Bool = false, script: String? = nil) {
+            self.id = id
+            self.seconds = seconds
+            self.content = content
+            self.transparent = transparent
+            self.script = script
+        }
     }
 
     let width: Int
@@ -81,19 +94,30 @@ struct CardSheet {
               (16...Self.maxSide).contains(width), (16...Self.maxSide).contains(height), width % 2 == 0, height % 2 == 0
         else { throw bad("the picture size must be even numbers from 16 to \(Self.maxSide)") }
         guard let fps = sheet["fps"] as? Double, fps >= 1, fps <= Self.maxFps else { throw bad("the frame rate must be from 1 to \(Int(Self.maxFps))") }
-        guard let script = sheet["script"] as? String, !script.isEmpty else { throw bad("there is no script") }
+        let rawTopScript = sheet["script"]
+        if let rawTopScript, !(rawTopScript is NSNull), !(rawTopScript is String) { throw bad("there is no script") }
+        let topScript = (rawTopScript as? String) ?? ""
         guard let list = sheet["cards"] as? [[String: Any]], !list.isEmpty, list.count <= Self.maxCards
         else { throw bad("it takes 1 to \(Self.maxCards) cards at a time") }
         self.width = width
         self.height = height
         self.fps = fps
-        self.script = script
+        self.script = topScript
         cards = try list.map { card in
             guard let id = (card["id"] as? String) ?? (card["id"] as? Int).map(String.init), !id.isEmpty, id.count <= 100
             else { throw bad("a card has no id") }
             guard let seconds = card["seconds"] as? Double, seconds > 0, seconds <= Self.maxSeconds
             else { throw bad("a card's length must be up to \(Int(Self.maxSeconds)) seconds") }
-            return Card(id: id, seconds: seconds, content: card["content"] as? [String: Any] ?? [:])
+            let rawCardScript = card["script"]
+            if let rawCardScript, !(rawCardScript is NSNull), !(rawCardScript is String) {
+                throw bad("there is no script")
+            }
+            let cardScript = (rawCardScript as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if cardScript == nil && topScript.isEmpty {
+                throw bad("there is no script")
+            }
+            let transparent = card["transparent"] as? Bool ?? false
+            return Card(id: id, seconds: seconds, content: card["content"] as? [String: Any] ?? [:], transparent: transparent, script: cardScript)
         }
     }
 }
@@ -121,7 +145,7 @@ func multipartBody(_ parts: [FormPart], boundary: String) -> Data {
 /// Why a card has no clip, as the end of "Card 2 of 6 …".
 func cardFailure(_ error: Error, limit: TimeInterval) -> String {
     switch error {
-    case KitRunnerError.timedOut: return "took longer than \(Int(limit)) seconds to draw."
+    case KitRunnerError.timedOut, CardClipError.timedOut: return "took longer than \(Int(limit)) seconds to draw."
     case KitRunnerError.badCard(let why): return "has a script that failed (\(why.prefix(200)))."
     case KitRunnerError.blank: return "drew nothing."
     case KitRunnerError.ended: return "made its page stop (it crashed, or took too much memory)."
@@ -130,16 +154,31 @@ func cardFailure(_ error: Error, limit: TimeInterval) -> String {
     }
 }
 
+@MainActor
+private protocol CardFrameWriter {
+    func append(_ image: CGImage, index: Int) async throws
+    func finish(frames: Int) async throws
+    func cancel() async
+}
+
+extension CardClipWriter: CardFrameWriter {}
+extension AlphaCardClipWriter: CardFrameWriter {}
+
 /// Draws one card: its clip at `clip`, and its three stills as PNG. Throws with nothing left at `clip`.
 @MainActor
-func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval) async throws -> [Data] {
-    let writer = try CardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds)
+func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: URL? = nil) async throws -> [Data] {
+    let deadline = Date().addingTimeInterval(limit)
+    let writer: any CardFrameWriter = card.transparent
+        ? try AlphaCardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds, ffmpeg: ffmpeg, deadline: deadline)
+        : try CardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds)
     let wanted = CardStill.frames(of: card.frameCount)
     var stills: [Int: (data: Data, blank: Bool)] = [:]
     do {
         try await KitRunner.draw(card, limit: limit) { index, image in
             try await writer.append(image, index: index)
-            if wanted.contains(index) { stills[index] = try CardStill.png(image, cardWidth: card.width, cardHeight: card.height) }
+            if wanted.contains(index) {
+                stills[index] = try CardStill.png(image, cardWidth: card.width, cardHeight: card.height, transparent: card.transparent)
+            }
         }
         let three = wanted.compactMap { stills[$0] }
         guard three.count == wanted.count else { throw KitRunnerError.snapshotFailed }
@@ -148,7 +187,7 @@ func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval) async throws -> [
         try await writer.finish(frames: card.frameCount)
         return three.map(\.data)
     } catch {
-        writer.cancel()
+        await writer.cancel()
         throw error
     }
 }
@@ -200,6 +239,8 @@ struct CardJob {
     var limit: TimeInterval? = nil
     var beatEvery: TimeInterval = 15
     var stopped: () -> Bool = { false }
+    /// optional ffmpeg binary override for transparent cards (tests); nil uses AlphaCardClipWriter.defaultFFmpeg
+    var ffmpeg: URL? = nil
 
     private var base: String { "/api/devices/relay/editor/job/\(id)" }
     /// what a card's id keeps as it is in the address; every other character is percent-encoded
@@ -256,11 +297,15 @@ struct CardJob {
         for (n, card) in sheet.cards.enumerated() {
             if lease.isLost || stopped() { return .gone }
             let name = "Card \(n + 1) of \(sheet.cards.count)"
-            let clip = folder.appendingPathComponent("\(n + 1).mp4")
-            let kit = KitCard(kit: sheet.script, width: sheet.width, height: sheet.height, seconds: card.seconds, fps: sheet.fps, content: card.content)
-            let limit = self.limit ?? KitRunner.limit(forFrames: kit.frameCount)
+            let kitScript = card.script ?? sheet.script
+            let ext = card.transparent ? "webm" : "mp4"
+            let mime = card.transparent ? "video/webm" : "video/mp4"
+            let clip = folder.appendingPathComponent("\(n + 1).\(ext)")
+            let kit = KitCard(kit: kitScript, width: sheet.width, height: sheet.height, seconds: card.seconds, fps: sheet.fps, content: card.content, transparent: card.transparent)
+            let limit = self.limit ?? KitRunner.limit(forFrames: kit.frameCount, transparent: kit.transparent)
+            let ffmpeg = self.ffmpeg
             let drawn: Result<[Data], Error> = waitFor {
-                do { return .success(try await drawCard(kit, clip: clip, limit: limit)) } catch { return .failure(error) }
+                do { return .success(try await drawCard(kit, clip: clip, limit: limit, ffmpeg: ffmpeg)) } catch { return .failure(error) }
             }
             defer { try? FileManager.default.removeItem(at: clip) }
             // this Mac can't shut a script in: none of the cards is drawn
@@ -270,7 +315,7 @@ struct CardJob {
                 continue
             }
             if lease.isLost || stopped() { return .gone }
-            let parts = [FormPart(name: "clip", filename: "card.mp4", type: "video/mp4", data: film)]
+            let parts = [FormPart(name: "clip", filename: "card.\(ext)", type: mime, data: film)]
                 + zip(["first", "middle", "last"], stills).map { FormPart(name: "still", filename: "\($0).png", type: "image/png", data: $1) }
             let safe = card.id.addingPercentEncoding(withAllowedCharacters: CardJob.idCharacters) ?? ""
             do {

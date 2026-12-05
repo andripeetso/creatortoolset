@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import { LOAD_PREFERENCES, type Device, type DeviceWaits } from "../contracts/providers";
 import { addAgain } from "../src/lib/wording";
-import { COPY_KIND, CUTOUT_KIND, FOLDER_BROWSE_KIND, FOLDER_LIST_KIND, HELPER_CHECK_KIND, LIBRARY_LOOK_KIND, LOOKAWAY_KIND, parseKinds, parseModels, RESOLVE_KIND, SPLIT_KIND, TRANSCRIBE_KIND, type DeviceClaim, type DeviceHint } from "../contracts/devices";
+import { CARDS_DRAW_KIND, COPY_KIND, CUTOUT_KIND, FOLDER_BROWSE_KIND, FOLDER_LIST_KIND, HELPER_CHECK_KIND, LIBRARY_LOOK_KIND, LOOKAWAY_KIND, parseKinds, parseModels, RESOLVE_KIND, SPLIT_KIND, TRANSCRIBE_KIND, type DeviceClaim, type DeviceHint } from "../contracts/devices";
 import { clientAddress, phoneOrigin, type AuthVars } from "./auth";
 import { claimableBy, usesFootage } from "./editor/engine";
 import { fitsFor, footageFor, heldCopy } from "./editor/reach";
@@ -489,10 +489,10 @@ async function balancedKinds(d: Device, kinds: string[]): Promise<string[]> {
     }));
   const balance = await readBalance(d.owner);
   // a transcript picks its computer itself (lib/computer-transcribe.ts strongest: by the model it has and its graphics card),
-  // a folder listing goes to the computer that holds it, a look is placed per file (library/mac-look.ts placedOn), a check to the computer checked (even one set to Off), and a step that reads footage is balanced per step among
+  // a folder listing goes to the computer that holds it, a look is placed per file (library/mac-look.ts placedOn), a check to the computer checked (even one set to Off), cards-draw is balanced per job among Macs that have its required capability (CARDS_ALPHA_KIND or CARDS_DRAW_KIND, editor/reach.ts fitsFor), and a step that reads footage is balanced per step among
   // the computers that get at its files (editor/reach.ts fitsFor): by kind, a stronger computer without the files would
   // hold it back from every one that has them
-  return kinds.filter((k) => k === TRANSCRIBE_KIND || k === FOLDER_LIST_KIND || k === FOLDER_BROWSE_KIND || k === HELPER_CHECK_KIND || k === LIBRARY_LOOK_KIND || k === COPY_KIND || usesFootage(k) || mayClaim(k, d.id, workers, balance, now, ONLINE_MS));
+  return kinds.filter((k) => k === TRANSCRIBE_KIND || k === FOLDER_LIST_KIND || k === FOLDER_BROWSE_KIND || k === HELPER_CHECK_KIND || k === LIBRARY_LOOK_KIND || k === COPY_KIND || k === CARDS_DRAW_KIND || usesFootage(k) || mayClaim(k, d.id, workers, balance, now, ONLINE_MS));
 }
 
 /** Accounts only: not a share-link visitor. */

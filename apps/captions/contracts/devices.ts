@@ -31,6 +31,8 @@ export const RESOLVE_KIND = "resolve";
  * it runs only there, never on the server and never in a page of this app.
  */
 export const CARDS_DRAW_KIND = "cards-draw";
+/** Capability kind advertised by Mac apps that support transparent WebM VP9+alpha cards and per-card scripts. */
+export const CARDS_ALPHA_KIND = "cards-draw-alpha";
 
 /**
  * The step kind that finds where the speaker's eyes leave the lens in a version's camera takes (api/editor/lookaway.ts;
@@ -253,15 +255,34 @@ export function parseTranscribeResult(v: unknown): TranscribeResult | string {
   return { words, language };
 }
 
-/** What a cards-draw step asks a Mac to draw: one script for every card of a version, and each card's length and content. */
+/** What a cards-draw step asks a Mac to draw: shared or per-card script, and each card's length, transparency, and content. */
 export interface CardsDraw {
   /** the picture's size in pixels (even numbers) and its frames a second */
   width: number;
   height: number;
   fps: number;
-  /** defines kitFrame(t, card) and paints into #stage */
+  /** defines kitFrame(t, card) and paints into #stage; may be empty when every card carries its own `script` */
   script: string;
-  cards: { id: string; seconds: number; content: { id: string; text: string; line: string } }[];
+  cards: {
+    id: string;
+    seconds: number;
+    /** true: transparent WebKit stage encoded as WebM VP9+alpha (.webm); absent/false: opaque black H.264 (.mp4) */
+    transparent?: boolean;
+    /** optional per-card script overriding top-level `script` */
+    script?: string;
+    content: {
+      id: string;
+      text: string;
+      line: string;
+      seconds?: number;
+      width?: number;
+      height?: number;
+      fps?: number;
+      words?: { w: string; at: number; end: number }[];
+      mode?: "cutaway" | "overlay";
+      note?: string;
+    };
+  }[];
 }
 
 /** The whole answer to a long poll that says an editor step waits. It has no `id`: an answer with one is an AI request. */

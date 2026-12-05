@@ -36,7 +36,7 @@ import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, 
 import { onImported } from "@/lib/import-queue";
 import { listAssets, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
-import { toNle } from "@/lib/nle/draft";
+import { fromNle, toNle } from "@/lib/nle/draft";
 import type { NleTimeline } from "@/lib/nle/model";
 import { localSourcesSummary } from "@/lib/nle/relink";
 import { pauseOtherPlayers } from "@/lib/one-player";
@@ -153,6 +153,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const showNative = nativePhase === "open";
 
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [reloadRev, setReloadRev] = useState(0);
+  const [pendingDraft, setPendingDraft] = useState<Draft | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const unsavedRef = useRef(unsaved);
+  unsavedRef.current = unsaved;
+  const savedTimelineJsonRef = useRef<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
@@ -329,6 +336,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     if (!showWebEditor) return;
     let gone = false;
     setDraft(null);
+    setPendingDraft(null);
+    setReloadRev(0);
+    savedTimelineJsonRef.current = null;
     setLiveTl(null);
     setLoadError(null);
     setFunnel({ open: false, reason: "manual" });
@@ -373,14 +383,28 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const localCount = inNativeMode && nativeLocalCount !== null ? nativeLocalCount : localSummary.all.length;
 
   const making = e?.jobs.find((j) => j.variant === name && (j.state === "queued" || j.state === "running"));
-  // read again when a step of this version ends (its render filed)
+  // read again when a step of this version ends (its render filed or background cards updated the timeline)
   const doneKey = e ? e.jobs.filter((j) => j.variant === name && j.state === "done").length : 0;
   useEffect(() => {
     if (!doneKey) return;
     let gone = false;
-    getDraft(id, name).then((d) => !gone && setFiled(d.filed ?? null), () => {});
+    getDraft(id, name).then((d) => {
+      if (gone) return;
+      setFiled(d.filed ?? null);
+      if (!showWebEditor || !draftRef.current) return;
+      const nextJson = JSON.stringify(d.timeline);
+      if (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current) return;
+      if (!unsavedRef.current) {
+        savedTimelineJsonRef.current = null;
+        setPendingDraft(null);
+        setDraft(d);
+        setReloadRev((r) => r + 1);
+      } else {
+        setPendingDraft(d);
+      }
+    }, () => {});
     return () => void (gone = true);
-  }, [id, name, doneKey]);
+  }, [id, name, doneKey, showWebEditor]);
 
   const queueNativeMutation = useCallback((run: () => Promise<void>) => {
     let claimed = false;
@@ -687,7 +711,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   // original), or from this computer where the Mac app has its file (lib/here.ts editorSource)
   const urlOf = useCallback((src: string, tl: NleTimeline): NleFile | null => {
     const s = tl.sources[src];
-    if (!s || s.file) return null;
+    if (!s) return null;
+    if (typeof s.file === "string") {
+      const m = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$/.exec(s.file);
+      if (!m) return null;
+      const q = typeof s.rev === "number" && s.rev > 0 ? `?r=${encodeURIComponent(String(s.rev))}` : "";
+      const base = `/api/editor/${encodeURIComponent(id)}/cards/${encodeURIComponent(m[1]!)}/${encodeURIComponent(m[2]!)}`;
+      return { url: `${base}/clip${q}`, thumb: `${base}/still${q}` };
+    }
     if (isLocalSource(s)) return files.urlForLocal(src, s);
     const ver = String(s.versionId ?? src);
     const enc = encodeURIComponent(ver);
@@ -704,13 +735,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     const thumb = `/api/library/media/${enc}/thumb`;
     const wave = `/api/library/media/${enc}/wave`;
     return wait ? { url, thumb, wave, preparing: true } : { url, thumb, wave };
-  }, [proxies, retryRev, here, files.urlForLocal]);
+  }, [id, proxies, retryRev, here, files.urlForLocal]);
 
   const save = async (tl: NleTimeline) => {
     setSaving(true);
     setRefused(null);
     try {
       edit.set(await saveTimeline(id, name, tl));
+      savedTimelineJsonRef.current = JSON.stringify(fromNle(tl));
+      setPendingDraft(null);
       setFiled(null); // its render is of the timeline before
       if (hasLocalSources(tl)) {
         toast.success("Draft saved locally — process clips when ready to render or share");
@@ -869,7 +902,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             </div>
           </>
         ) : initial && draft ? (
-          <NleEditor initial={initial} resetKey={`${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
+          <NleEditor initial={initial} resetKey={reloadRev ? `${id}/${name}:${reloadRev}` : `${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
             bar={e ? <Versions e={e} name={name} /> : undefined}
             side={e?.lines.length ? (s) => <TakePicker key={name} s={s} e={e} name={name} title={title} /> : undefined}
             foot={e && editable ? (f) => <ChatFoot f={f} e={e} name={name} unsaved={unsaved} filed={filed} busy={saving || !!making} /> : undefined}
@@ -900,6 +933,34 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             onFiles={editable && e ? files.onFiles : undefined}
             status={
               refused ? <span className="min-w-0 truncate text-red-400" title={refused}>{refused}</span>
+              : pendingDraft ? (
+                <span className="flex items-center gap-2 text-amber-300/90">
+                  <span>New cards are ready</span>
+                  <button
+                    type="button"
+                    className="text-zinc-200 underline hover:text-white"
+                    onClick={() => {
+                      const next = pendingDraft;
+                      savedTimelineJsonRef.current = null;
+                      setPendingDraft(null);
+                      setUnsaved("");
+                      setDraft(next);
+                      setFiled(next.filed ?? null);
+                      setReloadRev((r) => r + 1);
+                    }}
+                  >
+                    Reload timeline
+                  </button>
+                  <button
+                    type="button"
+                    className="text-zinc-400 hover:text-zinc-200"
+                    aria-label="Dismiss"
+                    onClick={() => setPendingDraft(null)}
+                  >
+                    ×
+                  </button>
+                </span>
+              )
               : files.line ? <span className="text-zinc-400">{files.line}</span>
               : making ? <span className="text-zinc-500">Rendering this version</span>
               : failed.length ? (

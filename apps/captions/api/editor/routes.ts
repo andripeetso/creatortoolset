@@ -51,7 +51,8 @@ import { handCheck, refusal } from "../../src/lib/nle/check";
 import { fromNle, toNle } from "../../src/lib/nle/draft";
 import type { NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
-import { previewFile, rendersOf } from "./preview";
+import { previewFile, previewSize, rendersOf } from "./preview";
+import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
 import { editorChatApp, revisePrompt } from "./chat";
@@ -1362,7 +1363,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
     // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
     // local sources stay draft-local until ingested via the editor's Process & ingest funnel.
-    // Never accept `file` from the client: only server-owned card sources already in `d.timeline.sources` may carry `file`.
+    // Never accept `file`, `alpha`, or `rev` from the client: only server-owned card sources already in `d.timeline.sources` may carry them.
     const sourceKeys = Object.keys(nle.sources);
     const addedLib = sourceKeys.filter((k) => {
       const s = nle.sources[k];
@@ -1379,8 +1380,15 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       const raw = nle.sources[k];
       if (!raw) continue;
       const prev = d.timeline.sources[k];
-      const { file: _droppedFile, localPath: _droppedLocalPath, ...rest } = stripSourceCachePaths(raw);
-      sources[k] = !isLocalSource(raw) && prev?.file ? { ...rest, file: prev.file } : rest;
+      const { file: _droppedFile, localPath: _droppedLocalPath, alpha: _droppedAlpha, rev: _droppedRev, ...rest } = stripSourceCachePaths(raw);
+      sources[k] = !isLocalSource(raw) && prev?.file
+        ? {
+            ...rest,
+            file: prev.file,
+            ...(prev.alpha ? { alpha: prev.alpha } : {}),
+            ...(typeof prev.rev === "number" ? { rev: prev.rev } : {}),
+          }
+        : rest;
     }
     const probeReady = (row: { kind?: string } | undefined, probe: ProbeSummary | null) =>
       !!row && !!probe && (probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0));
@@ -1684,7 +1692,10 @@ editorApp.get("/:id/drafts/:name", async (c) => {
   );
   // Strip transient Mac cache paths for all users and author localPath for other workspace members.
   const timeline = redactLocalPaths(d.timeline, r.user === ownerOf(r.e));
-  return c.json({ ...d, timeline, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, wordsFor(d.timeline)), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
+  const spoken = wordsFor(d.timeline);
+  const size = previewSize(d.timeline);
+  const rhythm = rhythmReport(d.timeline, spoken).summary;
+  return c.json({ ...d, timeline, size, rhythm, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
 });
 
 /**

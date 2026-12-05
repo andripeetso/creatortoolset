@@ -417,4 +417,46 @@ final class KitSandboxTests: XCTestCase {
         XCTAssertGreaterThan(site.connections, 0)
         other.end()
     }
+
+    func testTransparentCardKeepsAllSandboxWalls() async throws {
+        let site = FakeSite()
+        let b = "http://127.0.0.1:\(site.port)"
+        let script = loads(site.port) + "\nconst l = document.createElement('link'); l.rel = 'preconnect'; l.href = '\(b)'; document.head.appendChild(l);"
+        let transparentCard = KitCard(kit: script, width: 320, height: 180, seconds: 1, fps: 4, content: ["text": "Overlay"], transparent: true)
+        let page = try KitWebView(width: 320, height: 180, transparent: true)
+        try await page.load(try KitRunner.page(for: transparentCard))
+        await pause(1.5)
+
+        XCTAssertEqual(site.requests.map(\.path), [])
+        XCTAssertEqual(site.connections, 0)
+        XCTAssertEqual(page.webView.url?.absoluteString, "about:blank")
+
+        let has = try await page.run("""
+        JSON.stringify({
+          handlers: typeof window.webkit,
+          origin: self.origin,
+          isTop: window.top === window,
+          above: (function () { try { return String(parent.document) } catch (e) { return 'refused' } })(),
+          rtc: typeof RTCPeerConnection,
+          wasm: typeof WebAssembly,
+          audio: typeof AudioContext,
+          preconnect: document.createElement('link').relList.supports('preconnect')
+        })
+        """)
+        let got = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(has.utf8)) as? [String: Any])
+        XCTAssertEqual(got["handlers"] as? String, "undefined")
+        XCTAssertEqual(got["origin"] as? String, "null")
+        XCTAssertEqual(got["isTop"] as? Bool, false)
+        XCTAssertEqual(got["above"] as? String, "refused")
+        XCTAssertEqual(got["rtc"] as? String, "undefined")
+        XCTAssertEqual(got["wasm"] as? String, "undefined")
+        XCTAssertEqual(got["audio"] as? String, "undefined")
+        XCTAssertEqual(got["preconnect"] as? Bool, false)
+
+        let pid = page.processID
+        XCTAssertTrue(KitWebView.isPageProcess(pid))
+        page.end()
+        let ended = await gone(pid)
+        XCTAssertTrue(ended, "transparent card process must be SIGKILLed on end()")
+    }
 }

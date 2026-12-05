@@ -244,42 +244,55 @@ final class NativeEditorBridgeTests: XCTestCase {
     }
 
     func testRedirectStrippingDelegateStripsHeadersCrossOriginOnly() throws {
-        let delegate = RedirectStrippingDelegate(baseHost: "app.example.com", basePort: 443)
+        let delegate = RedirectStrippingDelegate(baseScheme: "https", baseHost: "app.example.com", basePort: nil)
+        XCTAssertEqual(delegate.baseScheme, "https")
+        XCTAssertEqual(delegate.baseHost, "app.example.com")
+        XCTAssertEqual(delegate.baseEffectivePort, 443)
+
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let dummyResponse = try XCTUnwrap(HTTPURLResponse(
-            url: URL(string: "https://app.example.com:443/api/library/media/v1/play")!,
+            url: URL(string: "https://app.example.com/api/library/media/v1/play")!,
             statusCode: 302,
             httpVersion: "HTTP/1.1",
             headerFields: nil
         ))
-        let dummyTask = session.dataTask(with: URL(string: "https://app.example.com:443/")!)
+        let dummyTask = session.dataTask(with: URL(string: "https://app.example.com/")!)
 
-        // Cross-origin redirect to signed S3 URL strips Cookie & X-CT-Workspace
-        var crossReq = URLRequest(url: URL(string: "https://bucket.s3.amazonaws.com/video.mp4?sig=abc")!)
-        crossReq.setValue("ct_session=secret", forHTTPHeaderField: "Cookie")
-        crossReq.setValue("ws_1", forHTTPHeaderField: "X-CT-Workspace")
-        crossReq.setValue("bytes=0-10", forHTTPHeaderField: "Range")
-
-        var crossOut: URLRequest?
-        delegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: crossReq) {
-            crossOut = $0
+        func redirect(_ urlString: String) -> URLRequest? {
+            var req = URLRequest(url: URL(string: urlString)!)
+            req.setValue("ct_session=secret", forHTTPHeaderField: "Cookie")
+            req.setValue("ws_1", forHTTPHeaderField: "X-CT-Workspace")
+            req.setValue("bytes=0-10", forHTTPHeaderField: "Range")
+            var out: URLRequest?
+            delegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: req) {
+                out = $0
+            }
+            return out
         }
-        XCTAssertNil(crossOut?.value(forHTTPHeaderField: "Cookie"))
-        XCTAssertNil(crossOut?.value(forHTTPHeaderField: "X-CT-Workspace"))
-        XCTAssertEqual(crossOut?.value(forHTTPHeaderField: "Range"), "bytes=0-10")
 
-        // Same-origin redirect preserves Cookie & X-CT-Workspace
-        var sameReq = URLRequest(url: URL(string: "https://app.example.com:443/api/library/media/v1/stream")!)
-        sameReq.setValue("ct_session=secret", forHTTPHeaderField: "Cookie")
-        sameReq.setValue("ws_1", forHTTPHeaderField: "X-CT-Workspace")
-
-        var sameOut: URLRequest?
-        delegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResponse, newRequest: sameReq) {
-            sameOut = $0
+        // Same origin (implicit default port 443 and explicit :443) preserves Cookie & X-CT-Workspace
+        for sameOriginURL in [
+            "https://app.example.com/other",
+            "https://app.example.com:443/other",
+        ] {
+            let out = redirect(sameOriginURL)
+            XCTAssertEqual(out?.value(forHTTPHeaderField: "Cookie"), "ct_session=secret", sameOriginURL)
+            XCTAssertEqual(out?.value(forHTTPHeaderField: "X-CT-Workspace"), "ws_1", sameOriginURL)
+            XCTAssertEqual(out?.value(forHTTPHeaderField: "Range"), "bytes=0-10", sameOriginURL)
         }
-        XCTAssertEqual(sameOut?.value(forHTTPHeaderField: "Cookie"), "ct_session=secret")
-        XCTAssertEqual(sameOut?.value(forHTTPHeaderField: "X-CT-Workspace"), "ws_1")
+
+        // HTTPS -> HTTP downgrade, different port on same host, and cross-host redirect all strip Cookie & X-CT-Workspace
+        for crossOriginURL in [
+            "http://app.example.com/other",
+            "https://app.example.com:8443/other",
+            "https://s3.amazonaws.com/bucket",
+        ] {
+            let out = redirect(crossOriginURL)
+            XCTAssertNil(out?.value(forHTTPHeaderField: "Cookie"), crossOriginURL)
+            XCTAssertNil(out?.value(forHTTPHeaderField: "X-CT-Workspace"), crossOriginURL)
+            XCTAssertEqual(out?.value(forHTTPHeaderField: "Range"), "bytes=0-10", crossOriginURL)
+        }
     }
 
     func testJSONLinesFramingAndStartupRetry() async throws {

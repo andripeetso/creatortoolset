@@ -321,6 +321,92 @@ describe("a planned edit drawn", () => {
     const dur = Number(probe(out, "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0"));
     expect(Math.abs(dur - (60 * 1001) / 30000)).toBeLessThan(0.02);
   }, 120_000);
+
+  it("composites a VP9+alpha WebM overlay at rec > 0 over a colored base and premultiplies V1 alpha onto black in renderPlanPreview", async () => {
+    const blue = path.join(dir, "plan-blue.mp4");
+    const ovWebm = path.join(dir, "plan-ov.webm");
+    const semiV1 = path.join(dir, "plan-semi-v1.webm");
+    ff("-f", "lavfi", "-i", "color=c=0x0044cc:s=320x180:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", blue);
+    ff(
+      "-f", "lavfi", "-i",
+      "color=c=black@0:s=320x180:r=30:d=1,format=rgba,drawbox=x=110:y=40:w=100:h=100:color=0xff0000@1:t=fill:replace=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", ovWebm,
+    );
+    ff(
+      "-f", "lavfi", "-i",
+      "color=c=0xff0000@0:s=320x180:r=30:d=1,format=rgba,drawbox=x=110:y=40:w=100:h=100:color=0xff0000@0.5:t=fill:replace=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiV1,
+    );
+    const rgbAt = (file: string, n: number, x: number, y: number) => {
+      const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      const i = (y * 320 + x) * 3;
+      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
+    };
+
+    // Part 1: VP9+alpha overlay at rec = 15 (> 0) over blue V1 base
+    const t: Timeline = {
+      name: "Plan Alpha v1",
+      fps: 30,
+      width: 320,
+      height: 180,
+      sources: {
+        blue: { versionId: "blue", name: "Blue", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+        ov: { versionId: "ov", name: "Overlay", fps: 30, tc: 0, dur: 30, w: 320, h: 180, file: "cards/v1/ov.webm", alpha: true },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+      plan: { kind: "hard edit" },
+    };
+    t.tracks.V1.items = [{ src: "blue", in: 0, len: 45, rec: 0 }];
+    t.tracks.V3 = { name: "Video 3", items: [{ src: "ov", in: 0, len: 20, rec: 15, zoom: 1 }] };
+    const out = path.join(dir, "plan-alpha-ov.mp4");
+    await renderPlanPreview(t, { blue, ov: ovWebm }, out);
+    expect(Number(probe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(45);
+    // Frame 10 (before rec=15): both corner and center show blue base
+    const [b10r, , b10b] = rgbAt(out, 10, 160, 90);
+    expect(b10b).toBeGreaterThan(150);
+    expect(b10r).toBeLessThan(40);
+    // Frame 25 (during overlay rec=15..34): corner stays blue, center shows red overlay
+    const [c25r, , c25b] = rgbAt(out, 25, 20, 20);
+    expect(c25b).toBeGreaterThan(150);
+    expect(c25r).toBeLessThan(40);
+    const [m25r, m25g, m25b] = rgbAt(out, 25, 160, 90);
+    expect(m25r).toBeGreaterThan(180);
+    expect(m25g).toBeLessThan(40);
+    expect(m25b).toBeLessThan(40);
+    // Frame 40 (after overlay ends): center returns to blue base
+    const [b40r, , b40b] = rgbAt(out, 40, 160, 90);
+    expect(b40b).toBeGreaterThan(150);
+    expect(b40r).toBeLessThan(40);
+
+    // Part 2: alpha: true WebM placed directly on V1 premultiplies semi-transparent pixels onto black
+    const tV1: Timeline = {
+      name: "Plan Alpha V1",
+      fps: 30,
+      width: 320,
+      height: 180,
+      sources: {
+        semi: { versionId: "semi", name: "Semi", fps: 30, tc: 0, dur: 30, w: 320, h: 180, file: "cards/v1/semi.webm", alpha: true },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+      plan: { kind: "hard edit" },
+    };
+    tV1.tracks.V1.items = [{ src: "semi", in: 0, len: 15, rec: 0 }];
+    const outV1 = path.join(dir, "plan-alpha-v1.mp4");
+    await renderPlanPreview(tV1, { semi: semiV1 }, outV1);
+    // Transparent red background (alpha=0) -> black
+    const [tr, tg, tb] = rgbAt(outV1, 7, 20, 20);
+    expect(tr).toBeLessThan(20);
+    expect(tg).toBeLessThan(20);
+    expect(tb).toBeLessThan(20);
+    // Semi-transparent red center (alpha=0.5) -> ~half red
+    const [sr, sg, sb] = rgbAt(outV1, 7, 160, 90);
+    expect(sr).toBeGreaterThan(85);
+    expect(sr).toBeLessThan(165);
+    expect(sg).toBeLessThan(35);
+    expect(sb).toBeLessThan(35);
+  }, 120_000);
 });
 
 describe("the B-roll on V2 of a planned edit", () => {
@@ -363,6 +449,16 @@ describe("the B-roll on V2 of a planned edit", () => {
     // a server that draws no V2 for it refuses the same timeline
     const { V2: _, ...rest } = rendersOf(t).tracks;
     expect(handCheck(toNle(t), { ...rendersOf(t), tracks: rest })).toEqual([`${NOT_RENDERED}: V2`]);
+  });
+
+  it("emits -c:v libvpx-vp9 and yuva420p for a full-frame (zoom: 1) alpha WebM overlay", () => {
+    const t = tl([shot([], { len: 90 })]);
+    t.sources.ov = { versionId: "ov", name: "Overlay", fps: 30, tc: 0, dur: 30, w: 320, h: 180, file: "cards/v1/ov.webm", alpha: true };
+    t.tracks.V3 = { name: "Video 3", items: [{ src: "ov", in: 0, len: 15, rec: 15, zoom: 1 }] };
+    const v2 = v2OverlayFilter(t, { game: "/f/game.mp4", ov: "/f/ov.webm" }, 2)!;
+    expect(v2.inputs).toEqual(["-c:v", "libvpx-vp9", "-ss", "0.000000", "-t", "0.533333", "-i", "/f/ov.webm"]);
+    expect(v2.filter).toContain("format=yuva420p");
+    expect(v2.filter).toContain(TAIL.replace("yuv420p", "yuva420p"));
   });
 });
 

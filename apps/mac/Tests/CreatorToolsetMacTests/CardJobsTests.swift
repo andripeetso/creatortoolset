@@ -481,6 +481,167 @@ final class CardJobsTests: XCTestCase {
         XCTAssertTrue(activityRows(sessions: [], aiRunning: 0).active.isEmpty)
     }
 
+    func testCardSheetSupportsTransparentFlagAndPerCardScripts() throws {
+        // Top-level script omitted when every card provides its own script
+        let perCardJSON = """
+        {
+          "width": 320,
+          "height": 180,
+          "fps": 12,
+          "cards": [
+            {"id": "c1", "seconds": 1.0, "script": "function kitFrame() {}", "content": {"text": "One"}},
+            {"id": "c2", "seconds": 1.5, "transparent": true, "script": "function kitFrame() {}", "content": {"text": "Two"}}
+          ]
+        }
+        """
+        let perCard = try CardSheet(json: Data(perCardJSON.utf8))
+        XCTAssertEqual(perCard.script, "")
+        XCTAssertEqual(perCard.cards.count, 2)
+        XCTAssertFalse(perCard.cards[0].transparent)
+        XCTAssertEqual(perCard.cards[0].script, "function kitFrame() {}")
+        XCTAssertTrue(perCard.cards[1].transparent)
+        XCTAssertEqual(perCard.cards[1].script, "function kitFrame() {}")
+
+        // Mixed: top-level script present, only card 2 overrides script
+        let mixedJSON = """
+        {
+          "width": 320,
+          "height": 180,
+          "fps": 12,
+          "script": "function kitFrame() { /* shared */ }",
+          "cards": [
+            {"id": "c1", "seconds": 1.0, "content": {}},
+            {"id": "c2", "seconds": 1.0, "transparent": true, "script": "function kitFrame() { /* custom */ }", "content": {}}
+          ]
+        }
+        """
+        let mixed = try CardSheet(json: Data(mixedJSON.utf8))
+        XCTAssertNil(mixed.cards[0].script)
+        XCTAssertEqual(mixed.cards[1].script, "function kitFrame() { /* custom */ }")
+
+        // Rejected when top-level script is empty/omitted and any card lacks a non-empty script
+        let missingOne = """
+        {
+          "width": 320,
+          "height": 180,
+          "fps": 12,
+          "script": "",
+          "cards": [
+            {"id": "c1", "seconds": 1.0, "script": "function kitFrame() {}"},
+            {"id": "c2", "seconds": 1.0}
+          ]
+        }
+        """
+        XCTAssertThrowsError(try CardSheet(json: Data(missingOne.utf8))) { error in
+            guard case CardJobError.sheet(let why) = error else { return XCTFail("\(error)") }
+            XCTAssertTrue(why.contains("no script"), why)
+        }
+    }
+
+    func testCardJobDrawsMixedOpaqueMP4AndTransparentWebMWithPerCardScripts() async throws {
+        let candidates = (ProcessInfo.processInfo.environment["FFMPEG_PATH"].map { [$0] } ?? [])
+            + ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        guard let ffmpeg = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map({ URL(fileURLWithPath: $0) }) else {
+            throw XCTSkip("no ffmpeg on this Mac")
+        }
+        let opaqueScript = "function kitFrame(t, card) { document.getElementById('stage').style.background = 'rgb(20,120,200)'; }"
+        let overlayScript = "function kitFrame(t, card) { document.getElementById('stage').innerHTML = '<div style=\"position:absolute;left:20px;bottom:20px;width:240px;height:40px;background:#000\"></div>'; }"
+        let payload: [String: Any] = [
+            "width": 320,
+            "height": 180,
+            "fps": 12,
+            "script": "",
+            "cards": [
+                ["id": "c1", "seconds": 0.25, "transparent": false, "script": opaqueScript, "content": ["text": "Cutaway"]],
+                ["id": "c2", "seconds": 0.25, "transparent": true, "script": overlayScript, "content": ["text": "Overlay"]],
+            ],
+        ]
+        let jsonStr = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        let site = site(jsonStr)
+        let folder = temp().appendingPathComponent("cards/7")
+        var job = CardJob(api: DeviceAPI(base: site.url, token: token), id: 7, folder: folder)
+        job.limit = KitRunner.cardLimit
+        job.ffmpeg = ffmpeg
+        let ready = job
+        let end = await offMain { ready.run().end }
+        XCTAssertEqual(end, .done)
+        XCTAssertEqual(paths(site), ["GET \(base)/cards", "POST \(base)/cards/c1", "POST \(base)/cards/c2", "POST \(base)/done"])
+
+        let parts1 = readMultipart(site.requests[1].body, contentType: site.requests[1].headers["content-type"] ?? "")
+        XCTAssertEqual(parts1.map(\.filename), ["card.mp4", "first.png", "middle.png", "last.png"])
+        XCTAssertEqual(parts1.map(\.type), ["video/mp4", "image/png", "image/png", "image/png"])
+
+        let parts2 = readMultipart(site.requests[2].body, contentType: site.requests[2].headers["content-type"] ?? "")
+        XCTAssertEqual(parts2.map(\.filename), ["card.webm", "first.png", "middle.png", "last.png"])
+        XCTAssertEqual(parts2.map(\.type), ["video/webm", "image/png", "image/png", "image/png"])
+        XCTAssertEqual(Array(parts2[0].data.prefix(4)), [0x1A, 0x45, 0xDF, 0xA3], "transparent card clip must be a valid WebM")
+    }
+
+    func testTransparentCardFailsCleanlyWhenFFmpegIsUnavailable() async throws {
+        let overlayScript = "function kitFrame(t, card) { document.getElementById('stage').innerHTML = '<div style=\"width:100px;height:40px;background:#fff\"></div>'; }"
+        let payload: [String: Any] = [
+            "width": 320,
+            "height": 180,
+            "fps": 12,
+            "script": overlayScript,
+            "cards": [
+                ["id": "c1", "seconds": 0.25, "transparent": true, "content": ["text": "Overlay"]],
+            ],
+        ]
+        let jsonStr = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        let site = site(jsonStr)
+        let folder = temp().appendingPathComponent("cards/7")
+        var job = CardJob(api: DeviceAPI(base: site.url, token: token), id: 7, folder: folder)
+        job.limit = KitRunner.cardLimit
+        job.ffmpeg = URL(fileURLWithPath: "/nonexistent/ffmpeg")
+        let ready = job
+        let end = await offMain { ready.run().end }
+
+        guard case .failed(let why) = end else { return XCTFail("expected .failed, got \(end)") }
+        XCTAssertTrue(why.hasPrefix("Card 1 of 1 could not be made into a clip ("), why)
+        XCTAssertTrue(why.contains("ffmpeg"), why)
+        XCTAssertEqual(paths(site), ["GET \(base)/cards", "POST \(base)/fail"])
+        let told = (try? JSONSerialization.jsonObject(with: site.requests[1].body)) as? [String: Any]
+        XCTAssertEqual(told?["error"] as? String, why)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+
+        // Verify CardClipError.timedOut produces the exact timeout phrasing the server recognizes
+        XCTAssertEqual(cardFailure(CardClipError.timedOut, limit: 45), cardFailure(KitRunnerError.timedOut, limit: 45))
+        XCTAssertEqual(cardFailure(CardClipError.timedOut, limit: 45), "took longer than 45 seconds to draw.")
+    }
+
+    func testRelayAdvertisesCardsAlphaKindWhenFFmpegIsAvailableAndCanDraw() async {
+        let site = FakeSite()
+        site.answer = { request in
+            if request.path.hasSuffix("/editor/claim") { return (200, #"{"job":{"id":7,"kind":"cards-draw","editId":"e1","variant":"A"}}"#) }
+            if request.path.hasSuffix("/job/7/cards") { return (200, self.sheet(["One"])) }
+            return (200, #"{"ok":true}"#)
+        }
+        let r = runner(site)
+        r.ffmpegAvailable = { true }
+        let kindsWithFFmpeg = r.editorKinds(now: 1000) ?? []
+        XCTAssertTrue(kindsWithFFmpeg.contains(cardsKind))
+        XCTAssertTrue(kindsWithFFmpeg.contains(cardsAlphaKind))
+        XCTAssertTrue(kindsWithFFmpeg.contains(libraryLookKind))
+
+        r.ffmpegAvailable = { false }
+        let kindsWithoutFFmpeg = r.editorKinds(now: 1000) ?? []
+        XCTAssertTrue(kindsWithoutFFmpeg.contains(cardsKind))
+        XCTAssertFalse(kindsWithoutFFmpeg.contains(cardsAlphaKind))
+        XCTAssertFalse(kindsWithoutFFmpeg.contains(libraryLookKind))
+
+        // If the Mac cannot sandbox cards, neither cards-draw nor cards-draw-alpha is listed even with ffmpeg
+        r.ffmpegAvailable = { true }
+        await MainActor.run { KitRunner.calls.needed = ["NoSuchFeature"] }
+        addTeardownBlock { await MainActor.run { KitRunner.calls = KitCalls() } }
+        guard let step = r.claimStep(now: 1000) else { return XCTFail("no step") }
+        await offMain { r.runSteps(step) }
+        let afterCannot = r.editorKinds(now: 1001) ?? []
+        XCTAssertFalse(afterCannot.contains(cardsKind))
+        XCTAssertFalse(afterCannot.contains(cardsAlphaKind))
+        XCTAssertTrue(afterCannot.contains(libraryLookKind))
+    }
+
     // MARK: one clip a person can watch
 
     /// `CT_CARD_REPORT=<folder> swift test --filter testReportOneCard`: one made-up card at an edit's real size goes

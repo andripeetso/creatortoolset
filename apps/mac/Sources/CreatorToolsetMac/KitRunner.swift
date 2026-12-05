@@ -30,6 +30,7 @@ struct KitCard: @unchecked Sendable {
     let seconds: Double
     let fps: Double
     let content: [String: Any]
+    var transparent: Bool = false
 
     /// seconds × fps frames, at t = 0, 1/fps, 2/fps, …
     var frameCount: Int { max(1, Int((seconds * fps).rounded())) }
@@ -87,9 +88,11 @@ struct KitWalls: OptionSet {
 enum KitRunner {
     /// Minimum time one card gets (and the probe limit). Longer cards scale up via `limit(forFrames:)`.
     static let cardLimit: TimeInterval = 20
-    /// Time limit for one card scaled by its frame count (20 s minimum, up to 180 s).
-    static func limit(forFrames frames: Int) -> TimeInterval {
-        min(180, max(cardLimit, ceil(Double(frames) * 0.15) + 15))
+    /// Time limit for one card scaled by its frame count (20 s minimum; up to 180 s opaque, 300 s transparent VP9+alpha).
+    static func limit(forFrames frames: Int, transparent: Bool = false) -> TimeInterval {
+        let perFrame = transparent ? 0.25 : 0.15
+        let cap: TimeInterval = transparent ? 300 : 180
+        return min(cap, max(cardLimit, ceil(Double(frames) * perFrame) + 15))
     }
     /// Nothing loads but the page's own inline script and style, and `data:` images.
     static let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
@@ -134,11 +137,12 @@ enum KitRunner {
         let content = String(decoding: try JSONSerialization.data(withJSONObject: card.content, options: [.sortedKeys]), as: UTF8.self)
         // Escaping keeps the page well-formed; the policy and the frame are what hold the kit.
         let kit = card.kit.replacingOccurrences(of: "</script", with: "<\\/script", options: .caseInsensitive)
+        let bg = card.transparent ? "transparent" : "#000"
         return """
         <!doctype html>
         <html><head><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(policy)">
-        <style>html,body{margin:0;padding:0;overflow:hidden;background:#000;color:#fff}#stage{position:relative;width:\(card.width)px;height:\(card.height)px;overflow:hidden}</style>
+        <style>html,body{margin:0;padding:0;overflow:hidden;background:\(bg);color:#fff}#stage{position:relative;width:\(card.width)px;height:\(card.height)px;overflow:hidden}</style>
         </head><body><div id="stage"></div>
         <script>const card = \(content);</script>
         <script>
@@ -152,11 +156,13 @@ enum KitRunner {
     /// against the policy of the page around it, inside the engine; the top page's are not.
     static func page(for card: KitCard) throws -> String {
         let kit = try html(for: card).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
+        let bg = card.transparent ? "transparent" : "#000"
+        let iframeBG = card.transparent ? ";background:transparent" : ""
         return """
         <!doctype html>
         <html><head><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(policy)">
-        <style>html,body{margin:0;padding:0;overflow:hidden;background:#000}iframe{display:block;border:0;width:\(card.width)px;height:\(card.height)px}</style>
+        <style>html,body{margin:0;padding:0;overflow:hidden;background:\(bg)}iframe{display:block;border:0;width:\(card.width)px;height:\(card.height)px\(iframeBG)}</style>
         </head><body><iframe sandbox="allow-scripts" srcdoc="\(kit)"></iframe></body></html>
         """
     }
@@ -170,7 +176,7 @@ enum KitRunner {
             try await probe()
             checked = true
         }
-        try await draw(card, on: try KitWebView(width: card.width, height: card.height), limit: limit ?? Self.limit(forFrames: card.frameCount), frame: frame)
+        try await draw(card, on: try KitWebView(width: card.width, height: card.height, transparent: card.transparent), limit: limit ?? Self.limit(forFrames: card.frameCount, transparent: card.transparent), frame: frame)
     }
 
     /// The same on a web view the caller made (the tests look at its process afterwards).
@@ -209,7 +215,7 @@ final class KitWebView: NSObject, WKNavigationDelegate {
     private let processCall: String
 
     /// `walls` and `proxyPort` are for the tests: every card is drawn with the defaults.
-    init(width: Int, height: Int, walls: KitWalls = .all, proxyPort: UInt16 = KitRunner.deadPort) throws {
+    init(width: Int, height: Int, transparent: Bool = false, walls: KitWalls = .all, proxyPort: UInt16 = KitRunner.deadPort) throws {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -225,6 +231,9 @@ final class KitWebView: NSObject, WKNavigationDelegate {
             config.websiteDataStore.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))]
         }
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
+        if transparent {
+            webView.setValue(false, forKey: "drawsBackground")
+        }
         self.walls = walls
         processCall = calls.processIdentifier
         super.init()

@@ -191,8 +191,8 @@ describe("what the questions are made of", () => {
   it("the plan, make and look questions are the ones origin/main asked before the fix call came, character for character", () => {
     const [plan, make, withPictures, look] = CALLS;
     const sent = [plan, make, withPictures, look].map((c) => c.prompt);
-    // re-pinned 2026-11-30 after broadening shared KEEP_PRIVATE in api/lib/workshop/prompt.ts
-    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("35c31887eb9b6da4e9bc4a151f01308d3fa6a546d146db144cdf0679766b9320");
+    // re-pinned 2026-12-05 after documenting card.words/stage metadata, scaled draw limit, and overlay fade-ins in cards/prompts.ts
+    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("2ebd49b472095a293d8f866935105501571844294db2b2712c1fab3338824847");
   });
 
   it("installed packs' text reaches the plan alone: the make, the look and the fix call take no text but the app's and the person's", () => {
@@ -213,7 +213,7 @@ describe("what the questions are made of", () => {
     expect(fix.prompt.system.endsWith(make.prompt.system.slice(make.prompt.system.indexOf("The script runs alone")))).toBe(true);
     expect(fix.prompt.user).toBe(`${CALLS[1].prompt.user}\n\nThe script:\n${SCRIPT}\n\nWhat the Mac said:\nCard 1 of 1 has a script that failed (TypeError: stage.getContext is not a function).`);
     for (const c of [make, look, fix]) {
-      for (const said of ["kitFrame(t, card)", 'the id "stage", a <div> (not a canvas', "black, with white text", "no timers, no CSS transitions or animations", "Pictures only as data: addresses", "no WebGL, WebAssembly or audio", "within 20 seconds", "never empty at its first, middle or last frame"]) {
+      for (const said of ["kitFrame(t, card)", 'the id "stage", a <div> (not a canvas', "black, with white text", "no timers, no CSS transitions or animations", "Pictures only as data: addresses", "no WebGL, WebAssembly or audio", "scaled draw limit", "never empty at its first, middle or last frame"]) {
         expect(c.prompt.system).toContain(said);
       }
     }

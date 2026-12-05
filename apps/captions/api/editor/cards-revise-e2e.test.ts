@@ -128,7 +128,7 @@ const { newEditChat, sweepWork, workEnded } = await import("../assistant");
 const { editorAgentTools } = await import("../mcp-tools/editor-agent");
 const { animationStyles } = await import("./animation-styles");
 const { anchorOf, cardWindow, placeAt, placeCards } = await import("./cards/place");
-const { cardFile, notesKeyOf, readCards, saveCards } = await import("./cards/state");
+const { cardClipFile, cardFile, notesKeyOf, readCards, saveCards } = await import("./cards/state");
 const { chatView, directorDue, directorPass, revisePrompt } = await import("./chat");
 const { draftView } = await import("./edits");
 const { runEnded } = await import("./ended");
@@ -619,13 +619,70 @@ describe.skipIf(rootReplaced)("1. Cards placement, mixed FPS, whole: true split 
 
     const editView = await readJson<Edit>(call("ana", "GET", `/api/editor/${id}`));
     expect(editView.cards?.v1).toEqual({
-      cards: [{ id: "c1", text: "Step one", liked: false }],
+      cards: [{ id: "c1", text: "Step one", liked: false, from: 0.5, to: 2.5 }],
       note: "Cards: Card 2 of 2 could not be drawn (renderer error).",
     });
 
     const { view } = (await editorAgentTools.handlers.editor_view!({ edit: id, version: "v1" }, realToolContext("ana"))) as { view: string };
-    expect(view).toContain('Cards on v1: "Step one"');
+    expect(view).toContain('Cards on v1: c1 [0.5–2.5s] "Step one"');
     expect(view).toContain("Card note: Cards: Card 2 of 2 could not be drawn (renderer error).");
+  });
+
+  it("stages overlays on V3/V4, supports surgical update by id, exposes mode/track/from/to in editView, and serves WebM clips with Range", async () => {
+    const id = await createEditWithDraft("ana", {
+      name: "Overlay E2E",
+      animation: animStyle.id,
+      timeline: makeTimeline({ v1: [{ rec: 0, in: 0, len: 180 }] }),
+    });
+
+    // Stage an overlay on V3 and a cutaway on V2 overlapping in time
+    const stageRes = await call("ana", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [
+        { text: "Lower third", from: 1.0, to: 3.5, mode: "overlay", note: "bottom-left pill" },
+        { text: "Cutaway title", from: 1.0, to: 3.5, mode: "cutaway" },
+      ],
+      render: false,
+    });
+    expect(stageRes.status).toBe(200);
+
+    // Simulate drawn clips on disk
+    const st = readCards(id, "v1")!;
+    await saveCards(id, "v1", { ...st, drawn: ["c1", "c2"], placed: ["c1", "c2"], done: true });
+    const webmPath = cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!;
+    mkdirSync(path.dirname(webmPath), { recursive: true });
+    const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    writeFileSync(webmPath, webmBytes);
+
+    // GET /api/editor/:id surfaces mode, track, from, to
+    const editView = await readJson<Edit>(call("ana", "GET", `/api/editor/${id}`));
+    expect(editView.cards?.v1?.cards).toEqual([
+      { id: "c1", text: "Lower third", liked: false, mode: "overlay", track: "V3", from: 1.0, to: 3.5 },
+      { id: "c2", text: "Cutaway title", liked: false, from: 1.0, to: 3.5 },
+    ]);
+
+    // GET /api/editor/:id/cards/v1/c1/clip serves WebM with HTTP Range 206
+    const clipRes = await call("ana", "GET", `/api/editor/${id}/cards/v1/c1/clip`, undefined, { range: "bytes=0-3" });
+    expect(clipRes.status).toBe(206);
+    expect(clipRes.headers.get("content-type")).toBe("video/webm");
+    expect(clipRes.headers.get("content-range")).toBe("bytes 0-3/10");
+    expect(Buffer.from(await clipRes.arrayBuffer())).toEqual(webmBytes.subarray(0, 4));
+
+    // Surgical update of c1 leaves c2 drawn & kept
+    const updRes = await call("ana", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", from: 1.5, to: 4.0, track: "V4" }],
+      render: false,
+    });
+    expect(updRes.status).toBe(200);
+    const updated = readCards(id, "v1")!;
+    expect(updated.drawn).toEqual(["c2"]);
+    expect(updated.kept).toEqual(["c2"]);
+    expect(updated.cards?.find((c) => c.id === "c1")).toMatchObject({
+      id: "c1",
+      text: "Lower third",
+      mode: "overlay",
+      track: "V4",
+      at: { from: 1.5, to: 4.0 },
+    });
   });
 });
 

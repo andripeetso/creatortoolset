@@ -1547,15 +1547,27 @@ private struct RecordWorkspaces: Decodable {
     let projects: [RecordWorkspace]
 }
 
-/// Strips session `Cookie` and `X-CT-Workspace` headers whenever an HTTP redirect leaves the originating server
-/// (e.g. a 302 from `/api/library/media/.../play` to a signed S3/R2 URL).
+/// Strips session `Cookie` and `X-CT-Workspace` headers whenever an HTTP redirect leaves the originating origin
+/// (scheme, host, or effective port — e.g. a 302 from `/api/library/media/.../play` to a signed S3/R2 URL,
+/// an HTTPS→HTTP downgrade, or a redirect to another port on the same host).
 final class RedirectStrippingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let baseScheme: String
     let baseHost: String
-    let basePort: Int?
+    let baseEffectivePort: Int?
 
-    init(baseHost: String, basePort: Int? = nil) {
+    static func defaultPort(for scheme: String) -> Int? {
+        switch scheme.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    init(baseScheme: String = "https", baseHost: String, basePort: Int? = nil) {
+        let scheme = baseScheme.lowercased()
+        self.baseScheme = scheme
         self.baseHost = baseHost.lowercased()
-        self.basePort = basePort
+        self.baseEffectivePort = basePort ?? Self.defaultPort(for: scheme)
     }
 
     func urlSession(
@@ -1565,10 +1577,15 @@ final class RedirectStrippingDelegate: NSObject, URLSessionTaskDelegate, Sendabl
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        let targetScheme = request.url?.scheme?.lowercased() ?? ""
         let targetHost = request.url?.host?.lowercased() ?? ""
-        let sameHost = targetHost == baseHost
-        let samePort = basePort == nil || request.url?.port == basePort
-        if !sameHost || !samePort {
+        let targetEffectivePort = request.url?.port ?? Self.defaultPort(for: targetScheme)
+        let sameOrigin = !baseScheme.isEmpty
+            && !baseHost.isEmpty
+            && targetScheme == baseScheme
+            && targetHost == baseHost
+            && targetEffectivePort == baseEffectivePort
+        if !sameOrigin {
             var stripped = request
             stripped.setValue(nil, forHTTPHeaderField: "Cookie")
             stripped.setValue(nil, forHTTPHeaderField: "X-CT-Workspace")
@@ -1623,7 +1640,7 @@ struct Site: @unchecked Sendable {
         if let workspace, !workspace.isEmpty {
             request.setValue(workspace, forHTTPHeaderField: "X-CT-Workspace")
         }
-        let delegate = RedirectStrippingDelegate(baseHost: base.host ?? "", basePort: base.port)
+        let delegate = RedirectStrippingDelegate(baseScheme: base.scheme ?? "", baseHost: base.host ?? "", basePort: base.port)
         let (tempURL, response) = try await URLSession.shared.download(for: request, delegate: delegate)
         guard let http = response as? HTTPURLResponse else {
             try? FileManager.default.removeItem(at: tempURL)
@@ -1662,7 +1679,7 @@ struct Site: @unchecked Sendable {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let delegate = RedirectStrippingDelegate(baseHost: base.host ?? "", basePort: base.port)
+        let delegate = RedirectStrippingDelegate(baseScheme: base.scheme ?? "", baseHost: base.host ?? "", basePort: base.port)
         let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {

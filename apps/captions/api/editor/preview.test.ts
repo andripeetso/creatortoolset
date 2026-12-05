@@ -485,6 +485,205 @@ describe("AI Editor preview", () => {
     expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
     expect(await checkRender(out, { duration: previewSeconds(t), sound: false })).toEqual({ ok: true });
   }, 60_000);
+
+  it("treats full-frame alpha sources as composited overlays in overlaySpans and returns libvpx-vp9 decoder args for alpha WebM", async () => {
+    const { alphaDecoderArgs, overlaySpans } = await import("./preview");
+    const t = timeline();
+    t.sources.ver_b = { versionId: "ver_b", name: "Cutaway", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    t.sources.card_alpha = { versionId: "card_alpha", name: "Overlay", fps: 30, tc: 0, dur: 30, w: 360, h: 640, file: "cards/v1/c1.webm", alpha: true };
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 10, rec: 5 }];
+    // full-frame (zoom omitted / zoom: 1) alpha overlay on V3 spans both V1-only (0..5, 15..20) and V2 cutaway (5..15)
+    t.tracks.V3 = { name: "Video 3", items: [{ src: "card_alpha", in: 0, len: 20, rec: 0, zoom: 1 }] };
+    const spans = overlaySpans(t, { ver_a: fixture, ver_b: blue, card_alpha: "/tmp/c1.webm" });
+    expect(spans).toEqual([
+      { rec: 0, len: 5, overs: [t.tracks.V3.items[0]] },
+      { rec: 5, len: 10, base: t.tracks.V2.items[0], overs: [t.tracks.V3.items[0]] },
+      { rec: 15, len: 5, overs: [t.tracks.V3.items[0]] },
+    ]);
+    expect(alphaDecoderArgs(t.sources.card_alpha, "/tmp/c1.webm")).toEqual(["-c:v", "libvpx-vp9"]);
+    expect(alphaDecoderArgs(t.sources.card_alpha, "/tmp/C1.WEBM")).toEqual(["-c:v", "libvpx-vp9"]);
+    expect(alphaDecoderArgs(t.sources.card_alpha, "/tmp/c1.mp4")).toEqual([]);
+    expect(alphaDecoderArgs(t.sources.ver_b, "/tmp/c1.webm")).toEqual([]);
+    expect(alphaDecoderArgs(undefined, "/tmp/c1.webm")).toEqual([]);
+  });
+
+  it("composites a full-frame transparent WebM (libvpx-vp9 yuva420p) on V3 over a blue V1 clip preserving alpha", async () => {
+    const alphaWebm = path.join(dir, "alpha-overlay.webm");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=black@0:s=360x640:r=30:d=1,format=rgba,drawbox=x=130:y=270:w=100:h=100:color=red@1:t=fill:replace=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", alphaWebm,
+    ]);
+    const t: Timeline = {
+      name: "Alpha v1",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        ov_red: { versionId: "ov_red", name: "Red Box", fps: 30, tc: 0, dur: 30, w: 360, h: 640, file: "cards/v1/ov.webm", alpha: true },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "ver_b", in: 0, len: 30, rec: 0 }];
+    t.tracks.V3 = { name: "Video 3", items: [{ src: "ov_red", in: 0, len: 30, rec: 0, zoom: 1 }] };
+    const out = path.join(dir, "alpha-composite.mp4");
+    await renderPreview(t, { ver_b: blue, ov_red: alphaWebm }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
+    const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", "select=eq(n\\,15)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    const px = (x: number, y: number) => {
+      const i = (y * 360 + x) * 3;
+      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
+    };
+    // Corner pixel must be blue from V1 underneath (never black from dropped alpha)
+    const [cr, cg, cb] = px(20, 20);
+    expect(cb).toBeGreaterThan(180);
+    expect(cr).toBeLessThan(40);
+    expect(cg).toBeLessThan(40);
+    // Center pixel must be red from the transparent WebM overlay
+    const [mr, mg, mb] = px(180, 320);
+    expect(mr).toBeGreaterThan(180);
+    expect(mg).toBeLessThan(40);
+    expect(mb).toBeLessThan(40);
+  }, 60_000);
+
+  it("seeks mid-clip into a transparent WebM overlay (overOff > 0) spanning a V1 cut and composites V3 alpha over an opaque V2 cutaway", async () => {
+    const cyan = path.join(dir, "alpha-cyan.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=0x00ffff:s=360x640:r=30:d=2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", cyan,
+    ]);
+    // 2s transparent WebM: red center box for t < 1s, bright green center box for t >= 1s
+    const animWebm = path.join(dir, "alpha-anim.webm");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i",
+      "color=c=black@0:s=360x640:r=30:d=2,format=rgba,drawbox=x=130:y=270:w=100:h=100:color=0xff0000@1:t=fill:replace=1:enable='lt(t,1)',drawbox=x=130:y=270:w=100:h=100:color=0x00ff00@1:t=fill:replace=1:enable='gte(t,1)',format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", animWebm,
+    ]);
+    const rgbAt = (file: string, n: number, x: number, y: number) => {
+      const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      const i = (y * 360 + x) * 3;
+      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
+    };
+
+    // (a) Mid-clip WebM alpha seek (overOff > 0) spanning a V1 cut (blue 0..29 -> cyan 30..59)
+    const tSeek: Timeline = {
+      name: "Alpha seek",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        ver_c: { versionId: "ver_c", name: "Cyan", fps: 30, tc: 0, dur: 60, w: 360, h: 640 },
+        ov_anim: { versionId: "ov_anim", name: "Anim", fps: 30, tc: 0, dur: 60, w: 360, h: 640, file: "cards/v1/anim.webm", alpha: true },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    tSeek.tracks.V1.items = [
+      { src: "ver_b", in: 0, len: 30, rec: 0 },
+      { src: "ver_c", in: 0, len: 30, rec: 30 },
+    ];
+    tSeek.tracks.V3 = { name: "Video 3", items: [{ src: "ov_anim", in: 0, len: 60, rec: 0, zoom: 1 }] };
+    const outSeek = path.join(dir, "alpha-seek.mp4");
+    await renderPreview(tSeek, { ver_b: blue, ver_c: cyan, ov_anim: animWebm }, outSeek);
+    expect(Number(ffprobe(outSeek, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
+    // Frame 15 (shot 1): blue corner, red center
+    const [c1r, c1g, c1b] = rgbAt(outSeek, 15, 20, 20);
+    expect(c1b).toBeGreaterThan(180);
+    expect(c1r).toBeLessThan(40);
+    expect(c1g).toBeLessThan(40);
+    const [m1r, m1g, m1b] = rgbAt(outSeek, 15, 180, 320);
+    expect(m1r).toBeGreaterThan(180);
+    expect(m1g).toBeLessThan(40);
+    expect(m1b).toBeLessThan(40);
+    // Frame 45 (shot 2, overOff = 1.0s): cyan corner, green center (proves mid-clip alpha seek!)
+    const [c2r, c2g, c2b] = rgbAt(outSeek, 45, 20, 20);
+    expect(c2r).toBeLessThan(40);
+    expect(c2g).toBeGreaterThan(180);
+    expect(c2b).toBeGreaterThan(180);
+    const [m2r, m2g, m2b] = rgbAt(outSeek, 45, 180, 320);
+    expect(m2g).toBeGreaterThan(180);
+    expect(m2r).toBeLessThan(40);
+    expect(m2b).toBeLessThan(40);
+
+    // (b) Stacked opaque V2 cutaway (cyan at 10..19) + transparent V3 WebM overlay (red box 0..29) over V1 (blue)
+    const tStack: Timeline = {
+      ...tSeek,
+      name: "Alpha stack",
+      tracks: emptyTracks(),
+    };
+    tStack.tracks.V1.items = [{ src: "ver_b", in: 0, len: 30, rec: 0 }];
+    tStack.tracks.V2.items = [{ src: "ver_c", in: 0, len: 10, rec: 10 }];
+    tStack.tracks.V3 = { name: "Video 3", items: [{ src: "ov_anim", in: 0, len: 30, rec: 0, zoom: 1 }] };
+    const outStack = path.join(dir, "alpha-stack.mp4");
+    await renderPreview(tStack, { ver_b: blue, ver_c: cyan, ov_anim: animWebm }, outStack);
+    // Frame 5: V1 blue corner + V3 red center
+    const [s5r, s5g, s5b] = rgbAt(outStack, 5, 20, 20);
+    expect(s5b).toBeGreaterThan(180);
+    expect(s5r).toBeLessThan(40);
+    expect(s5g).toBeLessThan(40);
+    // Frame 15: V2 opaque cyan corner + V3 transparent red center composited on top
+    const [s15cr, s15cg, s15cb] = rgbAt(outStack, 15, 20, 20);
+    expect(s15cr).toBeLessThan(40);
+    expect(s15cg).toBeGreaterThan(180);
+    expect(s15cb).toBeGreaterThan(180);
+    const [s15mr, s15mg, s15mb] = rgbAt(outStack, 15, 180, 320);
+    expect(s15mr).toBeGreaterThan(180);
+    expect(s15mg).toBeLessThan(40);
+    expect(s15mb).toBeLessThan(40);
+  }, 90_000);
+
+  it("premultiplies an alpha: true WebM placed directly on V1 onto black instead of dropping the alpha plane", async () => {
+    // Fully transparent red background (alpha=0), opaque red top box (alpha=1), semi-transparent red center box (alpha=0.5)
+    const semiWebm = path.join(dir, "alpha-v1-semi.webm");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i",
+      "color=c=0xff0000@0:s=360x640:r=30:d=1,format=rgba,drawbox=x=100:y=40:w=160:h=80:color=0xff0000@1:t=fill:replace=1,drawbox=x=100:y=240:w=160:h=160:color=0xff0000@0.5:t=fill:replace=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiWebm,
+    ]);
+    const t: Timeline = {
+      name: "Alpha V1",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ov_v1: { versionId: "ov_v1", name: "Alpha V1", fps: 30, tc: 0, dur: 30, w: 360, h: 640, file: "cards/v1/v1.webm", alpha: true },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "ov_v1", in: 0, len: 15, rec: 0 }];
+    expect(shotFilter(t, t.tracks.V1.items[0]!)).toContain("format=rgba,premultiply=inplace=1,format=yuv420p");
+
+    const out = path.join(dir, "alpha-v1.mp4");
+    await renderPreview(t, { ov_v1: semiWebm }, out);
+    const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", "select=eq(n\\,7)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    const px = (x: number, y: number) => {
+      const i = (y * 360 + x) * 3;
+      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
+    };
+    // Fully transparent red (alpha=0) blends onto black -> pure black (not bright red!)
+    const [tr, tg, tb] = px(20, 20);
+    expect(tr).toBeLessThan(20);
+    expect(tg).toBeLessThan(20);
+    expect(tb).toBeLessThan(20);
+    // Opaque red (alpha=1) stays bright red
+    const [or, og, ob] = px(180, 80);
+    expect(or).toBeGreaterThan(190);
+    expect(og).toBeLessThan(40);
+    expect(ob).toBeLessThan(40);
+    // Semi-transparent red (alpha=0.5) blends onto black -> ~half red (not full 255 red!)
+    const [sr, sg, sb] = px(180, 320);
+    expect(sr).toBeGreaterThan(85);
+    expect(sr).toBeLessThan(165);
+    expect(sg).toBeLessThan(35);
+    expect(sb).toBeLessThan(35);
+  }, 60_000);
 });
 
 describe("saidWords", () => {

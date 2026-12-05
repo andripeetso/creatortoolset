@@ -1,6 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
 import { Hono } from "hono";
-import { hasLocalSources } from "../../../contracts/editor";
+import { hasLocalSources, isVideoOverlayTrack, trackIdsOf, type VideoOverlayTrackId } from "../../../contracts/editor";
 import type { AuthVars } from "../../auth";
 import { libraryDb } from "../../library/db";
 import { enqueueJob } from "../../library/jobs";
@@ -10,13 +13,34 @@ import { previewSize } from "../preview";
 import { markPasses, passesDone } from "../passes";
 import { animationOf, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, seesEdit, viewOf } from "../store";
 import { anchorOf, cardWindow, cutEndOf, placeAt } from "./place";
-import { CARD_TEXT_MAX, cardFile, clearCards, MAX_CARD_SECONDS, MAX_CARDS, notesKeyOf, readCards, saveCards, type PlannedCard } from "./state";
+import { parseScript } from "./prompts";
+import {
+  CARD_ID_RE,
+  CARD_NOTE_MAX,
+  CARD_TEXT_MAX,
+  cardClipFile,
+  cardExtOf,
+  cardFile,
+  cardScriptFile,
+  cardTrackOf,
+  clearCards,
+  MAX_CARD_SECONDS,
+  MAX_CARDS,
+  notesKeyOf,
+  readCards,
+  saveCards,
+  scriptFile,
+  sheetFile,
+  STILLS,
+  type CardMode,
+  type PlannedCard,
+} from "./state";
 import { MAX_FPS, withdraw } from "./step";
 
 /**
  * What the edit page does with a version's cards (contracts/editor.ts), inside /api/editor, for everyone who sees the
- * edit (store.ts editRole): a card's still, the 👍 that puts it in the workspace's animation style's Made & liked, and
- * Make cards again.
+ * edit (store.ts editRole): a card's still and clip, the 👍 that puts it in the workspace's animation style's Made & liked,
+ * surgical/new card requests, and Make cards again.
  */
 
 export const cardsApp = new Hono<{ Variables: AuthVars }>();
@@ -55,6 +79,78 @@ cardsApp.get("/:id/cards/:variant/:card/still", async (c) => {
   return new Response(bytes, { headers: { "Content-Type": "image/png", "Cache-Control": "no-store" } });
 });
 
+/** Authenticated Range-aware card clip serving (MP4 for cutaway, WebM VP9+alpha for overlay). */
+cardsApp.get("/:id/cards/:variant/:card/clip", async (c) => {
+  const { id, variant, card } = c.req.param();
+  const r = await load(c.get("user").username, id, variant);
+  const cardMeta = r?.st.drawn.includes(card) ? r.st.cards?.find((x) => x.id === card) : undefined;
+  const file = cardMeta ? cardClipFile(id, variant, cardMeta) : null;
+  const info = file ? await stat(file).catch(() => null) : null;
+  if (!file || !info?.isFile()) return c.json(notFound, 404);
+  const size = info.size;
+  const contentType = cardExtOf(cardMeta) === "webm" ? "video/webm" : "video/mp4";
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store",
+  };
+  const range = c.req.header("range");
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (!m[1] && !m[2]) || size === 0) {
+      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+    }
+    let start: number;
+    let end: number;
+    if (!m[1]) {
+      const suffix = parseInt(m[2]!, 10);
+      if (!(suffix > 0)) return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+      start = Math.max(0, size - suffix);
+      end = size - 1;
+    } else {
+      start = parseInt(m[1], 10);
+      end = m[2] ? Math.min(parseInt(m[2], 10), size - 1) : size - 1;
+    }
+    if (start >= size || start > end) {
+      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+    }
+    const stream = Readable.toWeb(createReadStream(file, { start, end })) as unknown as ReadableStream;
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        "Content-Range": `bytes ${start}-${end}/${size}`,
+        "Content-Length": String(end - start + 1),
+      },
+    });
+  }
+  const body = size === 0 ? new Uint8Array(0) : (Readable.toWeb(createReadStream(file)) as unknown as ReadableStream);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      "Content-Length": String(size),
+    },
+  });
+});
+
+/** Authenticated readback of a card's JS script (per-card scripts/<id>.js when customScript is true, else shared script.txt). */
+cardsApp.get("/:id/cards/:variant/:card/script", async (c) => {
+  const { id, variant, card } = c.req.param();
+  const r = await load(c.get("user").username, id, variant);
+  const cardMeta = r && CARD_ID_RE.test(card) ? r.st.cards?.find((x) => x.id === card) : undefined;
+  if (!cardMeta) return c.json(notFound, 404);
+  if (cardMeta.customScript === true) {
+    const perCardPath = cardScriptFile(id, variant, card);
+    const text = perCardPath ? await readFile(perCardPath, "utf8").catch(() => null) : null;
+    if (text && text.trim()) return c.json({ id: card, scope: "card" as const, script: text });
+    return c.json(notFound, 404);
+  }
+  const shared = await readFile(scriptFile(id, variant), "utf8").catch(() => null);
+  if (shared && shared.trim()) return c.json({ id: card, scope: "shared" as const, script: shared });
+  return c.json(notFound, 404);
+});
+
 /** 👍: the card's middle still, as the Mac drew it, goes into the style's Made & liked. This is the only way an animation style's picture becomes `made`. */
 cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
   const { id, variant, card } = c.req.param();
@@ -77,10 +173,11 @@ cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
 });
 
 /**
- * Asks for cards at seconds on the version's cut, with their words: `{ cards: [{ text, from, to }], replace?, render? }`. No plan
- * call: the cards step makes the script, a Mac draws the new cards, the AI looks, and code lays them (place.ts). The
- * cards drawn before stay, clips and all, unless `replace`. 400 for a card that is not right, 409 while the version is
- * being made, and a note on the view for a card the cut has no room for.
+ * Asks for cards at seconds on the version's cut, with their words and optional surgical id, overlay mode, track,
+ * creative direction note, or direct sandbox script:
+ * `{ cards: [{ id?, text?, from, to, mode?, track?, note?, script? }], replace?, render? }`.
+ * No plan call: the cards step draws the new/updated cards (bypassing server AI when every card supplies `script`)
+ * and code lays them on V2..V9 (place.ts). Untouched drawn/staged cards stay unless `replace`.
  */
 cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
   const { id, variant } = c.req.param();
@@ -98,24 +195,79 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     if (!e || e.trashedAt) return c.json(notFound, 404);
     const draft = readDraft(id, variant);
     if (!draft) return c.json(notFound, 404);
-    const style = animationOf(e);
-    if (!style) return bad("This edit has no animation style: set one first (editor_update, animation_style)");
-    const anim = findAnimation(ownerOf(e), style);
-    if (!anim) return bad("The animation style for this edit was deleted or not found");
-    if (anim.from) return bad("A style from Community makes no cards: choose one of your own animation styles");
     const tl = draft.timeline;
     if (hasLocalSources(tl)) return bad("Process and ingest local clips to Media Library before making cards", "conflict");
     if (tl.plan) return bad("This version's texts come from its plan: its cards are made from the plan", "conflict");
 
     if (!Array.isArray(raw.cards) || !raw.cards.length || raw.cards.length > MAX_CARDS) return bad(`Send from 1 to ${MAX_CARDS} cards`);
+
+    const prev = raw.replace === true ? null : readCards(id, variant);
+    const prevById = new Map((prev?.cards ?? []).map((x) => [x.id, x]));
+    const hasInheritedScript = (k: Record<string, unknown> | null) => {
+      if (!k || k.script !== undefined || typeof k.id !== "string") return false;
+      const p = prevById.get(k.id);
+      if (!p?.customScript) return false;
+      const prevMode = p.mode ?? "cutaway";
+      const nextMode = k.mode === undefined ? prevMode : k.mode;
+      if (nextMode !== prevMode) return false;
+      const sf = cardScriptFile(id, variant, k.id);
+      return !!(sf && existsSync(sf));
+    };
+    const allHaveScript = (raw.cards as unknown[]).every((x) => {
+      const k = (x && typeof x === "object" ? x : null) as Record<string, unknown> | null;
+      return (typeof k?.script === "string" && k.script.trim().length > 0) || hasInheritedScript(k);
+    });
+    const editAnim = animationOf(e);
+    const anim = editAnim ? findAnimation(ownerOf(e), editAnim) : null;
+    let style: string;
+    if (allHaveScript) {
+      style = editAnim && anim && !anim.from ? editAnim : "custom";
+    } else {
+      if (!editAnim) return bad("This edit has no animation style: set one first (editor_update, animation_style)");
+      if (!anim) return bad("The animation style for this edit was deleted or not found");
+      if (anim.from) return bad("A style from Community makes no cards: choose one of your own animation styles");
+      style = editAnim;
+    }
+
+    const styleChanged = !!prev && prev.style !== style;
+    const baseCards = !prev
+      ? []
+      : styleChanged
+        ? (prev.cards ?? []).filter((x) => x.customScript === true)
+        : (prev.cards ?? []);
+    const existingById = new Map(baseCards.map((x) => [x.id, x]));
+
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
     const cutEnd = cutEndOf(tl);
     const dur = cutEnd / tl.fps;
     const shortest = rulesAt(tl.fps).min / tl.fps;
-    const asked: { text: string; from: number; to: number }[] = [];
+    const seenIds = new Set<string>();
+    const asked: {
+      id?: string;
+      text: string;
+      from: number;
+      to: number;
+      mode: CardMode;
+      track: VideoOverlayTrackId;
+      note?: string;
+      script?: string;
+      keepCustomScript?: boolean;
+    }[] = [];
+
     for (const x of raw.cards as unknown[]) {
       const k = (x ?? {}) as Record<string, unknown>;
-      const text = typeof k.text === "string" ? k.text.trim() : "";
+      let cardId: string | undefined;
+      if (k.id !== undefined) {
+        if (raw.replace === true) return bad("Cannot pass card id with replace: true");
+        if (typeof k.id !== "string" || !CARD_ID_RE.test(k.id)) return bad(`Invalid card id “${String(k.id)}”`);
+        if (seenIds.has(k.id)) return bad(`Duplicate card id “${k.id}” in request`);
+        if (!existingById.has(k.id)) return bad(`Card “${k.id}” was not found on ${variant}`);
+        seenIds.add(k.id);
+        cardId = k.id;
+      }
+      const prevCard = cardId ? existingById.get(cardId) : undefined;
+
+      const text = k.text === undefined && prevCard ? prevCard.text : typeof k.text === "string" ? k.text.trim() : "";
       const from = num(k.from);
       const rawTo = num(k.to);
       if (!text || text.length > CARD_TEXT_MAX) return bad(`A card has 1 to ${CARD_TEXT_MAX} characters`);
@@ -124,7 +276,61 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       if (!(to > from)) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
       if (to - from > MAX_CARD_SECONDS) return bad(`A card shows ${MAX_CARD_SECONDS} seconds at most`);
       if (to - from < shortest) return bad(`A card shows ${shortest.toFixed(2)} seconds at least`);
-      asked.push({ text, from, to });
+
+      let mode: CardMode;
+      if (k.mode === undefined) {
+        mode = prevCard?.mode ?? "cutaway";
+      } else if (k.mode === "cutaway" || k.mode === "overlay") {
+        mode = k.mode;
+      } else {
+        return bad(`Invalid card mode “${String(k.mode)}”: use "cutaway" or "overlay"`);
+      }
+
+      let track: VideoOverlayTrackId;
+      if (k.track === undefined) {
+        track = prevCard && mode === (prevCard.mode ?? "cutaway") ? cardTrackOf(prevCard) : mode === "overlay" ? "V3" : "V2";
+      } else if (typeof k.track === "string" && isVideoOverlayTrack(k.track)) {
+        track = k.track;
+      } else {
+        return bad(`Invalid card track “${String(k.track)}”: use V2 through V9`);
+      }
+
+      let note: string | undefined;
+      if (k.note === undefined) {
+        note = prevCard?.note;
+      } else if (typeof k.note !== "string") {
+        return bad("Card note must be text");
+      } else {
+        const trimmed = k.note.trim();
+        if (trimmed.length > CARD_NOTE_MAX) return bad(`A card's note is at most ${CARD_NOTE_MAX} characters`);
+        note = trimmed || undefined;
+      }
+
+      let script: string | undefined;
+      let keepCustomScript = false;
+      if (k.script !== undefined) {
+        if (typeof k.script !== "string") return bad("Card script must be text");
+        try {
+          script = parseScript(k.script);
+        } catch (err) {
+          return bad(err instanceof Error ? err.message : "Invalid card script");
+        }
+      } else if (cardId && prevCard?.customScript && mode === (prevCard.mode ?? "cutaway")) {
+        const sf = cardScriptFile(id, variant, cardId);
+        if (sf && existsSync(sf)) keepCustomScript = true;
+      }
+
+      asked.push({
+        ...(cardId ? { id: cardId } : {}),
+        text,
+        from,
+        to,
+        mode,
+        track,
+        ...(note ? { note } : {}),
+        ...(script ? { script } : {}),
+        ...(keepCustomScript ? { keepCustomScript: true } : {}),
+      });
     }
 
     const rangeOf = (from: number, to: number): [number, number] => [Math.round(from * tl.fps), Math.round(to * tl.fps)];
@@ -134,18 +340,18 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       const ri = rangeOf(ai.from, ai.to);
       for (let j = i + 1; j < asked.length; j++) {
         const aj = asked[j]!;
+        if (ai.track !== aj.track) continue;
         if (overlaps(ri, rangeOf(aj.from, aj.to))) {
-          return bad(`The cards “${ai.text}” (${ai.from}–${ai.to} s) and “${aj.text}” (${aj.from}–${aj.to} s) overlap`);
+          return bad(`The cards “${ai.text}” (${ai.from}–${ai.to} s) and “${aj.text}” (${aj.from}–${aj.to} s) overlap on ${ai.track}`);
         }
       }
     }
 
     if (busy(id, variant)) return bad("This version is still being made", "conflict");
-    // what is drawn or already staged as an explicit `at` card stays, in the same style, unless `replace`; new cards take free ids
-    const prev = raw.replace === true ? null : readCards(id, variant);
-    const same = prev?.style === style ? prev : null;
-    const keep = (same?.cards ?? []).filter((x) => same!.drawn.includes(x.id) || !!x.at);
-    const keepDrawn = (same?.drawn ?? []).filter((cid) => keep.some((x) => x.id === cid));
+    // Untouched drawn or staged `at` cards stay unless `replace`; surgically updated IDs are excluded from keep so only they redraw
+    const updatingIds = new Set(asked.map((a) => a.id).filter((x): x is string => !!x));
+    const keep = baseCards.filter((x) => !updatingIds.has(x.id) && (prev!.drawn.includes(x.id) || !!x.at));
+    const keepDrawn = (prev?.drawn ?? []).filter((cid) => keep.some((x) => x.id === cid));
     if (keep.length + asked.length > MAX_CARDS) {
       const stagedCount = keep.length - keepDrawn.length;
       const why = stagedCount && keepDrawn.length ? `${keepDrawn.length} drawn and ${stagedCount} staged already` : stagedCount ? `${stagedCount} staged already` : `${keep.length} drawn already`;
@@ -154,14 +360,19 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
 
     if (keep.length) {
       const planLines = readStep(id, "plan")?.plans.find((p) => p.name === variant)?.lines ?? [];
+      const overlayTracks = trackIdsOf(tl.tracks, "V", true) as VideoOverlayTrackId[];
       for (const kept of keep) {
         let kr: [number, number] | null = null;
         if (kept.at) {
           const eff = placeAt(tl, kept.at, kept.anchor);
           kr = rangeOf(eff.from, eff.to);
         } else {
-          const v2 = tl.tracks.V2.items.find((it) => it.src === `card-${kept.id}`);
-          if (v2) kr = [v2.rec, v2.rec + v2.len];
+          let foundItem: { rec: number; len: number } | undefined;
+          for (const tid of overlayTracks) {
+            foundItem = tl.tracks[tid]?.items.find((it) => it.src === `card-${kept.id}`);
+            if (foundItem) break;
+          }
+          if (foundItem) kr = [foundItem.rec, foundItem.rec + foundItem.len];
           else {
             const line = planLines.find((l) => l.take.first === kept.first && l.take.last === kept.last)?.line;
             const w = line ? cardWindow(tl, line, kept.whole) : null;
@@ -169,17 +380,77 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
           }
         }
         if (!kr) continue;
+        const keptTrack = cardTrackOf(kept);
         for (const a of asked) {
+          if (a.track !== keptTrack) continue;
           if (overlaps(rangeOf(a.from, a.to), kr)) {
-            return bad(`The card “${a.text}” (${a.from}–${a.to} s) overlaps kept card “${kept.text}” (${(kr[0] / tl.fps).toFixed(2)}–${(kr[1] / tl.fps).toFixed(2)} s)`);
+            return bad(`The card “${a.text}” (${a.from}–${a.to} s) overlaps kept card “${kept.text}” (${(kr[0] / tl.fps).toFixed(2)}–${(kr[1] / tl.fps).toFixed(2)} s) on ${a.track}`);
           }
         }
       }
     }
 
-    if (!same) await clearCards(id, variant);
-    const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((x) => !keep.some((y) => y.id === x));
-    const fresh: PlannedCard[] = asked.map((x, k) => ({ id: free[k]!, text: x.text, seconds: Math.round((x.to - x.from) * 1000) / 1000, at: { from: x.from, to: x.to }, anchor: anchorOf(tl, x.from) }));
+    for (const a of asked) {
+      if (a.track === "V2" && a.mode !== "overlay") continue;
+      const ar = rangeOf(a.from, a.to);
+      const conflict = (tl.tracks[a.track]?.items ?? []).find(
+        (it) => !tl.sources[it.src]?.file && !it.src.startsWith("card-") && overlaps(ar, [it.rec, it.rec + it.len]),
+      );
+      if (conflict) {
+        const label = tl.sources[conflict.src]?.name || conflict.src;
+        return bad(
+          `The card “${a.text}” (${a.from}–${a.to} s) overlaps existing item “${label}” (${(conflict.rec / tl.fps).toFixed(2)}–${((conflict.rec + conflict.len) / tl.fps).toFixed(2)} s) on ${a.track}: pick a free track (V3–V9)`,
+        );
+      }
+    }
+
+    if (!prev || (styleChanged && !baseCards.length)) {
+      await clearCards(id, variant);
+    } else if (styleChanged) {
+      for (const old of prev.cards ?? []) {
+        if (existingById.has(old.id)) continue;
+        await rm(cardFile(id, variant, old.id, undefined, false, "mp4")!, { force: true });
+        await rm(cardFile(id, variant, old.id, undefined, false, "webm")!, { force: true });
+        for (const s of STILLS) await rm(cardFile(id, variant, old.id, s)!, { force: true });
+        const sf = cardScriptFile(id, variant, old.id);
+        if (sf) await rm(sf, { force: true });
+      }
+      await rm(scriptFile(id, variant), { force: true });
+      await rm(sheetFile(id, variant), { force: true });
+    }
+    const reserved = new Set([...keep.map((y) => y.id), ...updatingIds]);
+    const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((x) => !reserved.has(x));
+    let freeIdx = 0;
+    const fresh: PlannedCard[] = asked.map((x) => {
+      const prevCard = x.id ? existingById.get(x.id) : undefined;
+      const cid = x.id ?? free[freeIdx++]!;
+      return {
+        id: cid,
+        text: x.text,
+        seconds: Math.round((x.to - x.from) * 1000) / 1000,
+        at: { from: x.from, to: x.to },
+        anchor: anchorOf(tl, x.from),
+        ...(x.mode === "overlay" ? { mode: "overlay" as const } : {}),
+        ...(x.track !== "V2" || x.mode === "overlay" ? { track: x.track } : {}),
+        ...(x.note ? { note: x.note } : {}),
+        ...(x.script || x.keepCustomScript ? { customScript: true as const } : {}),
+        ...(prevCard?.rev ? { rev: prevCard.rev } : {}),
+      };
+    });
+
+    // Persist per-card scripts as inert text (or remove stale script when updating without one)
+    for (let k = 0; k < fresh.length; k++) {
+      const sf = cardScriptFile(id, variant, fresh[k]!.id);
+      if (!sf) continue;
+      const script = asked[k]!.script;
+      if (script) {
+        await mkdir(path.dirname(sf), { recursive: true });
+        await writeFile(sf, script);
+      } else if (!asked[k]!.keepCustomScript) {
+        await rm(sf, { force: true });
+      }
+    }
+
     const { w, h } = previewSize(tl);
     withdraw(db, vid);
     await saveCards(id, variant, {
@@ -189,12 +460,12 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       cards: [...keep, ...fresh],
       kept: keepDrawn,
       drawn: keepDrawn,
-      ...(same?.placed
-        ? { placed: same.placed.filter((cid) => keepDrawn.includes(cid)) }
-        : same?.done
+      ...(prev?.placed
+        ? { placed: prev.placed.filter((cid) => keepDrawn.includes(cid)) }
+        : prev?.done
           ? { placed: keepDrawn }
           : {}),
-      liked: (same?.liked ?? []).filter((cid) => keepDrawn.includes(cid)),
+      liked: (prev?.liked ?? []).filter((cid) => keepDrawn.includes(cid)),
       notes: e.feedback?.length ?? 0,
       notesKey: notesKeyOf(e.feedback),
       width: w,
@@ -203,7 +474,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       go: true,
     });
     if (render) enqueueJob(db, e.workspaceId, vid, "cards", user, true, "edit_jobs");
-    return c.json({ ...viewOf(e), ...(render ? {} : { staged: true }) });
+    return c.json({ ...viewOf(e), ids: fresh.map((x) => x.id), ...(render ? { queued: true } : { staged: true }) });
   });
 });
 

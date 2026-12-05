@@ -407,12 +407,18 @@ final class RelayRunner {
         return drawing || now < quietUntil ? nil : takes
     }
 
+    /// Injectable check for bundled ffmpeg (tests); defaults to `HelperCheckJob.ffmpeg != nil`.
+    var ffmpegAvailable: () -> Bool = { HelperCheckJob.ffmpeg != nil }
+
     /// The kinds this Mac takes, under `lock`: a cut-out and a split on any Mac, cards on one that can shut a card's
     /// script in, a transcript with a speech model when it has the link to them.
-    /// Shot descriptions of this Mac's own files need the app's ffmpeg (a build with its server).
+    /// Transparent WebM VP9+alpha cards and shot descriptions need the app's ffmpeg (a build with its server).
     private var takes: [String] {
-        (cannotDraw ? [] : [cardsKind]) + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderImportKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind] + (speech == nil ? [] : [transcribeKind])
-            + (HelperCheckJob.ffmpeg == nil ? [] : [libraryLookKind])
+        let hasFFmpeg = ffmpegAvailable()
+        return (cannotDraw ? [] : [cardsKind] + (hasFFmpeg ? [cardsAlphaKind] : []))
+            + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderImportKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind]
+            + (speech == nil ? [] : [transcribeKind])
+            + (hasFFmpeg ? [libraryLookKind] : [])
     }
 
     private func takeAnnounce() -> Bool {

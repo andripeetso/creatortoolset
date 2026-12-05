@@ -12,7 +12,7 @@ mkdirSync(scratch, { recursive: true });
 process.env.DATA_DIR = mkdtempSync(path.join(scratch, "editor-look-"));
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 
-const { LOOK_MAX, lookAt, lookNotes, lookTimes, sheetsOf, spreadTimes, tileLabel, visibleAt } = await import("./look");
+const { extractOverlayPng, LOOK_MAX, lookAt, lookNotes, lookTimes, sheetsOf, spreadTimes, tileLabel, visibleAt } = await import("./look");
 const { editDir, saveDraft, saveEdit } = await import("./store");
 const { writeServerWork } = await import("../work/server-work");
 const { isStillFile } = await import("../work/tasks/review");
@@ -135,6 +135,27 @@ describe("visibleAt", () => {
     tl.tracks.V2.items = [];
     expect(visibleAt(tl, 2)?.inS).toBe(0);
   });
+
+  it("walks past alpha overlays to the opaque clip underneath and records active overlays, or returns the overlay over a gap", () => {
+    const tl = timeline();
+    tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 100, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
+    tl.tracks.V3 = { name: "Video 3", items: [item("ov", 20, 40, 0), item("ov", 160, 25, 0)] };
+    // At frame 25 (1.0 s): V3 alpha sits over V1 speaker (V2 starts at 40)
+    const overV1 = visibleAt(tl, 1);
+    expect(overV1?.key).toBe("V1:0");
+    expect(overV1?.src).toBe("clip");
+    expect(overV1?.overlays).toEqual(["V3:20"]);
+    // At frame 45 (1.8 s): V3 alpha sits over V2 opaque cutaway
+    const overV2 = visibleAt(tl, 45 / 25);
+    expect(overV2?.key).toBe("V2:40");
+    expect(overV2?.src).toBe("broll");
+    expect(overV2?.overlays).toEqual(["V3:20"]);
+    // At frame 165 (6.6 s): V3 alpha sits over a gap (V1 ends at 150) -> returns overlay itself
+    const overGap = visibleAt(tl, 165 / 25);
+    expect(overGap?.key).toBe("V3:160");
+    expect(overGap?.src).toBe("ov");
+    expect(overGap?.overlays).toBeUndefined();
+  });
 });
 
 describe("lookTimes and spreadTimes", () => {
@@ -170,6 +191,20 @@ describe("lookTimes and spreadTimes", () => {
   it("leaves a short list as it is", () => {
     expect(spreadTimes([1, 2, 3], 24)).toEqual([1, 2, 3]);
   });
+
+  it("does not merge underlying V1 cuts beneath a spanning transparent overlay", () => {
+    const tl = timeline();
+    tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 225, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
+    tl.tracks.V1.items = [item("clip", 0, 75, 0), item("clip", 75, 75, 100), item("card", 150, 75, 0)];
+    tl.tracks.V2.items = [];
+    tl.tracks.V3 = { name: "Video 3", items: [item("ov", 0, 225, 0)] };
+    const times = lookTimes(tl);
+    // 3 underlying V1 shots (0..3 s, 3..6 s, 6..9 s) -> 2 frames each = 6 frames
+    expect(times).toHaveLength(6);
+    const keys = times.map((t) => visibleAt(tl, t)?.key);
+    expect(keys).toEqual(["V1:0", "V1:0", "V1:75", "V1:75", "V1:150", "V1:150"]);
+    expect(times.every((t) => visibleAt(tl, t)?.overlays?.[0] === "V3:0")).toBe(true);
+  });
 });
 
 describe("tileLabel", () => {
@@ -179,6 +214,13 @@ describe("tileLabel", () => {
     expect(tileLabel(tl, 1.8, visibleAt(tl, 1.8))).toBe("1.80 s · V2:40 · Harbour at 0:04");
     expect(tileLabel(tl, 1.8, visibleAt(tl, 1.8))).not.toContain("card");
     expect(tileLabel(tl, 100 / 25, visibleAt(tl, 100 / 25))).toBe("4.00 s · V1:100 · Title card at 0:00 · card");
+  });
+
+  it("notes active alpha overlays in the tile label", () => {
+    const tl = timeline();
+    tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 100, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
+    tl.tracks.V3 = { name: "Video 3", items: [item("ov", 20, 40, 0)] };
+    expect(tileLabel(tl, 1, visibleAt(tl, 1))).toBe("1.00 s · V1:0 · Interview at 0:21 + overlay V3:20");
   });
 
   it("says a gap where nothing plays", () => {
@@ -194,7 +236,7 @@ describe("lookNotes", () => {
     expect(lookNotes(tl, [item("clip", 0, 100, 0, { zoom: 1, pan: 0, tilt: 0 })], { bundle: BUILT_IN_BUNDLE })).toEqual([]);
   });
 
-  it("discloses active transforms, colour grades, and plan overlays", () => {
+  it("discloses active transforms, colour grades, plan overlays, and transparent overlays", () => {
     const tl = timeline();
     expect(lookNotes(tl, [item("clip", 0, 100, 0, { zoom: 1.25 })])).toEqual([
       "Raw source frames: active zoom/reframe/crop are not composited in quick look.",
@@ -205,6 +247,11 @@ describe("lookNotes", () => {
     const planned = { ...tl, plan: { kind: "recap", texts: [{ at: 0, dur: 2, text: "Hello" }] } };
     expect(lookNotes(planned, [item("clip", 0, 100, 0, { pan: 40 })])[0]).toContain("zoom/reframe/crop");
     expect(lookNotes(planned, [item("clip", 0, 100, 0, { pan: 40 })])[0]).toContain("plan text overlays");
+    tl.sources.ov = { name: "Callout", fps: 25, versionId: "ov", tc: 0, dur: 100, w: 1920, h: 1080, file: "cards/v1/ov.webm", alpha: true };
+    expect(lookNotes(tl, [item("clip", 0, 100, 0), item("ov", 20, 40, 0)])).toEqual([
+      "Raw source frames: active transparent overlays are not composited in quick look.",
+    ]);
+    expect(lookNotes(tl, [item("clip", 0, 100, 0), item("ov", 20, 40, 0)], undefined, { uncompositedOverlays: false })).toEqual([]);
   });
 });
 
@@ -223,6 +270,81 @@ describe("sheetsOf", () => {
     expect([first.width, first.height]).toEqual([1024, 1656]);
     const second = await loadImage(Buffer.from(sheets[1]!, "base64"));
     expect([second.width, second.height]).toEqual([1024, 276]);
+  });
+
+  it("composites RGBA PNG overlays onto each tile box while keeping transparent areas showing the base frame", async () => {
+    const base = createCanvas(320, 180);
+    const bg = base.getContext("2d");
+    bg.fillStyle = "#0044cc";
+    bg.fillRect(0, 0, 320, 180);
+    const jpg = await base.encode("jpeg", 95);
+
+    const ov = createCanvas(320, 180);
+    const og = ov.getContext("2d");
+    og.fillStyle = "#ff0000";
+    og.fillRect(100, 40, 120, 100);
+    const overlayPng = await ov.encode("png");
+
+    const sheets = await sheetsOf([{ label: "1.00 s · V1:0 + overlay V3:0", jpg, overlays: [overlayPng] }]);
+    expect(sheets).toHaveLength(1);
+    const img = await loadImage(Buffer.from(sheets[0]!, "base64"));
+    const probe = createCanvas(img.width, img.height);
+    const pg = probe.getContext("2d");
+    pg.drawImage(img, 0, 0);
+    const px = (x: number, y: number) => Array.from(pg.getImageData(x, y, 1, 1).data);
+    // Tile 0 sits at x=0..256, label y=0..20, image box y=20..276 (16:9 letterboxed to height 144 centered vertically: y=76..220)
+    const [cr, , cb] = px(12, 90); // top-left corner of image: base blue shows through transparent overlay
+    expect(cb!).toBeGreaterThan(150);
+    expect(cr!).toBeLessThan(60);
+    const [mr, , mb] = px(128, 148); // center of image: opaque red overlay composited on top
+    expect(mr!).toBeGreaterThan(180);
+    expect(mb!).toBeLessThan(60);
+  });
+
+  it("preserves aspect ratios of a 16:9 base and 9:16 overlay fitted inside a 9:16 timeline frame", async () => {
+    const base = createCanvas(320, 180);
+    const bg = base.getContext("2d");
+    bg.fillStyle = "#0044cc";
+    bg.fillRect(0, 0, 320, 180);
+    const jpg = await base.encode("jpeg", 95);
+
+    // 9:16 overlay: opaque red top & bottom bands, transparent middle band so the 16:9 blue base shows through
+    const ov = createCanvas(180, 320);
+    const og = ov.getContext("2d");
+    og.fillStyle = "#ff0000";
+    og.fillRect(0, 0, 180, 80);
+    og.fillRect(0, 240, 180, 80);
+    const overlayPng = await ov.encode("png");
+
+    const sheets = await sheetsOf(
+      [{ label: "0.50 s · V1:0 + overlay V3:0", jpg, overlays: [overlayPng] }],
+      { width: 1080, height: 1920 },
+    );
+    expect(sheets).toHaveLength(1);
+    const img = await loadImage(Buffer.from(sheets[0]!, "base64"));
+    const probe = createCanvas(img.width, img.height);
+    const pg = probe.getContext("2d");
+    pg.drawImage(img, 0, 0);
+    const px = (x: number, y: number) => Array.from(pg.getImageData(x, y, 1, 1).data);
+    // 9:16 frame fitted into 256×256 is 144×256 centered at x ∈ [56, 200], y ∈ [20, 276].
+    // Outside the 9:16 frame box (left/right pillarboxes) must stay black — overlay is NOT stretched horizontally
+    const [lr, lg, lb] = px(20, 40);
+    expect(lr!).toBeLessThan(20);
+    expect(lg!).toBeLessThan(20);
+    expect(lb!).toBeLessThan(20);
+    const [rr, rg, rb] = px(236, 250);
+    expect(rr!).toBeLessThan(20);
+    expect(rg!).toBeLessThan(20);
+    expect(rb!).toBeLessThan(20);
+    // Inside 9:16 frame box above the 16:9 letterboxed base: red 9:16 top band preserves full 9:16 height
+    const [tr, tg, tb] = px(128, 45);
+    expect(tr!).toBeGreaterThan(180);
+    expect(tg!).toBeLessThan(50);
+    expect(tb!).toBeLessThan(50);
+    // Center of tile (inside 16:9 base and transparent overlay middle): blue base shows through
+    const [cr, , cb] = px(128, 148);
+    expect(cb!).toBeGreaterThan(150);
+    expect(cr!).toBeLessThan(60);
   });
 });
 
@@ -406,5 +528,182 @@ describe("still image detection & lookAt integration", () => {
     });
     // Mac-local clip was NOT rejected with "on a computer and was not uploaded"
     expect(res.note ?? "").not.toContain("was not uploaded");
+  });
+
+  it.skipIf(!hasFfmpeg)("composites WebM VP9+alpha overlays onto base frames in lookAt and clears the transparent-overlay warning", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const editId = randomUUID();
+    const projectId = "ws-alpha-look-test";
+    writeServerWork({ on: true, projectIds: [projectId] });
+
+    const cardDir = path.join(editDir(editId), "cards", "v1");
+    mkdirSync(cardDir, { recursive: true });
+
+    // Create a 1s blue base MP4 and a 1s VP9+alpha WebM overlay with an opaque red center box on transparent background
+    const baseMp4 = path.join(cardDir, "base.mp4");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x0044cc:s=320x180:d=1:r=25", "-pix_fmt", "yuv420p", baseMp4]);
+
+    const ovPng = path.join(cardDir, "ov-src.png");
+    const ovCanvas = createCanvas(320, 180);
+    const og = ovCanvas.getContext("2d");
+    og.fillStyle = "#ff0000";
+    og.fillRect(100, 40, 120, 100);
+    writeFileSync(ovPng, await ovCanvas.encode("png"));
+
+    const ovWebm = path.join(cardDir, "ov.webm");
+    execFileSync("ffmpeg", [
+      "-v", "error", "-y",
+      "-loop", "1", "-i", ovPng,
+      "-t", "1", "-r", "25",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+      ovWebm,
+    ]);
+
+    await saveEdit({
+      id: editId,
+      workspaceId: "tester",
+      projectId,
+      createdBy: "tester",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      name: "Alpha look test",
+      brief: "",
+      script: "",
+      versions: 1,
+      targetS: 0,
+      brollCollectionId: null,
+      framing: { punch: 1 },
+      flags: {},
+      sources: [],
+      bundle: BUILT_IN_BUNDLE,
+    });
+
+    const tl: Timeline = {
+      name: "alpha-cut",
+      fps: 25,
+      width: 320,
+      height: 180,
+      sources: {
+        base: { name: "Base", fps: 25, versionId: "base", tc: 0, dur: 25, w: 320, h: 180, file: "cards/v1/base.mp4" },
+        ov: { name: "Overlay", fps: 25, versionId: "ov", tc: 0, dur: 25, w: 320, h: 180, file: "cards/v1/ov.webm", alpha: true },
+      },
+      tracks: {
+        V1: { name: "V1", items: [item("base", 0, 25, 0)] },
+        V2: { name: "V2", items: [] },
+        V3: { name: "V3", items: [item("ov", 0, 25, 0)] },
+        A1: { name: "A1", items: [] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [] },
+      },
+      markers: [],
+    };
+    await saveDraft(editId, "v1", { timeline: tl, notes: [] });
+
+    const res = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+    expect(res.note).toBeUndefined();
+    expect(res.notes).toBeUndefined(); // transparent overlay WAS composited, so no raw-frame warning
+    expect(res.tiles).toHaveLength(1);
+    expect(res.tiles[0]!.label).toContain("+ overlay V3:0");
+    expect(res.images).toHaveLength(1);
+
+    // Inspect decoded sheet pixels: corner stays blue (V1 base), center turns red (V3 alpha overlay)
+    const img = await loadImage(Buffer.from(res.images[0]!, "base64"));
+    const probe = createCanvas(img.width, img.height);
+    const pg = probe.getContext("2d");
+    pg.drawImage(img, 0, 0);
+    const px = (x: number, y: number) => Array.from(pg.getImageData(x, y, 1, 1).data);
+    const [cr, , cb] = px(12, 90);
+    expect(cb!).toBeGreaterThan(140);
+    expect(cr!).toBeLessThan(70);
+    const [mr, , mb] = px(128, 148);
+    expect(mr!).toBeGreaterThan(170);
+    expect(mb!).toBeLessThan(70);
+  });
+
+  it("extractOverlayPng fails fast without spawning ffmpeg when deadline has already expired", async () => {
+    const start = Date.now();
+    await expect(extractOverlayPng("/nonexistent/overlay.webm", 0, false, undefined, Date.now() - 1000)).rejects.toThrow("Timed out");
+    expect(Date.now() - start).toBeLessThan(150);
+  });
+
+  it.skipIf(!hasFfmpeg)("reports transparent overlays in res.notes when base frame fails or an alpha overlay cannot be extracted locally", async () => {
+    const editId = randomUUID();
+    const projectId = "ws-alpha-fail-test";
+    writeServerWork({ on: true, projectIds: [projectId] });
+
+    const cardDir = path.join(editDir(editId), "cards", "v1");
+    mkdirSync(cardDir, { recursive: true });
+    const okPng = path.join(cardDir, "base.png");
+    const c = createCanvas(320, 180);
+    const g = c.getContext("2d");
+    g.fillStyle = "#0044cc";
+    g.fillRect(0, 0, 320, 180);
+    writeFileSync(okPng, await c.encode("png"));
+
+    await saveEdit({
+      id: editId,
+      workspaceId: "tester",
+      projectId,
+      createdBy: "tester",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      name: "Alpha fail look test",
+      brief: "",
+      script: "",
+      versions: 1,
+      targetS: 0,
+      brollCollectionId: null,
+      framing: { punch: 1 },
+      flags: {},
+      sources: [],
+      bundle: BUILT_IN_BUNDLE,
+    });
+
+    // Case 1: base frame fails (missing file) while an active alpha overlay sits on V3
+    const tlBaseFail: Timeline = {
+      name: "base-fail",
+      fps: 25,
+      width: 320,
+      height: 180,
+      sources: {
+        missingBase: { name: "Missing Base", fps: 25, versionId: "missingBase", tc: 0, dur: 25, w: 320, h: 180, file: "cards/v1/nope.mp4" },
+        ov: { name: "Overlay", fps: 25, versionId: "ov", tc: 0, dur: 25, w: 320, h: 180, file: "cards/v1/base.png", alpha: true },
+      },
+      tracks: {
+        V1: { name: "V1", items: [item("missingBase", 0, 25, 0)] },
+        V2: { name: "V2", items: [] },
+        V3: { name: "V3", items: [item("ov", 0, 25, 0)] },
+        A1: { name: "A1", items: [] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [] },
+      },
+      markers: [],
+    };
+    await saveDraft(editId, "v1", { timeline: tlBaseFail, notes: [] });
+    const baseFailRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+    expect(baseFailRes.notes?.join(" ") ?? "").toContain("transparent overlays");
+
+    // Case 2: base frame succeeds, but alpha overlay file cannot be extracted locally
+    const tlOvFail: Timeline = {
+      ...tlBaseFail,
+      sources: {
+        base: { name: "Base", fps: 25, versionId: "base", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/v1/base.png" },
+        missingOv: { name: "Missing Overlay", fps: 25, versionId: "missingOv", tc: 0, dur: 25, w: 320, h: 180, file: "cards/v1/missing.webm", alpha: true },
+      },
+      tracks: {
+        ...tlBaseFail.tracks,
+        V1: { name: "V1", items: [item("base", 0, 25, 0)] },
+        V3: { name: "V3", items: [item("missingOv", 0, 25, 0)] },
+      },
+    };
+    await saveDraft(editId, "v1", { timeline: tlOvFail, notes: [] });
+    const ovFailRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+    expect(ovFailRes.notes?.join(" ") ?? "").toContain("transparent overlays");
+
+    // Case 3: aborted signal on a tile with an alpha overlay
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5], signal: ac.signal });
+    expect(abortedRes.notes?.join(" ") ?? "").toContain("transparent overlays");
   });
 });

@@ -729,3 +729,221 @@ describe("the sound effects, the cut's card, the new clips", () => {
     ).rejects.toThrow(/either steps \(full list\) or add_steps\/remove_steps/);
   });
 });
+
+describe("card_make surgical overlays, direct scripts, and editor_view card metadata", () => {
+  it("forwards surgical id (with optional text), mode, track, note, script, and render=false", async () => {
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/cards` && method === "POST") {
+        return { name: "Tiny" };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const out = (await handler("card_make")(
+      {
+        edit: EDIT,
+        version: "v1",
+        cards: [
+          {
+            id: "c1",
+            from: 1.5,
+            to: 4.5,
+            mode: "overlay",
+            track: "V4",
+            note: "lower-third glass pill",
+            script: "function kitFrame(t, c) { return {}; }",
+          },
+          {
+            text: "Key point",
+            from: 6,
+            to: 9,
+            mode: "cutaway",
+            track: "V2",
+          },
+        ],
+        render: false,
+      },
+      ctx,
+    )) as Record<string, unknown>;
+
+    expect(calls[0]).toMatchObject({
+      path: `/api/editor/${EDIT}/drafts/v1/cards`,
+      method: "POST",
+      body: {
+        cards: [
+          {
+            id: "c1",
+            from: 1.5,
+            to: 4.5,
+            mode: "overlay",
+            track: "V4",
+            note: "lower-third glass pill",
+            script: "function kitFrame(t, c) { return {}; }",
+          },
+          {
+            text: "Key point",
+            from: 6,
+            to: 9,
+            mode: "cutaway",
+            track: "V2",
+          },
+        ],
+        render: false,
+      },
+    });
+    expect(out).toMatchObject({ id: EDIT, name: "Tiny", draft: "v1", cards: 2, staged: true });
+  });
+
+  it("rejects missing text without id, bad mode, bad track, and blank script", async () => {
+    const { ctx } = fakeCtx(() => ({}));
+    await expect(
+      handler("card_make")({ edit: EDIT, version: "v1", cards: [{ from: 1, to: 3 }] }, ctx),
+    ).rejects.toThrow(/needs text/);
+    await expect(
+      handler("card_make")({ edit: EDIT, version: "v1", cards: [{ text: "Hi", from: 1, to: 3, mode: "transparent" }] }, ctx),
+    ).rejects.toThrow(/mode must be 'overlay' or 'cutaway'/);
+    await expect(
+      handler("card_make")({ edit: EDIT, version: "v1", cards: [{ text: "Hi", from: 1, to: 3, track: "V1" }] }, ctx),
+    ).rejects.toThrow(/track must be V2\.\.V9/);
+    await expect(
+      handler("card_make")({ edit: EDIT, version: "v1", cards: [{ text: "Hi", from: 1, to: 3, script: "   " }] }, ctx),
+    ).rejects.toThrow(/script must be non-empty JS/);
+  });
+
+  it("includes card mode, track, time span, and [staged] undrawn cards in editor_view summary", async () => {
+    const { ctx } = fakeCtx((path) => {
+      if (path === `/api/editor/${EDIT}`) {
+        return {
+          id: EDIT,
+          name: "Tiny",
+          drafts: ["v1"],
+          cards: {
+            v1: {
+              cards: [
+                { id: "c1", text: "Lower third", mode: "overlay", track: "V3", from: 1.25, to: 4.5, liked: true },
+                { id: "c2", text: "Title card", mode: "cutaway", track: "V2" },
+              ],
+              staged: [
+                { id: "c3", text: "Pending overlay", mode: "overlay", track: "V4", from: 5, to: 7.5 },
+              ],
+            },
+          },
+        };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v1`) return { view: null };
+      if (path === "/api/edit-steps") return { steps: [] };
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const out = (await handler("editor_view")({ edit: EDIT, version: "v1" }, ctx)) as { view: string };
+    expect(out.view).toContain(
+      'Cards on v1: c1 [overlay, V3, 1.25–4.5s] "Lower third" (liked); c2 [cutaway, V2] "Title card"; c3 [staged, overlay, V4, 5–7.5s] "Pending overlay"',
+    );
+
+    const stagedOnly = fakeCtx((path) => {
+      if (path === `/api/editor/${EDIT}`) {
+        return {
+          id: EDIT,
+          name: "Tiny",
+          drafts: ["v1"],
+          cards: { v1: { cards: [], staged: [{ id: "c1", text: "Queued pill", mode: "overlay", track: "V3", from: 1, to: 3 }] } },
+        };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v1`) return { view: null };
+      if (path === "/api/edit-steps") return { steps: [] };
+      throw new Error(`unexpected ${path}`);
+    });
+    const outStaged = (await handler("editor_view")({ edit: EDIT, version: "v1" }, stagedOnly.ctx)) as { view: string };
+    expect(outStaged.view).toContain('Cards on v1: c1 [staged, overlay, V3, 1–3s] "Queued pill"');
+  });
+
+  it("shows resolution and rhythm summary in editor_view, and fetches card_script only when explicitly requested", async () => {
+    const mk = () =>
+      fakeCtx((path) => {
+        if (path === `/api/editor/${EDIT}`) {
+          return { id: EDIT, name: "Tiny", drafts: ["v1"], cards: { v1: { style: "custom", cards: [{ id: "c1", text: "Pill", mode: "overlay", track: "V3" }] } } };
+        }
+        if (path === `/api/editor/${EDIT}/drafts/v1`) {
+          return {
+            view,
+            size: { w: 1080, h: 1920 },
+            rhythm: "3 shots, avg 3.3s, 2.0–5.0s; pacing balanced",
+          };
+        }
+        if (path === `/api/editor/${EDIT}/cards/v1/c1/script`) {
+          return { id: "c1", scope: "card", script: "function kitFrame(t, card) { return {}; }" };
+        }
+        if (path === "/api/edit-steps") return { steps: [] };
+        throw new Error(`unexpected ${path}`);
+      });
+
+    // Without card_script: includes W×H + Rhythm, does NOT hit /cards/:v/:c/script
+    const plain = mk();
+    const out1 = (await handler("editor_view")({ edit: EDIT, version: "v1" }, plain.ctx)) as { view: string };
+    expect(out1.view).toContain("Timeline v1 (1080×1920, 30 fps, 300 frames)");
+    expect(out1.view).toContain("Rhythm: 3 shots, avg 3.3s, 2.0–5.0s; pacing balanced");
+    expect(plain.calls.some((c) => c.path.endsWith("/script"))).toBe(false);
+
+    // With card_script: fetches and embeds the card's JS script
+    const withScript = mk();
+    const out2 = (await handler("editor_view")({ edit: EDIT, version: "v1", card_script: "c1" }, withScript.ctx)) as { view: string };
+    expect(withScript.calls.some((c) => c.path === `/api/editor/${EDIT}/cards/v1/c1/script`)).toBe(true);
+    expect(out2.view).toContain("Card script for c1 (card):");
+    expect(out2.view).toContain("function kitFrame(t, card) { return {}; }");
+  });
+
+  it("card_make returns ids, queued: true, honest async note, work card for render: true (null for render: false), and documents kitFrame contract in schema", async () => {
+    const schema = editorAgentTools.defs.find((t) => t.name === "card_make")!;
+    const cardProps = ((schema.inputSchema as any).properties.cards.items as any).properties;
+    expect(cardProps.script.description).toContain("kitFrame(t, card)");
+    expect(cardProps.script.description).toContain("words:[{w,at,end}]");
+    expect(cardProps.note.description).toContain("1000");
+
+    const { ctx } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/cards` && method === "POST") {
+        const render = (body as Args).render !== false;
+        return { name: "Tiny", ids: ["c1"], ...(render ? { queued: true } : { staged: true }) };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const queued = (await handler("card_make")(
+      { edit: EDIT, version: "v1", cards: [{ text: "Badge", from: 1, to: 3, mode: "overlay" }] },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(queued).toMatchObject({ id: EDIT, name: "Tiny", draft: "v1", cards: 1, ids: ["c1"], queued: true });
+    expect(String(queued.note)).toContain("queued for rendering");
+    expect(editorAgentTools.work!("card_make", {}, queued)?.card).toMatchObject({
+      id: `cut:${EDIT}:v1`,
+      kind: "edit",
+      status: "running",
+    });
+
+    const staged = (await handler("card_make")(
+      { edit: EDIT, version: "v1", cards: [{ text: "Badge", from: 1, to: 3, mode: "overlay" }], render: false },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(staged).toMatchObject({ ids: ["c1"], staged: true });
+    expect(editorAgentTools.work!("card_make", {}, staged)).toBeNull();
+  });
+
+  it("editor_look forwards look notes when present", async () => {
+    const { ctx } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/look?times=1` && method === "GET") {
+        return {
+          images: ["abc"],
+          tiles: [{ t: 1, label: "1.00 s · V1:0", key: "V1:0" }],
+          notes: ["Raw source frames: active zoom/reframe/crop are not composited in quick look."],
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const out = (await handler("editor_look")({ edit: EDIT, version: "v1", times: [1] }, ctx)) as {
+      _images?: unknown[];
+      notes?: string[];
+    };
+    expect(out._images).toHaveLength(1);
+    expect(out.notes).toEqual(["Raw source frames: active zoom/reframe/crop are not composited in quick look."]);
+  });
+});
+

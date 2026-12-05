@@ -130,12 +130,17 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const last = (d?.notes as string[] | undefined)?.at(-1);
   if (last) out.push(`Last change to ${draft}: ${last}`);
   const v = d?.view as TimelineView | undefined;
+  const rawSize = d?.size as { w?: number; h?: number } | undefined;
+  const tlDim = d?.timeline as { width?: number; height?: number } | undefined;
+  const stageW = typeof rawSize?.w === "number" && rawSize.w > 0 ? rawSize.w : typeof tlDim?.width === "number" && tlDim.width > 0 ? tlDim.width : undefined;
+  const stageH = typeof rawSize?.h === "number" && rawSize.h > 0 ? rawSize.h : typeof tlDim?.height === "number" && tlDim.height > 0 ? tlDim.height : undefined;
+  const sizeTag = stageW && stageH ? `${stageW}×${stageH}, ` : "";
   if (v) {
     const windowed = fromS !== undefined || toS !== undefined;
     const winFrom = fromS ?? 0;
     const winTo = toS ?? v.duration / v.fps;
     const winTag = windowed ? `, window ${round2(winFrom)}–${round2(winTo)}s` : "";
-    out.push(`Timeline ${draft} (${v.fps} fps, ${v.duration} frames${winTag}). Keys are track:frame; "at" is the time on the cut:`);
+    out.push(`Timeline ${draft} (${sizeTag}${v.fps} fps, ${v.duration} frames${winTag}). Keys are track:frame; "at" is the time on the cut:`);
     for (const t of v.tracks) {
       const items = windowed
         ? t.items.filter((i) => (i.rec + i.len) / v.fps > winFrom && i.rec / v.fps < winTo)
@@ -163,10 +168,37 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       }
     }
   }
+  const rhythm = typeof d?.rhythm === "string" ? d.rhythm.trim() : "";
+  if (rhythm) out.push(`Rhythm: ${rhythm}`);
   const cardState = e.cards?.[draft];
   const cards = cardState?.cards ?? [];
-  out.push(cards.length ? `Cards on ${draft}: ${cards.map((c) => `"${c.text}"${c.liked ? " (liked)" : ""}`).join("; ")}` : `Cards on ${draft}: none.`);
+  const stagedCards = cardState?.staged ?? [];
+  const formatCard = (
+    c: { id: string; text: string; liked?: boolean; mode?: string; track?: string; from?: number; to?: number },
+    isStaged = false,
+  ) => {
+    const tags = [
+      isStaged ? "staged" : undefined,
+      c.mode,
+      c.track,
+      c.from !== undefined && c.to !== undefined ? `${round2(c.from)}–${round2(c.to)}s` : undefined,
+    ].filter(Boolean);
+    return `${c.id}${tags.length ? ` [${tags.join(", ")}]` : ""} "${c.text}"${c.liked ? " (liked)" : ""}`;
+  };
+  const allCards = [...cards.map((c) => formatCard(c, false)), ...stagedCards.map((c) => formatCard(c, true))];
+  out.push(allCards.length ? `Cards on ${draft}: ${allCards.join("; ")}` : `Cards on ${draft}: none.`);
   if (cardState?.note) out.push(`Card note: ${cardState.note}`);
+  if (typeof a.card_script === "string" && a.card_script.trim()) {
+    const cid = a.card_script.trim();
+    const cs = await ctx
+      .json<{ id: string; scope: "card" | "shared"; script: string }>(`${path}/cards/${encodeURIComponent(draft)}/${encodeURIComponent(cid)}/script`)
+      .catch(() => null);
+    if (cs?.script) {
+      out.push(`Card script for ${cid} (${cs.scope}):\n\`\`\`js\n${cs.script}\n\`\`\``);
+    } else {
+      out.push(`Card script for ${cid}: not found on ${draft}.`);
+    }
+  }
   const p = e.previews?.[draft];
   if (p) {
     const rev = await ctx
@@ -224,7 +256,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_view",
       description:
-        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline by track with keys, times and words, its cards, open Review comments, critique, post steps (with options) and lines with take counts, and the house defaults. Pass from_s/to_s to window long timelines/words, or words_offset/lines_offset/script_offset to read past truncation, or include_script: false to skip script text.",
+        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline (resolution, tracks, keys, times, words, rhythm summary), its cards, open Review comments, critique, post steps (with options) and lines with take counts, and the house defaults. Pass from_s/to_s to window long timelines/words, words_offset/lines_offset/script_offset to read past truncation, include_script: false to skip script text, or card_script (e.g. 'c1') to read a card's JS script on demand.",
       inputSchema: {
         type: "object",
         properties: {
@@ -236,6 +268,7 @@ export const editorAgentTools: ToolModule = {
           lines_offset: { type: "integer", description: "Script lines offset (default 0) to read past the first 40 lines" },
           script_offset: { type: "integer", description: "Script character offset (default 0, page 4000)" },
           include_script: { type: "boolean", description: "Default true; set false to omit script text" },
+          card_script: { type: "string", description: "Optional card id (e.g. c1) to fetch that card's JS script on demand for surgical edits" },
         },
         required: ["edit"],
       },
@@ -274,13 +307,33 @@ export const editorAgentTools: ToolModule = {
     {
       name: "card_make",
       description:
-        "Make animated cards on a version (texts on screen, with from and to in seconds on the cut). Replace = true takes the version's cards away first. Optional render (default true; pass false to stage cards before editor_render).",
+        "Make or update animated cards/overlays on a version (from and to in seconds on the cut, up to 24 cards, max 30 s each). Pass mode: 'overlay' for transparent WebM VP9+alpha graphics over footage (default V3, keeps B-roll) or 'cutaway' (default, opaque on V2), optional track (V2..V9), id to surgically redraw one card without touching others, note for visual direction, or script (plain JS kitFrame(t, card) run in the Mac sandbox, skipping server AI script-gen). replace=true clears previous cards first; render=false stages before editor_render.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
-          cards: { type: "array", items: { type: "object", properties: { text: str, from: { type: "number" }, to: { type: "number" } }, required: ["text", "from", "to"] } },
+          cards: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", description: "Existing card id (e.g. c1) to surgically update/redraw only that card" },
+                text: { type: "string", description: "Card text (1–160 chars; optional when updating an existing id)" },
+                from: { type: "number", description: "Start time in seconds on the cut" },
+                to: { type: "number", description: "End time in seconds on the cut" },
+                mode: { type: "string", enum: ["overlay", "cutaway"], description: "'overlay' = transparent over footage (default V3); 'cutaway' (default) = opaque on V2" },
+                track: { type: "string", description: "Optional video overlay track V2..V9" },
+                note: { type: "string", description: "Optional creative direction for this card (max 1000 chars)" },
+                script: {
+                  type: "string",
+                  description:
+                    "Optional plain JS defining kitFrame(t, card) (Mac sandbox only; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start)}; for overlay mode #stage starts transparent.",
+                },
+              },
+              required: ["from", "to"],
+            },
+          },
           replace: { type: "boolean" },
           render: renderOpt,
         },
@@ -474,27 +527,77 @@ export const editorAgentTools: ToolModule = {
       const draft = versionOf(a.version);
       const cards = (Array.isArray(a.cards) ? a.cards : []).map((raw, i) => {
         const x = obj(raw);
-        if (typeof x.text !== "string" || !x.text.trim() || typeof x.from !== "number" || typeof x.to !== "number" || !(x.to > x.from))
+        let id: string | undefined;
+        if (x.id !== undefined) {
+          if (typeof x.id !== "string" || !x.id.trim()) throw new ToolError(`Card ${i + 1} id must be a non-empty card id (e.g. c1).`);
+          id = x.id.trim();
+        }
+        let text: string | undefined;
+        if (x.text !== undefined) {
+          if (typeof x.text !== "string" || !x.text.trim()) throw new ToolError(`Card ${i + 1} text must be non-empty.`);
+          text = x.text.trim();
+        } else if (!id) {
+          throw new ToolError(`Card ${i + 1} needs text (or an existing id), and from < to in seconds on the cut.`);
+        }
+        if (
+          typeof x.from !== "number" ||
+          !Number.isFinite(x.from) ||
+          typeof x.to !== "number" ||
+          !Number.isFinite(x.to) ||
+          !(x.to > x.from)
+        ) {
           throw new ToolError(`Card ${i + 1} needs text, and from < to in seconds on the cut.`);
-        return { text: x.text.trim(), from: x.from, to: x.to };
+        }
+        let mode: "overlay" | "cutaway" | undefined;
+        if (x.mode !== undefined) {
+          if (x.mode !== "overlay" && x.mode !== "cutaway") throw new ToolError(`Card ${i + 1} mode must be 'overlay' or 'cutaway'.`);
+          mode = x.mode;
+        }
+        let track: string | undefined;
+        if (x.track !== undefined) {
+          if (typeof x.track !== "string" || !/^V[2-9]$/.test(x.track.trim())) throw new ToolError(`Card ${i + 1} track must be V2..V9.`);
+          track = x.track.trim();
+        }
+        let note: string | undefined;
+        if (x.note !== undefined) {
+          if (typeof x.note !== "string") throw new ToolError(`Card ${i + 1} note must be a string.`);
+          note = x.note.trim();
+        }
+        let script: string | undefined;
+        if (x.script !== undefined) {
+          if (typeof x.script !== "string" || !x.script.trim()) throw new ToolError(`Card ${i + 1} script must be non-empty JS.`);
+          script = x.script;
+        }
+        return {
+          ...(id !== undefined ? { id } : {}),
+          ...(text !== undefined ? { text } : {}),
+          from: x.from,
+          to: x.to,
+          ...(mode !== undefined ? { mode } : {}),
+          ...(track !== undefined ? { track } : {}),
+          ...(note !== undefined ? { note } : {}),
+          ...(script !== undefined ? { script } : {}),
+        };
       });
-      if (!cards.length) throw new ToolError("cards is a list of {text, from, to}: from and to are seconds on the cut.");
+      if (!cards.length) throw new ToolError("cards is a list of {id?, text?, from, to, mode?, track?, note?, script?}: from and to are seconds on the cut.");
       const render = a.render !== false;
-      const made = await ctx.json(`${draftOf(path, draft)}/cards`, "POST", {
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/cards`, "POST", {
         cards,
         ...(a.replace === true ? { replace: true } : {}),
         ...(!render ? { render: false } : {}),
       });
+      const ids = Array.isArray(made.ids) ? made.ids.filter((x): x is string => typeof x === "string") : undefined;
       return {
         id: a.edit,
         ...pick(made, ["name"]),
         draft,
         cards: cards.length,
-        ...(!render ? { staged: true } : {}),
+        ...(ids ? { ids } : {}),
+        ...(render ? { queued: true } : { staged: true }),
         link: `${ctx.origin}/editor/${String(a.edit)}`,
         note: !render
           ? "Changes staged without rendering; call editor_render when ready."
-          : "The cards are made on the cut and the version is filed in Review again.",
+          : "Cards queued for rendering on the Mac and will be placed on the cut and filed in Review when done.",
       };
     },
 
@@ -725,12 +828,13 @@ export const editorAgentTools: ToolModule = {
       const path = pathOf(a.edit);
       const draft = versionOf(a.version);
       const times = Array.isArray(a.times) ? a.times.filter((t): t is number => typeof t === "number" && Number.isFinite(t)) : [];
-      const look = await ctx.json<{ images: string[]; tiles: { t: number; key: string; label: string; sheet: number }[]; note?: string }>(
+      const look = await ctx.json<{ images: string[]; tiles: { t: number; key: string; label: string; sheet: number }[]; note?: string; notes?: string[] }>(
         `${draftOf(path, draft)}/look${times.length ? `?times=${times.join(",")}` : ""}`,
       );
       return {
         tiles: look.tiles.map((t) => `${t.t.toFixed(2)} s ${t.key} ${t.label} (sheet ${t.sheet})`),
         ...(look.note ? { note: look.note } : {}),
+        ...(look.notes?.length ? { notes: look.notes } : {}),
         _images: look.images.map((jpeg, i) => ({ text: `Contact sheet ${i + 1}: the tiles marked sheet ${i + 1} above, in order.`, jpeg })),
       };
     },

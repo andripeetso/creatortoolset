@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,7 +17,7 @@ const rootReplaced = (await import("../../lib/plugin")).pluginReplaces("/api/edi
 const { libraryDb } = await import("../../library/db");
 const { readDraft, saveDraft } = await import("../store");
 const { emptyTracks } = await import("../timeline");
-const { cardFile, clearCards, readCards, saveCards } = await import("./state");
+const { CARD_NOTE_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, MAX_CARDS, readCards, saveCards } = await import("./state");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -68,6 +68,7 @@ async function makeEditWithDraft(tl: Timeline = baseTimeline()): Promise<string>
 
 beforeAll(async () => {
   await login("maker");
+  await login("other");
   libraryDb().exec(`
     INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_m', 'maker', 'M', 'local', '{"upload":"all"}', 0);
     INSERT INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES ('ast_a1', 'lib_m', 'video', 'Take 1', 'maker', 0, NULL);
@@ -118,18 +119,21 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     });
     expect(overlap2.status).toBe(400);
 
-    // Exceeding MAX_CARDS (6) across 2 staged + 5 new is refused
+    // Exceeding MAX_CARDS across 2 staged + (MAX_CARDS - 1) new valid cards is refused with MAX_CARDS error
+    const overflowTracks = ["V3", "V4", "V5", "V6", "V7", "V8", "V9"] as const;
+    const extraCards = Array.from({ length: MAX_CARDS - 1 }, (_, i) => ({
+      text: `Extra ${i + 1}`,
+      from: (i % 4) * 2.5,
+      to: (i % 4) * 2.5 + 1.5,
+      mode: "overlay",
+      track: overflowTracks[Math.floor(i / 4)]!,
+    }));
     const tooMany = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
-      cards: [
-        { text: "A", from: 3.1, to: 4.5 },
-        { text: "B", from: 7.1, to: 8.4 },
-        { text: "C", from: 8.5, to: 9.8 },
-        { text: "D", from: 9.9, to: 11.2 },
-        { text: "E", from: 0, to: 0.9 },
-      ],
+      cards: extraCards,
       render: false,
     });
     expect(tooMany.status).toBe(400);
+    expect((await json(tooMany)).error).toContain(String(MAX_CARDS));
 
     // POST /render queues "cards" (not "post") and returns step: "cards"
     const rendered = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {});
@@ -224,7 +228,7 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(restoreRes.status).toBe(200);
     const restoreBody = await json<Edit & { restored?: boolean; rev?: number; staged?: boolean; queued?: boolean }>(restoreRes);
     expect(restoreBody).toMatchObject({ restored: true, rev: 1, staged: true, queued: false });
-    expect(restoreBody.cards?.v1?.cards).toEqual([{ id: "c1", text: "Card 1", liked: false }]);
+    expect(restoreBody.cards?.v1?.cards).toEqual([{ id: "c1", text: "Card 1", liked: false, from: 1, to: 3 }]);
 
     const afterRestore = readCards(id, "v1")!;
     expect(afterRestore.drawn).toEqual(["c1"]);
@@ -284,5 +288,426 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(res.status).toBe(200);
     const st = readCards(id, "v1")!;
     expect(st.cards?.[0]?.at?.to).toBeCloseTo(300 / 29.97, 5);
+  });
+
+  it("supports multi-track overlays, per-track overlap validation, and rejects invalid mode/track/note/script fields", async () => {
+    const id = await makeEditWithDraft();
+
+    // Simultaneous overlays on V3 (default for overlay) and V4 at identical timestamps are allowed
+    const ok = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [
+        { text: "Lower third", from: 1, to: 4, mode: "overlay", note: "bottom-left pill" },
+        { text: "Top badge", from: 1, to: 4, mode: "overlay", track: "V4" },
+        { text: "Full cutaway", from: 1, to: 4, mode: "cutaway" },
+      ],
+      render: false,
+    });
+    expect(ok.status).toBe(200);
+    const st = readCards(id, "v1")!;
+    expect(st.cards).toMatchObject([
+      { id: "c1", text: "Lower third", mode: "overlay", track: "V3", note: "bottom-left pill" },
+      { id: "c2", text: "Top badge", mode: "overlay", track: "V4" },
+      { id: "c3", text: "Full cutaway" }, // default V2 cutaway omits mode/track
+    ]);
+    expect(st.cards?.[2]?.mode).toBeUndefined();
+    expect(st.cards?.[2]?.track).toBeUndefined();
+
+    // Same-track overlap against kept V3 overlay is refused, while V5 at same timestamps succeeds
+    const clashV3 = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "V3 clash", from: 2, to: 5, mode: "overlay" }],
+      render: false,
+    });
+    expect(clashV3.status).toBe(400);
+    expect((await json(clashV3)).error).toMatch(/V3/);
+
+    const okV5 = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "V5 badge", from: 2, to: 5, mode: "overlay", track: "V5" }],
+      render: false,
+    });
+    expect(okV5.status).toBe(200);
+
+    // Validation failures
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ text: "Bad mode", from: 6, to: 8, mode: "sticker" }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ text: "Bad track", from: 6, to: 8, track: "V1" }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ text: "Bad track", from: 6, to: 8, track: "V10" }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ text: "Long note", from: 6, to: 8, note: "n".repeat(CARD_NOTE_MAX + 1) }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ text: "Bad script", from: 6, to: 8, script: "const x = 1;" }], render: false })).status).toBe(400);
+  });
+
+  it("performs surgical updates by id while preserving other cards, rev, omitted fields, and per-card scripts", async () => {
+    const id = await makeEditWithDraft();
+    const customJs = `function kitFrame(t, card) { document.getElementById("stage").textContent = card.text; }`;
+
+    // Stage two drawn cards (c1 overlay on V4 with rev: 2, c2 cutaway on V2 with rev: 1) and one undrawn c3
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 2,
+      draws: 1,
+      done: true,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      drawn: ["c1", "c2"],
+      placed: ["c1", "c2"],
+      liked: [],
+      cards: [
+        { id: "c1", text: "Old overlay", seconds: 2, at: { from: 1, to: 3 }, mode: "overlay", track: "V4", note: "old dir", rev: 2 },
+        { id: "c2", text: "Keep cutaway", seconds: 2, at: { from: 5, to: 7 }, rev: 1 },
+        { id: "c3", text: "Staged card", seconds: 2, at: { from: 8, to: 10 }, mode: "overlay", track: "V3" },
+      ],
+    });
+
+    // Reject id with replace: true, invalid id, unknown id, duplicate id
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ id: "c1", from: 1, to: 3 }], replace: true, render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ id: "c99", from: 1, to: 3 }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ id: "c9", from: 1, to: 3 }], render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, { cards: [{ id: "c1", from: 1, to: 3 }, { id: "c1", from: 3, to: 5 }], render: false })).status).toBe(400);
+
+    // Surgical update of c1: omit text/mode/track/note -> reuses them, preserves rev: 2, writes per-card script, keeps c2 drawn & c3 intact
+    const upd1 = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", from: 1.5, to: 4, script: customJs }],
+      render: false,
+    });
+    expect(upd1.status).toBe(200);
+    const st1 = readCards(id, "v1")!;
+    expect(st1.drawn).toEqual(["c2"]);
+    expect(st1.kept).toEqual(["c2"]);
+    expect(st1.cards?.map((c) => c.id)).toEqual(["c2", "c3", "c1"]);
+    const updatedC1 = st1.cards!.find((c) => c.id === "c1")!;
+    expect(updatedC1).toMatchObject({
+      id: "c1",
+      text: "Old overlay",
+      mode: "overlay",
+      track: "V4",
+      note: "old dir",
+      customScript: true,
+      rev: 2,
+      at: { from: 1.5, to: 4 },
+    });
+    const scriptPath = cardScriptFile(id, "v1", "c1")!;
+    expect(existsSync(scriptPath)).toBe(true);
+    expect(readFileSync(scriptPath, "utf8")).toBe(customJs);
+
+    // Switching c1 mode from overlay -> cutaway without track moves it to V2 and clears stale customScript file
+    const upd2 = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", text: "Now cutaway", from: 1, to: 3, mode: "cutaway" }],
+      render: false,
+    });
+    expect(upd2.status).toBe(200);
+    const st2 = readCards(id, "v1")!;
+    const c1After = st2.cards!.find((c) => c.id === "c1")!;
+    expect(c1After.text).toBe("Now cutaway");
+    expect(c1After.mode).toBeUndefined();
+    expect(c1After.track).toBeUndefined();
+    expect(c1After.customScript).toBeUndefined();
+    expect(c1After.rev).toBe(2);
+    expect(existsSync(scriptPath)).toBe(false);
+  });
+
+  it("allows custom-scripted cards on an edit with no animation style (style: 'custom'), while still requiring animation style otherwise", async () => {
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor", { name: "No Style Edit", sources: ["ver_a1"] }));
+    await saveDraft(id, "v1", { timeline: baseTimeline(), notes: [] });
+    const script = `function kitFrame(t, card) { document.getElementById("stage").textContent = card.text; }`;
+
+    // Without scripts -> refused because no animation style
+    const noScript = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Needs style", from: 1, to: 3 }],
+      render: false,
+    });
+    expect(noScript.status).toBe(400);
+
+    // With script on every card -> accepted with style: "custom"
+    const withScript = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Custom overlay", from: 1, to: 3, mode: "overlay", script }],
+      render: false,
+    });
+    expect(withScript.status).toBe(200);
+    const st = readCards(id, "v1")!;
+    expect(st.style).toBe("custom");
+    expect(st.cards?.[0]).toMatchObject({ id: "c1", mode: "overlay", track: "V3", customScript: true });
+    expect(readFileSync(cardScriptFile(id, "v1", "c1")!, "utf8")).toBe(script);
+  });
+
+  it("GET /:id/cards/:variant/:card/clip serves MP4 & WebM clips with Range support, no-store cache header, and auth/drawn checks", async () => {
+    const id = await makeEditWithDraft();
+    const mp4Bytes = Buffer.from("0123456789abcdef"); // 16 bytes
+    const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]); // 10 bytes
+
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      done: true,
+      drawn: ["c1", "c2"],
+      liked: [],
+      cards: [
+        { id: "c1", text: "Cutaway", seconds: 2, at: { from: 1, to: 3 } },
+        { id: "c2", text: "Overlay", seconds: 2, at: { from: 4, to: 6 }, mode: "overlay", track: "V3" },
+        { id: "c3", text: "Undrawn", seconds: 2, at: { from: 7, to: 9 } },
+      ],
+    });
+    const c1Path = cardClipFile(id, "v1", { id: "c1" })!;
+    const c2Path = cardClipFile(id, "v1", { id: "c2", mode: "overlay" })!;
+    mkdirSync(path.dirname(c1Path), { recursive: true });
+    writeFileSync(c1Path, mp4Bytes);
+    writeFileSync(c2Path, webmBytes);
+
+    // Full MP4 (200)
+    const fullMp4 = await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/clip`);
+    expect(fullMp4.status).toBe(200);
+    expect(fullMp4.headers.get("content-type")).toBe("video/mp4");
+    expect(fullMp4.headers.get("cache-control")).toBe("no-store");
+    expect(fullMp4.headers.get("accept-ranges")).toBe("bytes");
+    expect(fullMp4.headers.get("content-length")).toBe(String(mp4Bytes.length));
+    expect(Buffer.from(await fullMp4.arrayBuffer())).toEqual(mp4Bytes);
+
+    // Full WebM (200)
+    const fullWebm = await call("maker", "GET", `/api/editor/${id}/cards/v1/c2/clip`);
+    expect(fullWebm.status).toBe(200);
+    expect(fullWebm.headers.get("content-type")).toBe("video/webm");
+    expect(Buffer.from(await fullWebm.arrayBuffer())).toEqual(webmBytes);
+
+    // Partial Range (206): explicit start-end
+    const rangeReq = (range: string) =>
+      app.request(`/api/editor/${id}/cards/v1/c1/clip`, {
+        method: "GET",
+        headers: { cookie: cookies.maker!, range },
+      });
+    const rPartial = await rangeReq("bytes=2-5");
+    expect(rPartial.status).toBe(206);
+    expect(rPartial.headers.get("content-range")).toBe("bytes 2-5/16");
+    expect(rPartial.headers.get("content-length")).toBe("4");
+    expect(Buffer.from(await rPartial.arrayBuffer()).toString()).toBe("2345");
+
+    // Open-ended Range (206)
+    const rOpen = await rangeReq("bytes=12-");
+    expect(rOpen.status).toBe(206);
+    expect(rOpen.headers.get("content-range")).toBe("bytes 12-15/16");
+    expect(Buffer.from(await rOpen.arrayBuffer()).toString()).toBe("cdef");
+
+    // Suffix Range (206)
+    const rSuffix = await rangeReq("bytes=-4");
+    expect(rSuffix.status).toBe(206);
+    expect(rSuffix.headers.get("content-range")).toBe("bytes 12-15/16");
+    expect(Buffer.from(await rSuffix.arrayBuffer()).toString()).toBe("cdef");
+
+    // Unsatisfiable Range (416)
+    const rBad = await rangeReq("bytes=99-120");
+    expect(rBad.status).toBe(416);
+    expect(rBad.headers.get("content-range")).toBe("bytes */16");
+
+    // Auth, undrawn, bad id, missing file -> 404
+    expect((await call("other", "GET", `/api/editor/${id}/cards/v1/c1/clip`)).status).toBe(404);
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c3/clip`)).status).toBe(404);
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c99/clip`)).status).toBe(404);
+    rmSync(c1Path);
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/clip`)).status).toBe(404);
+  });
+
+  it("POST /cards returns assigned ids + queued/staged, allows 1000-char notes & 24 cards, and GET /cards/:v/:c/script reads per-card or shared script", async () => {
+    const id = await makeEditWithDraft();
+    const perCardScript = "function kitFrame(t, card) { return { opacity: 1 }; }";
+    const sharedScript = "function kitFrame(t, card) { stage.textContent = card.text; }";
+
+    // Accepts 1000-char note and returns assigned ids + staged: true
+    expect(CARD_NOTE_MAX).toBe(1000);
+    expect(MAX_CARDS).toBe(24);
+    const longNote = "n".repeat(CARD_NOTE_MAX);
+    const staged = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [
+        { text: "Custom Script Card", from: 0, to: 1.5, mode: "overlay", track: "V3", note: longNote, script: perCardScript },
+        { text: "Shared Script Card", from: 2, to: 3.5, mode: "cutaway", track: "V2" },
+      ],
+      render: false,
+    });
+    expect(staged.status).toBe(200);
+    expect(await json(staged)).toMatchObject({ ids: ["c1", "c2"], staged: true });
+
+    // Rejects note over CARD_NOTE_MAX
+    const tooLongNote = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Too long", from: 4, to: 5.5, note: "n".repeat(CARD_NOTE_MAX + 1) }],
+      render: false,
+    });
+    expect(tooLongNote.status).toBe(400);
+
+    // Per-card script readback returns scope: "card"
+    const s1 = await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/script`);
+    expect(s1.status).toBe(200);
+    expect(await json(s1)).toEqual({ id: "c1", scope: "card", script: perCardScript });
+
+    // Card without per-card script returns 404 until shared script.txt exists, then falls back with scope: "shared"
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c2/script`)).status).toBe(404);
+    const sharedPath = path.join(path.dirname(path.dirname(cardScriptFile(id, "v1", "c1")!)), "script.txt");
+    writeFileSync(sharedPath, sharedScript);
+    const s2 = await call("maker", "GET", `/api/editor/${id}/cards/v1/c2/script`);
+    expect(s2.status).toBe(200);
+    expect(await json(s2)).toEqual({ id: "c2", scope: "shared", script: sharedScript });
+
+    // Auth and unknown card id return 404
+    expect((await call("other", "GET", `/api/editor/${id}/cards/v1/c1/script`)).status).toBe(404);
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c99/script`)).status).toBe(404);
+
+    // Fill up to exact MAX_CARDS (2 + 22 = 24) with render: true -> returns assigned ids + queued: true
+    const tracks = ["V4", "V5", "V6", "V7", "V8", "V9"] as const;
+    const fill22 = Array.from({ length: MAX_CARDS - 2 }, (_, i) => ({
+      text: `Fill ${i + 1}`,
+      from: (i % 4) * 2.5,
+      to: (i % 4) * 2.5 + 1.5,
+      mode: "overlay",
+      track: tracks[Math.floor(i / 4)]!,
+    }));
+    const queued = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: fill22,
+      render: true,
+    });
+    expect(queued.status).toBe(200);
+    const queuedBody = await json(queued);
+    expect(queuedBody.queued).toBe(true);
+    expect(queuedBody.ids).toHaveLength(MAX_CARDS - 2);
+    expect(queuedBody.ids[0]).toBe("c3");
+    expect(queuedBody.ids.at(-1)).toBe("c24");
+    settle(id);
+  });
+
+  it("rejects non-V2-cutaway cards overlapping existing non-card timeline items with HTTP 400 naming the track (#2)", async () => {
+    const tl = baseTimeline();
+    tl.sources.ver_b = { versionId: "ver_b", name: "B-roll Clip", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 };
+    tl.sources.ver_g = { versionId: "ver_g", name: "Logo Graphic", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 };
+    tl.tracks.V2.items = [{ src: "ver_b", in: 0, len: 120, rec: 30 }]; // 1..5 s
+    tl.tracks.V3 = { name: "Video 3", items: [{ src: "ver_g", in: 0, len: 60, rec: 180 }] }; // 6..8 s
+    const id = await makeEditWithDraft(tl);
+
+    // V2 overlay overlapping V2 B-roll -> 400 naming V2 and suggesting V3-V9
+    const v2Overlay = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Overlap B-roll", from: 2, to: 4, mode: "overlay", track: "V2" }],
+      render: false,
+    });
+    expect(v2Overlay.status).toBe(400);
+    const v2Err = (await json(v2Overlay)).error as string;
+    expect(v2Err).toMatch(/V2/);
+    expect(v2Err).toMatch(/V3/);
+
+    // V3 overlay overlapping non-card graphic on V3 -> 400 naming V3
+    const v3Overlay = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Overlap Graphic", from: 6.5, to: 8.5, mode: "overlay", track: "V3" }],
+      render: false,
+    });
+    expect(v3Overlay.status).toBe(400);
+    expect((await json(v3Overlay)).error).toMatch(/V3/);
+
+    // V2 opaque cutaway over V2 B-roll is still allowed, and V3 overlay over V2 B-roll is allowed
+    const allowed = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [
+        { text: "V2 Cutaway", from: 2, to: 4, mode: "cutaway", track: "V2" },
+        { text: "V3 Overlay", from: 2, to: 4, mode: "overlay", track: "V3" },
+        { text: "V4 Overlay", from: 6.5, to: 8.5, mode: "overlay", track: "V4" },
+      ],
+      render: false,
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  it("GET /script strictly separates customScript cards from shared script.txt (#3)", async () => {
+    const id = await makeEditWithDraft();
+    const stalePerCard = "function kitFrame(t, card) { return 'stale'; }";
+    const sharedScript = "function kitFrame(t, card) { return 'shared'; }";
+
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 0,
+      drawn: [],
+      liked: [],
+      cards: [
+        { id: "c1", text: "Missing custom", seconds: 2, at: { from: 1, to: 3 }, customScript: true },
+        { id: "c2", text: "AI card", seconds: 2, at: { from: 4, to: 6 } },
+      ],
+    });
+    const c2Script = cardScriptFile(id, "v1", "c2")!;
+    mkdirSync(path.dirname(c2Script), { recursive: true });
+    writeFileSync(c2Script, stalePerCard); // stale per-card file left on disk for non-custom card
+    const sharedPath = path.join(path.dirname(path.dirname(c2Script)), "script.txt");
+    writeFileSync(sharedPath, sharedScript);
+
+    // customScript: true card with missing per-card script returns 404 (never falls back to shared script.txt)
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/script`)).status).toBe(404);
+
+    // Non-custom card reads shared script.txt (never stale scripts/c2.js)
+    const s2 = await call("maker", "GET", `/api/editor/${id}/cards/v1/c2/script`);
+    expect(s2.status).toBe(200);
+    expect(await json(s2)).toEqual({ id: "c2", scope: "shared", script: sharedScript });
+  });
+
+  it("preserves custom-script cards across no-style <-> animation-style transitions on POST /cards (#4)", async () => {
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor", { name: "Transition Edit", sources: ["ver_a1"] }));
+    await saveDraft(id, "v1", { timeline: baseTimeline(), notes: [] });
+    const script1 = `function kitFrame(t, card) { document.getElementById("stage").textContent = card.text; }`;
+    const script2 = `function kitFrame(t, card) { document.getElementById("stage").textContent = card.text + "!"; }`;
+
+    // Start with no animation style -> custom card c1 under style: "custom"
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Custom One", from: 1, to: 3, mode: "overlay", script: script1 }],
+      render: false,
+    })).status).toBe(200);
+    const c1Webm = cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!;
+    mkdirSync(path.dirname(c1Webm), { recursive: true });
+    writeFileSync(c1Webm, "c1-webm");
+    await saveCards(id, "v1", { ...readCards(id, "v1")!, drawn: ["c1"], placed: ["c1"], liked: ["c1"], done: true });
+
+    // Now add an animation style to the edit
+    const patchOn = await call("maker", "PATCH", `/api/editor/${id}`, { animation: anim.id, render: false });
+    expect(patchOn.status).toBe(200);
+
+    // Adding a new AI card c2 transitions style to anim.id while preserving c1 (and its clip, liked, scripts/c1.js)
+    const addAi = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "AI Card", from: 5, to: 7 }],
+      render: false,
+    });
+    expect(addAi.status).toBe(200);
+    const stAfterAdd = readCards(id, "v1")!;
+    expect(stAfterAdd.style).toBe(anim.id);
+    expect(stAfterAdd.cards?.map((c) => c.id)).toEqual(["c1", "c2"]);
+    expect(stAfterAdd.drawn).toEqual(["c1"]);
+    expect(stAfterAdd.placed).toEqual(["c1"]);
+    expect(stAfterAdd.liked).toEqual(["c1"]);
+    expect(existsSync(c1Webm)).toBe(true);
+    expect(readFileSync(cardScriptFile(id, "v1", "c1")!, "utf8")).toBe(script1);
+
+    // Simulate c2 drawn as well, then clear the animation style on the edit
+    const c2Mp4 = cardClipFile(id, "v1", { id: "c2" })!;
+    writeFileSync(c2Mp4, "c2-mp4");
+    await saveCards(id, "v1", { ...stAfterAdd, drawn: ["c1", "c2"], placed: ["c1", "c2"], done: true });
+    const patchOff = await call("maker", "PATCH", `/api/editor/${id}`, { animation: null, render: false });
+    expect(patchOff.status).toBe(200);
+
+    // Surgical update on c1 after clearing style succeeds (200), strips AI card c2 + its clip, transitions to "custom"
+    const surgical = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", from: 1.5, to: 3.5, mode: "overlay", script: script2 }],
+      render: false,
+    });
+    expect(surgical.status).toBe(200);
+    const stAfterClear = readCards(id, "v1")!;
+    expect(stAfterClear.style).toBe("custom");
+    expect(stAfterClear.cards?.map((c) => c.id)).toEqual(["c1"]);
+    expect(existsSync(c2Mp4)).toBe(false);
+    expect(readFileSync(cardScriptFile(id, "v1", "c1")!, "utf8")).toBe(script2);
+  });
+
+  it("surfaces staged undrawn cards under EditCards.staged without putting undrawn cards into EditCards.cards (#17)", async () => {
+    const id = await makeEditWithDraft();
+    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Pending badge", from: 1, to: 3, mode: "overlay", track: "V4" }],
+      render: false,
+    });
+    expect(res.status).toBe(200);
+
+    const view = await json<Edit>(call("maker", "GET", `/api/editor/${id}`));
+    expect(view.cards?.v1).toEqual({
+      cards: [],
+      staged: [{ id: "c1", text: "Pending badge", mode: "overlay", track: "V4", from: 1, to: 3 }],
+    });
+    // Still and clip endpoints remain strictly gated on st.drawn
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/still`)).status).toBe(404);
+    expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/clip`)).status).toBe(404);
   });
 });

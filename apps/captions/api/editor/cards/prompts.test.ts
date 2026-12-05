@@ -61,4 +61,68 @@ describe("the stage", () => {
     const fix = fixPrompt({ brief: "", width: 1080, height: 1920, fps: 30, cards: [], script: "function kitFrame(){}", error: "Card 1 of 1 took longer than 60 seconds to draw." });
     expect(fix.system).toContain("timed out");
   });
+
+  it("adds transparent stage guidance, mode tags, and direction notes for overlay and mixed prompts", () => {
+    const cutawayOnly = makePrompt({
+      brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
+      cards: [{ id: "c1", text: "Solid title", seconds: 2 }],
+    });
+    expect(cutawayOnly.system).toContain("what the script leaves unpainted is black in the video.");
+    expect(cutawayOnly.user).not.toContain("[overlay]");
+    expect(cutawayOnly.user).not.toContain("[cutaway]");
+    expect(lookPrompt({ brief: "", width: 1080, height: 1920, fps: 30, cards: [{ id: "c1", text: "Solid title", seconds: 2 }], script: "function kitFrame(){}", columns: true, pictures: 0 }).user)
+      .not.toContain("appear black on this JPEG sheet");
+
+    const overlayOnly = makePrompt({
+      brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
+      cards: [{ id: "c1", text: "Lower third", seconds: 3, mode: "overlay", note: "bottom-left amber pill" }],
+    });
+    expect(overlayOnly.system).toContain("#stage starts transparent");
+    expect(overlayOnly.system).toContain('card.mode === "overlay"');
+    expect(overlayOnly.system).toContain('"mode":"overlay"');
+    expect(overlayOnly.user).toContain('c1 (3.0 s) [overlay]: "Lower third" (direction: bottom-left amber pill)');
+
+    const mixed = makePrompt({
+      brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
+      cards: [
+        { id: "c1", text: "Full card", seconds: 2 },
+        { id: "c2", text: "Badge", seconds: 2.5, mode: "overlay", note: "top right pulse" },
+      ],
+    });
+    expect(mixed.system).toContain("For cutaway cards, #stage starts black");
+    expect(mixed.system).toContain('For cards with mode: "overlay"');
+    expect(mixed.user).toContain('c1 (2.0 s) [cutaway]: "Full card"');
+    expect(mixed.user).toContain('c2 (2.5 s) [overlay]: "Badge" (direction: top right pulse)');
+
+    const fixOverlay = fixPrompt({
+      brief: "", width: 1080, height: 1920, fps: 30,
+      cards: [{ id: "c1", text: "Badge", seconds: 2, mode: "overlay", note: "glowing border" }],
+      script: "function kitFrame(){}",
+      error: "Card 1 of 1 threw",
+    });
+    expect(fixOverlay.system).toContain("#stage starts transparent");
+    expect(fixOverlay.user).toContain('c1 (2.0 s) [overlay]: "Badge" (direction: glowing border)');
+
+    const lookOverlay = lookPrompt({
+      brief: "", width: 1080, height: 1920, fps: 30,
+      cards: [{ id: "c1", text: "Badge", seconds: 2, mode: "overlay" }],
+      script: "function kitFrame(){}",
+      columns: true,
+      pictures: 0,
+    });
+    expect(lookOverlay.system).toContain("#stage starts transparent");
+    expect(lookOverlay.user).toContain("Transparent areas of overlay cards appear black on this JPEG sheet.");
+  });
+
+  it("documents card.words, stage metadata, scaled draw limits, and allows overlay fade-in/fade-out", () => {
+    const made = makePrompt({
+      brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
+      cards: [{ id: "c1", text: "Synced overlay", seconds: 8, mode: "overlay" }],
+    });
+    expect(made.system).toContain("card.seconds");
+    expect(made.system).toContain('"words":[{"w":"word"');
+    expect(made.system).toContain("scaled draw limit");
+    expect(made.system).toContain("fade or ease in/out cleanly from 0 opacity");
+    expect(made.system).not.toContain("within 20 seconds");
+  });
 });

@@ -111,4 +111,66 @@ final class KitRunnerTests: XCTestCase {
             XCTFail("unexpected error \(error)")
         }
     }
+
+    func testTransparentPageUsesTransparentBackgroundAndPreservesSandboxMarkup() throws {
+        let c = KitCard(kit: fixtureKit, width: 320, height: 180, seconds: 1, fps: 4, content: ["title": "Overlay"], transparent: true)
+        let inner = try KitRunner.html(for: c)
+        XCTAssertTrue(inner.contains("default-src 'none'"))
+        XCTAssertTrue(inner.contains("background:transparent"))
+        XCTAssertFalse(inner.contains("background:#000"))
+
+        let outer = try KitRunner.page(for: c)
+        XCTAssertTrue(outer.contains("default-src 'none'"))
+        XCTAssertTrue(outer.contains("<iframe sandbox=\"allow-scripts\""))
+        XCTAssertTrue(outer.contains("html,body{margin:0;padding:0;overflow:hidden;background:transparent}"))
+        XCTAssertTrue(outer.contains("background:transparent"))
+    }
+
+    func testTransparentStagePreservesAlphaChannel() async throws {
+        let kit = """
+        function kitFrame(t, card) {
+          const stage = document.getElementById('stage');
+          stage.innerHTML =
+            '<div style="position:absolute;left:0;top:0;width:100px;height:180px;background:rgb(0,255,0)"></div>' +
+            '<div style="position:absolute;left:110px;top:0;width:100px;height:180px;background:rgba(255,0,0,0.5)"></div>';
+        }
+        """
+        let c = KitCard(kit: kit, width: 320, height: 180, seconds: 0.25, fps: 4, content: [:], transparent: true)
+        var captured: CGImage?
+        try await KitRunner.draw(c) { _, image in
+            captured = image
+        }
+        let img = try XCTUnwrap(captured)
+        let ctx = try XCTUnwrap(onClear(img, width: 320, height: 180))
+        let bytes = try XCTUnwrap(ctx.data).bindMemory(to: UInt8.self, capacity: ctx.bytesPerRow * 180)
+        func bgra(_ x: Int, _ y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+            let i = y * ctx.bytesPerRow + x * 4
+            return (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3])
+        }
+        // Unpainted right side is fully transparent
+        let clear = bgra(280, 90)
+        XCTAssertEqual(clear.a, 0, "unpainted transparent stage pixel must have alpha == 0")
+        // Opaque green bar on the left
+        let green = bgra(50, 90)
+        XCTAssertEqual(green.a, 255)
+        XCTAssertGreaterThan(green.g, 240)
+        XCTAssertLessThan(green.r, 10)
+        XCTAssertLessThan(green.b, 10)
+        // Semi-transparent red bar in the middle
+        let semi = bgra(160, 90)
+        XCTAssertGreaterThan(semi.a, 100)
+        XCTAssertLessThan(semi.a, 160)
+    }
+
+    func testLimitScalesForOpaqueAndTransparentCards() {
+        // Short cards honor the 20s minimum
+        XCTAssertEqual(KitRunner.limit(forFrames: 10), 20)
+        XCTAssertEqual(KitRunner.limit(forFrames: 10, transparent: true), 20)
+        // Medium 30fps × 10s = 300 frames: opaque = ceil(45)+15 = 60, transparent = ceil(75)+15 = 90
+        XCTAssertEqual(KitRunner.limit(forFrames: 300), 60)
+        XCTAssertEqual(KitRunner.limit(forFrames: 300, transparent: true), 90)
+        // Long 60fps × 30s = 1800 frames: opaque caps at 180, transparent caps at 300
+        XCTAssertEqual(KitRunner.limit(forFrames: 1800), 180)
+        XCTAssertEqual(KitRunner.limit(forFrames: 1800, transparent: true), 300)
+    }
 }

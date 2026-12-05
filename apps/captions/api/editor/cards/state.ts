@@ -1,24 +1,29 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import type { EditCards } from "../../../contracts/editor";
+import type { EditCards, VideoOverlayTrackId } from "../../../contracts/editor";
 import { writeJsonAtomic } from "../../library/media/run";
 import { editDir } from "../store";
 
 /**
  * What the card step keeps for one version, beside the edit's drafts:
  *   cards/<variant>.json            this state
- *   cards/<variant>/script.txt      the script the AI wrote. It is text here: nothing on the server and no page of the
+ *   cards/<variant>/script.txt      the shared script the AI wrote. It is text here: nothing on the server and no page of the
  *                                   app runs it. It goes to a Mac through the device contract and runs in its sandbox.
- *   cards/<variant>/<id>.mp4        a card's clip, with <id>.first.png, <id>.middle.png and <id>.last.png
+ *   cards/<variant>/scripts/<id>.js optional per-card script (inert text here; runs only inside the Mac sandbox)
+ *   cards/<variant>/<id>.(mp4|webm) a card's clip, with <id>.first.png, <id>.middle.png and <id>.last.png
  *   cards/<variant>/draw/…          what a Mac has sent of the draw that is out; taken up when the draw ends
  * Every number here is a cap in code.
  */
 
-/** Cards a version gets at most. */
-export const MAX_CARDS = 6;
+/** Cards a version gets at most (c1..c24; matches Mac CardSheet.maxCards). */
+export const MAX_CARDS = 24;
+/** Cards an automatic plan call picks at most (keeps auto-planned edits restrained while explicit card_make gets full MAX_CARDS headroom). */
+export const PLAN_MAX_CARDS = 12;
 /** Characters on a card at most. */
-export const CARD_TEXT_MAX = 60;
+export const CARD_TEXT_MAX = 160;
+/** Characters in a card's per-card creative direction note at most. */
+export const CARD_NOTE_MAX = 1000;
 /** Seconds a card lasts at most: the Mac refuses a longer one (CardJobs.swift maxSeconds). */
 export const MAX_CARD_SECONDS = 30;
 /** The longest script taken from the AI, in characters. A longer answer is refused, never cut. */
@@ -34,8 +39,11 @@ export const CARDS_NOTE = "Cards: ";
 
 export const STILLS = ["first", "middle", "last"] as const;
 
+export type CardMode = "cutaway" | "overlay";
+export type CardExt = "mp4" | "webm";
+
 export interface PlannedCard {
-  /** c1..c6 */
+  /** c1..c24 */
   id: string;
   text: string;
   /** the take of the line it sits on (its first and last sentence): a script run again gives lines new ids, never new takes */
@@ -51,6 +59,16 @@ export interface PlannedCard {
   at?: { from: number; to: number };
   /** the source frame `at` started on when it was asked for (place.ts anchorOf): a later cut places it on that footage */
   anchor?: { src: string; in: number };
+  /** "overlay": transparent WebM VP9+alpha composited over footage (default V3); "cutaway" (default): opaque H.264 on V2 */
+  mode?: CardMode;
+  /** target video overlay track V2..V9 (defaults to V3 for overlay, V2 for cutaway) */
+  track?: VideoOverlayTrackId;
+  /** optional creative direction for this specific card */
+  note?: string;
+  /** true when this card's script was provided directly (stored in cardScriptFile), bypassing server AI script generation */
+  customScript?: true;
+  /** incremented each time this card's clip is redrawn, used to bust FilmCraft & Web NLE media caches */
+  rev?: number;
 }
 
 export interface CardsState {
@@ -82,7 +100,7 @@ export interface CardsState {
   drawn: string[];
   /** cards kept from before a request (routes.ts): their clips stay, and the script and draw leave them out */
   kept?: string[];
-  /** cards currently placed on V2 by the last place() run */
+  /** cards currently placed on V2..V9 by the last place() run */
   placed?: string[];
   /** line-based cards are being re-planned after a new note while drawn `at` cards stay kept */
   replan?: true;
@@ -115,21 +133,49 @@ export function notesKeyOf(feedback?: readonly { at: number; text: string }[]): 
 export const emptyCards = (style: string): CardsState => ({ style, calls: 0, draws: 0, drawn: [], liked: [] });
 
 const VARIANT = /^(v[1-9]|m[1-9]\d?)$/; // a draft's name, as store.ts has it
-const CARD = /^c[1-9]$/;
+export const CARD_ID_RE = /^c(?:[1-9]|1\d|2[0-4])$/;
+
+export const cardExtOf = (card: Pick<PlannedCard, "mode"> | undefined): CardExt =>
+  card?.mode === "overlay" ? "webm" : "mp4";
+
+export const cardTrackOf = (card: Pick<PlannedCard, "mode" | "track"> | undefined): VideoOverlayTrackId =>
+  card?.track ?? (card?.mode === "overlay" ? "V3" : "V2");
 
 /** The folder a version's script and clips are in, relative to the edit's folder (a timeline source's `file` starts with it). */
 export const cardsFolder = (variant: string) => `cards/${variant}`;
 const stateFile = (editId: string, variant: string) => path.join(editDir(editId), "cards", `${variant}.json`);
 export const cardsDir = (editId: string, variant: string) => path.join(editDir(editId), cardsFolder(variant));
 export const scriptFile = (editId: string, variant: string) => path.join(cardsDir(editId, variant), "script.txt");
+/** Optional per-card script file (inert text on server; runs only inside the Mac sandbox). */
+export function cardScriptFile(editId: string, variant: string, id: string): string | null {
+  if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
+  return path.join(cardsDir(editId, variant), "scripts", `${id}.js`);
+}
 /** The notes on one version's look sheets that make the cards again; then the go, or Make cards again. */
 export const MAX_SHEET_NOTES = 5;
 /** The look sheet the person is shown (an edit in passes): every drawn card's three stills on one JPEG. */
 export const sheetFile = (editId: string, variant: string) => path.join(cardsDir(editId, variant), "sheet.jpg");
 /** A card's clip (`still` absent) or one of its stills; `draw`: of the draw that is out. Null for a name that is no card. */
-export function cardFile(editId: string, variant: string, id: string, still?: (typeof STILLS)[number], draw = false): string | null {
-  if (!VARIANT.test(variant) || !CARD.test(id)) return null;
-  return path.join(cardsDir(editId, variant), draw ? "draw" : "", still ? `${id}.${still}.png` : `${id}.mp4`);
+export function cardFile(
+  editId: string,
+  variant: string,
+  id: string,
+  still?: (typeof STILLS)[number],
+  draw = false,
+  ext: CardExt = "mp4",
+): string | null {
+  if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
+  return path.join(cardsDir(editId, variant), draw ? "draw" : "", still ? `${id}.${still}.png` : `${id}.${ext}`);
+}
+
+/** A card's clip path using its mode's container extension (`.webm` for overlay, `.mp4` for cutaway). */
+export function cardClipFile(
+  editId: string,
+  variant: string,
+  card: Pick<PlannedCard, "id" | "mode">,
+  draw = false,
+): string | null {
+  return cardFile(editId, variant, card.id, undefined, draw, cardExtOf(card));
 }
 
 export function readCards(editId: string, variant: string): CardsState | null {
@@ -163,8 +209,29 @@ export function cardsView(editId: string, variants: string[]): Record<string, Ed
   for (const v of variants) {
     const st = readCards(editId, v);
     if (!st) continue;
+    const staged = !st.done
+      ? (st.cards ?? [])
+          .filter((c) => !st.drawn.includes(c.id))
+          .map((c) => ({
+            id: c.id,
+            text: c.text,
+            ...(c.mode ? { mode: c.mode } : {}),
+            ...(c.track || c.mode ? { track: cardTrackOf(c) } : {}),
+            ...(c.at ? { from: c.at.from, to: c.at.to } : {}),
+          }))
+      : [];
     out[v] = {
-      cards: (st.cards ?? []).filter((c) => st.drawn.includes(c.id)).map((c) => ({ id: c.id, text: c.text, liked: st.liked.includes(c.id) })),
+      cards: (st.cards ?? [])
+        .filter((c) => st.drawn.includes(c.id))
+        .map((c) => ({
+          id: c.id,
+          text: c.text,
+          liked: st.liked.includes(c.id),
+          ...(c.mode ? { mode: c.mode } : {}),
+          ...(c.track || c.mode ? { track: cardTrackOf(c) } : {}),
+          ...(c.at ? { from: c.at.from, to: c.at.to } : {}),
+        })),
+      ...(staged.length ? { staged } : {}),
       ...(st.note || st.left?.length ? { note: noteOf([st.note, ...(st.left ?? [])].filter(Boolean).join("; ")) } : {}),
     };
   }

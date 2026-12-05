@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
-import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type Item, type Renders, type Timeline } from "../../contracts/editor";
+import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type Item, type Renders, type Timeline, type TimelineSource } from "../../contracts/editor";
 import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary } from "../review";
 import { fileStems, stemsFor } from "./voice-mix";
 import { wordsOf } from "../library/transcribe";
@@ -150,7 +150,7 @@ export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number,
     "setsar=1",
     `fps=${den}/${num}`,
     ...(colour ? [colour] : []),
-    clear ? "format=yuva420p" : "format=yuv420p",
+    ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
   ].join(",");
 }
 
@@ -204,7 +204,7 @@ const endOf = (tl: Timeline) => Math.max(0, ...played(tl).map((i) => i.rec + i.l
 
 /**
  * Build non-overlapping overlay stacks across visible V2..V9 tracks (skipping audio-only or missing-file items).
- * Walks top-down until the first opaque overlay ((zoom ?? 1) >= 1), keeping all PiP overlays ((zoom ?? 1) < 1)
+ * Walks top-down until the first opaque overlay ((zoom ?? 1) >= 1 and not alpha), keeping all PiP and alpha overlays
  * above it in ascending track order so ffmpeg composites them faithfully.
  */
 export function overlaySpans(tl: Timeline, files: Record<string, string>): OverlaySpan[] {
@@ -227,7 +227,7 @@ export function overlaySpans(tl: Timeline, files: Record<string, string>): Overl
     for (const layer of layers) {
       const hit = layer.find((i) => i.rec <= a && a < i.rec + i.len);
       if (!hit) continue;
-      if ((hit.zoom ?? 1) < 1) topDownOvers.push(hit);
+      if ((hit.zoom ?? 1) < 1 || !!tl.sources[hit.src]?.alpha) topDownOvers.push(hit);
       else {
         base = hit;
         break;
@@ -243,6 +243,11 @@ export function overlaySpans(tl: Timeline, files: Record<string, string>): Overl
     out.push({ rec: a, len: b - a, ...(base ? { base } : {}), overs });
   }
   return out;
+}
+
+/** Decoder args needed before `-i` to preserve alpha (FFmpeg's default native vp9 decoder drops alpha from WebM). */
+export function alphaDecoderArgs(src: { alpha?: boolean } | undefined, file: string): string[] {
+  return src?.alpha && file.toLowerCase().endsWith(".webm") ? ["-c:v", "libvpx-vp9"] : [];
 }
 
 function shotPieces(shot: Item, spans: OverlaySpan[]): { at: number; frames: number; base?: Item; overs: Item[] }[] {
@@ -331,12 +336,14 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         const pic = c
           ? {
             file: files[c.src]!,
+            src: tl.sources[c.src],
             still: cStill,
             at: cStill ? 0 : c.in / tl.sources[c.src]!.fps + cOff,
             filter: `${cStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS"},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)}`,
           }
           : vs.w > 0 ? {
             file: files[v.src]!,
+            src: tl.sources[v.src],
             still: vStill,
             // a freeze or still holds its single frame, repeated (tpad+fps already produces clean CFR frames)
             at: vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off),
@@ -353,10 +360,12 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
             ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true),
           ]
           : [];
-        const inputArgs = (file: string, atSec: number, still: boolean) =>
-          still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file];
+        const inputArgs = (file: string, atSec: number, still: boolean, src?: TimelineSource) => [
+          ...alphaDecoderArgs(src, file),
+          ...(still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file]),
+        ];
         // a take with no picture (a voice recording) under no cutaway: black, as a gap in the picture is
-        const picture = pic ? inputArgs(pic.file, pic.at, pic.still) : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
+        const picture = pic ? inputArgs(pic.file, pic.at, pic.still, pic.src) : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
         // reset PTS and lock CFR + 90 kHz timescale on every segment so VFR/OBS sources join cleanly under concat -c:v copy
         const vf = pic ? pic.filter : "format=yuv420p";
         const overInputs: string[] = [];
@@ -364,10 +373,11 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         if (p.overs.length) {
           overChains.push(`[0:v]${vf}[b0]`);
           p.overs.forEach((over, idx) => {
-            const overStill = isStillSource(tl.sources[over.src]);
+            const overSrc = tl.sources[over.src];
+            const overStill = isStillSource(overSrc);
             const overSpeed = clipSpeed(over);
             const overOff = ((p.at - over.rec) / tl.fps) * overSpeed;
-            overInputs.push(...inputArgs(files[over.src]!, overStill ? 0 : over.in / tl.sources[over.src]!.fps + overOff, overStill));
+            overInputs.push(...inputArgs(files[over.src]!, overStill ? 0 : over.in / overSrc!.fps + overOff, overStill, overSrc));
             const overPrep = overStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : overSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${overSpeed}` : "setpts=PTS-STARTPTS";
             overChains.push(`[${2 + idx}:v]${overPrep},${shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed)}[o${idx}]`);
             overChains.push(`[b${idx}][o${idx}]overlay=0:0${idx === p.overs.length - 1 ? ",format=yuv420p[v]" : `[b${idx + 1}]`}`);

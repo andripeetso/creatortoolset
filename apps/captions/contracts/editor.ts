@@ -350,7 +350,24 @@ export interface VersionMark {
 /** One version's cards as the edit page shows them. */
 export interface EditCards {
   /** the cards with a clip, in the order planned */
-  cards: { id: string; text: string; liked: boolean }[];
+  cards: {
+    id: string;
+    text: string;
+    liked: boolean;
+    mode?: "cutaway" | "overlay";
+    track?: VideoOverlayTrackId;
+    from?: number;
+    to?: number;
+  }[];
+  /** cards staged or queued and not yet drawn (only present while the cards step is not done) */
+  staged?: {
+    id: string;
+    text: string;
+    mode?: "cutaway" | "overlay";
+    track?: VideoOverlayTrackId;
+    from?: number;
+    to?: number;
+  }[];
   /** why there are none, or fewer than planned ("Cards: no Mac with Creator Toolset is on") */
   note?: string;
 }
@@ -373,10 +390,12 @@ export const DEFAULT_EYELINE = 0.38;
 
 export const TRACKS = ["V1", "V2", "A1", "A2", "A3"] as const;
 export type TrackId = (typeof TRACKS)[number];
-export type OverlayTrackId = `V${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}` | `A${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
+export type VideoOverlayTrackId = `V${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
+export type OverlayTrackId = VideoOverlayTrackId | `A${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
 export type AnyTrackId = TrackId | OverlayTrackId;
 export type Track = { name: string; items: Item[]; /** a picture track switched off, a sound track muted (the editor's) */ hidden?: boolean; mute?: boolean };
 
+export const isVideoOverlayTrack = (t: string): t is VideoOverlayTrackId => /^V[2-9]$/.test(t);
 export const isOverlayTrack = (t: string): t is OverlayTrackId => /^[VA][2-9]$/.test(t);
 export const isTrackId = (t: string): t is AnyTrackId => /^[VA][1-9]$/.test(t);
 
@@ -473,6 +492,10 @@ export interface TimelineSource {
   sound?: boolean;
   /** a clip that is the edit's own file and not footage from the library (a card): its path inside the edit's folder */
   file?: string;
+  /** true when this source carries an alpha channel and composites over lower tracks even at zoom >= 1 */
+  alpha?: true;
+  /** revision counter for edit-owned files (e.g. redrawn cards) so FilmCraft & Web NLE bust media caches */
+  rev?: number;
   /** true while edited straight from this computer before being ingested into the Media Library */
   local?: boolean;
   /** absolute path on this Mac while `local` is true (removed once ingested into the Media Library) */

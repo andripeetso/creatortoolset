@@ -10,7 +10,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
 import { LETTERBOX, sourceSpan, speedAt } from "./plan";
-import { fadeFilter, previewSize, shotFilter } from "./preview";
+import { alphaDecoderArgs, fadeFilter, previewSize, shotFilter } from "./preview";
 
 /**
  * The preview of a planned edit (plan.ts): each shot drawn with its speed, effects, entry and the texts over it, its
@@ -76,7 +76,7 @@ const cover = (src: { w: number; h: number }, w: number, h: number, focus?: { x:
  * `under`, input 2 is the shot before it, playing on; for a split, inputs 2 and 3 are its other pictures. The other
  * frames need only input 0 (shotFilter draws fill, fit and an inset over black from the item's zoom).
  */
-function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: { w: number; h: number } }): string[] {
+function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: { w: number; h: number; alpha?: boolean } }): string[] {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const [num, den] = frameDuration(tl.fps);
@@ -85,22 +85,23 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
   const head = item.fx?.some((f) => f.type === "reverse") ? [`trim=duration=${n4((s.frames / tl.fps) * s.speed + 1 / src.fps)}`, "reverse", speed] : [speed];
   const end = ["setsar=1", `fps=${den}/${num}`, ...(cdlFilter(o.grade) ? [cdlFilter(o.grade)] : []), "format=yuv420p"];
   const tidy = `setsar=1,fps=${den}/${num},format=yuv420p`;
+  const premul = (x?: { alpha?: boolean }) => (x?.alpha ? "format=rgba,premultiply=inplace=1," : "");
   const f = fitted(src, tl.width, tl.height);
   if (item.split?.length) {
     const pics = [{ src, at: "", focus: item.focus }, ...item.split.map((p, j) => ({ src: tl.sources[p.src]!, at: `[${j + 2}:v]${speed},`, focus: p.focus }))];
     const h = pics.map((_, j) => (j < pics.length - 1 ? even(PH / pics.length) : PH - even(PH / pics.length) * (pics.length - 1)));
-    const cells = pics.map((p, j) => `${j ? p.at : ""}${cover(p.src, PW, h[j]!, p.focus)},${tidy}[c${j}]`);
+    const cells = pics.map((p, j) => `${j ? p.at : ""}${cover(p.src, PW, h[j]!, p.focus)},${premul(p.src)}${tidy}[c${j}]`);
     return [...head, `${cells.join(";")};${pics.map((_, j) => `[c${j}]`).join("")}vstack=inputs=${pics.length}`, ...end];
   }
   if (item.frame === "blur") {
-    return [...head, `split[pa][pb];[pa]${cover(src, PW, PH)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${even(f.w * k)}:${even(f.h * k)}[pfg];[pbg][pfg]overlay=x=(W-w)/2:y=(H-h)/2`, ...end];
+    return [...head, ...(src.alpha ? ["format=rgba", "premultiply=inplace=1"] : []), `split[pa][pb];[pa]${cover(src, PW, PH)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${even(f.w * k)}:${even(f.h * k)}[pfg];[pbg][pfg]overlay=x=(W-w)/2:y=(H-h)/2`, ...end];
   }
   if (item.frame === "inset" && o.under) {
     const z = item.zoom ?? 1;
     const b = Math.max(2, Math.round(PH / 160));
     return [
       ...head,
-      `scale=${even(f.w * k * z)}:${even(f.h * k * z)},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
+      `${premul(src)}scale=${even(f.w * k * z)}:${even(f.h * k * z)},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${premul(o.under)}${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
       ...end,
     ];
   }
@@ -116,7 +117,7 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
  * for the texts. Every effect's window is in the shot's own time. A split or an inset over the shot before reads
  * more inputs (framed), so the result goes in a filter_complex after [0:v].
  */
-export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, o: { grade?: Cdl; texts?: TextOn[]; font?: string; under?: { w: number; h: number } } = {}): string {
+export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, o: { grade?: Cdl; texts?: TextOn[]; font?: string; under?: { w: number; h: number; alpha?: boolean } } = {}): string {
   const { w: PW, h: PH } = previewSize(tl);
   const fx: PlanEffect[] = [...(item.fx ?? [])];
   if (item.enter === "flash") fx.push({ type: "flash", at: 0, dur: 0.12 });
@@ -284,9 +285,9 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
     const still = isStillSource(src);
     const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
     // a frame more than the clip is read, then cut to the frame (trim): a source at another rate never ends one short
-    inputs.push(...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(Math.ceil((it.len + 1) * spd))]), "-i", files[it.src]!);
-    // smaller than the frame it sits over the shot; any other takes the shot's place, as in a draft's render
-    const clear = (it.zoom ?? 1) < 1;
+    inputs.push(...alphaDecoderArgs(src, files[it.src]!), ...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(Math.ceil((it.len + 1) * spd))]), "-i", files[it.src]!);
+    // smaller than the frame or carrying an alpha channel it sits over the shot; any other takes the shot's place, as in a draft's render
+    const clear = (it.zoom ?? 1) < 1 || !!src.alpha;
     const hold = still ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : spd !== 1 ? `setpts=(PTS-STARTPTS)/${spd},` : "";
     // it has frames only where it lies on the timeline (round: setpts cuts a fraction off, a frame early), and the overlay passes the shot elsewhere
     chains.push(`[${first + k}:v]${hold}${shotFilter(tl, it, undefined, undefined, 0, clear, spd)},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")},setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2_${k}]`);
@@ -348,12 +349,19 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         const at = secs(v.rec) + s.off;
         const from = v.in / src.fps + srcOff;
         const vStill = isStillSource(src);
-        const picture = src.w ? (vStill ? ["-i", files[v.src]!] : ["-ss", from.toFixed(6), "-i", files[v.src]!]) : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
+        const picIn = (s: { alpha?: boolean } | undefined, file: string, atSec: number, still: boolean) => [
+          ...alphaDecoderArgs(s, file),
+          ...(still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file]),
+        ];
+        const picture = src.w ? picIn(src, files[v.src]!, from, vStill) : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
         const sound = a ? ["-ss", (a.in / tl.sources[a.src]!.fps + srcOff).toFixed(6), "-i", files[a.src]!] : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
         const more = src.w
           ? [
-              ...(under ? (isStillSource(under) ? ["-i", files[prev!.src]!] : ["-ss", (underFrom + srcOff).toFixed(6), "-i", files[prev!.src]!]) : []),
-              ...(v.split ?? []).flatMap((p) => (isStillSource(tl.sources[p.src]) ? ["-i", files[p.src]!] : ["-ss", (p.in / tl.sources[p.src]!.fps + srcOff).toFixed(6), "-i", files[p.src]!])),
+              ...(under ? picIn(under, files[prev!.src]!, underFrom + srcOff, isStillSource(under)) : []),
+              ...(v.split ?? []).flatMap((p) => {
+                const ps = tl.sources[p.src]!;
+                return picIn(ps, files[p.src]!, p.in / ps.fps + srcOff, isStillSource(ps));
+              }),
             ]
           : [];
         const af = [...(a ? atempo(s.speed) : []), ...(a?.gainDb ? [`volume=${a.gainDb}dB`] : []), "aresample=48000", "aformat=channel_layouts=stereo", "apad"];

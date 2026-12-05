@@ -1,11 +1,11 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { DeviceFootage } from "../../contracts/devices";
+import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type DeviceFootage } from "../../contracts/devices";
 import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { mayClaim, readBalance, type WorkerSeen } from "../lib/balance";
-import { isOnline, isThisMachine, listDevices } from "../lib/devices";
+import { deviceOf, isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
 import { fileProxy, libraryDb, makesProxyOf, playOf, versionUpload } from "../library/db";
@@ -13,6 +13,7 @@ import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
 import type { ProbeSummary } from "../library/media/probe";
 import { heldBy, type JobRow } from "../library/jobs";
+import { readCards } from "./cards/state";
 import { usesFootage } from "./device-kinds";
 import { readDraft, readEdit } from "./store";
 import { serverOpen, workWaitLine } from "../work/place";
@@ -252,7 +253,25 @@ export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow
   // the one asking has a free slot, whatever the list says
   const peers = computers(d.owner).filter((c) => c.x.id === d.id || c.free).map((c) => c.x);
   const files = new Map<string, FileRow[]>();
+  const myKinds = deviceOf(d.id)?.kinds ?? d.kinds ?? [];
   return (job) => {
+    if (job.kind === CARDS_DRAW_KIND) {
+      let needsAlpha = false;
+      if (job.version_id) {
+        const cut = job.version_id.indexOf(":");
+        if (cut > 0) {
+          const st = readCards(job.version_id.slice(0, cut), job.version_id.slice(cut + 1));
+          const todo = (st?.cards ?? []).filter((c) => !st?.kept?.includes(c.id));
+          needsAlpha = todo.some((c) => c.mode === "overlay" || c.customScript === true);
+        }
+      }
+      if (needsAlpha && !myKinds.includes(CARDS_ALPHA_KIND)) return false;
+      const required = needsAlpha ? CARDS_ALPHA_KIND : CARDS_DRAW_KIND;
+      const workers: WorkerSeen[] = peers
+        .filter((x) => (x.id === d.id || (x.kinds ?? []).includes(required)) && x.report?.machine)
+        .map((x) => ({ host: x.id, at: x.id === d.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
+      return mayClaim(required, d.id, workers, balance, now, ONLINE_MS);
+    }
     if (!usesFootage(job.kind)) return true;
     const edit = editOf(job);
     if (!files.has(edit)) files.set(edit, editFiles(edit));

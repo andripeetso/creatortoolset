@@ -54,9 +54,53 @@ enum NativeEditorMedia {
             && !file.contains("/") && !file.contains("\\") && !file.contains("..")
     }
 
-    /// Deterministic cache key for an edit-owned card file.
-    static func editCardCacheKey(editId: String, file: String) -> String {
-        let digest = SHA256.hash(data: Data("\(editId)\0\(file)".utf8))
+    /// Parses an edit-owned card path matching `^cards/(v[1-9]|m[1-9]\d?)/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$`.
+    static func parseCardEditFile(_ file: String) -> (variant: String, card: String, ext: String)? {
+        let parts = file.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "cards" else { return nil }
+        let variant = String(parts[1])
+        let vBytes = Array(variant.utf8)
+        let d0 = UInt8(ascii: "0"), d1 = UInt8(ascii: "1"), d2 = UInt8(ascii: "2"), d4 = UInt8(ascii: "4"), d9 = UInt8(ascii: "9")
+        let validVariant: Bool
+        if vBytes.count == 2 && (vBytes[0] == UInt8(ascii: "v") || vBytes[0] == UInt8(ascii: "m")) {
+            validVariant = (d1...d9).contains(vBytes[1])
+        } else if vBytes.count == 3 && vBytes[0] == UInt8(ascii: "m") {
+            validVariant = (d1...d9).contains(vBytes[1]) && (d0...d9).contains(vBytes[2])
+        } else {
+            validVariant = false
+        }
+        guard validVariant else { return nil }
+
+        let nameParts = parts[2].split(separator: ".", omittingEmptySubsequences: false)
+        guard nameParts.count == 2 else { return nil }
+        let card = String(nameParts[0])
+        let ext = String(nameParts[1])
+        guard ext == "mp4" || ext == "webm" else { return nil }
+
+        let cBytes = Array(card.utf8)
+        let validCard: Bool
+        if cBytes.count == 2 && cBytes[0] == UInt8(ascii: "c") {
+            validCard = (d1...d9).contains(cBytes[1])
+        } else if cBytes.count == 3 && cBytes[0] == UInt8(ascii: "c") && cBytes[1] == d1 {
+            validCard = (d0...d9).contains(cBytes[2])
+        } else if cBytes.count == 3 && cBytes[0] == UInt8(ascii: "c") && cBytes[1] == d2 {
+            validCard = (d0...d4).contains(cBytes[2])
+        } else {
+            validCard = false
+        }
+        guard validCard else { return nil }
+        return (variant, card, ext)
+    }
+
+    /// Deterministic cache key for an edit-owned card file, including optional `rev` so redrawn cards bust the disk cache.
+    static func editCardCacheKey(editId: String, file: String, rev: Int? = nil) -> String {
+        let raw: String
+        if let rev, rev > 0 {
+            raw = "\(editId)\0\(file)\0\(rev)"
+        } else {
+            raw = "\(editId)\0\(file)"
+        }
+        let digest = SHA256.hash(data: Data(raw.utf8))
         let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
         return "card_\(hex)"
     }
@@ -256,35 +300,53 @@ enum NativeEditorMedia {
             return ResolvedMedia(filePath: real, proxyPath: nil)
         }
 
-        // 2. Edit-owned server card file (not a Media Library version)
-        let explicitVersionId = (source["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        if explicitVersionId == nil, let file = source["file"] as? String, !file.isEmpty {
+        // 2. Edit-owned server card/file (checked before versionId because card sources also carry versionId like "card-c1")
+        if let file = source["file"] as? String, !file.isEmpty {
             if let existing = source["file_path"] as? String,
                let real = resolveLocalOriginal(existing, server: site.base, workspace: workspace, extraGranted: extraGranted, proxyCacheFolder: proxyFolder, places: places) {
                 return ResolvedMedia(filePath: real, proxyPath: nil)
             }
-            guard let editId, isValidNativeEditorID(editId), isValidEditFileName(file) else { return nil }
+            guard let editId, isValidNativeEditorID(editId) else { return nil }
+            let rev: Int? = {
+                if source["rev"] is Bool { return nil }
+                if let n = source["rev"] as? Int { return n }
+                if let d = source["rev"] as? Double, d.isFinite { return Int(d) }
+                return nil
+            }()
+            let remotePath: String
+            let fallbackExt: String?
+            if let parsed = parseCardEditFile(file) {
+                let query = (rev ?? 0) > 0 ? "?r=\(rev!)" : ""
+                remotePath = "/api/editor/\(editId)/cards/\(parsed.variant)/\(parsed.card)/clip\(query)"
+                fallbackExt = parsed.ext
+            } else if isValidEditFileName(file) {
+                var allowed = CharacterSet.urlPathAllowed
+                allowed.remove(charactersIn: "/?#")
+                guard let encodedFile = file.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+                let ext = URL(fileURLWithPath: file).pathExtension
+                remotePath = "/api/editor/\(editId)/files/\(encodedFile)"
+                fallbackExt = ext.isEmpty ? nil : ext
+            } else {
+                return nil
+            }
             let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
-            let cacheKey = editCardCacheKey(editId: editId, file: file)
+            let cacheKey = editCardCacheKey(editId: editId, file: file, rev: rev)
             if let cached = cachedFile(versionId: cacheKey, in: cacheDir, isThumb: false) {
                 return ResolvedMedia(filePath: cached.path, proxyPath: nil)
             }
-            var allowed = CharacterSet.urlPathAllowed
-            allowed.remove(charactersIn: "/?#")
-            guard let encodedFile = file.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
-            let fallbackExt = URL(fileURLWithPath: file).pathExtension
             guard let downloaded = await downloadToCache(
-                remotePath: "/api/editor/\(editId)/files/\(encodedFile)",
+                remotePath: remotePath,
                 cacheKey: cacheKey,
                 mediaKind: source["mediaKind"] as? String,
                 isThumb: false,
-                fallbackExt: fallbackExt.isEmpty ? nil : fallbackExt,
+                fallbackExt: fallbackExt,
                 site: site,
                 cacheDir: cacheDir
             ) else { return nil }
             return ResolvedMedia(filePath: downloaded, proxyPath: nil)
         }
 
+        let explicitVersionId = (source["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let rawVersion = explicitVersionId ?? key
         guard isValidVersionID(rawVersion) else { return nil }
 

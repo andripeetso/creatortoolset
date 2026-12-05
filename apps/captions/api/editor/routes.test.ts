@@ -524,7 +524,11 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     Object.assign(timeline.tracks.V1.items[0]!, { gainDb: -3, zoom: 1.2, fx: [{ kind: "shake" }] });
     await saveDraft(id, "v1", { timeline, notes: [] });
     const { rendersOf } = await import("./preview");
-    expect((await json(call("maker", "GET", `/api/editor/${id}/drafts/v1`))).renders).toEqual(rendersOf(timeline));
+    const gotDraft = await json<{ renders: unknown; size?: { w: number; h: number }; rhythm?: string }>(call("maker", "GET", `/api/editor/${id}/drafts/v1`));
+    expect(gotDraft.renders).toEqual(rendersOf(timeline));
+    expect(gotDraft.size).toMatchObject({ w: 1080, h: 1920 });
+    expect(typeof gotDraft.rhythm).toBe("string");
+    expect(gotDraft.rhythm!.length).toBeGreaterThan(0);
     expect(rendersOf(timeline).tracks.V1).not.toContain("rot");
     const { toNle } = await import("../../src/lib/nle/draft");
     const nle = toNle(timeline as never);
@@ -1196,6 +1200,59 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     const memberPut = await call("teammate", "PUT", `/api/editor/${shared.id}/drafts/v1/timeline`, { timeline: nleMember });
     expect(memberPut.status).toBe(200);
     expect(readDraft(shared.id, "v1")!.timeline.sources.local_tm?.localPath).toBeUndefined();
+  });
+
+  it("PUT /timeline preserves server-owned alpha and rev on file sources and strips client-smuggled alpha/rev", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const tl = sampleTl(150);
+    tl.sources["card-ov1"] = {
+      versionId: "card-ov1",
+      name: "Overlay 1",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 1080,
+      h: 1920,
+      file: "cards/v1/ov1.webm",
+      alpha: true,
+      rev: 3,
+      sound: false,
+    };
+    tl.sources["card-opaque"] = {
+      versionId: "card-opaque",
+      name: "Cutaway 1",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 1080,
+      h: 1920,
+      file: "cards/v1/c1.mp4",
+      rev: 1,
+      sound: false,
+    };
+    tl.tracks.V2.items = [{ src: "card-opaque", in: 0, len: 60, rec: 0 }];
+    tl.tracks.V3 = { name: "Video 3", items: [{ src: "card-ov1", in: 0, len: 60, rec: 30 }] };
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+
+    const nle = toNle(tl);
+    // Client omits file/alpha/rev on the alpha overlay card, and tries to smuggle alpha/rev onto opaque card & library source
+    delete nle.sources["card-ov1"]!.file;
+    delete nle.sources["card-ov1"]!.alpha;
+    delete nle.sources["card-ov1"]!.rev;
+    nle.sources["card-opaque"]!.alpha = true;
+    nle.sources["card-opaque"]!.rev = 99;
+    nle.sources["ver_a1"]!.alpha = true;
+    nle.sources["ver_a1"]!.rev = 7;
+
+    const res = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: nle });
+    expect(res.status).toBe(200);
+    const saved = readDraft(id, "v1")!.timeline.sources;
+    expect(saved["card-ov1"]).toMatchObject({ file: "cards/v1/ov1.webm", alpha: true, rev: 3 });
+    expect(saved["card-opaque"]).toMatchObject({ file: "cards/v1/c1.mp4", rev: 1 });
+    expect(saved["card-opaque"]?.alpha).toBeUndefined();
+    expect(saved["ver_a1"]?.alpha).toBeUndefined();
+    expect(saved["ver_a1"]?.rev).toBeUndefined();
+    settle(id);
   });
 });
 

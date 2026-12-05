@@ -2,7 +2,7 @@ import { isVertical, REEL_BAND } from "../../../contracts/design";
 import { wordBudget, wordCount } from "../../../contracts/reading";
 import { parseJsonObject } from "../../lib/instagram/vision";
 import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
-import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARD_SECONDS, MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
+import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARD_SECONDS, PLAN_MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
 
 /**
  * The questions the card step asks the person's AI (plan, make, look, and a fix when a script threw), and how each
@@ -23,7 +23,7 @@ export interface PlanLine {
 
 const PLAN = `You pick the moments of a short video that get an animated card: a few words on screen, filling the frame for about two seconds while the speaker's voice goes on. You are given the video's lines as spoken, in order, and the look the author wants, in the author's own words.
 
-Pick at most ${MAX_CARDS} of the lines marked *, the ones where words on screen help a viewer most. Fewer is fine, and none is fine. For each, write the card's words: no more words than its line allows (a viewer reads them while the card holds), at most ${CARD_TEXT_MAX} characters, the speaker's own point in the speaker's own words. ${KEEP_PRIVATE}
+Pick at most ${PLAN_MAX_CARDS} of the lines marked *, the ones where words on screen help a viewer most. Fewer is fine, and none is fine. For each, write the card's words: no more words than its line allows (a viewer reads them while the card holds), at most ${CARD_TEXT_MAX} characters, the speaker's own point in the speaker's own words. ${KEEP_PRIVATE}
 
 Answer with JSON only, in this shape:
 {"cards":[{"line":2,"text":"the card's words"}]}`;
@@ -44,7 +44,7 @@ export function planPrompt(i: { lines: PlanLine[]; brief: string; packText?: str
   };
 }
 
-/** The plan's cards, checked: a line that can carry one, in no more words than its seconds can be read in, each line once, words cut to the cap, at most MAX_CARDS. */
+/** The plan's cards, checked: a line that can carry one, in no more words than its seconds can be read in, each line once, words cut to the cap, at most PLAN_MAX_CARDS. */
 export function parsePlan(text: string, lines: PlanLine[]): { line: number; text: string; whole?: true }[] {
   let o: Record<string, unknown> = {};
   try {
@@ -61,7 +61,7 @@ export function parsePlan(text: string, lines: PlanLine[]): { line: number; text
     const words = said.slice(0, CARD_TEXT_MAX).trim();
     const l = lines.find((x) => x.n === line && (whole ? x.whole > 0 : x.ok));
     if (!words || !l || wordCount(said) > wordBudget(Math.min(MAX_CARD_SECONDS, whole ? l.whole : l.seconds)) || out.some((x) => x.line === line)) continue;
-    if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === MAX_CARDS) break;
+    if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === PLAN_MAX_CARDS) break;
   }
   return out;
 }
@@ -71,11 +71,32 @@ const band = (w: number, h: number) =>
   isVertical(w, h) ? ` Words stay between y ${Math.round(h * REEL_BAND.top)} and ${Math.round(h * (1 - REEL_BAND.bottom))} and left of x ${Math.round(w * (1 - REEL_BAND.right))}; the rest is under the reel's buttons and caption.` : "";
 
 /** What a card's script is and what it has: the drawing page of the Mac app, said once for the make, the fix and the look call. */
-const stage = (w: number, h: number) => `The script runs alone in an empty web page. It must define one function, kitFrame(t, card), which paints the whole frame for time t (seconds from the card's start) into the element with the id "stage", a <div> (not a canvas: a canvas the script wants, it makes inside the stage). A picture of the stage is taken right after each call returns, so nothing may wait: no timers, no CSS transitions or animations, nothing still loading. Work every position, size and opacity out from t.
+const stage = (w: number, h: number, hasOverlay = false, hasCutaway = true) => {
+  const surface = !hasOverlay
+    ? `The stage is ${w} by ${h} CSS pixels, black, with white text until the script says otherwise; what the script leaves unpainted is black in the video.`
+    : hasCutaway
+      ? `The stage is ${w} by ${h} CSS pixels, with white text until the script says otherwise. For cutaway cards, #stage starts black and unpainted pixels are black in the video. For cards with mode: "overlay" (card.mode === "overlay"), #stage starts transparent — leave unpainted pixels transparent so the speaker/footage underneath shows through (do not paint a solid full-frame background unless the style asks for a card/pill behind the text).`
+      : `The stage is ${w} by ${h} CSS pixels and starts transparent, with white text until the script says otherwise. For cards with mode: "overlay" (card.mode === "overlay"), #stage starts transparent — leave unpainted pixels transparent so the speaker/footage underneath shows through (do not paint a solid full-frame background unless the style asks for a card/pill behind the text).`;
+  const shape = hasOverlay
+    ? `{"id":"c1","text":"the words on the card","line":"what the speaker says under it","seconds":2.4,"width":${w},"height":${h},"fps":30,"words":[{"w":"word","at":0.12,"end":0.42}],"mode":"overlay","note":"optional direction"}`
+    : `{"id":"c1","text":"the words on the card","line":"what the speaker says under it","seconds":2.4,"width":${w},"height":${h},"fps":30,"words":[{"w":"word","at":0.12,"end":0.42}]}`;
+  const timing = !hasOverlay
+    ? `A card fills the frame for that long and is cut in and out with the video: it arrives fast, holds long enough to read on a phone, and is never empty at its first, middle or last frame.`
+    : hasCutaway
+      ? `Cutaway cards fill the frame and are never empty at their first, middle or last frame. Overlay cards may fade or ease in/out cleanly from 0 opacity, as long as the main hold around the middle frame is clearly visible and readable (never leave all frames blank).`
+      : `Each overlay card may fade or ease in/out cleanly from 0 opacity, as long as the main hold around the middle frame is clearly visible and readable (never leave all frames blank).`;
+  return `The script runs alone in an empty web page. It must define one function, kitFrame(t, card), which paints the whole frame for time t (seconds from the card's start) into the element with the id "stage", a <div> (not a canvas: a canvas the script wants, it makes inside the stage). A picture of the stage is taken right after each call returns, so nothing may wait: no timers, no CSS transitions or animations, nothing still loading. Work every position, size and opacity out from t.
 
-The stage is ${w} by ${h} CSS pixels, black, with white text until the script says otherwise; what the script leaves unpainted is black in the video.${band(w, h)} The script has the DOM, CSS, SVG, a 2D canvas and the system's fonts. Pictures only as data: addresses written into the script. Nothing can be loaded by address, and there is no WebGL, WebAssembly or audio. One card's frames must all draw within 20 seconds.
+${surface}${band(w, h)} The script has the DOM, CSS, SVG, a 2D canvas and the system's fonts. Pictures only as data: addresses written into the script. Nothing can be loaded by address, and there is no WebGL, WebAssembly or audio. Keep per-frame drawing lightweight so all frames finish within the Mac's scaled draw limit (20 s minimum, up to 3–5 min for long scenes).
 
-card is {"id":"c1","text":"the words on the card","line":"what the speaker says under it"}; how long each card shows is in the list of cards, by its id. A card fills the frame for that long and is cut in and out with the video: it arrives fast, holds long enough to read on a phone, and is never empty at its first, middle or last frame. The script is at most ${SCRIPT_MAX} characters.`;
+card is ${shape} (words lists spoken words during this card with at/end in seconds from card start, when available); how long each card shows is in card.seconds and the list of cards, by its id. ${timing} The script is at most ${SCRIPT_MAX} characters.`;
+};
+
+const modesOf = (cards: PlannedCard[]) => {
+  const hasOverlay = cards.some((c) => c.mode === "overlay");
+  const hasCutaway = !hasOverlay || cards.some((c) => c.mode !== "overlay");
+  return { hasOverlay, hasCutaway };
+};
 
 const MAKE = `You write the drawing code for the animated cards of one short video: one script that draws every card, in the look the author describes and shows.`;
 const CODE_ONLY = `Answer with the script only: plain JavaScript, no Markdown and no explanation.`;
@@ -88,8 +109,18 @@ export interface FrameInput {
   cards: PlannedCard[];
 }
 
-const frame = (i: FrameInput) =>
-  `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards.map((c) => `${c.id} (${Math.min(MAX_CARD_SECONDS, Math.max(1.2, c.seconds)).toFixed(1)} s): ${JSON.stringify(c.text)}${c.line === undefined ? "" : ` over the line ${JSON.stringify(c.line)}`}`).join("\n")}`;
+const frame = (i: FrameInput) => {
+  const { hasOverlay, hasCutaway } = modesOf(i.cards);
+  const mixed = hasOverlay && hasCutaway;
+  return `The frame: ${i.width} by ${i.height} pixels, ${i.fps} frames a second.\n\nThe cards:\n${i.cards
+    .map((c) => {
+      const tag = c.mode === "overlay" ? " [overlay]" : mixed ? " [cutaway]" : "";
+      const dir = c.note ? ` (direction: ${c.note})` : "";
+      const over = c.line === undefined ? "" : ` over the line ${JSON.stringify(c.line)}`;
+      return `${c.id} (${Math.min(MAX_CARD_SECONDS, Math.max(1.2, c.seconds)).toFixed(1)} s)${tag}: ${JSON.stringify(c.text)}${over}${dir}`;
+    })
+    .join("\n")}`;
+};
 
 /** `made` and `inspirations`: how many of each the call carries as pictures, the made ones first. */
 export function makePrompt(i: FrameInput & { made: number; inspirations: number }): { system: string; user: string } {
@@ -99,14 +130,16 @@ export function makePrompt(i: FrameInput & { made: number; inspirations: number 
     i.inspirations ? `${range(i.made + 1, i.inspirations)}: inspirations the author collected.` : "",
   ].filter(Boolean);
   const shown = pictures.length ? `\n\n${pictures.join(" ")} They show the look, not the words.` : "";
-  return { system: `${MAKE}\n\n${stage(i.width, i.height)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}${shown}\n\n${frame(i)}` };
+  const { hasOverlay, hasCutaway } = modesOf(i.cards);
+  return { system: `${MAKE}\n\n${stage(i.width, i.height, hasOverlay, hasCutaway)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}${shown}\n\n${frame(i)}` };
 }
 
 const FIX = `You fix the drawing code for the animated cards of one short video. The script threw an error on the Mac that draws them, and a card it throws on is not drawn. You are given the script and the Mac's words about it: change what makes it throw, and keep its look. If a card timed out, simplify its per-frame drawing so it finishes faster.`;
 
 /** The fix of a script that threw on the Mac, in words alone: the make call's stage and frame, the script, and the Mac's words up to ERROR_MAX. */
 export function fixPrompt(i: FrameInput & { script: string; error: string }): { system: string; user: string } {
-  return { system: `${FIX}\n\n${stage(i.width, i.height)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}\n\n${frame(i)}\n\nThe script:\n${i.script}\n\nWhat the Mac said:\n${i.error.slice(0, ERROR_MAX)}` };
+  const { hasOverlay, hasCutaway } = modesOf(i.cards);
+  return { system: `${FIX}\n\n${stage(i.width, i.height, hasOverlay, hasCutaway)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}\n\n${frame(i)}\n\nThe script:\n${i.script}\n\nWhat the Mac said:\n${i.error.slice(0, ERROR_MAX)}` };
 }
 
 /** The script out of an answer: a code fence around it is dropped. Throws when it is no card script or over the cap. */
@@ -125,9 +158,10 @@ If the cards are fine, answer with the two letters OK and nothing else. If not, 
 
 /** `columns`: the sheet has one card in each column (first, middle and last frame from the top); else one card in each row. `pictures`: how many of the author's follow the sheet. */
 export function lookPrompt(i: FrameInput & { script: string; columns: boolean; pictures: number }): { system: string; user: string } {
-  const sheet = `The first picture is the sheet: one card in each ${i.columns ? "column, in the cards' order from the left, its first, middle and last frame from the top" : "row, in the cards' order from the top, its first, middle and last frame from the left"}.`;
+  const { hasOverlay, hasCutaway } = modesOf(i.cards);
+  const sheet = `The first picture is the sheet: one card in each ${i.columns ? "column, in the cards' order from the left, its first, middle and last frame from the top" : "row, in the cards' order from the top, its first, middle and last frame from the left"}.${hasOverlay ? " Transparent areas of overlay cards appear black on this JPEG sheet." : ""}`;
   const theirs = i.pictures ? ` The ${i.pictures === 1 ? "other picture is" : `other ${i.pictures} are`} the author's: the look.` : "";
-  return { system: `${LOOK(isVertical(i.width, i.height))}\n\n${stage(i.width, i.height)}`, user: `${look(i.brief)}\n\n${sheet}${theirs}\n\n${frame(i)}\n\nThe script:\n${i.script}` };
+  return { system: `${LOOK(isVertical(i.width, i.height))}\n\n${stage(i.width, i.height, hasOverlay, hasCutaway)}`, user: `${look(i.brief)}\n\n${sheet}${theirs}\n\n${frame(i)}\n\nThe script:\n${i.script}` };
 }
 
 /** Null: the cards are fine. Else the corrected script. An answer that is neither counts as fine. */

@@ -1,25 +1,46 @@
 import { describe, expect, it } from "vitest";
-import type { Timeline } from "../../../contracts/editor";
+import { defaultTrackName, type Timeline, type VideoOverlayTrackId } from "../../../contracts/editor";
 import { emptyTracks } from "../timeline";
-import { anchorOf, cardWindow, placeAt, placeCards, type CardClip } from "./place";
+import { anchorOf, cardWindow, clipSpeed, placeAt, placeCards, type CardClip } from "./place";
+import type { CardMode } from "./state";
 
 /** A 30 fps cut of shots of one 30 fps take: each `in` is where the shot starts in the take. */
-const cut = (shots: { rec: number; in: number; len?: number }[], fps = 30, sfps = fps): Timeline => {
+const cut = (shots: { rec: number; in: number; len?: number; speed?: number }[], fps = 30, sfps = fps): Timeline => {
   const t: Timeline = {
     name: "t", fps, width: 1080, height: 1920, markers: [], tracks: emptyTracks(),
     sources: { A: { versionId: "A", name: "Take", fps: sfps, tc: 0, dur: 3000, w: 1080, h: 1920 } },
   };
-  for (const s of shots) t.tracks.V1.items.push({ src: "A", in: s.in, len: s.len ?? 30, rec: s.rec });
+  for (const s of shots) t.tracks.V1.items.push({ src: "A", in: s.in, len: s.len ?? 30, rec: s.rec, ...(s.speed === undefined ? {} : { speed: s.speed }) });
   return t;
 };
 
-const cardClip = (key: string, at: { from: number; to: number }, fps = 30): CardClip => ({
-  key,
-  text: key,
-  line: null,
-  at,
-  source: { versionId: key, name: key, fps, tc: 0, dur: Math.round((at.to - at.from) * fps), w: 1080, h: 1920, file: `cards/v1/${key}.mp4` },
-});
+const cardClip = (
+  key: string,
+  at: { from: number; to: number },
+  fps = 30,
+  opts: { mode?: CardMode; track?: VideoOverlayTrackId } = {},
+): CardClip => {
+  const ext = opts.mode === "overlay" ? "webm" : "mp4";
+  return {
+    key,
+    text: key,
+    line: null,
+    at,
+    ...(opts.mode ? { mode: opts.mode } : {}),
+    ...(opts.track ? { track: opts.track } : {}),
+    source: {
+      versionId: key,
+      name: key,
+      fps,
+      tc: 0,
+      dur: Math.round((at.to - at.from) * fps),
+      w: 1080,
+      h: 1920,
+      file: `cards/v1/${key}.${ext}`,
+      ...(opts.mode === "overlay" ? { alpha: true as const } : {}),
+    },
+  };
+};
 
 describe("a card asked for over seconds", () => {
   it("stays on the footage it started on when a shot before it goes", () => {
@@ -102,6 +123,142 @@ describe("a card asked for over seconds", () => {
     const slightOver = placeCards(voiceOnly, [cardClip("card-c1", { from: 1.0, to: 301 / 30 }, 30)]);
     expect(slightOver.notes).toEqual([]);
     expect(slightOver.timeline.tracks.V2.items).toEqual([{ src: "card-c1", in: 0, len: 270, rec: 30 }]);
+  });
+});
+
+describe("speed-aware anchors", () => {
+  it("clipSpeed returns positive finite speed or falls back to 1", () => {
+    expect(clipSpeed({})).toBe(1);
+    expect(clipSpeed({ speed: 0 })).toBe(1);
+    expect(clipSpeed({ speed: -2 })).toBe(1);
+    expect(clipSpeed({ speed: Number.NaN })).toBe(1);
+    expect(clipSpeed({ speed: Number.POSITIVE_INFINITY })).toBe(1);
+    expect(clipSpeed({ speed: 0.5 })).toBe(0.5);
+    expect(clipSpeed({ speed: 2 })).toBe(2);
+  });
+
+  it("anchors and shifts cards on 2x sped-up V1 clips (including head-trim)", () => {
+    // Shot 1: 1 s normal; Shot 2: 4 s timeline at 2x speed (consumes 240 source frames starting at 300)
+    const before = cut([
+      { rec: 0, in: 0, len: 30 },
+      { rec: 30, in: 300, len: 120, speed: 2 },
+    ], 30);
+    // Card at 2.0..4.0 s is 1.0 s into Shot 2 -> 60 source frames past in=300 => in=360
+    const at = { from: 2.0, to: 4.0 };
+    const anchor = anchorOf(before, at.from);
+    expect(anchor).toEqual({ src: "A", in: 360 });
+    expect(placeAt(before, at, anchor)).toEqual(at);
+
+    // Shot 1 deleted -> Shot 2 moves to rec=0; card moves to 1.0..3.0 s
+    const moved = cut([{ rec: 0, in: 300, len: 120, speed: 2 }], 30);
+    expect(placeAt(moved, at, anchor)).toEqual({ from: 1.0, to: 3.0 });
+
+    // Head-trim Shot 2 by 1.5 s of timeline (90 source frames -> in=390, len=75 = 2.5 s)
+    // Trim past anchor (390 - 360 = 30 source frames = 0.5 s at 2x) -> remaining duration is 1.5 s
+    const trimmed = cut([{ rec: 0, in: 390, len: 75, speed: 2 }], 30);
+    expect(placeAt(trimmed, at, anchor)).toEqual({ from: 0, to: 1.5 });
+  });
+
+  it("anchors and shifts cards on 0.5x slow-mo V1 clips and mixed fps + speed", () => {
+    // 0.5x slow-mo: 6 s timeline (180 frames) consumes 90 source frames starting at 100
+    const slow = cut([
+      { rec: 0, in: 0, len: 60 },
+      { rec: 60, in: 100, len: 180, speed: 0.5 },
+    ], 30);
+    const at = { from: 4.0, to: 6.0 }; // 2.0 s into slow shot -> 30 source frames past 100 => in=130
+    const anchor = anchorOf(slow, at.from);
+    expect(anchor).toEqual({ src: "A", in: 130 });
+    expect(placeAt(slow, at, anchor)).toEqual(at);
+
+    // Delete first shot -> card moves to 2.0..4.0 s
+    const movedSlow = cut([{ rec: 0, in: 100, len: 180, speed: 0.5 }], 30);
+    expect(placeAt(movedSlow, at, anchor)).toEqual({ from: 2.0, to: 4.0 });
+
+    // Head-trim by 45 source frames (3.0 s of slow-mo timeline; 15 source frames = 1.0 s past anchor)
+    const trimmedSlow = cut([{ rec: 0, in: 145, len: 90, speed: 0.5 }], 30);
+    expect(placeAt(trimmedSlow, at, anchor)).toEqual({ from: 0, to: 1.0 });
+
+    // Mixed 24 fps clip on 30 fps timeline at 0.5x speed self-anchors without drift
+    const mixedSlow = cut([{ rec: 0, in: 0, len: 150, speed: 0.5 }], 30, 24);
+    const atMixed = { from: 1.25, to: 3.25 };
+    const anchorMixed = anchorOf(mixedSlow, atMixed.from);
+    expect(anchorMixed).toEqual({ src: "A", in: 15 });
+    expect(placeAt(mixedSlow, atMixed, anchorMixed)).toEqual(atMixed);
+  });
+});
+
+describe("multi-track overlay placement", () => {
+  it("places overlay cards on V3 by default without wiping V2 B-roll, while V2 cutaways still wipe overlapping V2 B-roll", () => {
+    const tl = cut([{ rec: 0, in: 0, len: 300 }], 30);
+    tl.sources.B = { versionId: "B", name: "B-roll", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 };
+    tl.tracks.V2.items = [
+      { src: "B", in: 0, len: 120, rec: 30 },   // 1..5 s on V2 (overlaps 2..4 s)
+      { src: "B", in: 180, len: 30, rec: 210 }, // 7..8 s on V2 (non-overlapping)
+    ];
+
+    // Overlay on V3 over 2..4 s leaves both V2 B-roll items completely untouched
+    const withOverlay = placeCards(tl, [cardClip("card-c1", { from: 2, to: 4 }, 30, { mode: "overlay" })]);
+    expect(withOverlay.notes).toEqual([]);
+    expect(withOverlay.timeline.tracks.V2.items).toEqual(tl.tracks.V2.items);
+    expect(withOverlay.timeline.tracks.V3).toEqual({
+      name: defaultTrackName("V3"),
+      items: [{ src: "card-c1", in: 0, len: 60, rec: 60 }],
+    });
+
+    // Cutaway on V2 over 2..4 s wipes overlapping V2 B-roll and keeps non-overlapping B-roll
+    const withCutaway = placeCards(tl, [cardClip("card-c2", { from: 2, to: 4 }, 30, { mode: "cutaway" })]);
+    expect(withCutaway.notes).toEqual([]);
+    expect(withCutaway.timeline.tracks.V2.items).toEqual([
+      { src: "card-c2", in: 0, len: 60, rec: 60 },
+      { src: "B", in: 180, len: 30, rec: 210 },
+    ]);
+
+    // Explicit overlay on V2 overlapping B-roll is rejected (never stacks two items on the same track)
+    const overlayOnV2Blocked = placeCards(tl, [cardClip("card-c3", { from: 2, to: 4 }, 30, { mode: "overlay", track: "V2" })]);
+    expect(overlayOnV2Blocked.notes).toEqual(["no room for “card-c3” in this cut"]);
+    expect(overlayOnV2Blocked.timeline.tracks.V2.items).toEqual(tl.tracks.V2.items);
+
+    // Explicit overlay on V2 in a free gap (5..6.5 s, between B-roll 1..5 s and 7..8 s) succeeds non-destructively
+    const overlayOnV2Free = placeCards(tl, [cardClip("card-c3", { from: 5, to: 6.5 }, 30, { mode: "overlay", track: "V2" })]);
+    expect(overlayOnV2Free.notes).toEqual([]);
+    expect(overlayOnV2Free.timeline.tracks.V2.items).toEqual([
+      { src: "B", in: 0, len: 120, rec: 30 },
+      { src: "card-c3", in: 0, len: 45, rec: 150 },
+      { src: "B", in: 180, len: 30, rec: 210 },
+    ]);
+  });
+
+  it("allows simultaneous overlays on V3 and V4, rejects same-track card and non-card overlaps, strips stale cards from V2..V9, and sorts per track", () => {
+    const tl = cut([{ rec: 0, in: 0, len: 300 }], 30);
+    tl.sources["card-old"] = { versionId: "card-old", name: "Old", fps: 30, tc: 0, dur: 60, w: 1080, h: 1920, file: "cards/v1/old.webm", alpha: true };
+    tl.sources.G = { versionId: "G", name: "Graphic", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 };
+    tl.tracks.V3 = { name: defaultTrackName("V3"), items: [{ src: "card-old", in: 0, len: 60, rec: 0 }, { src: "G", in: 0, len: 30, rec: 240 }] };
+    tl.tracks.V4 = { name: defaultTrackName("V4"), items: [{ src: "card-old", in: 0, len: 60, rec: 30 }] };
+
+    const laid = placeCards(tl, [
+      cardClip("card-c2", { from: 5, to: 7 }, 30, { mode: "overlay", track: "V3" }),
+      cardClip("card-c1", { from: 1, to: 3 }, 30, { mode: "overlay", track: "V3" }),
+      cardClip("card-c3", { from: 1, to: 3 }, 30, { mode: "overlay", track: "V4" }), // simultaneous with c1 on V4: allowed
+      cardClip("card-c4", { from: 2, to: 4 }, 30, { mode: "overlay", track: "V3" }), // overlaps c1 on V3: rejected
+      cardClip("card-c5", { from: 7.5, to: 9.5 }, 30, { mode: "overlay", track: "V3" }), // overlaps non-card G (8..9s) on V3: rejected
+      cardClip("card-c6", { from: 7.5, to: 9.5 }, 30, { mode: "cutaway", track: "V3" }), // cutaway on V3 overlapping G: also rejected
+    ]);
+
+    expect(laid.notes).toEqual([
+      "no room for “card-c4” in this cut",
+      "no room for “card-c5” in this cut",
+      "no room for “card-c6” in this cut",
+    ]);
+    // Previous own cards stripped from both V3 and V4; non-card G kept on V3; items sorted by rec
+    expect(laid.timeline.sources["card-old"]).toBeUndefined();
+    expect(laid.timeline.tracks.V3?.items).toEqual([
+      { src: "card-c1", in: 0, len: 60, rec: 30 },
+      { src: "card-c2", in: 0, len: 60, rec: 150 },
+      { src: "G", in: 0, len: 30, rec: 240 },
+    ]);
+    expect(laid.timeline.tracks.V4?.items).toEqual([
+      { src: "card-c3", in: 0, len: 60, rec: 30 },
+    ]);
   });
 });
 

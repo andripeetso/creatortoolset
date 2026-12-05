@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { CARDS_DRAW_KIND, EDITOR_HINT, type CardsDraw } from "../../../contracts/devices";
+import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, EDITOR_HINT, type CardsDraw } from "../../../contracts/devices";
 import { EDIT_FEEDBACK_MAX, type Edit, type Sentence, type Timeline } from "../../../contracts/editor";
 import type { AnimationStyle, EditingStyle } from "../../../contracts/editor-styles";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
@@ -25,7 +25,7 @@ const { createUser, setOff } = await import("../../users");
 const app = (await import("../../boot")).default;
 // A loaded plug-in that replaces /api/editor answers the root itself, so these tests (which drive the built-in root) run only without one.
 const rootReplaced = (await import("../../lib/plugin")).pluginReplaces("/api/editor");
-const { pairDevice, devicesSaved, deviceOf } = await import("../../lib/devices");
+const { pairDevice, devicesSaved, deviceOf, noteMachine, revokeDevice, touchDevice } = await import("../../lib/devices");
 const { streamMacClaude } = await import("../../lib/mac-claude");
 const { blobs, libraryDb } = await import("../../library/db");
 const { enqueueJob } = await import("../../library/jobs");
@@ -40,11 +40,11 @@ const { localFiles, renderPreview } = await import("../preview");
 const { addFeedback, editDir, readDraft, readEdit, saveDraft, saveEdit, saveStep } = await import("../store");
 const { emptyTracks } = await import("../timeline");
 const { tick } = await import("../worker");
-const { CARD_TEXT_MAX, cardFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, notesKeyOf, readCards, saveCards, sheetFile } = await import("./state");
+const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, PLAN_MAX_CARDS, SCRIPT_MAX, notesKeyOf, readCards, saveCards, sheetFile } = await import("./state");
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
-const { scriptThrew, scriptTimedOut } = await import("./device");
-const { clock, LOOK_PICTURES, MAKE_PICTURES, resetCardsForReplan, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
+const { cardsDraw, scriptThrew, scriptTimedOut } = await import("./device");
+const { clock, LOOK_PICTURES, macStatus, MAKE_PICTURES, resetCardsForReplan, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -126,28 +126,36 @@ async function held(token = mac.token, body: object = LISTS): Promise<number> {
   }
 }
 /** The claim. A Mac posts it only after a hint; the tests also use it to see that nothing is left to take. */
-const claim = (token = mac.token) => (due(), json<{ job: { id: number; kind: string; editId: string; variant: string } | null }>(relay(token, "POST", "/claim", JSON.stringify({ kinds: [CARDS_DRAW_KIND] }))));
+const claim = (token = mac.token, kinds: string[] = [CARDS_DRAW_KIND]) =>
+  (due(), json<{ job: { id: number; kind: string; editId: string; variant: string } | null }>(relay(token, "POST", "/claim", JSON.stringify({ kinds }))));
 const red = path.join(dir, "red.png");
 /** A card's upload, as the Mac sends it: `clip`, then `still` three times. */
-function cardForm(seconds: number, colour = "red"): FormData {
-  const clip = path.join(dir, `card-${colour}-${seconds}.mp4`);
-  if (!existsSync(clip)) execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", `color=c=${colour}:s=360x640:r=30:d=${seconds}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+function cardForm(seconds: number, colour = "red", transparent = false): FormData {
+  const ext = transparent ? "webm" : "mp4";
+  const clip = path.join(dir, `card-${colour}-${seconds}.${ext}`);
+  if (!existsSync(clip)) {
+    if (transparent) {
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", `color=c=${colour}@0.5:s=360x640:r=30:d=${seconds},format=rgba`, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-deadline", "realtime", "-cpu-used", "8", clip]);
+    } else {
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", `color=c=${colour}:s=360x640:r=30:d=${seconds}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+    }
+  }
   const form = new FormData();
-  form.append("clip", new File([readFileSync(clip)], "card.mp4", { type: "video/mp4" }));
+  form.append("clip", new File([readFileSync(clip)], `card.${ext}`, { type: transparent ? "video/webm" : "video/mp4" }));
   for (const name of ["first", "middle", "last"]) form.append("still", new File([readFileSync(red)], `${name}.png`, { type: "image/png" }));
   return form;
 }
 /** Plays the Mac for one draw: its poll is told a step waits, it takes the step, reads the cards, sends each one (but `skip`), then done, or fail with `fail`. */
-async function drawOnMac(o: { fail?: string; skip?: string[]; colour?: string } = {}): Promise<CardsDraw> {
-  const told = await poll();
+async function drawOnMac(o: { fail?: string; skip?: string[]; colour?: string; pollBody?: { blobs?: boolean; editor?: string[] } } = {}): Promise<CardsDraw> {
+  const told = await poll(mac.token, o.pollBody ?? LISTS);
   expect([told.status, await told.json()]).toEqual([200, EDITOR_HINT]);
-  const { job } = await claim();
+  const { job } = await claim(mac.token, o.pollBody?.editor ?? [CARDS_DRAW_KIND]);
   expect(job).toMatchObject({ kind: CARDS_DRAW_KIND });
   if (!job) throw new Error("The hint led to no step");
   const sheet = await json<CardsDraw>(relay(mac.token, "GET", `/job/${job.id}/cards`, undefined, ""));
   for (const c of sheet.cards) {
     if (o.skip?.includes(c.id)) continue;
-    const sent = await relay(mac.token, "POST", `/job/${job.id}/cards/${c.id}`, cardForm(c.seconds, o.colour), "");
+    const sent = await relay(mac.token, "POST", `/job/${job.id}/cards/${c.id}`, cardForm(c.seconds, o.colour, Boolean(c.transparent)), "");
     expect(sent.status).toBe(200);
   }
   expect(await json(relay(mac.token, "POST", `/job/${job.id}/${o.fail ? "fail" : "done"}`, JSON.stringify(o.fail ? { error: o.fail } : {})))).toMatchObject({ ok: true });
@@ -303,8 +311,8 @@ describe.skipIf(rootReplaced)("the card step", () => {
     expect(sheet).toEqual({
       width: 360, height: 640, fps: 30, script: SCRIPT,
       cards: [
-        { id: "c1", seconds: 2.4, content: { id: "c1", text: "Tuck your chin", line: "First, tuck your chin all the way." } },
-        { id: "c2", seconds: 1.2, content: { id: "c2", text: "Push both hands", line: "Then push with both hands." } },
+        { id: "c1", seconds: 2.4, content: { id: "c1", text: "Tuck your chin", line: "First, tuck your chin all the way.", seconds: 2.4, width: 360, height: 640, fps: 30, words: [] } },
+        { id: "c2", seconds: 1.2, content: { id: "c2", text: "Push both hands", line: "Then push with both hands.", seconds: 1.2, width: 360, height: 640, fps: 30, words: [] } },
       ],
     });
 
@@ -332,7 +340,7 @@ describe.skipIf(rootReplaced)("the card step", () => {
       { src: "card-c1", in: 0, len: 72, rec: 138 },
       { src: "card-c2", in: 0, len: 36, rec: 234 },
     ]);
-    expect(tl.sources["card-c1"]).toEqual({ versionId: "card-c1", name: "Card 1", fps: 30, tc: 0, dur: 72, w: 360, h: 640, file: "cards/v1/c1.mp4", sound: false });
+    expect(tl.sources["card-c1"]).toEqual({ versionId: "card-c1", name: "Card 1", fps: 30, tc: 0, dur: 72, w: 360, h: 640, file: "cards/v1/c1.mp4", sound: false, rev: 1 });
     expect(tl.tracks.V1.items).toEqual(timeline().tracks.V1.items); // his own track is not touched
     expect(readCards(id, "v1")).toMatchObject({ calls: 3, draws: 1, drawn: ["c1", "c2"], done: true });
     expect((await view(id)).cards).toEqual({ v1: { cards: [{ id: "c1", text: "Tuck your chin", liked: false }, { id: "c2", text: "Push both hands", liked: false }] } });
@@ -964,11 +972,11 @@ describe("where a card goes", () => {
 });
 
 describe.skipIf(rootReplaced)("the caps", () => {
-  it("6 cards a version and 60 characters a card, whatever the AI answers", () => {
-    const lines = Array.from({ length: 9 }, (_, k) => ({ n: k + 1, text: `Line ${k + 1}`, ok: k !== 3, seconds: k === 3 ? 0 : 2.4, whole: 3 }));
-    const picked = parsePlan(JSON.stringify({ cards: [{ line: 4, text: "no room there" }, { line: 1, text: "w".repeat(80) }, { line: 1, text: "twice" }, { line: 99, text: "no such line" }, ...lines.slice(1).map((l) => ({ line: l.n, text: `Card ${l.n}` }))] }), lines);
-    expect(picked).toHaveLength(MAX_CARDS);
-    expect(picked.map((c) => c.line)).toEqual([1, 2, 3, 5, 6, 7]);
+  it("caps planned cards at PLAN_MAX_CARDS and characters at CARD_TEXT_MAX, whatever the AI answers", () => {
+    const lines = Array.from({ length: MAX_CARDS + 4 }, (_, k) => ({ n: k + 1, text: `Line ${k + 1}`, ok: k !== 3, seconds: k === 3 ? 0 : 2.4, whole: 3 }));
+    const picked = parsePlan(JSON.stringify({ cards: [{ line: 4, text: "no room there" }, { line: 1, text: "w".repeat(CARD_TEXT_MAX + 20) }, { line: 1, text: "twice" }, { line: 99, text: "no such line" }, ...lines.slice(1).map((l) => ({ line: l.n, text: `Card ${l.n}` }))] }), lines);
+    expect(picked).toHaveLength(PLAN_MAX_CARDS);
+    expect(picked.map((c) => c.line)).toEqual(lines.filter((l) => l.ok).slice(0, PLAN_MAX_CARDS).map((l) => l.n));
     expect(picked[0]!.text).toHaveLength(CARD_TEXT_MAX);
     expect(() => parsePlan("no JSON here", lines)).toThrow();
   });
@@ -1089,7 +1097,7 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     expect(asked[0]!.text).not.toContain("The lines");
     expect(asked[0]!.text).toContain('c1 (4.0 s): "Tuck your chin"');
     const sheet = await drawOnMac();
-    expect(sheet.cards).toEqual([{ id: "c1", seconds: 4, content: { id: "c1", text: "Tuck your chin", line: "" } }]);
+    expect(sheet.cards).toEqual([{ id: "c1", seconds: 4, content: { id: "c1", text: "Tuck your chin", line: "", seconds: 4, width: 360, height: 640, fps: 30, words: [] } }]);
     await step(); // the look
     expect(asked).toHaveLength(2);
     expect(jobOf(rangeId, "cards")).toMatchObject({ state: "done" });
@@ -1482,5 +1490,649 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     only(id);
     await step();
     expect(readDraft(id, "v1")?.due).toBeUndefined();
+  });
+});
+
+describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capability gating, and multi-track lifecycle", () => {
+  const ALPHA_LISTS = { blobs: true, editor: [CARDS_DRAW_KIND, CARDS_ALPHA_KIND] };
+  const CUSTOM_SCRIPT = `function kitFrame(t, card) { const s = document.getElementById("stage"); s.textContent = card.text; }`;
+  const settle = (id: string) =>
+    void libraryDb().prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+
+  it("gates overlay/custom-script draws on CARDS_ALPHA_KIND with an upgrade message until the Mac advertises it", async () => {
+    // At this point in the suite, mac has only advertised CARDS_DRAW_KIND
+    expect(macStatus("maker", false)).toBe("ok");
+    expect(macStatus("maker", true)).toBe("needs_update");
+    expect(macStatus("nomac", true)).toBe("offline");
+
+    const id = await newEdit();
+    settle(id);
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Alpha overlay", from: 1, to: 3, mode: "overlay" }],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+    only(id);
+    await step();
+    expect(asked).toEqual([]);
+    expect(jobOf(id, CARDS_DRAW_KIND)).toBeUndefined();
+    expect(readCards(id, "v1")?.note).toBe("Update Creator Toolset on your Mac to draw transparent overlays or custom card scripts");
+
+    // Once the Mac advertises CARDS_ALPHA_KIND, capability check passes
+    expect(await held(mac.token, ALPHA_LISTS)).toBe(204);
+    expect(macStatus("maker", true)).toBe("ok");
+  });
+
+  it("draws a transparent WebM overlay on V3 without wiping V2 B-roll, enforces WebM/MP4 magic bytes, and returns null from cardsDraw without script", async () => {
+    const id = await newEdit();
+    settle(id);
+    // Overlaps the V2 B-roll at rec: 150, len: 40 (5.0..6.33 s)
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Alpha pill", from: 4.5, to: 6.5, mode: "overlay", note: "bottom-left amber pill" }],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+
+    const told = await poll(mac.token, ALPHA_LISTS);
+    expect([told.status, await told.json()]).toEqual([200, EDITOR_HINT]);
+    const { job } = await claim(mac.token, ALPHA_LISTS.editor);
+    expect(job).toMatchObject({ kind: CARDS_DRAW_KIND });
+
+    const sheet = await json<CardsDraw>(relay(mac.token, "GET", `/job/${job!.id}/cards`, undefined, ""));
+    expect(sheet.cards).toEqual([
+      {
+        id: "c1",
+        seconds: 2,
+        transparent: true,
+        content: { id: "c1", text: "Alpha pill", line: "", mode: "overlay", note: "bottom-left amber pill", seconds: 2, width: 360, height: 640, fps: 30, words: [] },
+      },
+    ]);
+
+    // Wrong container magic bytes: MP4 rejected for overlay card
+    const badMp4 = await relay(mac.token, "POST", `/job/${job!.id}/cards/c1`, cardForm(2, "red", false), "");
+    expect(badMp4.status).toBe(400);
+    expect((await json(badMp4)).error).toMatch(/not a webm/i);
+
+    // Valid WebM VP9+alpha accepted
+    const goodWebm = await relay(mac.token, "POST", `/job/${job!.id}/cards/c1`, cardForm(2, "red", true), "");
+    expect(goodWebm.status).toBe(200);
+    expect((await relay(mac.token, "POST", `/job/${job!.id}/done`, JSON.stringify({}))).status).toBe(200);
+
+    await step();
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    const tl = readDraft(id, "v1")!.timeline;
+    // V2 B-roll at rec 150 stayed completely intact!
+    expect(tl.tracks.V2.items).toEqual([
+      { src: "ver_b", in: 0, len: 40, rec: 46 },
+      { src: "ver_b", in: 60, len: 40, rec: 150 },
+    ]);
+    expect(tl.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 135 }]);
+    expect(tl.sources["card-c1"]).toMatchObject({
+      file: "cards/v1/c1.webm",
+      alpha: true,
+      sound: false,
+      rev: 1,
+    });
+    expect(readCards(id, "v1")).toMatchObject({ drawn: ["c1"], placed: ["c1"], done: true });
+
+    // Also verify cutaway rejects WebM magic bytes and cardsDraw returns null if script is missing
+    const cutId = await newEdit();
+    settle(cutId);
+    await call("maker", "POST", `/api/editor/${cutId}/drafts/v1/cards`, {
+      cards: [{ text: "Opaque card", from: 1, to: 3 }],
+      render: true,
+    });
+    answers = [SCRIPT, "OK"];
+    only(cutId);
+    await step();
+    const toldCut = await poll(mac.token, ALPHA_LISTS);
+    expect(toldCut.status).toBe(200);
+    const { job: cutJob } = await claim(mac.token, ALPHA_LISTS.editor);
+    const badWebm = await relay(mac.token, "POST", `/job/${cutJob!.id}/cards/c1`, cardForm(2, "red", true), "");
+    expect(badWebm.status).toBe(400);
+    expect((await json(badWebm)).error).toMatch(/not an mp4/i);
+    await relay(mac.token, "POST", `/job/${cutJob!.id}/fail`, JSON.stringify({ error: "Stopped" }));
+    settle(cutId);
+
+    // cardsDraw returns null when a card has neither per-card script nor shared script.txt
+    const noScriptId = await newEdit();
+    settle(noScriptId);
+    await saveCards(noScriptId, "v1", {
+      style: "custom",
+      calls: 0,
+      draws: 0,
+      width: 360,
+      height: 640,
+      fps: 30,
+      drawn: [],
+      liked: [],
+      cards: [{ id: "c1", text: "Missing script", seconds: 2, at: { from: 1, to: 3 }, customScript: true }],
+    });
+    const noScriptEdit = readEdit(noScriptId)!;
+    enqueueJob(libraryDb(), noScriptEdit.workspaceId, `${noScriptId}:v1`, CARDS_DRAW_KIND, "maker", true, "edit_jobs");
+    // A second legacy Mac (without CARDS_ALPHA_KIND) must NOT be able to claim this custom-script/alpha job even while `mac` is online
+    const legacy = pairDevice("maker", "Legacy Mac");
+    const legacyClaim = await claim(legacy.token, LISTS.editor);
+    expect(legacyClaim.job).toBeNull();
+    // Alpha-capable Mac claims it, and cardsDraw returns null because neither script.txt nor scripts/c1.js exists
+    const { job: missingJob } = await claim(mac.token, ALPHA_LISTS.editor);
+    expect(missingJob?.editId).toBe(noScriptId);
+    expect(cardsDraw(mac.device.id, missingJob!.id)).toBeNull();
+    await relay(mac.token, "POST", `/job/${missingJob!.id}/fail`, JSON.stringify({ error: "Stopped" }));
+    settle(noScriptId);
+  }, 60_000);
+
+  it("fast-paths direct customScript cards with 0 AI calls, preserves custom cards on re-run, and surfaces Mac throw without AI fixPrompt", async () => {
+    // Edit with NO animation style
+    const id = await newEdit("maker", null);
+    settle(id);
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Direct overlay", from: 1, to: 3, mode: "overlay", script: CUSTOM_SCRIPT }],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+
+    // 0 AI calls: answers is empty!
+    only(id);
+    await step();
+    expect(asked).toEqual([]);
+
+    const sheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(sheet.script).toBe("");
+    expect(sheet.cards).toEqual([
+      {
+        id: "c1",
+        seconds: 2,
+        transparent: true,
+        script: CUSTOM_SCRIPT,
+        content: { id: "c1", text: "Direct overlay", line: "", mode: "overlay", seconds: 2, width: 360, height: 640, fps: 30, words: [] },
+      },
+    ]);
+
+    await step();
+    // Still 0 AI calls (no lookPrompt either)
+    expect(asked).toEqual([]);
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    expect(readCards(id, "v1")).toMatchObject({ style: "custom", calls: 0, draws: 1, drawn: ["c1"], placed: ["c1"], done: true });
+    expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+
+    // Re-running cardsStep on this style: "custom" edit (with no animation style) preserves cards instead of clearing them
+    settle(id);
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+    expect(asked).toEqual([]);
+    expect(readCards(id, "v1")?.drawn).toEqual(["c1"]);
+    expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+
+    // When a customScript card throws on the Mac, server does NOT call AI fixPrompt and surfaces exact Mac error
+    settle(id);
+    const badReq = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", from: 1, to: 3, mode: "overlay", script: `function kitFrame(t, card) { nope(); }` }],
+      render: true,
+    });
+    expect(badReq.status).toBe(200);
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS, skip: ["c1"], fail: "Card 1 of 1 has a script that failed (ReferenceError: nope is not defined)." });
+    await step();
+    expect(asked).toEqual([]);
+    expect(readCards(id, "v1")).toMatchObject({
+      done: true,
+      note: "Card 1 of 1 has a script that failed (ReferenceError: nope is not defined).",
+    });
+  }, 60_000);
+
+  it("mode switch cutaway -> overlay deletes stale .mp4, writes .webm, bumps rev to 2, and moves item from V2 to V3", async () => {
+    const id = await newEdit();
+    settle(id);
+    await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Switch me", from: 1, to: 3, script: CUSTOM_SCRIPT }],
+      render: true,
+    });
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS });
+    await step();
+
+    const mp4Path = cardFile(id, "v1", "c1", undefined, false, "mp4")!;
+    const webmPath = cardFile(id, "v1", "c1", undefined, false, "webm")!;
+    expect(existsSync(mp4Path)).toBe(true);
+    expect(existsSync(webmPath)).toBe(false);
+    expect(readCards(id, "v1")?.cards?.[0]?.rev).toBe(1);
+    expect(readDraft(id, "v1")!.timeline.sources["card-c1"]).toMatchObject({ file: "cards/v1/c1.mp4", rev: 1 });
+    expect(readDraft(id, "v1")!.timeline.tracks.V2.items.some((i) => i.src === "card-c1")).toBe(true);
+
+    // Surgically switch c1 to overlay -> redraws as .webm, deletes stale .mp4, bumps rev to 2, moves to V3
+    settle(id);
+    const switchRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", from: 1, to: 3, mode: "overlay", script: CUSTOM_SCRIPT }],
+      render: true,
+    });
+    expect(switchRes.status).toBe(200);
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS });
+    await step();
+
+    expect(existsSync(webmPath)).toBe(true);
+    expect(existsSync(mp4Path)).toBe(false);
+    expect(readCards(id, "v1")?.cards?.[0]?.rev).toBe(2);
+    const tl = readDraft(id, "v1")!.timeline;
+    expect(tl.sources["card-c1"]).toMatchObject({ file: "cards/v1/c1.webm", alpha: true, rev: 2 });
+    expect(tl.tracks.V2.items.some((i) => i.src === "card-c1")).toBe(false);
+    expect(tl.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+  }, 60_000);
+
+  it("syncCardsAfterCut and resetCardsForReplan handle V3 WebM overlays, rev preservation, and per-card script cleanup", async () => {
+    const id = await newEdit();
+    settle(id);
+    await clearCards(id, "v1");
+
+    const tl = timeline();
+    tl.sources["card-c1"] = {
+      versionId: "card-c1",
+      name: "Overlay 1",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 360,
+      h: 640,
+      file: "cards/v1/c1.webm",
+      sound: false,
+      alpha: true,
+      rev: 3,
+    };
+    tl.tracks.V3 = { name: "Overlay 1", items: [{ src: "card-c1", in: 0, len: 60, rec: 60 }] };
+    const webmPath = cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!;
+    mkdirSync(path.dirname(webmPath), { recursive: true });
+    writeFileSync(webmPath, "overlay-webm");
+
+    // Reattach V3 WebM overlay from null CardsState
+    await syncCardsAfterCut(id, "v1", tl, { dropUndrawn: true, reattachFromTimeline: true });
+    const reattached = readCards(id, "v1")!;
+    expect(reattached.drawn).toEqual(["c1"]);
+    expect(reattached.placed).toEqual(["c1"]);
+    expect(reattached.cards).toMatchObject([
+      { id: "c1", text: "Overlay 1", mode: "overlay", track: "V3", rev: 3, at: { from: 2, to: 4 } },
+    ]);
+
+    // Deleting card-c1 from V3 removes it from CardsState
+    const tlDeleted = structuredClone(tl);
+    tlDeleted.tracks.V3!.items = [];
+    await syncCardsAfterCut(id, "v1", tlDeleted);
+    expect(readCards(id, "v1")?.cards).toEqual([]);
+    expect(readCards(id, "v1")?.drawn).toEqual([]);
+
+    // resetCardsForReplan cleans .mp4, .webm, stills, and per-card script for dropped line cards while keeping at cards
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      width: 360,
+      height: 640,
+      fps: 30,
+      drawn: ["c1", "c2"],
+      placed: ["c1", "c2"],
+      liked: [],
+      cards: [
+        { id: "c1", first: 2, last: 2, text: "Line overlay", seconds: 2, mode: "overlay", customScript: true },
+        { id: "c2", text: "Kept overlay", seconds: 2, at: { from: 4, to: 6 }, mode: "overlay", track: "V3" },
+      ],
+    });
+    const c1Webm = cardFile(id, "v1", "c1", undefined, false, "webm")!;
+    const c1Mp4 = cardFile(id, "v1", "c1", undefined, false, "mp4")!;
+    const c1Script = cardScriptFile(id, "v1", "c1")!;
+    const c2Webm = cardFile(id, "v1", "c2", undefined, false, "webm")!;
+    mkdirSync(path.dirname(c1Script), { recursive: true });
+    writeFileSync(c1Webm, "w");
+    writeFileSync(c1Mp4, "m");
+    writeFileSync(c1Script, CUSTOM_SCRIPT);
+    writeFileSync(c2Webm, "keep");
+
+    const next = await resetCardsForReplan(id, "v1", readCards(id, "v1")!);
+    expect(next.cards?.map((c) => c.id)).toEqual(["c2"]);
+    expect(existsSync(c1Webm)).toBe(false);
+    expect(existsSync(c1Mp4)).toBe(false);
+    expect(existsSync(c1Script)).toBe(false);
+    expect(existsSync(c2Webm)).toBe(true);
+  });
+
+  it("cardsDraw attaches relative card.words from the A1 transcript plus stage metadata (seconds, width, height, fps)", async () => {
+    const { saveTranscript } = await import("../../library/transcribe");
+    const id = await newEdit();
+    settle(id);
+    // Timeline V1/A1 starts at rec 0 with ver_a in: 0, len: 90 (0..3s) and in: 90, len: 120 (3..7s).
+    // Place an overlay card over [1.5, 4.5] (3.0 s) and seed words spanning before, inside, and after that window.
+    saveTranscript(
+      libraryDb(),
+      "ver_a",
+      "whisper",
+      "en",
+      [{ start: 0, end: 6, text: "Before first beat second beat after" }],
+      [
+        { w: "Before", s: 0.2, e: 0.8 },
+        { w: "first", s: 1.6, e: 2.0 },
+        { w: "beat", s: 2.1, e: 2.5 },
+        { w: "second", s: 3.5, e: 4.1 },
+        { w: "after", s: 5.0, e: 5.5 },
+      ],
+    );
+    try {
+      const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+        cards: [{ text: "Word-synced overlay", from: 1.5, to: 4.5, mode: "overlay", script: CUSTOM_SCRIPT }],
+        render: true,
+      });
+      expect(req.status).toBe(200);
+      only(id);
+      await step();
+
+      const { job } = await claim(mac.token, ALPHA_LISTS.editor);
+      expect(job).toMatchObject({ kind: CARDS_DRAW_KIND });
+      const sheet = cardsDraw(mac.device.id, job!.id)!;
+      expect(sheet.cards).toHaveLength(1);
+      expect(sheet.cards[0]!.content).toEqual({
+        id: "c1",
+        text: "Word-synced overlay",
+        line: "",
+        mode: "overlay",
+        seconds: 3,
+        width: 360,
+        height: 640,
+        fps: 30,
+        words: [
+          { w: "first", at: 0.1, end: 0.5 },
+          { w: "beat", at: 0.6, end: 1 },
+          { w: "second", at: 2, end: 2.6 },
+        ],
+      });
+      await relay(mac.token, "POST", `/job/${job!.id}/fail`, JSON.stringify({ error: "Stopped" }));
+      settle(id);
+    } finally {
+      libraryDb().prepare("DELETE FROM transcripts WHERE version_id = ?").run("ver_a");
+    }
+  });
+
+  it("2-Mac load balancing routes alpha/custom jobs to a weaker alpha-capable Mac without deadlock, while standard jobs prefer the stronger Mac (#1)", async () => {
+    const strongLegacy = pairDevice("maker", "Strong Legacy Mac");
+    try {
+      // Stronger legacy Mac (only CARDS_DRAW_KIND) vs weaker alpha-capable Mac (CARDS_DRAW_KIND + CARDS_ALPHA_KIND)
+      noteMachine(strongLegacy.device.id, { os: "mac", cpus: 24, memGb: 128, freeGb: 100, load: 0.05 });
+      noteMachine(mac.device.id, { os: "mac", cpus: 8, memGb: 16, freeGb: 8, load: 0.2 });
+      touchDevice(strongLegacy.device.id);
+      touchDevice(mac.device.id);
+      // Advertise kinds for both Macs
+      expect((await claim(strongLegacy.token, [CARDS_DRAW_KIND])).job).toBeNull();
+      expect((await claim(mac.token, ALPHA_LISTS.editor)).job).toBeNull();
+
+      // 1) Alpha/custom job: MUST NOT deadlock; weaker alpha-capable Mac gets hint & claims it
+      const alphaId = await newEdit("maker", null);
+      settle(alphaId);
+      const reqAlpha = await call("maker", "POST", `/api/editor/${alphaId}/drafts/v1/cards`, {
+        cards: [{ text: "Alpha on weaker Mac", from: 1, to: 3, mode: "overlay", script: CUSTOM_SCRIPT }],
+        render: true,
+      });
+      expect(reqAlpha.status).toBe(200);
+      only(alphaId);
+      await step();
+
+      expect((await claim(strongLegacy.token, [CARDS_DRAW_KIND])).job).toBeNull();
+      const hinted = await poll(mac.token, ALPHA_LISTS);
+      expect([hinted.status, await hinted.json()]).toEqual([200, EDITOR_HINT]);
+      const claimedAlpha = await claim(mac.token, ALPHA_LISTS.editor);
+      expect(claimedAlpha.job).toMatchObject({ kind: CARDS_DRAW_KIND, editId: alphaId });
+      await relay(mac.token, "POST", `/job/${claimedAlpha.job!.id}/fail`, JSON.stringify({ error: "Stopped" }));
+      settle(alphaId);
+
+      // 2) Standard cutaway job: balanced to the stronger legacy Mac
+      const cutId = await newEdit();
+      settle(cutId);
+      await call("maker", "POST", `/api/editor/${cutId}/drafts/v1/cards`, {
+        cards: [{ text: "Plain cutaway", from: 1, to: 3 }],
+        render: true,
+      });
+      answers = [SCRIPT];
+      only(cutId);
+      await step();
+
+      expect((await claim(mac.token, ALPHA_LISTS.editor)).job).toBeNull();
+      const claimedPlain = await claim(strongLegacy.token, [CARDS_DRAW_KIND]);
+      expect(claimedPlain.job).toMatchObject({ kind: CARDS_DRAW_KIND, editId: cutId });
+      await relay(strongLegacy.token, "POST", `/job/${claimedPlain.job!.id}/fail`, JSON.stringify({ error: "Stopped" }));
+      settle(cutId);
+    } finally {
+      await revokeDevice(strongLegacy.device.id);
+    }
+  }, 60_000);
+
+  it("replan preserves staged undrawn at cards and deletes stale per-card scripts before reusing IDs for fresh AI line cards (#3)", async () => {
+    const id = await newEdit();
+    settle(id);
+    // Seed a drawn line card c1, a drawn at card c2, and a staged undrawn at card c3, plus a stale scripts/c1.js
+    const c2Path = cardFile(id, "v1", "c2")!;
+    mkdirSync(path.dirname(c2Path), { recursive: true });
+    writeFileSync(c2Path, readFileSync(path.join(dir, "card-red-2.4.mp4")));
+    const staleC1Script = cardScriptFile(id, "v1", "c1")!;
+    mkdirSync(path.dirname(staleC1Script), { recursive: true });
+    writeFileSync(staleC1Script, `function kitFrame() { throw new Error("stale"); }`);
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      width: 360,
+      height: 640,
+      fps: 30,
+      drawn: ["c1", "c2"],
+      placed: ["c1", "c2"],
+      liked: [],
+      done: false,
+      cards: [
+        { id: "c1", first: 2, last: 2, text: "Old line card", seconds: 2.4 },
+        { id: "c2", text: "Drawn range", seconds: 2, at: { from: 9.2, to: 11.2 } },
+        { id: "c3", text: "Staged range", seconds: 2, at: { from: 0.2, to: 1.8 } },
+      ],
+    });
+    // Trigger replan via resetCardsForReplan, and leave a stale scripts/c1.js on disk again to verify make() removes it
+    await resetCardsForReplan(id, "v1", readCards(id, "v1")!);
+    mkdirSync(path.dirname(staleC1Script), { recursive: true });
+    writeFileSync(staleC1Script, `function kitFrame() { throw new Error("stale"); }`);
+
+    // AI picks 1 fresh line card (assigned free ID c1); staged undrawn c3 must stay pending (NOT in kept/drawn!)
+    answers = [JSON.stringify({ cards: [{ line: 2, text: "Fresh line card" }] }), SCRIPT, "OK"];
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+
+    const mid = readCards(id, "v1")!;
+    expect(mid.cards?.map((c) => c.id)).toEqual(["c2", "c3", "c1"]);
+    expect(mid.kept).toEqual(["c2"]);
+    expect(mid.drawn).toEqual(["c2"]);
+    expect(existsSync(staleC1Script)).toBe(false);
+
+    // Even if a stale per-card script reappeared on disk for non-custom c1, cardsDraw ignores it
+    mkdirSync(path.dirname(staleC1Script), { recursive: true });
+    writeFileSync(staleC1Script, `function kitFrame() { throw new Error("stale2"); }`);
+    const sheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(sheet.cards.map((c) => c.id)).toEqual(["c3", "c1"]);
+    expect(sheet.cards.find((c) => c.id === "c1")?.script).toBeUndefined();
+
+    await step();
+    expect(readCards(id, "v1")).toMatchObject({ done: true, drawn: ["c2", "c3", "c1"] });
+    settle(id);
+  }, 60_000);
+
+  it("cardsStep preserves custom-script cards when animation style is added or cleared (#4)", async () => {
+    // 1) Start with NO animation style, draw a custom overlay card c1
+    const id = await newEdit("maker", null);
+    settle(id);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Keep Custom", from: 1, to: 3, mode: "overlay", script: CUSTOM_SCRIPT }],
+      render: true,
+    })).status).toBe(200);
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS });
+    await step();
+    expect(readCards(id, "v1")).toMatchObject({ style: "custom", drawn: ["c1"], placed: ["c1"], done: true });
+    settle(id);
+
+    // Add an animation style to the edit and re-run cardsStep -> preserves c1 under anim.id (does NOT clearCards)
+    await saveEdit({ ...readEdit(id)!, animation: anim.id });
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+    expect(asked).toEqual([]);
+    const afterStyleAdd = readCards(id, "v1")!;
+    expect(afterStyleAdd).toMatchObject({ style: anim.id, drawn: ["c1"], placed: ["c1"], done: true });
+    expect(existsSync(cardScriptFile(id, "v1", "c1")!)).toBe(true);
+    expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+    settle(id);
+
+    // 2) Add an AI card c2 alongside c1, draw c2, then CLEAR the animation style and re-run cardsStep
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Drop AI", from: 6, to: 8 }],
+      render: true,
+    })).status).toBe(200);
+    answers = [SCRIPT, "OK"];
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS });
+    await step();
+    expect(readCards(id, "v1")?.drawn).toEqual(["c1", "c2"]);
+    expect(readDraft(id, "v1")!.timeline.tracks.V2.items.some((i) => i.src === "card-c2")).toBe(true);
+    settle(id);
+
+    const e = readEdit(id)!;
+    await saveEdit({ ...e, animation: null });
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+    const afterStyleClear = readCards(id, "v1")!;
+    expect(afterStyleClear.style).toBe("custom");
+    expect(afterStyleClear.cards?.map((c) => c.id)).toEqual(["c1"]);
+    expect(afterStyleClear.drawn).toEqual(["c1"]);
+    expect(existsSync(cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!)).toBe(true);
+    expect(existsSync(cardClipFile(id, "v1", { id: "c2" })!)).toBe(false);
+    // Timeline keeps c1 on V3 and removes dropped AI card c2 from V2
+    const tl = readDraft(id, "v1")!.timeline;
+    expect(tl.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+    expect(tl.tracks.V2.items.some((i) => i.src === "card-c2")).toBe(false);
+    settle(id);
+  }, 60_000);
+
+  it("failed surgical update on an existing drawn card does not resurrect the old clip on disk into drawn (#7)", async () => {
+    const id = await newEdit("maker", null);
+    settle(id);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Original", from: 1, to: 3, mode: "overlay", script: CUSTOM_SCRIPT }],
+      render: true,
+    })).status).toBe(200);
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS });
+    await step();
+    expect(readCards(id, "v1")?.drawn).toEqual(["c1"]);
+    expect(existsSync(cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!)).toBe(true);
+    settle(id);
+
+    // Surgical update on c1 whose draw fails (old c1.webm is still on disk!)
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ id: "c1", text: "Broken update", from: 1, to: 3, mode: "overlay", script: `function kitFrame() { broken(); }` }],
+      render: true,
+    })).status).toBe(200);
+    only(id);
+    await step();
+    await drawOnMac({ pollBody: ALPHA_LISTS, skip: ["c1"], fail: "Card 1 of 1 has a script that failed (ReferenceError: broken is not defined)." });
+    await step();
+
+    const afterFail = readCards(id, "v1")!;
+    expect(afterFail.drawn).toEqual([]);
+    expect(afterFail.done).toBe(true);
+    expect(afterFail.note).toContain("broken is not defined");
+    settle(id);
+  }, 60_000);
+
+  it("syncCardsAfterCut updates at/seconds/anchor on manual move/trim and syncs at/mode/track/rev on reattachFromTimeline (#12)", async () => {
+    const id = await newEdit();
+    settle(id);
+    const tl = timeline();
+    const initialAnchor = anchorOf(tl, 2.0);
+    await saveCards(id, "v1", {
+      style: anim.id,
+      calls: 1,
+      draws: 1,
+      done: true,
+      width: 360,
+      height: 640,
+      fps: 30,
+      drawn: ["c1"],
+      placed: ["c1"],
+      liked: [],
+      cards: [
+        { id: "c1", text: "Overlay card", seconds: 2, at: { from: 2, to: 4 }, anchor: initialAnchor, mode: "overlay", track: "V3", rev: 2 },
+      ],
+    });
+
+    // User manually moves and trims card-c1 on V3 from 2..4 s (rec 60, len 60) to 5..6.5 s (rec 150, len 45)
+    const movedTl = structuredClone(tl);
+    movedTl.sources["card-c1"] = {
+      versionId: "card-c1",
+      name: "Overlay card",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 360,
+      h: 640,
+      file: "cards/v1/c1.webm",
+      alpha: true,
+      rev: 2,
+    };
+    movedTl.tracks.V3 = { name: "Video 3", items: [{ src: "card-c1", in: 0, len: 45, rec: 150 }] };
+
+    await syncCardsAfterCut(id, "v1", movedTl);
+    const afterMove = readCards(id, "v1")!;
+    expect(afterMove.cards?.[0]).toMatchObject({
+      id: "c1",
+      at: { from: 5, to: 6.5 },
+      seconds: 1.5,
+      anchor: anchorOf(movedTl, 5),
+      mode: "overlay",
+      track: "V3",
+      rev: 2,
+    });
+
+    // Now restore an older revision where card-c1 was a V2 cutaway at 1..3 s with rev: 1 (while c1 is already in CardsState!)
+    const restoredTl = structuredClone(tl);
+    restoredTl.sources["card-c1"] = {
+      versionId: "card-c1",
+      name: "Overlay card",
+      fps: 30,
+      tc: 0,
+      dur: 60,
+      w: 360,
+      h: 640,
+      file: "cards/v1/c1.mp4",
+      rev: 1,
+    };
+    restoredTl.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 30 }];
+    const mp4Path = cardFile(id, "v1", "c1", undefined, false, "mp4")!;
+    mkdirSync(path.dirname(mp4Path), { recursive: true });
+    writeFileSync(mp4Path, "restored-mp4");
+
+    await syncCardsAfterCut(id, "v1", restoredTl, { dropUndrawn: true, reattachFromTimeline: true });
+    const afterRestore = readCards(id, "v1")!;
+    expect(afterRestore.cards?.[0]).toMatchObject({
+      id: "c1",
+      at: { from: 1, to: 3 },
+      seconds: 2,
+      anchor: anchorOf(restoredTl, 1),
+      rev: 1,
+    });
+    expect(afterRestore.cards?.[0]?.mode).toBeUndefined();
+    expect(afterRestore.cards?.[0]?.track).toBeUndefined();
   });
 });

@@ -932,7 +932,8 @@ final class NativeEditorBridge {
             var cleanSources: [String: [String: Any]] = [:]
             for (key, rawSrc) in resolvedSources where !key.isEmpty {
                 var clean = Self.stripLocalMediaKeys(from: rawSrc)
-                if clean["versionId"] == nil && NativeEditorMedia.isValidVersionID(key) {
+                let hasFile = (clean["file"] as? String).map { !$0.isEmpty } ?? false
+                if !hasFile && clean["versionId"] == nil && NativeEditorMedia.isValidVersionID(key) {
                     clean["versionId"] = key
                 }
                 cleanSources[key] = clean
@@ -1493,8 +1494,8 @@ final class NativeEditorBridge {
         var seen = Set<String>()
         for (key, source) in sources {
             if source["local"] as? Bool == true { continue }
+            if let file = source["file"] as? String, !file.isEmpty { continue }
             let explicitVersionId = (source["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            if explicitVersionId == nil, let file = source["file"] as? String, !file.isEmpty { continue }
             let ver = explicitVersionId ?? key
             guard NativeEditorMedia.isValidVersionID(ver),
                   hints[ver] == nil, hints[key] == nil,

@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { CARDS_DRAW_KIND } from "../../../contracts/devices";
-import type { Timeline } from "../../../contracts/editor";
+import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND } from "../../../contracts/devices";
+import { trackIdsOf, type Timeline, type VideoOverlayTrackId } from "../../../contracts/editor";
 import type { AnimationStyle } from "../../../contracts/editor-styles";
 import { aiFor, completeWithFallback } from "../../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../../ai-vision";
@@ -16,6 +16,7 @@ import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
 import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, tilePictures } from "../animation-styles";
+import { registerDeviceKinds } from "../device-kinds";
 import type { StepContext } from "../engine";
 import { previewSize } from "../preview";
 import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readEdit, readStep, saveDraft } from "../store";
@@ -23,7 +24,31 @@ import { sourceOf } from "../timeline";
 import { anchorOf, cardWindow, placeAt, placeCards, type CardClip } from "./place";
 import { scriptThrew } from "./device";
 import { fixPrompt, lookPrompt, makePrompt, parseLook, parsePlan, parseScript, planPrompt, type FrameInput, type PlanLine } from "./prompts";
-import { cardFile, cardsDir, cardsFolder, clearCards, emptyCards, MAX_CALLS, MAX_CARD_SECONDS, MAX_CARDS, MAX_DRAWS, notesKeyOf, readCards, saveCards, scriptFile, sheetFile, STILLS, type CardsState, type PlannedCard } from "./state";
+import {
+  cardClipFile,
+  cardExtOf,
+  cardFile,
+  cardsDir,
+  cardsFolder,
+  cardScriptFile,
+  cardTrackOf,
+  clearCards,
+  emptyCards,
+  MAX_CALLS,
+  MAX_CARD_SECONDS,
+  MAX_CARDS,
+  MAX_DRAWS,
+  notesKeyOf,
+  readCards,
+  saveCards,
+  scriptFile,
+  sheetFile,
+  STILLS,
+  type CardsState,
+  type PlannedCard,
+} from "./state";
+
+registerDeviceKinds([CARDS_ALPHA_KIND]);
 
 /**
  * The AI Editor's card step, for one version of an edit whose style names an animation style (engine.ts queues it
@@ -57,6 +82,7 @@ export const SHEET_MAX_BYTES = 600_000;
 export const MAX_FPS = 60;
 const LABEL = "Editor cards";
 const NO_MAC = "no Mac with the Mac app is online";
+const NEEDS_UPDATE = "Update Creator Toolset on your Mac to draw transparent overlays or custom card scripts";
 
 /** The time, for the two limits above. A test moves it. */
 export const clock = { now: () => Date.now() };
@@ -66,8 +92,19 @@ const draw = (db: DatabaseSync, vid: string) =>
 /** Takes a draw back: its row goes, so no Mac can claim it or send for it, and the edit page offers no Retry for it. */
 export const withdraw = (db: DatabaseSync, vid: string) => void db.prepare("DELETE FROM edit_jobs WHERE version_id = ? AND kind = ?").run(vid, CARDS_DRAW_KIND);
 
+/** Whether the account has an online Mac that can draw these cards (`CARDS_ALPHA_KIND` for overlays or custom scripts). */
+export function macStatus(actor: string, needsAlpha = false): "ok" | "needs_update" | "offline" {
+  const online = listDevices((d) => d.owner === actor && isOnline(d.id));
+  if (needsAlpha) {
+    if (online.some((d) => d.kinds?.includes(CARDS_ALPHA_KIND))) return "ok";
+    if (online.some((d) => d.kinds?.includes(CARDS_DRAW_KIND))) return "needs_update";
+    return "offline";
+  }
+  return online.some((d) => d.kinds?.includes(CARDS_DRAW_KIND)) ? "ok" : "offline";
+}
+
 /** A Mac of the account that draws cards (it said so when it last asked for work) and is on. */
-const macOn = (actor: string) => listDevices((d) => d.owner === actor && !!d.kinds?.includes(CARDS_DRAW_KIND) && isOnline(d.id)).length > 0;
+export const macOn = (actor: string, needsAlpha = false) => macStatus(actor, needsAlpha) === "ok";
 
 const reason = (e: unknown) => plainWhy(e instanceof Error ? e.message : String(e))?.replace(/\s+/g, " ").trim().slice(0, 200) ?? "the cards could not be made";
 /** Why a draw ended without `done`, in words for the person: the Mac's own sentence, or what the queue recorded. */
@@ -163,9 +200,14 @@ export async function lookSheet(actor: string, editId: string, variant: string, 
 async function takeDraw(editId: string, variant: string, cards: PlannedCard[]): Promise<string[]> {
   const arrived: string[] = [];
   for (const c of cards) {
-    const names = [undefined, ...STILLS];
-    if (!names.every((s) => existsSync(cardFile(editId, variant, c.id, s, true)!))) continue;
-    for (const s of names) await rename(cardFile(editId, variant, c.id, s, true)!, cardFile(editId, variant, c.id, s)!);
+    const drawClip = cardClipFile(editId, variant, c, true)!;
+    const finalClip = cardClipFile(editId, variant, c, false)!;
+    if (!existsSync(drawClip) || !STILLS.every((s) => existsSync(cardFile(editId, variant, c.id, s, true)!))) continue;
+    await rename(drawClip, finalClip);
+    for (const s of STILLS) await rename(cardFile(editId, variant, c.id, s, true)!, cardFile(editId, variant, c.id, s)!);
+    // Remove any stale clip of the opposite extension so mode switches leave zero orphan files
+    const staleExt = c.mode === "overlay" ? "mp4" : "webm";
+    await rm(cardFile(editId, variant, c.id, undefined, false, staleExt)!, { force: true });
     arrived.push(c.id);
   }
   await rm(path.join(cardsDir(editId, variant), "draw"), { recursive: true, force: true });
@@ -186,17 +228,17 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
   const db = libraryDb();
   const vid = `${edit.id}:${variant}`;
   const save = async (next: CardsState) => (await saveCards(edit.id, variant, (st = next)), next);
-  /** No more to make. With `why` the version gets that note. Once a call was made the cards are settled; before that, the next cut tries again. */
+  /** No more to make. With `why` the version gets that note. Once a call or draw happened the cards are settled; before that, the next cut tries again. */
   const end = (why?: string) => {
     withdraw(db, vid);
-    return save({ ...st, askedAt: undefined, note: why, done: st.calls > 0 });
+    return save({ ...st, askedAt: undefined, note: why, done: st.calls > 0 || st.draws > 0 });
   };
   /** An AI call may be made: at most MAX_CALLS for a version, the last of them only after a fix, counted before the call. */
   const spend = async () => st.calls < MAX_CALLS - (st.fixed ? 0 : 1) && !!(await save({ ...st, calls: st.calls + 1 }));
   /** Asks a Mac to draw the script: a `cards-draw` step, tried again by the queue as any device step is (three attempts in all), unless the script threw. */
   const ask = async (script: string) => {
     await mkdir(cardsDir(edit.id, variant), { recursive: true });
-    await writeFile(scriptFile(edit.id, variant), script);
+    if (script) await writeFile(scriptFile(edit.id, variant), script);
     await rm(path.join(cardsDir(edit.id, variant), "draw"), { recursive: true, force: true });
     withdraw(db, vid);
     enqueueJob(db, edit.workspaceId, vid, CARDS_DRAW_KIND, actor, true, "edit_jobs");
@@ -205,7 +247,11 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
   };
 
   // looked for every time the step wakes, and before any AI call
-  const on = macOn(actor);
+  const todo = (st.cards ?? []).filter((c) => !st.kept?.includes(c.id));
+  const needsAlpha = todo.some((c) => c.mode === "overlay" || c.customScript === true);
+  const status = macStatus(actor, needsAlpha);
+  const on = status === "ok";
+  const macWhy = status === "needs_update" ? NEEDS_UPDATE : NO_MAC;
   if (st.askedAt) {
     const row = draw(db, vid);
     const waited = clock.now() - st.askedAt;
@@ -217,13 +263,18 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
     // a draw before the look (the script as made, or its fix) that did not finish keeps the cards that did arrive; a
     // corrected one leaves the cards that were looked at in place
     const arrived = whole || !st.looked ? await takeDraw(edit.id, variant, requested) : [];
-    const drawn = (st.cards ?? []).filter((c) => existsSync(cardFile(edit.id, variant, c.id)!)).map((c) => c.id);
+    const arrivedSet = new Set(arrived);
+    const nextCards = arrivedSet.size
+      ? (st.cards ?? []).map((c) => (arrivedSet.has(c.id) ? { ...c, rev: (c.rev ?? 0) + 1 } : c))
+      : st.cards;
+    const drawnSet = new Set([...st.drawn, ...arrived]);
+    const drawn = (nextCards ?? []).filter((c) => drawnSet.has(c.id) && existsSync(cardClipFile(edit.id, variant, c)!)).map((c) => c.id);
     // the script as made threw or timed out on the Mac: its words are kept for the fix below, which a Stop or an update does not lose
     const threw = !whole && st.draws === 1 && scriptThrew(row?.error) ? row!.error! : undefined;
     withdraw(db, vid);
-    await save({ ...st, askedAt: undefined, drawn, threw });
+    await save({ ...st, cards: nextCards, askedAt: undefined, drawn, threw });
     // the Mac's own words when it said why; else what the wait ran into
-    const why = row?.error ? drawFailure(row.error) : !on ? NO_MAC : untaken ? "no Mac took the draw in 10 minutes" : out ? "the draw took over 20 minutes" : "the draw failed";
+    const why = row?.error ? drawFailure(row.error) : !on ? macWhy : untaken ? "no Mac took the draw in 10 minutes" : out ? "the draw took over 20 minutes" : "the draw failed";
     if (!whole && !threw) return end(st.looked ? `the corrected cards were not drawn (${why})` : why);
     if (whole && !arrived.length) return end(st.looked ? "the corrected cards were not drawn (the Mac sent no card)" : "the Mac sent no card");
     if (whole) {
@@ -231,60 +282,102 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       if (missing.length) return end(`the Mac did not send ${missing.map((c) => `“${c.text}”`).join(", ")}`);
     }
   }
-  if (!on) return end(NO_MAC);
+  if (!on) return end(macWhy);
+  const allCustom = !!st.cards && !st.replan && todo.length > 0 && todo.every((c) => c.customScript === true);
   // the animation style is the workspace's (store.ts ownerOf); the AI calls below stay the asker's (actor)
   const owner = ownerOf(edit);
-  const style = findAnimation(owner, st.style);
-  if (!style) return end("its animation style was deleted");
+  const style = st.style === "custom" && allCustom ? null : findAnimation(owner, st.style);
+  if (!style && !(st.style === "custom" && allCustom)) return end("its animation style was deleted");
   // only a style the person made reaches an AI call (contracts/editor-styles.ts `from`)
-  if (style.from) return end("a style from Community makes no cards");
+  if (style?.from) return end("a style from Community makes no cards");
   // the person's note on the last look sheet goes with the style's brief into every call of this round
-  const brief = st.sheetNote ? `${style.brief}\n\nThe person's note on the last look sheet of these cards (follow it): ${st.sheetNote}` : style.brief;
+  const brief = style ? (st.sheetNote ? `${style.brief}\n\nThe person's note on the last look sheet of these cards (follow it): ${st.sheetNote}` : style.brief) : "";
 
   try {
     if (!st.cards || st.replan) {
-      const keep = st.replan ? (st.cards ?? []).filter((c) => c.at && st.drawn.includes(c.id)) : [];
+      const keep = st.replan ? (st.cards ?? []).filter((c) => c.at) : [];
       const keepIds = keep.map((c) => c.id);
+      const keepDrawn = keep.filter((c) => st.drawn.includes(c.id)).map((c) => c.id);
+      const hasUndrawnKeep = keepDrawn.length < keep.length;
       const slots = MAX_CARDS - keep.length;
       const lines = linesOf(edit.id, variant, tl);
       const feedback = edit.feedback ?? [];
       if (slots <= 0 || (!feedback.length && !lines.some((l) => l.ok))) {
         if (keep.length) {
           const { w, h } = previewSize(tl);
-          return save({ ...st, cards: keep, kept: keepIds, drawn: keepIds, notes: feedback.length, notesKey: notesKeyOf(feedback), replan: undefined, width: w, height: h, fps: Math.min(tl.fps, MAX_FPS), done: true });
+          const next = await save({
+            ...st,
+            cards: keep,
+            kept: keepDrawn,
+            drawn: keepDrawn,
+            notes: feedback.length,
+            notesKey: notesKeyOf(feedback),
+            replan: undefined,
+            width: w,
+            height: h,
+            fps: Math.min(tl.fps, MAX_FPS),
+            ...(!hasUndrawnKeep ? { done: true } : {}),
+          });
+          if (!hasUndrawnKeep) return next;
+        } else {
+          return end("no line of this cut has room for one");
         }
-        return end("no line of this cut has room for one");
+      } else {
+        if (!(await spend())) return end();
+        const packText = [await workspaceSetup(edit, 6000), await planPackText(actor)].filter(Boolean).join("\n\n");
+        const picked = (await answer(actor, planPrompt({ lines, brief, packText, ...(feedback.length ? { notes: notesPrompt(feedback) } : {}) }), [], (t) => parsePlan(t, lines), signal)).slice(0, slots);
+        const { w, h } = previewSize(tl);
+        const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((id) => !keepIds.includes(id));
+        const fresh: PlannedCard[] = picked.map((p, k) => {
+          const l = lines[p.line - 1]!;
+          const rawSeconds = p.whole ? l.whole : l.seconds;
+          return {
+            id: free[k]!,
+            text: p.text,
+            first: l.first,
+            last: l.last,
+            line: l.text,
+            seconds: Math.min(MAX_CARD_SECONDS, Math.max(1.2, Math.round(rawSeconds * 1000) / 1000)),
+            ...(p.whole ? { whole: true as const } : {}),
+          };
+        });
+        for (const c of fresh) {
+          const sf = cardScriptFile(edit.id, variant, c.id);
+          if (sf) await rm(sf, { force: true });
+        }
+        const cards = [...keep, ...fresh];
+        await save({
+          ...st,
+          cards,
+          ...(keepDrawn.length ? { kept: keepDrawn } : { kept: undefined }),
+          drawn: keepDrawn,
+          notes: feedback.length,
+          notesKey: notesKeyOf(feedback),
+          replan: undefined,
+          width: w,
+          height: h,
+          fps: Math.min(tl.fps, MAX_FPS),
+        });
+        if (!fresh.length && !hasUndrawnKeep) return end(keep.length ? undefined : "the AI found no line that needs one");
       }
-      if (!(await spend())) return end();
-      const packText = [await workspaceSetup(edit, 6000), await planPackText(actor)].filter(Boolean).join("\n\n");
-      const picked = (await answer(actor, planPrompt({ lines, brief, packText, ...(feedback.length ? { notes: notesPrompt(feedback) } : {}) }), [], (t) => parsePlan(t, lines), signal)).slice(0, slots);
-      const { w, h } = previewSize(tl);
-      const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((id) => !keepIds.includes(id));
-      const fresh: PlannedCard[] = picked.map((p, k) => {
-        const l = lines[p.line - 1]!;
-        const rawSeconds = p.whole ? l.whole : l.seconds;
-        return {
-          id: free[k]!,
-          text: p.text,
-          first: l.first,
-          last: l.last,
-          line: l.text,
-          seconds: Math.min(MAX_CARD_SECONDS, Math.max(1.2, Math.round(rawSeconds * 1000) / 1000)),
-          ...(p.whole ? { whole: true as const } : {}),
-        };
-      });
-      const cards = [...keep, ...fresh];
-      await save({ ...st, cards, ...(keepIds.length ? { kept: keepIds } : {}), notes: feedback.length, notesKey: notesKeyOf(feedback), replan: undefined, width: w, height: h, fps: Math.min(tl.fps, MAX_FPS) });
-      if (!fresh.length) return end(keep.length ? undefined : "the AI found no line that needs one");
     }
     // cards kept from before a request keep their clips: only the new ones are scripted and drawn
-    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: st.cards!.filter((c) => !st.kept?.includes(c.id)) };
+    const pending = st.cards!.filter((c) => !st.kept?.includes(c.id));
+    const aiCards = pending.filter((c) => !c.customScript);
+    const pendingAllCustom = pending.length > 0 && aiCards.length === 0;
+    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: aiCards.length ? aiCards : pending };
     if (st.draws === 0) {
+      // Direct custom scripts fast-path: skip server AI script generation and queue Mac draw directly
+      if (pendingAllCustom) throw await ask("");
       if (!(await spend())) return end();
-      const pictures = await stylePictures(owner, style, MAKE_PICTURES);
+      const pictures = await stylePictures(owner, style!, MAKE_PICTURES);
       throw await ask(await answer(actor, makePrompt({ ...frame, made: pictures.made, inspirations: pictures.inspirations }), pictures.images, parseScript, signal));
     }
     if (st.threw) {
+      // Never overwrite direct custom scripts with a server AI rewrite; surface exact Mac error for surgical repair
+      const thrownIdx = /\bCard (\d+) of \d+\b/.exec(st.threw);
+      const thrownCard = thrownIdx ? pending[Number(thrownIdx[1]) - 1] : undefined;
+      if (pendingAllCustom || thrownCard?.customScript) return end(st.threw);
       // one fix a version, marked before the call: one asked and never drawn (a Stop, an update) is not asked again
       if (st.fixed || !(await spend())) return end(st.threw);
       await save({ ...st, fixed: true });
@@ -294,18 +387,21 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       if (!fixed || fixed === script) return end(st.threw);
       throw await ask(fixed);
     }
-    const shown = frame.cards.filter((c) => st.drawn.includes(c.id));
-    // the stills on one sheet. Stills that cannot be laid out are not looked at: the cards are drawn, and no call is made
-    const sheet = st.looked || st.draws >= MAX_DRAWS ? null : await lookSheet(owner, edit.id, variant, shown.map((c) => c.id), frame.width, frame.height).catch((e) => {
-            if (e instanceof Waiting) throw e;
-            return null;
-          });
-    if (sheet && (await spend())) {
-      await save({ ...st, looked: true });
-      const pictures = await stylePictures(owner, style, LOOK_PICTURES);
-      const script = await readFile(scriptFile(edit.id, variant), "utf8");
-      const fixed = await answer(actor, lookPrompt({ ...frame, cards: shown, script, columns: sheet.columns, pictures: pictures.images.length }), [sheet.image, ...pictures.images], parseLook, signal);
-      if (fixed && fixed !== script) throw await ask(fixed);
+    // Skip lookPrompt AI auto-rewrite when all pending cards use direct custom scripts
+    if (!pendingAllCustom) {
+      const shown = aiCards.filter((c) => st.drawn.includes(c.id));
+      // the stills on one sheet. Stills that cannot be laid out are not looked at: the cards are drawn, and no call is made
+      const sheet = !shown.length || st.looked || st.draws >= MAX_DRAWS ? null : await lookSheet(owner, edit.id, variant, shown.map((c) => c.id), frame.width, frame.height).catch((e) => {
+              if (e instanceof Waiting) throw e;
+              return null;
+            });
+      if (sheet && (await spend())) {
+        await save({ ...st, looked: true });
+        const pictures = await stylePictures(owner, style!, LOOK_PICTURES);
+        const script = await readFile(scriptFile(edit.id, variant), "utf8");
+        const fixed = await answer(actor, lookPrompt({ ...frame, cards: shown, script, columns: sheet.columns, pictures: pictures.images.length }), [sheet.image, ...pictures.images], parseLook, signal);
+        if (fixed && fixed !== script) throw await ask(fixed);
+      }
     }
   } catch (e) {
     if (e instanceof Waiting || signal.aborted) throw e;
@@ -321,21 +417,44 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
   const clips: CardClip[] = [];
   const left: string[] = [];
   for (const c of (st.cards ?? []).filter((x) => st.drawn.includes(x.id))) {
-    const p = await probe(cardFile(editId, variant, c.id)!).catch(() => null);
+    const p = await probe(cardClipFile(editId, variant, c)!).catch(() => null);
     if (!p?.width || !p.duration) {
       left.push(`the clip of “${c.text}” could not be read`);
       continue;
     }
     const key = `card-${c.id}`;
     const line = c.at ? null : (lines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line ?? null);
-    clips.push({ key, text: c.text, line, ...(c.at ? { at: placeAt(draft.timeline, c.at, c.anchor) } : {}), ...(c.whole ? { whole: true } : {}), source:{ ...sourceOf(key, `Card ${c.id.slice(1)}`, p), file: `${cardsFolder(variant)}/${c.id}.mp4` } });
+    clips.push({
+      key,
+      text: c.text,
+      line,
+      ...(c.at ? { at: placeAt(draft.timeline, c.at, c.anchor) } : {}),
+      ...(c.whole ? { whole: true } : {}),
+      ...(c.mode ? { mode: c.mode } : {}),
+      track: cardTrackOf(c),
+      source: {
+        ...sourceOf(key, `Card ${c.id.slice(1)}`, p),
+        file: `${cardsFolder(variant)}/${c.id}.${cardExtOf(c)}`,
+        ...(c.mode === "overlay" ? { alpha: true as const } : {}),
+        ...(c.rev ? { rev: c.rev } : {}),
+      },
+    });
   }
   const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
   let placed = st.placed;
   if (clips.length || had) {
     const laid = placeCards(draft.timeline, clips);
     left.push(...laid.notes);
-    placed = laid.timeline.tracks.V2.items.filter((i) => i.src.startsWith("card-")).map((i) => i.src.slice("card-".length));
+    const placedIds: string[] = [];
+    for (const tid of trackIdsOf(laid.timeline.tracks, "V", true) as VideoOverlayTrackId[]) {
+      for (const item of laid.timeline.tracks[tid]?.items ?? []) {
+        if (item.src.startsWith("card-")) {
+          const cid = item.src.slice("card-".length);
+          if (!placedIds.includes(cid)) placedIds.push(cid);
+        }
+      }
+    }
+    placed = placedIds;
     // preserve draft.due (or stamp due: 1 on a pre-Review cut) without triggering unsolicited critique on already-filed variants
     const due = draft.due ?? (readStep(editId, "review")?.[variant] ? undefined : 1);
     const ai = `${AI_NOTE} (cards)`;
@@ -348,9 +467,9 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
 
 /**
  * Syncs `CardsState` after a timeline edit (`POST /cut`, `PUT /timeline`, `POST /sent-back`) or restore (`POST /restore`):
- * updates each `at` card's `at` & `anchor` to match `afterTl`, removes cards whose V2 clip was explicitly deleted on `afterTl`
- * (leaving `.mp4` files intact for rollback), when `opts.dropUndrawn` is true drops abandoned undrawn staged cards, and
- * when `opts.reattachFromTimeline` is true re-attaches any V2 `card-c<n>` clip whose `.mp4` still exists on disk
+ * updates each `at` card's `at` & `anchor` to match `afterTl`, removes cards whose clip on V2..V9 was explicitly deleted on `afterTl`
+ * (leaving `.mp4`/`.webm` files intact for rollback), when `opts.dropUndrawn` is true drops abandoned undrawn staged cards, and
+ * when `opts.reattachFromTimeline` is true re-attaches any V2..V9 `card-c<n>` clip whose clip still exists on disk
  * (even if `CardsState` is null) so restored cards stay visible, keep their IDs, and survive future `placeCards` runs.
  */
 export async function syncCardsAfterCut(
@@ -361,7 +480,13 @@ export async function syncCardsAfterCut(
 ): Promise<void> {
   const st = readCards(editId, variant);
   if (!st?.cards?.length && !opts?.reattachFromTimeline) return;
-  const v2Srcs = new Set(afterTl.tracks.V2.items.map((i) => i.src));
+  const overlayTracks = trackIdsOf(afterTl.tracks, "V", true) as VideoOverlayTrackId[];
+  const liveCardMap = new Map<string, { track: VideoOverlayTrackId; rec: number; len: number; src: string }>();
+  for (const tid of overlayTracks) {
+    for (const i of afterTl.tracks[tid]?.items ?? []) {
+      if (!liveCardMap.has(i.src)) liveCardMap.set(i.src, { track: tid, rec: i.rec, len: i.len, src: i.src });
+    }
+  }
   const placedSet = st
     ? st.placed !== undefined
       ? new Set(st.placed)
@@ -373,6 +498,7 @@ export async function syncCardsAfterCut(
         : new Set<string>()
     : new Set<string>();
 
+  const round3 = (n: number) => Math.round(n * 1000) / 1000;
   const nextCards: PlannedCard[] = [];
   const removed = new Set<string>();
   for (const c of st?.cards ?? []) {
@@ -381,18 +507,72 @@ export async function syncCardsAfterCut(
       continue;
     }
     const wasPlaced = st!.drawn.includes(c.id) && placedSet.has(c.id);
-    if (wasPlaced && !v2Srcs.has(`card-${c.id}`)) {
+    const live = liveCardMap.get(`card-${c.id}`);
+    if (wasPlaced && !live) {
       removed.add(c.id);
       continue;
     }
+    const movedTrack = live && live.track !== cardTrackOf(c) ? live.track : undefined;
     if (c.at) {
-      const nextAt = placeAt(afterTl, c.at, c.anchor);
-      const nextAnchor = anchorOf(afterTl, nextAt.from) ?? c.anchor;
-      const isUndrawn = !st!.drawn.includes(c.id);
-      const nextSeconds = isUndrawn ? Math.round(Math.max(0, nextAt.to - nextAt.from) * 1000) / 1000 : c.seconds;
-      nextCards.push({ ...c, ...(isUndrawn && nextSeconds > 0 ? { seconds: nextSeconds } : {}), at: nextAt, ...(nextAnchor ? { anchor: nextAnchor } : {}) });
+      const anchoredAt = placeAt(afterTl, c.at, c.anchor);
+      const liveDiffers =
+        !!live &&
+        (live.rec !== Math.round(anchoredAt.from * afterTl.fps) ||
+          live.rec + live.len !== Math.round(anchoredAt.to * afterTl.fps));
+      if (live && (opts?.reattachFromTimeline === true || liveDiffers)) {
+        const liveFrom = live.rec / afterTl.fps;
+        const nextAt = { from: round3(liveFrom), to: round3((live.rec + live.len) / afterTl.fps) };
+        const nextSeconds = round3(live.len / afterTl.fps);
+        const nextAnchor = anchorOf(afterTl, liveFrom);
+        if (opts?.reattachFromTimeline) {
+          const src = afterTl.sources[live.src];
+          const liveMode = src?.alpha || src?.file?.endsWith(".webm") === true ? ("overlay" as const) : undefined;
+          const liveTrack = live.track !== "V2" || liveMode ? live.track : undefined;
+          const { mode: _m, track: _t, rev: _r, anchor: _a, ...rest } = c;
+          nextCards.push({
+            ...rest,
+            seconds: nextSeconds > 0 ? nextSeconds : c.seconds,
+            at: nextAt,
+            ...(nextAnchor ? { anchor: nextAnchor } : {}),
+            ...(liveMode ? { mode: liveMode } : {}),
+            ...(liveTrack ? { track: liveTrack } : {}),
+            ...(src?.rev !== undefined ? { rev: src.rev } : {}),
+          });
+        } else {
+          const { anchor: _a, ...rest } = c;
+          nextCards.push({
+            ...rest,
+            ...(movedTrack ? { track: movedTrack } : {}),
+            seconds: nextSeconds > 0 ? nextSeconds : c.seconds,
+            at: nextAt,
+            ...(nextAnchor ? { anchor: nextAnchor } : {}),
+          });
+        }
+      } else {
+        const nextAnchor = anchorOf(afterTl, anchoredAt.from) ?? c.anchor;
+        const isUndrawn = !st!.drawn.includes(c.id);
+        const nextSeconds = isUndrawn ? round3(Math.max(0, anchoredAt.to - anchoredAt.from)) : c.seconds;
+        nextCards.push({
+          ...c,
+          ...(movedTrack ? { track: movedTrack } : {}),
+          ...(isUndrawn && nextSeconds > 0 ? { seconds: nextSeconds } : {}),
+          at: anchoredAt,
+          ...(nextAnchor ? { anchor: nextAnchor } : {}),
+        });
+      }
+    } else if (live && opts?.reattachFromTimeline) {
+      const src = afterTl.sources[live.src];
+      const liveMode = src?.alpha || src?.file?.endsWith(".webm") === true ? ("overlay" as const) : undefined;
+      const liveTrack = live.track !== "V2" || liveMode ? live.track : undefined;
+      const { mode: _m, track: _t, rev: _r, ...rest } = c;
+      nextCards.push({
+        ...rest,
+        ...(liveMode ? { mode: liveMode } : {}),
+        ...(liveTrack ? { track: liveTrack } : {}),
+        ...(src?.rev !== undefined ? { rev: src.rev } : {}),
+      });
     } else {
-      nextCards.push(c);
+      nextCards.push(movedTrack ? { ...c, track: movedTrack } : c);
     }
   }
   const nextDrawn = (st?.drawn ?? []).filter((id) => !removed.has(id));
@@ -403,32 +583,43 @@ export async function syncCardsAfterCut(
   let reattached = 0;
   if (opts?.reattachFromTimeline) {
     const seen = new Set(nextCards.map((c) => c.id));
-    for (const item of afterTl.tracks.V2.items) {
-      const m = /^card-(c\d+)$/.exec(item.src);
-      if (!m) continue;
-      const cid = m[1]!;
-      const src = afterTl.sources[item.src];
-      const file = cardFile(editId, variant, cid);
-      if (!file || !existsSync(file)) continue;
-      if (!seen.has(cid)) {
-        seen.add(cid);
-        reattached++;
-        const from = Math.round((item.rec / afterTl.fps) * 1000) / 1000;
-        const to = Math.round(((item.rec + item.len) / afterTl.fps) * 1000) / 1000;
-        const anchor = anchorOf(afterTl, item.rec / afterTl.fps);
-        nextCards.push({
-          id: cid,
-          text: src?.name || cid,
-          seconds: Math.round((item.len / afterTl.fps) * 1000) / 1000,
-          at: { from, to },
-          ...(anchor ? { anchor } : {}),
-        });
-        if (!nextDrawn.includes(cid)) nextDrawn.push(cid);
-        if (nextKept && !nextKept.includes(cid)) nextKept.push(cid);
-        nextPlaced = nextPlaced ? [...nextPlaced] : [...placedSet].filter((id) => !removed.has(id));
-        if (!nextPlaced.includes(cid)) nextPlaced.push(cid);
-      } else if (nextDrawn.includes(cid) && nextPlaced && !nextPlaced.includes(cid)) {
-        nextPlaced.push(cid);
+    for (const tid of overlayTracks) {
+      for (const item of afterTl.tracks[tid]?.items ?? []) {
+        const m = /^card-(c\d+)$/.exec(item.src);
+        if (!m) continue;
+        const cid = m[1]!;
+        const src = afterTl.sources[item.src];
+        const prefersWebm = !!src?.alpha || src?.file?.endsWith(".webm") === true;
+        const primaryExt = prefersWebm ? "webm" : "mp4";
+        const fallbackExt = prefersWebm ? "mp4" : "webm";
+        const primaryFile = cardFile(editId, variant, cid, undefined, false, primaryExt);
+        const fallbackFile = cardFile(editId, variant, cid, undefined, false, fallbackExt);
+        const ext = primaryFile && existsSync(primaryFile) ? primaryExt : fallbackFile && existsSync(fallbackFile) ? fallbackExt : null;
+        if (!ext) continue;
+        const mode = ext === "webm" || src?.alpha ? ("overlay" as const) : undefined;
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          reattached++;
+          const from = Math.round((item.rec / afterTl.fps) * 1000) / 1000;
+          const to = Math.round(((item.rec + item.len) / afterTl.fps) * 1000) / 1000;
+          const anchor = anchorOf(afterTl, item.rec / afterTl.fps);
+          nextCards.push({
+            id: cid,
+            text: src?.name || cid,
+            seconds: Math.round((item.len / afterTl.fps) * 1000) / 1000,
+            at: { from, to },
+            ...(anchor ? { anchor } : {}),
+            ...(mode ? { mode } : {}),
+            ...(tid !== "V2" || mode ? { track: tid } : {}),
+            ...(src?.rev ? { rev: src.rev } : {}),
+          });
+          if (!nextDrawn.includes(cid)) nextDrawn.push(cid);
+          if (nextKept && !nextKept.includes(cid)) nextKept.push(cid);
+          nextPlaced = nextPlaced ? [...nextPlaced] : [...placedSet].filter((id) => !removed.has(id));
+          if (!nextPlaced.includes(cid)) nextPlaced.push(cid);
+        } else if (nextDrawn.includes(cid) && nextPlaced && !nextPlaced.includes(cid)) {
+          nextPlaced.push(cid);
+        }
       }
     }
   }
@@ -477,7 +668,11 @@ export async function resetCardsForReplan(
   const keepDrawn = keepIds.filter((id) => st.drawn.includes(id));
   for (const c of st.cards ?? []) {
     if (keepIds.includes(c.id)) continue;
-    for (const s of [undefined, ...STILLS]) await rm(cardFile(editId, variant, c.id, s)!, { force: true });
+    await rm(cardFile(editId, variant, c.id, undefined, false, "mp4")!, { force: true });
+    await rm(cardFile(editId, variant, c.id, undefined, false, "webm")!, { force: true });
+    for (const s of STILLS) await rm(cardFile(editId, variant, c.id, s)!, { force: true });
+    const sf = cardScriptFile(editId, variant, c.id);
+    if (sf) await rm(sf, { force: true });
   }
   await rm(sheetFile(editId, variant), { force: true });
   const next: CardsState = {
@@ -536,7 +731,13 @@ async function lookSheetWait(editId: string, variant: string, owner: string, st:
 export async function cardsStep(ctx: StepContext): Promise<void> {
   const { edit, variant, signal } = ctx;
   if (!variant) return;
-  const styleId = animationOf(edit);
+  const editAnim = animationOf(edit);
+  const existing = readCards(edit.id, variant);
+  const editStyle = editAnim ? findAnimation(ownerOf(edit), editAnim) : null;
+  const hasCustom = !!existing?.cards?.some((c) => c.customScript === true);
+  const validEditAnim = editAnim && editStyle && !editStyle.from ? editAnim : undefined;
+  // Preserve direct custom-script cards under "custom" even when the edit has no animation style (or a deleted/community one)
+  const styleId = validEditAnim ?? (hasCustom ? "custom" : editAnim);
   const draft = readDraft(edit.id, variant);
   if (!styleId) {
     if (draft && Object.values(draft.timeline?.sources ?? {}).some((s) => s.file)) {
@@ -550,13 +751,50 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
   if (!draft) throw new Error(`No draft ${variant} to put cards on`);
   if (draft.timeline.plan) return; // a planned edit's texts are its plan's (plan.ts)
   try {
-    let st = readCards(edit.id, variant);
-    // the edit was given another style since: its cards are that style's no more
+    let st = existing;
+    // the edit was given another style since: drop non-custom AI cards, preserving any direct customScript cards;
     // a note sent since these cards were planned (chat or Review) plans line cards again with it, while keeping
     // explicitly requested (`at`) cards intact (664793c30)
     if (st && st.style !== styleId) {
-      await clearCards(edit.id, variant);
-      st = null;
+      const customCards = (st.cards ?? []).filter((c) => c.customScript === true);
+      if (!customCards.length) {
+        await clearCards(edit.id, variant);
+        st = null;
+      } else {
+        const customIds = new Set(customCards.map((c) => c.id));
+        const dropped = (st.cards ?? []).filter((c) => !customIds.has(c.id));
+        for (const c of dropped) {
+          await rm(cardFile(edit.id, variant, c.id, undefined, false, "mp4")!, { force: true });
+          await rm(cardFile(edit.id, variant, c.id, undefined, false, "webm")!, { force: true });
+          for (const s of STILLS) await rm(cardFile(edit.id, variant, c.id, s)!, { force: true });
+          const sf = cardScriptFile(edit.id, variant, c.id);
+          if (sf) await rm(sf, { force: true });
+        }
+        if (dropped.length) {
+          await rm(scriptFile(edit.id, variant), { force: true });
+          await rm(sheetFile(edit.id, variant), { force: true });
+        }
+        const keepDrawn = st.drawn.filter((id) => customIds.has(id));
+        const allCustomDrawn = customCards.every((c) => keepDrawn.includes(c.id));
+        const replanLine = styleId !== "custom" && dropped.some((c) => !c.at);
+        st = {
+          ...st,
+          style: styleId,
+          cards: customCards,
+          kept: keepDrawn,
+          drawn: keepDrawn,
+          ...(st.placed ? { placed: st.placed.filter((id) => keepDrawn.includes(id)) } : {}),
+          liked: st.liked.filter((id) => keepDrawn.includes(id)),
+          calls: replanLine ? 0 : st.calls,
+          draws: replanLine ? 0 : st.draws,
+          askedAt: undefined,
+          threw: undefined,
+          note: undefined,
+          replan: replanLine ? true : undefined,
+          done: replanLine ? false : allCustomDrawn,
+        };
+        await saveCards(edit.id, variant, st);
+      }
     } else if (st?.cards && !st.replan && notesChanged(st, edit.feedback)) {
       const hasAt = st.cards.some((c) => c.at);
       const hasLine = st.cards.some((c) => !c.at);
@@ -579,6 +817,6 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     console.error("[editor] cards:", e);
     const st = readCards(edit.id, variant) ?? emptyCards(styleId);
     withdraw(libraryDb(), `${edit.id}:${variant}`);
-    await saveCards(edit.id, variant, { ...st, askedAt: undefined, note: reason(e), done: st.calls > 0 }).catch(() => {});
+    await saveCards(edit.id, variant, { ...st, askedAt: undefined, note: reason(e), done: st.calls > 0 || st.draws > 0 }).catch(() => {});
   }
 }
