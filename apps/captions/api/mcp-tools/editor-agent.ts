@@ -784,46 +784,61 @@ export const editorAgentTools: ToolModule = {
     },
 
     editor_step_use: async (a, ctx) => {
-      const step = typeof a.step === "string" ? a.step.trim() : "";
-      if (!step) throw new ToolError("Give step: a post-processing step's id, as editor_view lists them.");
+      const rawStep = typeof a.step === "string" ? a.step.trim() : "";
+      if (!rawStep) throw new ToolError("Give step: a post-processing step's id or title, as editor_view lists them.");
       if (typeof a.use !== "boolean") throw new ToolError("Give use: true to turn the step on, false to turn it off.");
-      await ctx.json(`/api/edit-steps/${encodeURIComponent(step)}`, "PUT", { use: a.use });
-      if (a.edit != null && String(a.edit).trim()) {
-        const editPath = pathOf(a.edit);
-        const before = await ctx.json<Edit>(editPath);
-        const stepDefs = before.stepDefs ?? [];
-        const q = step.toLowerCase();
-        const def = stepDefs.find((s) => s.id.toLowerCase() === q || s.title.toLowerCase() === q);
+      const hasEdit = a.edit != null && String(a.edit).trim().length > 0;
+      const editPath = hasEdit ? pathOf(a.edit) : null;
+      // Validate edit access before mutating global Settings.
+      const before = editPath ? await ctx.json<Edit>(editPath) : null;
+      const settingsView = await ctx.json<{ steps?: Array<{ id: string; title?: string; values?: Record<string, string>; state?: string }> }>("/api/edit-steps");
+      const q = rawStep.toLowerCase();
+      const matchedSetting = (settingsView.steps ?? []).find((s) => s.id.toLowerCase() === q || (s.title ?? "").toLowerCase() === q);
+      const matchedDef = (before?.stepDefs ?? []).find((s) => s.id.toLowerCase() === q || s.title.toLowerCase() === q);
+      const stepId = matchedSetting?.id ?? matchedDef?.id ?? rawStep;
+      const updatedSettings = await ctx.json<{ steps?: Array<{ id: string; values?: Record<string, string> }> }>(`/api/edit-steps/${encodeURIComponent(stepId)}`, "PUT", { use: a.use });
+      const savedValues = { ...(updatedSettings.steps?.find((s) => s.id === stepId)?.values ?? matchedSetting?.values ?? {}) };
+      if (editPath && before) {
         const current = (before.steps ?? []).map((s) => ({ id: s.id, values: { ...(s.values ?? {}) } }));
-        const stepId = def?.id ?? current.find((s) => s.id.toLowerCase() === q)?.id ?? step;
+        const existingId = current.find((s) => s.id.toLowerCase() === stepId.toLowerCase())?.id ?? stepId;
         const next = a.use
-          ? current.some((s) => s.id === stepId)
+          ? current.some((s) => s.id === existingId)
             ? current
-            : [...current, { id: stepId, values: {} }]
-          : current.filter((s) => s.id !== stepId);
+            : [...current, { id: stepId, values: savedValues }]
+          : current.filter((s) => s.id !== existingId);
         const staged = a.render === false;
         const updated = await ctx.json<Edit>(editPath, "PATCH", {
           steps: next,
           ...(staged ? { render: false } : {}),
         });
+        const hasDrafts = (updated.drafts?.length ?? 0) > 0;
+        const queued = !staged && (updated.jobs ?? []).some((j) => (j.state === "queued" || j.state === "running") && (j.kind === "post" || j.kind === "render"));
+        const actionNote = a.use
+          ? staged
+            ? `Turned ${stepId} on in Settings and staged it on edit "${updated.name}" without rendering yet; call editor_render when ready.`
+            : queued
+              ? `Turned ${stepId} on in Settings, applied it to edit "${updated.name}", and queued post-processing.`
+              : hasDrafts
+                ? `Turned ${stepId} on in Settings and updated edit "${updated.name}".`
+                : `Turned ${stepId} on in Settings and saved it on edit "${updated.name}" (no drafts exist yet).`
+          : staged
+            ? `Turned ${stepId} off in Settings and staged its removal from edit "${updated.name}" without rendering yet.`
+            : queued
+              ? `Turned ${stepId} off in Settings, removed it from edit "${updated.name}", and queued a re-render.`
+              : `Turned ${stepId} off in Settings and removed it from edit "${updated.name}".`;
         return {
           step: stepId,
           use: a.use,
           edit: updated.id,
           applied: true,
           ...(staged ? { staged: true } : {}),
+          ...(queued ? { queued: true } : {}),
           steps: updated.steps ?? [],
-          note: a.use
-            ? staged
-              ? `Turned ${stepId} on in Settings and staged it on edit "${updated.name}" without rendering yet; call editor_render when ready.`
-              : `Turned ${stepId} on in Settings and applied it to edit "${updated.name}".`
-            : staged
-              ? `Turned ${stepId} off in Settings and staged its removal from edit "${updated.name}" without rendering yet.`
-              : `Turned ${stepId} off in Settings and removed it from edit "${updated.name}".`,
+          note: actionNote,
         };
       }
       return {
-        step,
+        step: stepId,
         use: a.use,
         note: a.use
           ? "New edits use it. Drafts already cut keep their steps: pass edit here or call editor_update add_steps to apply it to an existing edit (pass render: false if staging alongside cards/SFX/patch, then call editor_render)."

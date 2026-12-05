@@ -541,9 +541,9 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const turned = structuredClone(nle);
     turned.tracks.V1.items[0]!.rot = 10;
     expect(await json(put(turned))).toMatchObject({ error: expect.stringContaining("Not in this server's renders yet: V1 rot") });
-    const v3 = structuredClone(nle);
-    v3.tracks.V3 = { items: [{ src: "ver_a1", rec: 0, in: 0, len: 10 }] };
-    expect((await json(put(v3))).error).toContain("Not in this server's renders yet: V3");
+    const v10 = structuredClone(nle);
+    v10.tracks.V10 = { items: [{ src: "ver_a1", rec: 0, in: 0, len: 10 }] };
+    expect((await json(put(v10))).error).toContain("Not in this server's renders yet: V10");
     const over = structuredClone(nle);
     over.tracks.V1.items[1]!.rec = 10;
     expect((await json(put(over))).error).toContain("starts on top of the clip before it on V1");

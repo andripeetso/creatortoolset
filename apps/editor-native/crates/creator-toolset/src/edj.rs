@@ -159,9 +159,9 @@ pub struct EdjSource {
 }
 
 impl EdjSource {
-    /// True when this source is a still image with unbounded duration (`mediaKind == "image"` or `dur == 0`).
+    /// True when this source is a still image with unbounded duration (`mediaKind == "image"`, or untyped `dur == 0`).
     pub fn is_still(&self) -> bool {
-        self.media_kind.as_deref() == Some("image") || self.dur == Some(0)
+        self.media_kind.as_deref() == Some("image") || (self.media_kind.is_none() && self.dur == Some(0))
     }
 
     /// True when this source is a rendered Design frame (`kind == "design"`).
@@ -177,9 +177,24 @@ impl EdjSource {
         self.dur.filter(|&d| d > 0)
     }
 
-    /// Remove transient local disk path keys from `extra` so exported EDJ never leaks Mac paths.
+    /// Remove transient host-injected disk path keys so exported EDJ never leaks Mac cache/proxy paths,
+    /// while preserving `local: true` + `localPath` on un-ingested local-disk clips needed for relinking.
     pub fn strip_local_disk_paths(&mut self) {
-        for key in ["file_path", "filePath", "proxy_path", "proxyPath", "thumb_path", "thumbPath"] {
+        if self.local != Some(true) {
+            self.local_path = None;
+        }
+        for key in [
+            "file_path",
+            "filePath",
+            "proxy_path",
+            "proxyPath",
+            "thumb_path",
+            "thumbPath",
+            "localPath",
+            "localProxyPath",
+            "local_path",
+            "local_proxy_path",
+        ] {
             self.extra.remove(key);
         }
     }
@@ -286,7 +301,7 @@ impl KeyProp {
             "tilt" => Some(Self::Tilt),
             "rot" => Some(Self::Rot),
             "opacity" => Some(Self::Opacity),
-            "gain_db" => Some(Self::GainDb),
+            "gain_db" | "volume" => Some(Self::GainDb),
             _ => None,
         }
     }

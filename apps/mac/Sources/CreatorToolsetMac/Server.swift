@@ -86,7 +86,9 @@ func restartDelay(crashes: [Date], now: Date) -> TimeInterval? {
 
 /// The server's log: the child's stdout and stderr, plus the app's notes about it. At 10 MB it becomes `.1`.
 enum ServerLog {
-    static let path = NSHomeDirectory() + "/Library/Logs/Creator Toolset\(AppIdentity.tag()) Server.log"
+    /// Under XCTest a file of its own in the temporary folder, so tests never write to the live server log.
+    static let path = AppLog.underTests ? NSTemporaryDirectory() + "creator-toolset-server-tests.log"
+        : NSHomeDirectory() + "/Library/Logs/Creator Toolset\(AppIdentity.tag()) Server.log"
     private static let queue = DispatchQueue(label: "com.creatortoolset.mac.server-log")
 
     static func append(_ data: Data) {
@@ -149,11 +151,11 @@ final class LocalServer: ObservableObject {
     static let ownerName = "admin"
 
     private let portKey = "serverPort"
-    private var process: Process?
+    var process: Process?
     private var input: Pipe?
     private var stopping = false
-    /// The stop in progress: its process is still exiting.
-    private var exiting: Task<Void, Never>?
+    /// The stop in progress: its process is still exiting (shared by `stop()` and `stopForQuit(then:)`).
+    private var stopGroup: DispatchGroup?
     /// The start in progress (awaiting exit or clearPort): prevents overlapping start() calls from racing on clearPort().
     private var startingTask: Task<Void, Never>?
     /// Pending delayed restart after a crash: cancelled on explicit stop() or start().
@@ -207,7 +209,11 @@ final class LocalServer: ObservableObject {
         [DeviceVault.token(for: "owner-password", service: Self.vault), appSecret()].compactMap { $0 }
     }
 
-    private var pidFile: URL { dataDir.appendingPathComponent("server.pid") }
+    private var pidFile: URL {
+        // Under XCTest keep the pid file in tmp so tests never remove a running app's server.pid.
+        AppLog.underTests ? FileManager.default.temporaryDirectory.appendingPathComponent("creator-toolset-test-server.pid")
+            : dataDir.appendingPathComponent("server.pid")
+    }
 
     /// Try again after a failure: the crashes so far no longer hold back the restart.
     func retry() {
@@ -218,11 +224,11 @@ final class LocalServer: ObservableObject {
     func start() {
         restartTask?.cancel()
         restartTask = nil
-        if let exiting {
+        if let group = stopGroup {
             guard startingTask == nil else { return }
             stopping = false
             startingTask = Task {
-                await exiting.value
+                await finishStop(group)
                 self.startingTask = nil
                 guard !Task.isCancelled, !self.stopping else { return }
                 self.start()
@@ -257,29 +263,54 @@ final class LocalServer: ObservableObject {
     /// Returns once the process has exited (the wait runs off the main actor). A start asked for meanwhile waits for it,
     /// so the port is free; quitting awaits this too (AppDelegate.applicationShouldTerminate).
     func stop() async {
+        guard let group = beginStop() else { return }
+        await finishStop(group)
+    }
+
+    /// Starts stopping the server on app quit without hopping back through DispatchQueue.main (which stalls if
+    /// NSApp.terminate was called from a main-queue block). Returns false when no server process is running.
+    func stopForQuit(then done: @escaping @Sendable () -> Void) -> Bool {
+        guard let group = beginStop() else { return false }
+        group.notify(queue: .global(qos: .userInitiated), execute: done)
+        return true
+    }
+
+    /// Starts one background `waitForExit` for the running process, or reuses the in-flight group if already stopping.
+    private func beginStop() -> DispatchGroup? {
         stopping = true
         restartTask?.cancel()
         restartTask = nil
         startingTask?.cancel()
         startingTask = nil
-        if let exiting { return await exiting.value }
+        if let stopGroup { return stopGroup }
         guard let p = process else {
             // stopped during the port check or the wait after a crash: nothing starts now, so it is off, not starting
             if state == .starting { state = .off }
-            return
+            return nil
         }
+        let pidFile = self.pidFile
         try? input?.fileHandleForWriting.close()
-        let task = Task {
-            await Task.detached { Self.waitForExit(p) }.value
+        input = nil
+        let group = DispatchGroup()
+        stopGroup = group
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.waitForExit(p)
             ServerLog.note("stopped")
-            process = nil
-            input = nil
             try? FileManager.default.removeItem(at: pidFile)
-            state = .off
-            exiting = nil
+            group.leave()
         }
-        exiting = task
-        await task.value
+        return group
+    }
+
+    private func finishStop(_ group: DispatchGroup) async {
+        await withCheckedContinuation { cont in
+            group.notify(queue: .global(qos: .userInitiated)) { cont.resume() }
+        }
+        guard stopGroup === group else { return }
+        process = nil
+        state = .off
+        stopGroup = nil
     }
 
     /// Off the main actor: the half second for the server to end by itself, then SIGTERM, up to 10 s, then SIGKILL.
@@ -417,7 +448,7 @@ final class LocalServer: ObservableObject {
     }
 
     private func ended(_ p: Process) {
-        guard p === process else { return }   // stop() already handled it
+        guard p === process, stopGroup == nil else { return }   // stop() already handled it
         process = nil
         input = nil
         try? FileManager.default.removeItem(at: pidFile)

@@ -237,10 +237,11 @@ export function speakerPath(frames: { t: number; faces: { x: number; w: number; 
  * that a straight line between their neighbours already gives (within half a pixel) left out. A cut is two keys a
  * frame apart. One key for a window held still; none for one held in the middle.
  */
-export function panKeys(item: Pick<Item, "path" | "len" | "zoom">, src: Pick<TimelineSource, "w" | "h">, W: number, H: number, fps: number): { f: number; pan: number }[] {
+export function panKeys(item: Pick<Item, "path" | "len" | "zoom" | "speed">, src: Pick<TimelineSource, "w" | "h">, W: number, H: number, fps: number): { f: number; pan: number }[] {
   const room = fitted(src, W, H).w * (item.zoom ?? 1) - W;
   if (!item.path?.length || room <= 0) return [];
-  const all = Array.from({ length: Math.max(1, item.len) }, (_, f) => ({ f, pan: Math.round(room * (0.5 - pathAt(item.path!, f / fps)) * 100) / 100 }));
+  const speed = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+  const all = Array.from({ length: Math.max(1, item.len) }, (_, f) => ({ f, pan: Math.round(room * (0.5 - pathAt(item.path!, (f / fps) * speed)) * 100) / 100 }));
   if (all.every((k) => k.pan === 0)) return [];
   if (all.every((k) => k.pan === all[0]!.pan)) return [all[0]!];
   // ponytail: greedy line fit, O(frames²) at worst on one shot; fine for a shot of minutes

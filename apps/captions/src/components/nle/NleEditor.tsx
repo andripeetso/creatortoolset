@@ -151,8 +151,17 @@ const VIEWER = new Set(["frameBack", "frameOn", "secondBack", "secondOn", "start
 type MenuRow = [string, string, () => void, boolean, string?];
 /** The edit and draft a timeline page's path shows, as api/editor/nle-bridge.ts reads it. */
 const PAGE = /^\/editor\/(?!p\/)([^/?#]+)\/([^/?#]+)/;
-/** The chat's requests already taken by this window: one delivered twice is run once. */
+/** The chat's requests already taken by this window: one delivered twice is run once (capped to prevent unbounded growth). */
+const TAKEN_MAX = 500;
 const taken = new Set<string>();
+function markTaken(id: string) {
+  taken.add(id);
+  while (taken.size > TAKEN_MAX) {
+    const oldest = taken.values().next().value;
+    if (oldest === undefined) break;
+    taken.delete(oldest);
+  }
+}
 
 /** What a timeline opens as: as saved (its autosaves come back a moment later: lib/nle/autosave.ts). */
 const openOf = (initial: NleTimeline, key: string) => ({ key, base: fingerprint(initial), saved: withKeys(initial) });
@@ -621,6 +630,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const [designing, setDesigning] = useState<{ id: string; src: string } | { id: string; at: number } | null>(null);
   const [reread, setReread] = useState(0);
   const viewerBox = useRef<HTMLElement | null>(null);
+  const programFrameRef = useRef<HTMLDivElement | null>(null);
   const designDone = async () => {
     const was = designing;
     setDesigning(null);
@@ -828,7 +838,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   };
 
   // the registry's commands (lib/nle/commands.ts) on the timeline as it is now; keys, the menu and the chat all run them
-  const stateNow = (): NleState => ({ tl, sel, playhead: Math.round(now() * fps), marks, clipboard, mode, gap, trans: transPick });
+  const stateNow = (): NleState => ({ tl: latest.current.hist.now, sel, playhead: Math.round(now() * fps), marks, clipboard, mode, gap, trans: transPick });
   /** A command's state after, onto the page: a changed timeline as one undo step named `label` (read only: nothing), then
    *  the picks, the marks, what Paste lays and the playhead. */
   const apply = (s: NleState, next: NleState, label: string) => {
@@ -875,101 +885,144 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
 
   // The chat's editor commands (api/editor/nle-bridge.ts): asked for on topic nle:<this window>, taken once each, and run
   // here on the timeline as it is now, with its unsaved edits: a run is one undo step, unsaved like his own (Save stays his).
-  const answer = useRef<(asks: NleAsk[]) => void>(() => {});
-  answer.current = (asks) => {
-    void (async () => {
-      const m = PAGE.exec(window.location.pathname);
-      const here = m && { edit: decodeURIComponent(m[1]), draft: decodeURIComponent(m[2]) };
-      let s = stateNow();
-      for (const a of asks) {
-        const reply = (r: { result?: unknown; error?: string }) => void nleReply({ id: a.id, ...r }).catch(() => {});
-        if (!here || here.edit !== a.edit || here.draft !== a.draft) {
-          reply({ error: `This window has ${here ? `draft ${here.draft} of edit ${here.edit}` : "no timeline"} open, not draft ${a.draft} of edit ${a.edit}.` });
-        } else if (a.kind === "state") {
-          reply({ result: stateView(s, a.options as StateViewOptions | undefined) });
-        } else if (a.kind === "look") {
+  const waitForFrameReady = (box: HTMLElement): Promise<void> =>
+    new Promise<void>((resolve) => {
+      // Yield 1 rAF so NlePlayer.frame() runs and mounts/seeks any <video> elements at the new playhead.
+      requestAnimationFrame(() => {
+        const events = ["seeked", "loadeddata", "canplay", "error"] as const;
+        const pending = new Set(
+          [...box.querySelectorAll<HTMLVideoElement>("video")].filter((v) => v.readyState < 2 || v.seeking),
+        );
+        const cleanups = new Map<HTMLVideoElement, () => void>();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          for (const cleanup of cleanups.values()) cleanup();
+          cleanups.clear();
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        };
+        const timer = setTimeout(finish, 600);
+        if (!pending.size) {
+          finish();
+          return;
+        }
+        for (const v of pending) {
+          const onReady = () => {
+            cleanups.get(v)?.();
+            cleanups.delete(v);
+            pending.delete(v);
+            if (!pending.size) finish();
+          };
+          const detach = () => {
+            for (const ev of events) v.removeEventListener(ev, onReady);
+          };
+          cleanups.set(v, detach);
+          for (const ev of events) v.addEventListener(ev, onReady, { once: true });
+        }
+      });
+    });
+
+  const answer = useRef<(asks: NleAsk[], alive?: () => boolean) => Promise<void>>(async () => {});
+  answer.current = async (asks, alive = () => true) => {
+    const m = PAGE.exec(window.location.pathname);
+    const here = m && { edit: decodeURIComponent(m[1]), draft: decodeURIComponent(m[2]) };
+    let s = stateNow();
+    for (const a of asks) {
+      if (!alive()) return;
+      const reply = (r: { result?: unknown; error?: string }) => void nleReply({ id: a.id, ...r }).catch(() => {});
+      if (!here || here.edit !== a.edit || here.draft !== a.draft) {
+        reply({ error: `This window has ${here ? `draft ${here.draft} of edit ${here.edit}` : "no timeline"} open, not draft ${a.draft} of edit ${a.edit}.` });
+      } else if (a.kind === "state") {
+        reply({ result: stateView(s, a.options as StateViewOptions | undefined) });
+      } else if (a.kind === "look") {
+        try {
+          const box = programFrameRef.current;
+          if (!box) throw new Error("Program monitor is not mounted in this window.");
+          const opts = (a.options ?? {}) as { times?: number[]; max_width?: number };
+          const lenFrames = lengthOf(s.tl);
+          const maxSampleS = lenFrames > 0 ? Math.max(0, (lenFrames - 1) / fps) : 0;
+          const origT = now();
+          const rawTimes = Array.isArray(opts.times) && opts.times.length
+            ? opts.times.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).slice(0, 6)
+            : [origT];
+          const times = (rawTimes.length ? rawTimes : [origT]).map((t) => Math.max(0, Math.min(maxSampleS, t)));
+          const maxW = Math.max(320, Math.min(1280, Math.round(typeof opts.max_width === "number" && Number.isFinite(opts.max_width) ? opts.max_width : 768)));
+          const [srcW, srcH] = [s.tl.timeline.width || 1080, s.tl.timeline.height || 1920];
+          const scale = Math.min(1, maxW / Math.max(srcW, srcH));
+          const outW = Math.max(2, Math.round(srcW * scale));
+          const outH = Math.max(2, Math.round(srcH * scale));
+          const needsSeek = times.some((t) => Math.abs(t - origT) > 0.5 / fps);
+          const wasPlaying = tln.playing;
+          if (needsSeek && wasPlaying) tln.play(false);
+          const frames: { t: number; frame: number; width: number; height: number; clips: string[] }[] = [];
+          const images: { t: number; frame: number; width: number; height: number; clips: string[]; jpeg: string }[] = [];
           try {
-            const box = viewerBox.current?.closest<HTMLElement>("[data-frame]");
-            if (!box) throw new Error("Program monitor is not mounted in this window.");
-            const opts = (a.options ?? {}) as { times?: number[]; max_width?: number };
-            const lenS = Math.max(0, lengthOf(s.tl) / fps);
-            const origT = now();
-            const rawTimes = Array.isArray(opts.times) && opts.times.length
-              ? opts.times.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).slice(0, 6)
-              : [origT];
-            const times = (rawTimes.length ? rawTimes : [origT]).map((t) => Math.max(0, Math.min(lenS, t)));
-            const maxW = Math.max(320, Math.min(1280, Math.round(typeof opts.max_width === "number" && Number.isFinite(opts.max_width) ? opts.max_width : 768)));
-            const [srcW, srcH] = [s.tl.timeline.width || 1080, s.tl.timeline.height || 1920];
-            const scale = Math.min(1, maxW / Math.max(srcW, srcH));
-            const outW = Math.max(2, Math.round(srcW * scale));
-            const outH = Math.max(2, Math.round(srcH * scale));
-            const needsSeek = times.some((t) => Math.abs(t - origT) > 0.5 / fps);
-            const wasPlaying = tln.playing;
-            if (needsSeek && wasPlaying) tln.play(false);
-            const frames: { t: number; frame: number; width: number; height: number; clips: string[] }[] = [];
-            const images: { text: string; jpeg: string }[] = [];
-            try {
-              for (const t of times) {
-                if (needsSeek) {
-                  tln.seek(t);
-                  await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 180)));
-                }
-                const file = await grabFrame(box, outW, outH);
-                const dataUrl = await new Promise<string>((resolve, reject) => {
-                  const reader = new FileReader();
-                  reader.onload = () => resolve(String(reader.result ?? ""));
-                  reader.onerror = () => reject(new Error("Could not encode captured frame"));
-                  reader.readAsDataURL(file);
-                });
-                const jpeg = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
-                const frame = Math.max(0, Math.round(t * fps));
-                const tRounded = Math.round(t * 1000) / 1000;
-                const clips = activeVideoClipRefsAt(s.tl, frame);
-                frames.push({ t: tRounded, frame, width: outW, height: outH, clips });
-                images.push({
-                  text: `Program @ ${tRounded.toFixed(2)}s (frame ${frame})${clips.length ? ` — ${clips.join(", ")}` : ""}`,
-                  jpeg,
-                });
-              }
-            } finally {
+            for (const t of times) {
+              if (!alive()) return;
               if (needsSeek) {
-                tln.seek(origT);
-                if (wasPlaying) tln.play(true);
+                tln.seek(t);
+                await waitForFrameReady(box);
               }
+              const file = await grabFrame(box, outW, outH);
+              const dataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result ?? ""));
+                reader.onerror = () => reject(new Error("Could not encode captured frame"));
+                reader.readAsDataURL(file);
+              });
+              const jpeg = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
+              const frame = Math.max(0, Math.min(Math.max(0, lenFrames - 1), Math.round(t * fps)));
+              const tRounded = Math.round((frame / fps) * 1000) / 1000;
+              const clips = activeVideoClipRefsAt(s.tl, frame);
+              frames.push({ t: tRounded, frame, width: outW, height: outH, clips });
+              images.push({ t: tRounded, frame, width: outW, height: outH, clips, jpeg });
             }
-            reply({ result: { fps, playhead: Math.round(origT * 1000) / 1000, frames, images } });
-          } catch (e) {
-            reply({ error: (e as Error).message });
+          } finally {
+            if (needsSeek) {
+              tln.seek(origT);
+              if (wasPlaying) tln.play(true);
+            }
           }
-        } else if (readOnly) {
-          reply({ error: "This timeline is read-only here." });
-        } else if (tryOn) {
-          reply({ error: "A take is being tried on this timeline: it changes once the person keeps it (Enter) or drops it (Esc)." });
-        } else {
-          try {
-            const list = a.commands ?? [];
-            const next = runAll(s, list, {
-              ...(a.resolvedSources ? { resolvedSources: a.resolvedSources } : {}),
-              ...(a.audioContext ? { audioContext: a.audioContext } : {}),
-            });
-            const no = next.tl !== s.tl ? why(next.tl) : null;
-            if (no) throw new Error(no);
-            apply(s, next, CHAT_STEP + list.map((r) => COMMANDS[r.id]?.title ?? r.id).join(", "));
-            s = next;
-            reply({ result: stateView(next) });
-          } catch (e) {
-            reply({ error: (e as Error).message });
-          }
+          s = { ...s, tl: latest.current.hist.now, playhead: Math.round(now() * fps) };
+          reply({ result: { fps, playhead: Math.round(origT * 1000) / 1000, frames, images } });
+        } catch (e) {
+          reply({ error: (e as Error).message });
+        }
+      } else if (readOnly) {
+        reply({ error: "This timeline is read-only here." });
+      } else if (tryOn) {
+        reply({ error: "A take is being tried on this timeline: it changes once the person keeps it (Enter) or drops it (Esc)." });
+      } else {
+        try {
+          const list = a.commands ?? [];
+          const next = runAll(s, list, {
+            ...(a.resolvedSources ? { resolvedSources: a.resolvedSources } : {}),
+            ...(a.audioContext ? { audioContext: a.audioContext } : {}),
+          });
+          const no = next.tl !== s.tl ? why(next.tl) : null;
+          if (no) throw new Error(no);
+          apply(s, next, CHAT_STEP + list.map((r) => COMMANDS[r.id]?.title ?? r.id).join(", "));
+          s = next;
+          reply({ result: stateView(next) });
+        } catch (e) {
+          reply({ error: (e as Error).message });
         }
       }
-    })();
+    }
   };
   useEffect(() => {
     let on = true;
+    let chain: Promise<void> = Promise.resolve();
     const take = () => void nlePending(clientId).then(({ requests }) => {
+      if (!on) return;
       const fresh = requests.filter((a) => !taken.has(a.id));
-      fresh.forEach((a) => taken.add(a.id));
-      if (on && fresh.length) answer.current(fresh);
+      fresh.forEach((a) => markTaken(a.id));
+      if (fresh.length) {
+        const runFresh = () => (on ? answer.current(fresh, () => on) : undefined);
+        chain = chain.then(runFresh, runFresh);
+      }
     }, () => {});
     const off = onTopic(`nle:${clientId}`, take);
     take(); // the ones waiting when the editor opened
@@ -1226,6 +1279,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
     <NleViewer
       key="program-viewer"
       pane="program"
+      frameRef={programFrameRef}
       tl={viewed}
       playhead={tln.clock}
       rate={tln.rate}

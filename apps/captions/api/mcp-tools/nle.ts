@@ -219,7 +219,9 @@ export const nleTools: ToolModule = {
         let winTo = toS ?? length;
         let windowed = projected;
         if (explicitWindow) {
-          windowed = projected.filter((w) => w.e > winFrom && w.s < winTo);
+          windowed = winFrom === winTo
+            ? projected.filter((w) => w.e >= winFrom && w.s <= winTo)
+            : projected.filter((w) => w.e > winFrom && w.s < winTo);
         } else if (projected.length > AUTO_WINDOW_WORDS_THRESHOLD) {
           winFrom = Math.max(0, playhead - AUTO_WINDOW_HALF_S);
           winTo = Math.min(length || playhead + AUTO_WINDOW_HALF_S, playhead + AUTO_WINDOW_HALF_S);
@@ -277,23 +279,29 @@ export const nleTools: ToolModule = {
             height: img.height,
             clips: Array.isArray(img.clips) ? img.clips : [],
           }));
-      const _images = rawImages
-        .filter((img) => typeof img.jpeg === "string" && img.jpeg.length > 0)
-        .map((img) => {
-          const t = typeof img.t === "number" ? img.t.toFixed(2) : String(img.t ?? "?");
-          const frame = typeof img.frame === "number" ? img.frame : "?";
-          const clips = Array.isArray(img.clips) && img.clips.length ? ` — ${(img.clips as unknown[]).map(String).join(", ")}` : "";
-          return {
-            text: `Program @ ${t}s (frame ${frame})${clips}`,
-            jpeg: String(img.jpeg),
-          };
+      let emptyCount = 0;
+      const _images: Array<{ text: string; jpeg: string }> = [];
+      for (const img of rawImages) {
+        const rawJpeg = typeof img.jpeg === "string" ? img.jpeg.replace(/^data:image\/[^;]+;base64,/i, "").trim() : "";
+        if (!rawJpeg) {
+          emptyCount++;
+          continue;
+        }
+        const t = typeof img.t === "number" ? img.t.toFixed(2) : String(img.t ?? "?");
+        const frame = typeof img.frame === "number" ? img.frame : "?";
+        const clips = Array.isArray(img.clips) && img.clips.length ? ` — ${(img.clips as unknown[]).map(String).join(", ")}` : "";
+        _images.push({
+          text: `Program @ ${t}s (frame ${frame})${clips}`,
+          jpeg: rawJpeg,
         });
+      }
 
       return {
         status: "done",
         fps: r.fps,
         playhead: r.playhead,
         frames,
+        ...(emptyCount > 0 ? { warning: `${emptyCount} of ${rawImages.length} frame(s) could not be captured from the Program monitor.` } : {}),
         _images,
       };
     },
@@ -341,12 +349,13 @@ export const nleTools: ToolModule = {
 
       const needsExistingSources = rawCommands.some((c) => c.id === "placeClip" || c.id === "swapTake");
       const needsSpeechSpans = rawCommands.some((c) => c.id === "lowerUnderVoice");
+      const needsNormalize = rawCommands.some((c) => c.id === "normalize");
       let existingSourceKeys = new Set<string>();
       let audioContext: Record<string, unknown> | undefined;
 
-      if (needsExistingSources || needsSpeechSpans) {
+      if (needsExistingSources || needsSpeechSpans || needsNormalize) {
         const inc: string[] = [];
-        if (needsExistingSources) inc.push("sources");
+        if (needsExistingSources || needsNormalize) inc.push("sources");
         if (needsSpeechSpans) inc.push("words");
         const pre = await ctx.json<Args>("/api/editor/nle/wait", "POST", {
           kind: "state",
@@ -357,22 +366,33 @@ export const nleTools: ToolModule = {
         if (isObj(sr.sources)) {
           existingSourceKeys = new Set(Object.keys(sr.sources));
         }
-        if (needsSpeechSpans && Array.isArray(sr.speech_clips)) {
-          const speechClips = sr.speech_clips as SpeechClip[];
-          const wordsBySrc = await fetchWordsForSpeechClips(ctx, page.edit, speechClips);
+        if (needsSpeechSpans) {
+          const speechClips = Array.isArray(sr.speech_clips) ? (sr.speech_clips as SpeechClip[]) : [];
+          const wordsBySrc = speechClips.length ? await fetchWordsForSpeechClips(ctx, page.edit, speechClips) : {};
           const projected = projectLiveWords(speechClips, wordsBySrc);
           const speechSpansS = mergeSpeechSpans(projected);
-          if (speechSpansS.length) {
-            const fps = typeof sr.fps === "number" && sr.fps > 0 ? sr.fps : 30;
-            audioContext = {
-              speechSpansS,
-              speechSpans: speechSpansS.map(([s, e]) => [Math.round(s * fps), Math.round(e * fps)]),
-            };
-          }
+          const fps = typeof sr.fps === "number" && sr.fps > 0 ? sr.fps : 30;
+          audioContext = {
+            ...(audioContext ?? {}),
+            speechSpansS,
+            speechSpans: speechSpansS.map(([s, e]) => [Math.round(s * fps), Math.round(e * fps)]),
+          };
         }
       }
 
       const resolvedSources: Record<string, Record<string, unknown>> = {};
+      // Resolve placeClip / swapTake library clips BEFORE generating/billing any SFX so bad clip ids fail early.
+      for (const cmd of rawCommands) {
+        if (cmd.id === "placeClip" || cmd.id === "swapTake") {
+          const p = isObj(cmd.params) ? cmd.params : {};
+          const src = typeof p.src === "string" ? p.src.trim() : "";
+          if (src && !existingSourceKeys.has(src) && !resolvedSources[src]) {
+            const clip = await ctx.json<{ source: Record<string, unknown>; sound: boolean }>(`${editPath}/clips/${encodeURIComponent(src)}`);
+            resolvedSources[src] = sanitizeResolvedSource(clip.source, src, clip.sound !== false);
+          }
+        }
+      }
+
       const generatedSfx: { prompt: string; versionId: string }[] = [];
       const sfxNote = () =>
         generatedSfx.length
@@ -398,13 +418,21 @@ export const nleTools: ToolModule = {
             const clip = await ctx.json<{ source: Record<string, unknown>; sound: boolean }>(`${editPath}/clips/${encodeURIComponent(versionId)}`);
             resolvedSources[versionId] = sanitizeResolvedSource(clip.source, versionId, clip.sound !== false);
             generatedSfx.push({ prompt, versionId });
+            const clipDur = typeof clip.source.dur === "number" && typeof clip.source.fps === "number" && clip.source.fps > 0
+              ? clip.source.dur / clip.source.fps
+              : undefined;
+            const requestedLen = typeof p.seconds === "number" ? p.seconds : undefined;
+            const effectiveLen =
+              requestedLen !== undefined && (clipDur === undefined || requestedLen < clipDur - 0.02)
+                ? requestedLen
+                : undefined;
             rewrittenCommands.push({
               id: "placeClip",
               params: {
                 src: versionId,
                 track: typeof p.track === "string" && p.track.trim() ? p.track.trim() : "A3",
                 ...(typeof p.at === "number" ? { at: p.at } : {}),
-                ...(typeof p.seconds === "number" ? { len: p.seconds } : {}),
+                ...(effectiveLen !== undefined ? { len: effectiveLen } : {}),
                 mode: "auto_track",
                 withAudio: true,
                 gainDb: typeof p.gainDb === "number" ? p.gainDb : -12,
@@ -413,15 +441,25 @@ export const nleTools: ToolModule = {
             continue;
           }
 
-          if (cmd.id === "placeClip" || cmd.id === "swapTake") {
-            const p = isObj(cmd.params) ? cmd.params : {};
-            const src = typeof p.src === "string" ? p.src.trim() : "";
-            if (src && !existingSourceKeys.has(src) && !resolvedSources[src]) {
-              const clip = await ctx.json<{ source: Record<string, unknown>; sound: boolean }>(`${editPath}/clips/${encodeURIComponent(src)}`);
-              resolvedSources[src] = sanitizeResolvedSource(clip.source, src, clip.sound !== false);
+          rewrittenCommands.push(cmd);
+        }
+
+        if (needsNormalize) {
+          const allIds = [...new Set([...existingSourceKeys, ...Object.keys(resolvedSources)])].filter((id) => !id.startsWith("local_"));
+          if (allIds.length) {
+            try {
+              const sound = await ctx.json<Record<string, { blocks?: string }>>("/api/editor/sound", "POST", { sources: allIds });
+              const measuredBlocks: Record<string, string> = {};
+              for (const [id, info] of Object.entries(sound)) {
+                if (typeof info?.blocks === "string" && info.blocks.length > 0) measuredBlocks[id] = info.blocks;
+              }
+              if (Object.keys(measuredBlocks).length) {
+                audioContext = { ...(audioContext ?? {}), measuredBlocks };
+              }
+            } catch {
+              // Native Mac can still measure loudness locally from disk; Web NLE will report if loudness is missing.
             }
           }
-          rewrittenCommands.push(cmd);
         }
 
         const res = await ctx.json<Args>("/api/editor/nle/wait", "POST", {

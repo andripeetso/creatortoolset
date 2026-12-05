@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { Activity, Grid2x2, Music } from "lucide-react";
 import { timecode, type NleTimeline } from "@/lib/nle/model";
 import type { NleClock } from "@/lib/nle/audio";
@@ -89,7 +89,7 @@ export function SourceEmptyPane({ header }: {
   );
 }
 
-export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd, onDropFiles, videoActive = true, header, active, onFocusPane, pane }: {
+export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, clock, transport, loop, below, over, onDragStart, onDragEnd, onDropFiles, videoActive = true, header, active, onFocusPane, pane, frameRef }: {
   tl: NleTimeline;
   /** the playhead's clock */
   playhead: NleClock;
@@ -123,6 +123,8 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
   onFocusPane?: () => void;
   /** optional identifier for dual-pane testing/styling */
   pane?: "source" | "program";
+  /** ref attached to the [data-frame] element for Program frame capture */
+  frameRef?: RefObject<HTMLDivElement | null>;
 }) {
   const W = tl.timeline.width || 1080;
   const H = tl.timeline.height || 1920;
@@ -192,7 +194,7 @@ export function NleViewer({ tl, playhead, rate, urlOf, nameOf, onClick, onMenu, 
           onDropFiles(e.dataTransfer);
         }}>
         <div className="flex min-h-full min-w-full items-center justify-center" style={{ padding: PAD, width: prefs.zoom === "fit" ? undefined : W * scale + 2 * PAD, height: prefs.zoom === "fit" ? undefined : H * scale + 2 * PAD }}>
-          <div data-frame className="relative shrink-0 shadow-[0_0_0_1px_rgb(255_255_255/0.28),0_4px_24px_rgb(0_0_0/0.45)]"
+          <div ref={frameRef} data-frame className="relative shrink-0 shadow-[0_0_0_1px_rgb(255_255_255/0.28),0_4px_24px_rgb(0_0_0/0.45)]"
             style={{ width: W * scale, height: H * scale }} onClick={onClick} onContextMenu={onMenu} draggable={!!onDragStart} onDragStart={onDragStart} onDragEnd={onDragEnd}>
             <NlePlayer tl={tl} clock={playhead} rate={rate} urlOf={urlOf} nameOf={nameOf} loop={loop} videoActive={videoActive} className="block size-full"
               onScopes={prefs.scopes ? scopes.onScopes : null} />

@@ -636,32 +636,50 @@ describe("the sound effects, the cut's card, the new clips", () => {
       if (path === `/api/editor/${EDIT}` && method === "PATCH") {
         return { id: EDIT, name: "Tiny", drafts: ["v1"], steps: (body as Args).steps };
       }
+      if (path === "/api/edit-steps" && method === "GET") {
+        return {
+          steps: [
+            { id: "face", title: "Face", values: { strength: "medium" } },
+            { id: "broll", title: "B-roll", values: { mode: "smart" } },
+          ],
+        };
+      }
       if (path === "/api/edit-steps/broll" && method === "PUT") {
-        return { id: "broll", use: (body as Args).use };
+        return { steps: [{ id: "broll", title: "B-roll", use: (body as Args).use, values: { mode: "smart" } }] };
       }
       throw new Error(`unexpected ${method} ${path}`);
     });
 
-    // editor_step_use with edit: updates edit steps directly and persists setting
-    const stepOnEdit = (await handler("editor_step_use")({ step: "broll", use: true, edit: EDIT, render: false }, ctx)) as Record<string, unknown>;
+    // editor_step_use with edit: resolves by title case-insensitively, preserves Settings values, updates edit directly
+    const stepOnEdit = (await handler("editor_step_use")({ step: "B-Roll", use: true, edit: EDIT, render: false }, ctx)) as Record<string, unknown>;
     expect(calls.some((c) => c.path === "/api/edit-steps/broll" && c.method === "PUT")).toBe(true);
     expect(calls.at(-1)).toMatchObject({
       path: `/api/editor/${EDIT}`,
       method: "PATCH",
       body: {
         steps: [
-          { id: "face" },
-          { id: "captions" },
-          { id: "broll" },
+          { id: "face", values: {} },
+          { id: "captions", values: {} },
+          { id: "broll", values: { mode: "smart" } },
         ],
         render: false,
       },
     });
     expect(stepOnEdit).toMatchObject({ step: "broll", use: true, staged: true });
 
-    // editor_update add_steps / remove_steps preserves unrelated steps
+    // Edit validation runs before global Settings PUT: missing/inaccessible edit must not mutate Settings
+    const { ctx: badEditCtx, calls: badCalls } = fakeCtx((path, method) => {
+      if (path === "/api/editor/missing_edit" && method === "GET") throw new Error("Not found");
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    await expect(
+      handler("editor_step_use")({ step: "broll", use: true, edit: "missing_edit" }, badEditCtx),
+    ).rejects.toThrow("Not found");
+    expect(badCalls.some((c) => c.method === "PUT")).toBe(false);
+
+    // editor_update add_steps / remove_steps preserves unrelated steps and matches case-insensitively
     const patched = (await handler("editor_update")(
-      { edit: EDIT, add_steps: [{ id: "music" }], remove_steps: ["face"], render: false },
+      { edit: EDIT, add_steps: [{ id: "Music" }], remove_steps: ["FACE"], render: false },
       ctx,
     )) as Record<string, unknown>;
     expect(calls.at(-1)).toMatchObject({

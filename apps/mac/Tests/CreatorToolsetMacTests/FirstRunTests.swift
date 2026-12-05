@@ -50,6 +50,101 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(AppDelegate().applicationShouldTerminate(NSApplication.shared), .terminateNow)
     }
 
+    @MainActor func testIdleLocalServerQuitsSynchronously() {
+        XCTAssertFalse(LocalServer().stopForQuit { XCTFail("completion should not run when idle") })
+    }
+
+    /// QuitGuard.terminateApp must run off DispatchQueue.main so NSApp.terminate(.terminateLater)'s modal run loop
+    /// never deadlocks main-queue/@MainActor work.
+    func testQuitGuardTerminatesWithoutBlockingMainQueue() {
+        let ran = expectation(description: "terminate ran with main queue free")
+        var mainQueueFree = false
+        let guardObj = MainActor.assumeIsolated {
+            let g = QuitGuard()
+            g.terminate = {
+                DispatchQueue.main.async { mainQueueFree = true }
+                let deadline = Date().addingTimeInterval(1)
+                while !mainQueueFree && Date() < deadline {
+                    RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01))
+                }
+                ran.fulfill()
+            }
+            return g
+        }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { guardObj.terminateApp() }
+        }
+        wait(for: [ran], timeout: 2)
+        XCTAssertTrue(mainQueueFree)
+    }
+
+    /// stopForQuit stops a running child process and fires its callback via CFRunLoop even while DispatchQueue.main
+    /// is occupied by a nested .modalPanel loop (and shares an already-in-flight stop()).
+    func testStopForQuitStopsRunningChildWhileMainQueueIsBlocked() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+
+        let server = MainActor.assumeIsolated {
+            let s = LocalServer()
+            s.process = child
+            return s
+        }
+        nonisolated(unsafe) var replied = false
+        nonisolated(unsafe) var secondFired = false
+        let done = expectation(description: "main-queue block finished after reply")
+
+        DispatchQueue.main.async {
+            let started = MainActor.assumeIsolated {
+                let first = server.stopForQuit {
+                    let main = CFRunLoopGetMain()
+                    CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) { replied = true }
+                    CFRunLoopWakeUp(main)
+                }
+                // A second caller while stopping attaches to the same group instead of racing a second waitForExit.
+                let second = server.stopForQuit {
+                    let main = CFRunLoopGetMain()
+                    CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) { secondFired = true }
+                    CFRunLoopWakeUp(main)
+                }
+                return first && second
+            }
+            XCTAssertTrue(started)
+            let deadline = Date().addingTimeInterval(3)
+            while !(replied && secondFired) && Date() < deadline {
+                RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.02))
+            }
+            done.fulfill()
+        }
+
+        wait(for: [done], timeout: 4)
+        XCTAssertTrue(replied)
+        XCTAssertTrue(secondFired)
+        XCTAssertFalse(child.isRunning)
+    }
+
+    /// LocalServer.stop() waits for the child process to exit and resets process/state/stopGroup so later calls see
+    /// an idle server, without touching the live app's server log.
+    @MainActor func testStopResetsServerStateAfterChildExits() async throws {
+        XCTAssertTrue(ServerLog.path.hasPrefix(NSTemporaryDirectory()))
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+
+        let server = LocalServer()
+        server.process = child
+        await server.stop()
+
+        XCTAssertFalse(child.isRunning)
+        XCTAssertNil(server.process)
+        XCTAssertEqual(server.state, .off)
+        XCTAssertFalse(server.stopForQuit { XCTFail("completion should not run after stop() finished") })
+    }
+
     func testLoginShellPathIsReadAgainAfterAMinute() {
         let read = Date(timeIntervalSince1970: 1_000)
         XCTAssertTrue(shellPathFresh(readAt: read, now: read.addingTimeInterval(59)))

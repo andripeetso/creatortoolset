@@ -517,7 +517,8 @@ app.use("/api/*", async (c, next) => {
     ? undefined
     : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
   // a plain browser is for viewing (users.ts viewOnlyIn): its sign-in changes nothing here but what VIEW_ONLY_WRITES names
-  if (user.viewOnly && write && !VIEW_ONLY_WRITES.test(c.req.path)) {
+  // (NLE bridge POSTs enforce read-only per kind in nle-bridge.ts so plain browsers can still reply to nle_state/nle_look)
+  if (user.viewOnly && write && !VIEW_ONLY_WRITES.test(c.req.path) && !(c.req.method === "POST" && NLE_BRIDGE_POST.test(c.req.path))) {
     return c.json({ error: "A browser is for viewing: changes are made in the Mac app", code: "READ_ONLY" }, 403);
   }
   // what a view-only sign-in may still do passed above: here the account's own Read decides, as in the apps

@@ -57,7 +57,11 @@ export function withIntro(tl: Timeline, intro: EditIntro, part: IntroPart, src: 
   const lead = Math.round((part.b - part.a) * tl.fps);
   if (lead <= 0) return tl;
   const shift = <T extends { rec: number }>(x: T): T => ({ ...x, rec: x.rec + lead });
-  const tracks = Object.fromEntries(Object.entries(tl.tracks).map(([k, t]) => [k, { ...t, items: t.items.map(shift) }])) as Timeline["tracks"];
+  const tracks = Object.fromEntries(
+    Object.entries(tl.tracks)
+      .filter((e): e is [string, NonNullable<typeof e[1]>] => !!e[1])
+      .map(([k, t]) => [k, { ...t, items: t.items.map(shift) }]),
+  ) as Timeline["tracks"];
   const at = { src: intro.source, in: Math.round(part.a * src.fps), len: lead, rec: 0, link: "intro" };
   tracks.V1.items.unshift(at);
   tracks.A1.items.unshift({ ...at });
@@ -87,7 +91,11 @@ const moved = (tl: Timeline, by: number, keep: (x: { rec: number; len?: number }
   const shift = <T extends { rec: number }>(x: T): T => ({ ...x, rec: x.rec + by });
   return {
     ...tl,
-    tracks: Object.fromEntries(Object.entries(tl.tracks).map(([k, t]) => [k, { ...t, items: t.items.filter(keep).map(shift) }])) as Timeline["tracks"],
+    tracks: Object.fromEntries(
+      Object.entries(tl.tracks)
+        .filter((e): e is [string, NonNullable<typeof e[1]>] => !!e[1])
+        .map(([k, t]) => [k, { ...t, items: t.items.filter(keep).map(shift) }]),
+    ) as Timeline["tracks"],
     markers: tl.markers.filter(keep).map(shift),
     ...(tl.speakers ? { speakers: tl.speakers.filter(keep).map(shift) } : {}),
   };
@@ -105,14 +113,19 @@ export function introAgain(tl: Timeline, cut: Timeline): Timeline {
   if (!lead) return cut;
   const head = moved(tl, 0, (x) => x.rec < lead);
   const body = moved(cut, lead, () => true);
+  const keys = new Set([...Object.keys(head.tracks), ...Object.keys(body.tracks)]);
+  const mergedTracks: Record<string, NonNullable<Timeline["tracks"][keyof Timeline["tracks"]]>> = {};
+  for (const k of keys) {
+    const ht = head.tracks[k as keyof Timeline["tracks"]];
+    const bt = body.tracks[k as keyof Timeline["tracks"]];
+    const base = bt ?? ht;
+    if (!base) continue;
+    mergedTracks[k] = { ...base, items: [...(ht?.items ?? []), ...(bt?.items ?? [])] };
+  }
   return {
     ...body,
     sources: { ...tl.sources, ...cut.sources },
-    tracks: Object.fromEntries(
-      Object.entries(body.tracks)
-        .filter((e): e is [string, NonNullable<typeof e[1]>] => !!e[1])
-        .map(([k, t]) => [k, { ...t, items: [...(head.tracks[k as keyof Timeline["tracks"]]?.items ?? []), ...t.items] }]),
-    ) as Timeline["tracks"],
+    tracks: mergedTracks as Timeline["tracks"],
     markers: [...head.markers, ...body.markers],
     ...(body.speakers || head.speakers ? { speakers: [...(head.speakers ?? []), ...(body.speakers ?? [])] } : {}),
   };

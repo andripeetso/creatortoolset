@@ -394,6 +394,10 @@ export function timelineTrackIds(tracks: Record<string, Track | undefined> | Ite
   });
 }
 
+/** Picture ("V") or sound ("A") track ids present in `tracks`, in ascending order; `overlaysOnly` omits V1/A1. */
+export const trackIdsOf = (tracks: Record<string, Track | undefined> | Iterable<string>, kind: "V" | "A", overlaysOnly = false): AnyTrackId[] =>
+  timelineTrackIds(tracks).filter((t) => t.startsWith(kind) && (!overlaysOnly || t !== `${kind}1`));
+
 /**
  * One clip on a track. `rec` and `len` are timeline frames; `in` is the first frame used, in the source's own frames
  * counted from its first frame (its start timecode not included).

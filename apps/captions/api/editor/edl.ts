@@ -1,4 +1,4 @@
-import type { Item, Timeline, TrackId } from "../../contracts/editor";
+import { timelineTrackIds, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 
 /**
  * A draft as CMX3600 EDLs, the timeline every editing app reads: one file per picture track (V1, the speaker, carries its
@@ -27,13 +27,16 @@ export function tc(frames: number, fps: number, drop = false): string {
 }
 
 const same = (a: Item, b: Item) => a.src === b.src && a.in === b.in && a.rec === b.rec && a.len === b.len;
-const on = (tl: Timeline, t: TrackId) => (tl.tracks[t].hidden || tl.tracks[t].mute ? [] : tl.tracks[t].items.filter((i) => i.enabled !== false));
+const on = (tl: Timeline, t: AnyTrackId) => {
+  const tr = tl.tracks[t];
+  return !tr || tr.hidden || tr.mute ? [] : tr.items.filter((i) => i.enabled !== false);
+};
 
-/** The picture tracks with anything on them: V1 always when it has items, V2 when it has B-roll. */
-export const edlTracks = (tl: Timeline): ("V1" | "V2")[] => (["V1", "V2"] as const).filter((t) => on(tl, t).length);
+/** The picture tracks with anything on them: V1..V9 whenever they have enabled items. */
+export const edlTracks = (tl: Timeline): AnyTrackId[] => timelineTrackIds(tl.tracks).filter((t) => t.startsWith("V") && on(tl, t).length);
 
 /** One picture track (`track`, V1 by default) as an EDL; `files` maps each source key to its media path. */
-export function toEdl(tl: Timeline, files: Record<string, string>, track: "V1" | "V2" = "V1"): string {
+export function toEdl(tl: Timeline, files: Record<string, string>, track: AnyTrackId = "V1"): string {
   const t0 = 3600 * Math.round(tl.fps);
   const pics = on(tl, track);
   const voice = track === "V1" ? on(tl, "A1") : [];

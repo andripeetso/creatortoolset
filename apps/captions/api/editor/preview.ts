@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
-import { isLocalSource, isStillSource, type Item, type Renders, type Timeline } from "../../contracts/editor";
+import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type Item, type Renders, type Timeline } from "../../contracts/editor";
 import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary } from "../review";
 import { fileStems, stemsFor } from "./voice-mix";
 import { wordsOf } from "../library/transcribe";
@@ -25,7 +25,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
-import { renderPlanPreview, sfxMix, soundless } from "./plan-render";
+import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
@@ -52,17 +52,25 @@ import type { StepContext } from "./worker";
 export const RENDERS_EDJ = 1;
 
 const SOUND = ["gain_db", "fade_in", "fade_out", "enabled", "mute"];
+const SOUND_SPEED = [...SOUND, "speed"];
+const VIDEO_OVERLAY = ["zoom", "tilt", "pan", "enabled", "hidden"];
+const OVERLAY_VIDEO_TRACKS = ["V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9"] as const;
+const OVERLAY_AUDIO_TRACKS = ["A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
 /**
  * What renderPreview (or, for a planned edit, plan-render.ts) draws of a draft, per track (contracts/editor.ts Renders):
  * the draft's GET hands it to the editor, which greys the rest, and the save refuses a timeline that adds the rest.
  * Change it with the render: a field listed here and not drawn would vanish from the render without a word.
  */
 export function rendersOf(tl: Timeline): Renders {
+  const overlays: Record<string, string[]> = {
+    ...Object.fromEntries(OVERLAY_VIDEO_TRACKS.map((t) => [t, VIDEO_OVERLAY])),
+    ...Object.fromEntries(OVERLAY_AUDIO_TRACKS.map((t) => [t, tl.plan && t === "A2" ? ["gain_db"] : SOUND])),
+  };
   return {
     edj_version: RENDERS_EDJ,
     tracks: tl.plan
-      ? { V1: ["zoom", "speed"], V2: ["zoom", "tilt", "pan", "enabled", "hidden"], A1: ["gain_db"], A2: ["gain_db"], A3: SOUND }
-      : { V1: ["zoom", "tilt", "pan", "fade_in", "fade_out", "enabled", "freeze"], V2: ["zoom", "tilt", "pan", "enabled", "hidden"], A1: SOUND, A2: SOUND, A3: SOUND },
+      ? { V1: ["zoom", "speed"], A1: ["gain_db"], ...overlays }
+      : { V1: ["zoom", "tilt", "pan", "fade_in", "fade_out", "enabled", "freeze", "speed"], A1: SOUND_SPEED, ...overlays },
   };
 }
 
@@ -93,8 +101,8 @@ export function previewSize(tl: Pick<Timeline, "width" | "height">): { w: number
  * into the item: eased from key to key as framing.ts pathAt does, a cut where two keys share a time. Commas escaped for
  * a filter chain.
  */
-export function pathExpr(keys: { t: number; x: number }[], from = 0): string {
-  const T = `(t+${from})`;
+export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1): string {
+  const T = speed !== 1 ? `(t*${speed}+${from})` : `(t+${from})`;
   let e = String(keys.at(-1)!.x);
   for (let i = keys.length - 2; i >= 0; i--) {
     const [a, b] = [keys[i]!, keys[i + 1]!];
@@ -111,7 +119,7 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0): string {
  * then graded (if a grade is set). A reframed shot's window moves along its path; `from`: seconds into the item the
  * filter's time starts at. `clear`: padded with nothing (alpha) instead of black, for a picture laid over another.
  */
-export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number, from = 0, clear = false): string {
+export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1): string {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const f = fitted(src, tl.width, tl.height);
@@ -136,7 +144,7 @@ export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number,
   const moving = item.path && item.path.length > 1 && sw > PW;
   return [
     `scale=${sw}:${sh}`,
-    moving ? `crop=${PW}:${ch}:${sw - PW}*${pathExpr(item.path!, from)}:${cy}` : `crop=${cw}:${ch}:${cx}:${cy}`,
+    moving ? `crop=${PW}:${ch}:${sw - PW}*${pathExpr(item.path!, from, speed)}:${cy}` : `crop=${cw}:${ch}:${cx}:${cy}`,
     ...(clear ? ["format=yuva420p"] : []),
     `pad=${PW}:${PH}:${Math.max(0, x)}:${Math.max(0, y)}:${clear ? "black@0" : "black"}`,
     "setsar=1",
@@ -173,18 +181,92 @@ export function piecesOf(shot: Item, cutaways: Item[]): Piece[] {
   return out;
 }
 
-/** The clips a draft's render draws or plays: V1's, V2's unless it is hidden, each sound track's unless it is muted; never one switched off. */
+/** Visible overlay stack for one timeline interval: optional opaque cutaway base plus PiP layers above it (bottom-to-top). */
+export interface OverlaySpan {
+  rec: number;
+  len: number;
+  base?: Item;
+  overs: Item[];
+}
+
+const clipSpeed = (it: Item | undefined): number =>
+  it && typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
+
+/** The clips a draft's render draws or plays: V1..V9 unless hidden, A1..A9 unless muted; never one switched off. */
 const played = (tl: Timeline): Item[] =>
-  (["V1", "V2", "A1", "A2", "A3"] as const).flatMap((t) => (tl.tracks[t]?.mute || (t === "V2" && tl.tracks.V2.hidden) ? [] : (tl.tracks[t]?.items ?? []).filter((i) => i.enabled !== false)));
+  timelineTrackIds(tl.tracks).flatMap((t) => {
+    const tr = tl.tracks[t];
+    if (!tr || tr.mute || (t.startsWith("V") && t !== "V1" && tr.hidden)) return [];
+    return tr.items.filter((i) => i.enabled !== false);
+  });
 /** Where a draft's render ends, in frames: with the last clip it draws or plays, as the editor's timeline does. */
 const endOf = (tl: Timeline) => Math.max(0, ...played(tl).map((i) => i.rec + i.len));
+
+/**
+ * Build non-overlapping overlay stacks across visible V2..V9 tracks (skipping audio-only or missing-file items).
+ * Walks top-down until the first opaque overlay ((zoom ?? 1) >= 1), keeping all PiP overlays ((zoom ?? 1) < 1)
+ * above it in ascending track order so ffmpeg composites them faithfully.
+ */
+export function overlaySpans(tl: Timeline, files: Record<string, string>): OverlaySpan[] {
+  const tracks = trackIdsOf(tl.tracks, "V", true).filter((t) => !tl.tracks[t]?.hidden).reverse();
+  const layers = tracks
+    .map((t) =>
+      (tl.tracks[t]?.items ?? [])
+        .filter((it) => it.enabled !== false && it.len > 0 && !!tl.sources[it.src]?.w && !!files[it.src])
+        .sort((a, b) => a.rec - b.rec),
+    )
+    .filter((l) => l.length > 0);
+  if (!layers.length) return [];
+  const edges = [...new Set(layers.flatMap((l) => l.flatMap((i) => [i.rec, i.rec + i.len])))].sort((a, b) => a - b);
+  const out: OverlaySpan[] = [];
+  for (let k = 0; k + 1 < edges.length; k++) {
+    const a = edges[k]!;
+    const b = edges[k + 1]!;
+    let base: Item | undefined;
+    const topDownOvers: Item[] = [];
+    for (const layer of layers) {
+      const hit = layer.find((i) => i.rec <= a && a < i.rec + i.len);
+      if (!hit) continue;
+      if ((hit.zoom ?? 1) < 1) topDownOvers.push(hit);
+      else {
+        base = hit;
+        break;
+      }
+    }
+    if (!base && !topDownOvers.length) continue;
+    const overs = topDownOvers.reverse();
+    const prev = out.at(-1);
+    if (prev && prev.rec + prev.len === a && prev.base === base && prev.overs.length === overs.length && prev.overs.every((o, i) => o === overs[i])) {
+      prev.len += b - a;
+      continue;
+    }
+    out.push({ rec: a, len: b - a, ...(base ? { base } : {}), overs });
+  }
+  return out;
+}
+
+function shotPieces(shot: Item, spans: OverlaySpan[]): { at: number; frames: number; base?: Item; overs: Item[] }[] {
+  const end = shot.rec + shot.len;
+  const out: { at: number; frames: number; base?: Item; overs: Item[] }[] = [];
+  let at = shot.rec;
+  for (const sp of spans) {
+    const s = Math.max(sp.rec, at);
+    const e = Math.min(sp.rec + sp.len, end);
+    if (e <= s) continue;
+    if (s > at) out.push({ at, frames: s - at, overs: [] });
+    out.push({ at: s, frames: e - s, base: sp.base, overs: sp.overs });
+    at = e;
+  }
+  if (at < end) out.push({ at, frames: end - at, overs: [] });
+  return out;
+}
 
 let tool: Promise<string> | null = null;
 /** The encoder's version line: a cached segment another build made is not reused (segcache.ts). */
 const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-version"]).then((r) => r.stdout.split("\n", 1)[0] ?? "", () => ""));
 
 /**
- * Renders the speaker track V1 with its voice from A1, and the B-roll cutaways (V2) laid over it, into `out`
+ * Renders the speaker track V1 with its voice from A1, and the B-roll cutaways (V2..V9) laid over it, into `out`
  * (an .mp4), to where the last clip on any track ends. A cutaway shows its own clip's picture and keeps his voice
  * underneath, as the timeline does. `files`: source key → a local file. `grade` (optional) colours his shots, not the
  * cutaways (the Resolve grade is on V1 only).
@@ -206,7 +288,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
     // a clip switched off is not there; a hidden B-roll track and a muted voice track neither
     const on = (it: Item) => it.enabled !== false;
     const shots = tl.tracks.V1.items.filter(on).sort((a, b) => a.rec - b.rec);
-    const cutaways = tl.tracks.V2.hidden ? [] : tl.tracks.V2.items.filter(on).sort((a, b) => a.rec - b.rec);
+    const overlays = overlaySpans(tl, files);
     // his voice goes with his shot where it lies exactly under it; any other clip on A1 (unlinked, or slid or trimmed
     // apart from its picture: an L or a J cut) is mixed in at its own place, as the music is
     const silent = await soundless(tl, files);
@@ -229,27 +311,29 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
     for (const v of spans) {
       const a = voiceOf(v);
       const vs = v.src ? tl.sources[v.src]! : { fps: tl.fps, w: 0 };
+      const vSpeed = clipSpeed(v);
+      const aSpeed = a && typeof a.speed === "number" && Number.isFinite(a.speed) && a.speed > 0 ? a.speed : vSpeed;
       heard ||= !!a;
-      for (const p of piecesOf(v, cutaways)) {
+      for (const p of shotPieces(v, overlays)) {
         if (signal?.aborted) throw new Error("Stopped");
-        // seconds into the shot, which the voice and the picture both advance by
-        const off = (p.at - v.rec) / tl.fps;
+        // seconds into the shot, which the voice and the picture both advance by (scaled by clip speed)
+        const off = ((p.at - v.rec) / tl.fps) * vSpeed;
+        const aOff = ((p.at - v.rec) / tl.fps) * aSpeed;
         const voice = a
-          ? ["-ss", (a.in / tl.sources[a.src]!.fps + off).toFixed(6), "-i", files[a.src]!]
+          ? ["-ss", (a.in / tl.sources[a.src]!.fps + aOff).toFixed(6), "-i", files[a.src]!]
           : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
-        // a cutaway smaller than the frame (an intro's reaction) sits over his picture; any other takes its place
-        const over = p.cut && (p.cut.zoom ?? 1) < 1 ? p.cut : undefined;
-        const c = over ? undefined : p.cut;
-        // a cutaway's picture: its own clip from its in point, at its own zoom and tilt, ungraded
+        // opaque cutaway replaces V1; PiP overlays stack bottom-to-top over whichever base (cutaway or V1) is visible
+        const c = p.base;
         const cStill = !!c && isStillSource(tl.sources[c.src]);
+        const cSpeed = clipSpeed(c);
+        const cOff = c ? ((p.at - c.rec) / tl.fps) * cSpeed : 0;
         const vStill = isStillSource(vs);
-        const overStill = !!over && isStillSource(tl.sources[over.src]);
         const pic = c
           ? {
             file: files[c.src]!,
             still: cStill,
-            at: cStill ? 0 : c.in / tl.sources[c.src]!.fps + (p.at - c.rec) / tl.fps,
-            filter: `${cStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : "setpts=PTS-STARTPTS"},${shotFilter(tl, c)}`,
+            at: cStill ? 0 : c.in / tl.sources[c.src]!.fps + cOff,
+            filter: `${cStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS"},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)}`,
           }
           : vs.w > 0 ? {
             file: files[v.src]!,
@@ -257,26 +341,45 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
             // a freeze or still holds its single frame, repeated (tpad+fps already produces clean CFR frames)
             at: vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off),
             filter: [
-              ...(v.freeze || vStill ? ["trim=end_frame=1", "tpad=stop=-1:stop_mode=clone"] : ["setpts=PTS-STARTPTS"]),
-              shotFilter(tl, v, grade, undefined, off),
+              ...(v.freeze || vStill ? ["trim=end_frame=1", "tpad=stop=-1:stop_mode=clone"] : [vSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${vSpeed}` : "setpts=PTS-STARTPTS"]),
+              shotFilter(tl, v, grade, undefined, off, false, vSpeed),
               ...fadeFilter(v, p.at - v.rec, p.frames, tl.fps),
             ].join(","),
           } : null;
-        const voiceAf = a ? [...(a.gainDb ? [`volume=${a.gainDb}dB`] : []), ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true)] : [];
+        const voiceAf = a
+          ? [
+            ...(aSpeed !== 1 ? atempo(aSpeed) : []),
+            ...(a.gainDb ? [`volume=${a.gainDb}dB`] : []),
+            ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true),
+          ]
+          : [];
         const inputArgs = (file: string, atSec: number, still: boolean) =>
           still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file];
         // a take with no picture (a voice recording) under no cutaway: black, as a gap in the picture is
         const picture = pic ? inputArgs(pic.file, pic.at, pic.still) : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
         // reset PTS and lock CFR + 90 kHz timescale on every segment so VFR/OBS sources join cleanly under concat -c:v copy
         const vf = pic ? pic.filter : "format=yuv420p";
-        const overPrep = overStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : "setpts=PTS-STARTPTS";
+        const overInputs: string[] = [];
+        const overChains: string[] = [];
+        if (p.overs.length) {
+          overChains.push(`[0:v]${vf}[b0]`);
+          p.overs.forEach((over, idx) => {
+            const overStill = isStillSource(tl.sources[over.src]);
+            const overSpeed = clipSpeed(over);
+            const overOff = ((p.at - over.rec) / tl.fps) * overSpeed;
+            overInputs.push(...inputArgs(files[over.src]!, overStill ? 0 : over.in / tl.sources[over.src]!.fps + overOff, overStill));
+            const overPrep = overStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : overSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${overSpeed}` : "setpts=PTS-STARTPTS";
+            overChains.push(`[${2 + idx}:v]${overPrep},${shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed)}[o${idx}]`);
+            overChains.push(`[b${idx}][o${idx}]overlay=0:0${idx === p.overs.length - 1 ? ",format=yuv420p[v]" : `[b${idx + 1}]`}`);
+          });
+        }
         const args = [
           ...picture,
           ...voice,
-          ...(over
+          ...(p.overs.length
             ? [
-              ...inputArgs(files[over.src]!, overStill ? 0 : over.in / tl.sources[over.src]!.fps + (p.at - over.rec) / tl.fps, overStill),
-              "-filter_complex", `[0:v]${vf}[b];[2:v]${overPrep},${shotFilter(tl, over, undefined, undefined, 0, true)}[o];[b][o]overlay=0:0,format=yuv420p[v]`,
+              ...overInputs,
+              "-filter_complex", overChains.join(";"),
               "-map", "[v]", "-map", "1:a:0",
             ]
             : ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf]),
@@ -287,7 +390,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
           "-c:a", "pcm_s16le",
         ];
-        const inputs = [pic?.file, a ? files[a.src] : undefined, over ? files[over.src] : undefined].filter((f): f is string => !!f);
+        const inputs = [pic?.file, a ? files[a.src] : undefined, ...p.overs.map((o) => files[o.src])].filter((f): f is string => !!f);
         const seg = cache
           ? await cachedSegment(cache, args, inputs, seen, (o) => ffmpeg([...args, "-f", "mov", o]), version)
           : path.join(parts, `${String(list.length).padStart(4, "0")}.mov`);
@@ -298,8 +401,9 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
     if (!list.length) throw new Error("The draft has no clip switched on");
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    // the music on A2, the sound effects on A3 and the rest of A1 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
-    const sfx = sfxMix(tl, files, 1, "[0:a]", ["A1", "A2", "A3"], (it) => !under.has(it) && !silent.has(it.src));
+    // the music on A2, the sound effects on A3..A9 and the rest of A1 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
+    const audioTracks = trackIdsOf(tl.tracks, "A");
+    const sfx = sfxMix(tl, files, 1, "[0:a]", audioTracks, (it) => !under.has(it) && !silent.has(it.src));
     // nothing heard at all: silence stays silence, as levelling it divides by zero (plan-render.ts does the same)
     const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     await ffmpegTo(out, [

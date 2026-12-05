@@ -3,7 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
-import type { EditFeedback, Timeline } from "../../contracts/editor";
+import { timelineTrackIds, type EditFeedback, type Timeline } from "../../contracts/editor";
 import { isLimitLine } from "../../contracts/plans";
 import { aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
@@ -162,7 +162,7 @@ export async function endsOnBlack(file: string, duration: number, signal?: Abort
 
 /** Every check on the rendered `file` of cut `tl`; `words`: each take's transcript, for the word checks. */
 export async function renderChecks(tl: Timeline, file: string, words: Record<string, { w: string; s: number; e: number }[]>, signal?: AbortSignal): Promise<Found[]> {
-  const end = Math.max(0, ...(["V1", "V2", "A1", "A2", "A3"] as const).flatMap((t) => tl.tracks[t].items.map((i) => i.rec + i.len)));
+  const end = Math.max(0, ...timelineTrackIds(tl.tracks).flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.rec + i.len)));
   const flashes = await flashFrames(file, cutsOf(tl), tl.fps, signal);
   const black = (await endsOnBlack(file, end / tl.fps, signal)) ? [{ rec: Math.max(0, end - 1), why: "the video ends on black" }] : [];
   return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black].sort((a, b) => a.rec - b.rec);
@@ -177,15 +177,21 @@ export interface PictureShot {
   cutaway: boolean;
 }
 
-/** The shots a cut's picture shows, in order: a cutaway (V2) over the speaker (V1) is what plays where it lies. */
+/** The shots a cut's picture shows, in order: highest V2..V9 cutaway over the speaker (V1) is what plays where it lies. */
 export function pictureShots(tl: Timeline): PictureShot[] {
   const hasPicture = (srcId: string) => {
     const src = tl.sources[srcId];
     return !src || (src.w > 0 && src.h > 0);
   };
-  const v2 = tl.tracks.V2.hidden ? [] : tl.tracks.V2.items.filter((i) => i.enabled !== false && hasPicture(i.src));
+  const overlayTracks = timelineTrackIds(tl.tracks).filter((t) => t.startsWith("V") && t !== "V1").reverse();
+  const overlays = overlayTracks.flatMap((t) => {
+    const tr = tl.tracks[t];
+    if (!tr || tr.hidden) return [];
+    return tr.items.filter((i) => i.enabled !== false && hasPicture(i.src));
+  });
+  const overlaySet = new Set(overlays);
   const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false);
-  const top = [...v2, ...v1];
+  const top = [...overlays, ...v1];
   const edges = [...new Set(top.flatMap((i) => [i.rec, i.rec + i.len]))].sort((a, b) => a - b);
   const out: (PictureShot & { item: object })[] = [];
   for (let k = 0; k + 1 < edges.length; k++) {
@@ -198,7 +204,7 @@ export function pictureShots(tl: Timeline): PictureShot[] {
       continue;
     }
     const sfps = tl.sources[item.src]?.fps || tl.fps;
-    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS: item.in / sfps + (a - item.rec) / tl.fps, cutaway: v2.includes(item) });
+    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS: item.in / sfps + (a - item.rec) / tl.fps, cutaway: overlaySet.has(item) });
   }
   return out.map(({ item: _, ...s }) => s);
 }

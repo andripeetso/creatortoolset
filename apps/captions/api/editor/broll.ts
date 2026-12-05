@@ -607,16 +607,17 @@ export const BROLL_POOL_MAX = 10_000;
 const BROLL_SELECT = "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll";
 
 /** Loads up to `BROLL_POOL_MAX` videos from `buildAssetQuery` in one lightweight query so a smart B-roll folder searches the whole library. */
-function queryBroll(libraryId: string, query: Parameters<typeof buildAssetQuery>[1]): CollectionRow[] {
-  const q = buildAssetQuery(libraryId, { ...query, kind: ["video"], limit: BROLL_POOL_MAX }, { select: BROLL_SELECT, maxLimit: BROLL_POOL_MAX });
+function queryBroll(libraryId: string, query: Parameters<typeof buildAssetQuery>[1], kind: "video" | "image" | "audio" = "video"): CollectionRow[] {
+  const q = buildAssetQuery(libraryId, { ...query, kind: [kind], limit: BROLL_POOL_MAX }, { select: BROLL_SELECT, maxLimit: BROLL_POOL_MAX });
   return (libraryDb().prepare(q.sql).all(...q.params) as unknown as CollectionRow[]).slice(0, q.limit);
 }
 
-/** A B-roll collection's clips: a manual folder and its subfolders in order, or a smart folder up to BROLL_POOL_MAX videos. */
-export function brollRows(collectionId: string): CollectionRow[] {
+/** A B-roll collection's clips: a manual folder and its subfolders in order, or a smart folder up to BROLL_POOL_MAX items of `kind`. */
+export function brollRows(collectionId: string, kind: "video" | "image" | "audio" = "video"): CollectionRow[] {
   const d = libraryDb();
   const col = d.prepare("SELECT library_id, kind, query FROM collections WHERE id = ?").get(collectionId) as { library_id: string; kind: string; query: string | null } | undefined;
-  if (col?.kind === "smart") return queryBroll(col.library_id, savedQuery(JSON.parse(col.query ?? "{}")));
+  if (!col) return [];
+  if (col.kind === "smart") return queryBroll(col.library_id, savedQuery(JSON.parse(col.query ?? "{}")), kind);
   return d
     .prepare(
       `WITH RECURSIVE sub(id) AS (
@@ -626,16 +627,16 @@ export function brollRows(collectionId: string): CollectionRow[] {
        SELECT v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll
        FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
        JOIN asset_versions v ON v.id = a.current_version_id
-       WHERE ci.collection_id IN (SELECT id FROM sub) AND a.kind = 'video'
-         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
+       WHERE ci.collection_id IN (SELECT id FROM sub) AND a.kind = ?
+         AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL${kind === "video" ? ` AND NOT ${FINISHED}` : ""}
        GROUP BY v.id
        ORDER BY MIN(CASE WHEN ci.collection_id = ? THEN 0 ELSE 1 END), MIN(ci.position), a.id`,
     )
-    .all(collectionId, collectionId) as unknown as CollectionRow[];
+    .all(collectionId, kind, collectionId) as unknown as CollectionRow[];
 }
 
 /** Batched library visibility check (same rules as store.ts seesClip, resolving `readerOf` once per library). */
-async function filterVisible(actor: string, rows: CollectionRow[]): Promise<CollectionRow[]> {
+export async function filterVisible(actor: string, rows: CollectionRow[]): Promise<CollectionRow[]> {
   if (!rows.length) return [];
   const viewers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
   const out: CollectionRow[] = [];
@@ -753,7 +754,7 @@ function excludeArollFromBroadPool(edit: EditMeta, rows: CollectionRow[]): Colle
 }
 
 /** O(unique libraries) equivalent of `sourcesWorkspace` for already-loaded B-roll rows (usually 1 library). */
-function rowsWorkspace(owner: string, rows: CollectionRow[]): string | null {
+export function rowsWorkspace(owner: string, rows: CollectionRow[]): string | null {
   const libs = new Set<string>();
   for (const r of rows) {
     if (!r.library_id) return null;

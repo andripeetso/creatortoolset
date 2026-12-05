@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isStillSource, TRACKS, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isStillSource, timelineTrackIds, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import { type Cdl, cdlMeta } from "./grade";
 import { motion } from "./carry";
 import { dissolveFrames } from "./fcpxml";
@@ -111,11 +111,12 @@ const gap = (frames: number, fps: number) => ({ OTIO_SCHEMA: "Gap.1", metadata: 
  */
 export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl): object {
   const linkIds = new Map<string, number>();
-  const tracks = TRACKS.map((id) => {
+  const tracks = timelineTrackIds(tl.tracks).map((id) => {
+    const tr = tl.tracks[id]!;
     const video = id.startsWith("V");
     const children: object[] = [];
     let at = 0;
-    for (const i of [...tl.tracks[id].items].sort((a, b) => a.rec - b.rec)) {
+    for (const i of [...tr.items].sort((a, b) => a.rec - b.rec)) {
       if (i.rec < at) throw new Error(`${id}: the clip at ${i.rec} overlaps the one before`);
       if (i.rec > at) children.push(gap(i.rec - at, tl.fps));
       if (video && i.enter === "dissolve") {
@@ -134,7 +135,7 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
     }
     return {
       OTIO_SCHEMA: "Track.1",
-      name: tl.tracks[id].name,
+      name: tr.name,
       kind: video ? "Video" : "Audio",
       enabled: true,
       metadata: { Resolve_OTIO: video ? { Locked: false } : { Locked: false, "Audio Type": "Stereo", SoloOn: false } },

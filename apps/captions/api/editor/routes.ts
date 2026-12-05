@@ -42,7 +42,7 @@ import { applyEdits, draftView, EditRefused } from "./edits";
 import { applyCommentEdits, AUTHOR, openComments, reviseComment, reviseImages, wordsFor } from "./revise";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
-import { BROLL_POOL_MAX, buildBrollRanker, loadBrollCandidates, loadBrollQuality } from "./broll";
+import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
 import { edlTracks, toEdl } from "./edl";
 import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent-back";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources } from "../../contracts/timeline-import";
@@ -1223,7 +1223,7 @@ editorApp.get("/:id/drafts/:name/look", async (c) => {
 
 /** B-roll for a phrase, best first (broll.ts): each hit's seconds, frame size and clean stretches (seconds). */
 editorApp.get("/:id/broll/search", async (c) => {
-  const r = await load(c);
+  const r = await load(c, true);
   if (!r) return notFound(c);
   const q = (c.req.query("q") ?? "").trim();
   if (!q) return c.json({ error: "Give q: the phrase to find B-roll for", code: "invalid" }, 400);
@@ -1236,36 +1236,11 @@ editorApp.get("/:id/broll/search", async (c) => {
   let rows: Awaited<ReturnType<typeof loadBrollCandidates>>["rows"] = [];
   if (kind === "video") {
     ({ rows } = await loadBrollCandidates(r.e, r.user, true));
+    if (rows.length && rowsWorkspace(ownerOf(r.e), rows) !== r.e.workspaceId) rows = [];
   } else if (r.e.brollCollectionId) {
-    const d = libraryDb();
-    const col = d.prepare("SELECT library_id, kind FROM collections WHERE id = ?").get(r.e.brollCollectionId) as { library_id: string; kind: string } | undefined;
-    if (col && col.kind !== "smart") {
-      const raw = d
-        .prepare(
-          `WITH RECURSIVE sub(id) AS (
-             SELECT id FROM collections WHERE id = ?
-             UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
-           )
-           SELECT v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll
-           FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
-           JOIN asset_versions v ON v.id = a.current_version_id
-           WHERE ci.collection_id IN (SELECT id FROM sub) AND a.kind = ?
-             AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-           GROUP BY v.id
-           ORDER BY MIN(CASE WHEN ci.collection_id = ? THEN 0 ELSE 1 END), MIN(ci.position), a.id`,
-        )
-        .all(r.e.brollCollectionId, kind, r.e.brollCollectionId) as unknown as typeof rows;
-      const viewer = await readerOf(r.user, col.library_id);
-      if (viewer) {
-        const filtered = raw.filter((row) => !r.e.sources.includes(row.id));
-        if (viewer.role === "owner") rows = filtered;
-        else {
-          for (const row of filtered) {
-            if (row.library_id && row.asset_id && (await canSee(viewer, assetRef(row.library_id, row.asset_id, row.id)))) rows.push(row);
-          }
-        }
-      }
-    }
+    const raw = brollRows(r.e.brollCollectionId, kind).filter((row) => !r.e.sources.includes(row.id));
+    const visible = await filterVisible(r.user, raw);
+    if (visible.length && rowsWorkspace(ownerOf(r.e), visible) === r.e.workspaceId) rows = visible;
   }
   if (!rows.length && (kind !== "video" || (!r.e.brollCollectionId && !r.e.sources.length))) {
     const libId = await ensureLibrary(r.user, r.e.projectId);
@@ -1274,17 +1249,8 @@ editorApp.get("/:id/broll/search", async (c) => {
       const filter = kind === "video" ? { roll: "b" as const, kind: [kind], limit: BROLL_POOL_MAX } : { kind: [kind], limit: BROLL_POOL_MAX };
       const built = buildAssetQuery(libId, filter, { select: "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll", maxLimit: BROLL_POOL_MAX });
       const raw = (libraryDb().prepare(built.sql).all(...built.params) as unknown as typeof rows).slice(0, built.limit).filter((row) => !r.e.sources.includes(row.id));
-      const viewer = await readerOf(r.user, libId);
-      if (viewer) {
-        if (viewer.role === "owner") rows = raw;
-        else {
-          const visible: typeof rows = [];
-          for (const row of raw) {
-            if (row.library_id && row.asset_id && (await canSee(viewer, assetRef(row.library_id, row.asset_id, row.id)))) visible.push(row);
-          }
-          rows = visible;
-        }
-      }
+      const visible = await filterVisible(r.user, raw);
+      if (visible.length && rowsWorkspace(ownerOf(r.e), visible) === r.e.workspaceId) rows = visible;
     }
   }
   const { rank } = await buildBrollRanker(rows, r.user, [q]);

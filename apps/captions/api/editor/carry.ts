@@ -148,9 +148,10 @@ export function exportGaps(tl: Timeline, graded = false): ExportGaps {
     fs.forEach((f) => on(f));
   }
   if (tl.plan?.texts?.length) on("texts", 0);
-  if (tl.tracks.V2.items.length) on("broll", 0);
+  const trackIds = Object.keys(tl.tracks) as Array<keyof Timeline["tracks"]>;
+  if (trackIds.some((t) => t.startsWith("V") && t !== "V1" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("broll", 0);
   if (tl.tracks.A2.items.length) on("music", 0);
-  if (tl.tracks.A3.items.length) on("sfx", 0);
+  if (trackIds.some((t) => t.startsWith("A") && t !== "A1" && t !== "A2" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("sfx", 0);
   if (graded) on("grade", 0);
   const out: ExportGaps = {};
   for (const ed of Object.keys(CARRIES) as ExportEditor[]) {

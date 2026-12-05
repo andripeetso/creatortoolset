@@ -10,7 +10,9 @@ import type { NleCommand, NleState } from "./commands";
 
 const cmd = (id: string, title: string, enabled: NleCommand["enabled"], run: NleCommand["run"], params: NleCommand["params"] = {}): NleCommand =>
   ({ id, title, params, chat: true, enabled, run });
-const prop = { type: "text", about: "what is keyed", oneOf: KEY_PROPS } as const;
+const KEY_PROP_INPUTS = [...KEY_PROPS, "volume"] as const;
+const prop = { type: "text", about: "what is keyed", oneOf: KEY_PROP_INPUTS } as const;
+const normProp = (raw: string | undefined): KeyProp => (raw === "volume" ? "gain_db" : raw) as KeyProp;
 const picked = (s: NleState) => s.sel.length > 0;
 
 /** the timeline frames of the picked clips' keys of `p`, whole frames, in order */
@@ -43,7 +45,8 @@ export function cameraOf(was: EdjCamera | undefined, pick: string): EdjCamera | 
 export const INSPECTOR_COMMANDS: NleCommand[] = [
   cmd("key", "Keyframe", picked, (s, p, t = {}) => {
     let tl = s.tl;
-    for (const k of s.sel) tl = setKey(tl, k, t.prop as KeyProp, s.playhead, p.value, t.ease as KeyEase | undefined);
+    const kp = normProp(t.prop);
+    for (const k of s.sel) tl = setKey(tl, k, kp, s.playhead, p.value, t.ease as KeyEase | undefined);
     return { ...s, tl };
   }, {
     prop,
@@ -52,13 +55,14 @@ export const INSPECTOR_COMMANDS: NleCommand[] = [
   }),
   cmd("deleteKey", "Delete keyframe", () => true, (s, _p, t = {}) => {
     let tl = s.tl;
-    for (const k of onKey(s, t.prop as KeyProp)) tl = delKey(tl, k, t.prop as KeyProp, s.playhead);
+    const kp = normProp(t.prop);
+    for (const k of onKey(s, kp)) tl = delKey(tl, k, kp, s.playhead);
     return { ...s, tl };
   }, { prop }),
   cmd("prevKey", "Playhead to the previous keyframe", picked, (s, _p, t = {}) =>
-    ({ ...s, playhead: keyFrames(s, t.prop as KeyProp).filter((f) => f < s.playhead).at(-1) ?? s.playhead }), { prop }),
+    ({ ...s, playhead: keyFrames(s, normProp(t.prop)).filter((f) => f < s.playhead).at(-1) ?? s.playhead }), { prop }),
   cmd("nextKey", "Playhead to the next keyframe", picked, (s, _p, t = {}) =>
-    ({ ...s, playhead: keyFrames(s, t.prop as KeyProp).find((f) => f > s.playhead) ?? s.playhead }), { prop }),
+    ({ ...s, playhead: keyFrames(s, normProp(t.prop)).find((f) => f > s.playhead) ?? s.playhead }), { prop }),
   // length and alignment go to the linked clips' transitions at the cut too (setTransition); every edit clamps to the handles
   cmd("transition", "Transition", (s) => !!transOf(s), (s, p, t = {}) => {
     const k = transOf(s)!;

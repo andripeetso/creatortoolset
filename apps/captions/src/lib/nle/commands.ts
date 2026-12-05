@@ -1,9 +1,9 @@
 import { MARKER_COLORS, type EdjMarker, type MarkerColor, type TransType } from "@contracts/editor";
 import {
-  addMarker, blade, boundedDur, setMarker, clipAt, clipsFrom, closeGap, copyOf, duplicate, endOf, extract, find, fixTrans, handlesAt, isVideo, lengthOf, lengthTo, lift, markerAt, markersOf, move,
+  addMarker, blade, boundedDur, setMarker, clipAt, clipsFrom, closeGap, copyOf, duplicate, endOf, extract, find, fixTrans, gapAt, handlesAt, isVideo, lengthOf, lengthTo, lift, markerAt, markersOf, move,
   freezeFrame, paste, rateOf, remove, removeMarker, rippleToPlayhead, roomOf, setItems, setMark, setTrack, trackNo, withLinked, type Gap, type Marks, type NleItem, type NleSource, type NleTimeline, type PlaceMode,
 } from "./model";
-import { DUCK, gated, lowerUnderVoice, lufsToEnergy, measured, normalize, normTarget, soundKeys, speechSpans } from "./loudness";
+import { blocksIn, DUCK, gated, lowerUnderVoice, lufsToEnergy, measured, normalize, normTarget, soundKeys, speechSpans } from "./loudness";
 import { INSPECTOR_COMMANDS } from "./inspector-commands";
 import { addTransition, removeTransition } from "./trans";
 import { pendingText, placeText } from "./text-clip";
@@ -39,6 +39,7 @@ export interface NleRunContext {
     speechSpans?: [number, number][];
     speechSpansS?: [number, number][];
     sourceLufs?: Record<string, number>;
+    measuredBlocks?: Record<string, string>;
   };
 }
 
@@ -50,7 +51,7 @@ export interface StateViewOptions {
 }
 
 export interface NleParam {
-  type: "number" | "text" | "boolean" | "cuts";
+  type: "number" | "text" | "boolean" | "cuts" | "track";
   about: string;
   optional?: true;
   /** a text param's only values */
@@ -225,6 +226,74 @@ function rippleForwardMut(tl: NleTimeline, atFrame: number, delta: number, skip:
   }
 }
 
+/** Per-track collision-safe negative ripple: closes gaps without letting downstream clips collide, keeping linked tracks in sync. */
+function rippleNegativeMut(tl: NleTimeline, atFrame: number, delta: number, skip: Set<string>, floorMark: number) {
+  if (delta >= 0) return;
+  const trackDelta = new Map<string, number>();
+  const linkTracks = new Map<string, Set<string>>();
+
+  for (const [tid, tr] of Object.entries(tl.tracks)) {
+    const later = tr.items.filter((i) => (!i._k || !skip.has(i._k)) && i.rec >= atFrame);
+    if (!later.length) continue;
+    for (const it of later) {
+      if (it.link !== undefined) {
+        const key = String(it.link);
+        let set = linkTracks.get(key);
+        if (!set) linkTracks.set(key, (set = new Set()));
+        set.add(tid);
+      }
+    }
+    if (tr.locked) {
+      trackDelta.set(tid, 0);
+      continue;
+    }
+    const beforeMax = Math.max(0, ...tr.items.filter((i) => i.rec < atFrame).map(endOf));
+    const laterMin = Math.min(...later.map((i) => i.rec));
+    trackDelta.set(tid, Math.max(delta, Math.min(0, beforeMax - laterMin), -laterMin));
+  }
+
+  // Propagate least-negative delta across tracks that share any moved linked clip.
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const tids of linkTracks.values()) {
+      if (tids.size < 2) continue;
+      const groupDelta = Math.max(...[...tids].map((t) => trackDelta.get(t) ?? 0));
+      for (const tid of tids) {
+        if (trackDelta.get(tid) !== groupDelta) {
+          trackDelta.set(tid, groupDelta);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  for (const [tid, tr] of Object.entries(tl.tracks)) {
+    if (tr.locked) continue;
+    const safeDelta = trackDelta.get(tid) ?? 0;
+    if (!safeDelta) continue;
+    for (const it of tr.items) {
+      if ((!it._k || !skip.has(it._k)) && it.rec >= atFrame) it.rec = Math.max(0, it.rec + safeDelta);
+    }
+  }
+
+  const markerDelta = trackDelta.get("V1") ?? delta;
+  for (const m of tl.markers ?? []) {
+    if (m.frame >= atFrame) m.frame = Math.max(floorMark, m.frame + markerDelta);
+  }
+}
+
+function decodeMeasuredBlocks(b64: string): Float32Array | null {
+  try {
+    const bin = atob(b64);
+    if (bin.length < 4 || bin.length % 4 !== 0) return null;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Float32Array(bytes.buffer);
+  } catch {
+    return null;
+  }
+}
+
 function sortTracksMut(tl: NleTimeline) {
   for (const tr of Object.values(tl.tracks)) tr.items.sort((a, b) => a.rec - b.rec);
 }
@@ -293,32 +362,50 @@ const framesOf = (s: NleState, p: Record<string, number>): number => {
   throw new Error("give frames or seconds");
 };
 
+function hasLoudnessFor(tl: NleTimeline, src: string, ctx?: NleRunContext): boolean {
+  const safe = safeSrcKey(tl, src);
+  if (measured.has(src) || measured.has(safe)) return true;
+  if (ctx?.audioContext?.measuredBlocks?.[src] || ctx?.audioContext?.measuredBlocks?.[safe]) return true;
+  if (typeof ctx?.audioContext?.sourceLufs?.[src] === "number" || typeof ctx?.audioContext?.sourceLufs?.[safe] === "number") return true;
+  return false;
+}
+
 function runNormalizeWithCtx(s: NleState, p: Record<string, number>, ctx?: NleRunContext): NleState {
   const keys = soundKeys(s.tl, s.sel);
   if (!keys.length) throw new Error("nothing to do it on: pick sound clips with ref");
   const target = p.target ?? normTarget(find(s.tl, keys[0]!)!.track);
   const relative = p.relative === 1;
   const sourceLufs = ctx?.audioContext?.sourceLufs;
+  const measuredBlocks = ctx?.audioContext?.measuredBlocks;
 
-  // If all clips have measured blocks (standard Web NLE path), use loudness.ts directly.
-  if (keys.some((k) => measured.has(find(s.tl, k)!.item.src)) && !sourceLufs) {
+  // If all clips have measured blocks (standard Web NLE path) and no host audioContext overrides, use loudness.ts directly.
+  if (keys.some((k) => measured.has(find(s.tl, k)!.item.src)) && !sourceLufs && !measuredBlocks) {
     return { ...s, tl: normalize(s.tl, s.sel, target, relative) };
   }
+
+  const decodedCache = new Map<string, Float32Array | null>();
+  const getMeasured = (src: string): { blocks: ArrayLike<number> } | null => {
+    const safe = safeSrcKey(s.tl, src);
+    const local = measured.get(src) ?? measured.get(safe);
+    if (local) return local;
+    const raw = measuredBlocks?.[src] ?? measuredBlocks?.[safe];
+    if (!raw) return null;
+    if (!decodedCache.has(src)) decodedCache.set(src, decodeMeasuredBlocks(raw));
+    const arr = decodedCache.get(src);
+    return arr ? { blocks: arr } : null;
+  };
 
   const clipLufs: { key: string; lufs: number }[] = [];
   const pooledBlocks: number[] = [];
   for (const k of keys) {
     const hit = find(s.tl, k);
     if (!hit) continue;
-    const m = measured.get(hit.item.src);
+    const sfps = s.tl.sources[hit.item.src]?.fps || fpsOf(s);
+    const from = hit.item.in / sfps;
+    const dur = (hit.item.len * rateOf(s.tl, hit.item)) / sfps;
+    const m = getMeasured(hit.item.src);
     if (m) {
-      const sfps = s.tl.sources[hit.item.src]?.fps || fpsOf(s);
-      const from = hit.item.in / sfps;
-      const dur = (hit.item.len * rateOf(s.tl, hit.item)) / sfps;
-      const i0 = Math.max(0, Math.ceil(from * 10 - 1e-9));
-      const i1 = Math.floor((from + dur - 0.4) * 10 + 1e-9);
-      const sub: number[] = [];
-      for (let i = i0; i <= i1 && i < m.blocks.length; i++) sub.push(m.blocks[i]!);
+      const sub = blocksIn(m, from, dur);
       const l = gated(sub);
       if (Number.isFinite(l)) {
         clipLufs.push({ key: k, lufs: l });
@@ -326,10 +413,13 @@ function runNormalizeWithCtx(s: NleState, p: Record<string, number>, ctx?: NleRu
         continue;
       }
     }
-    const fallback = sourceLufs?.[hit.item.src];
+    const safe = safeSrcKey(s.tl, hit.item.src);
+    const fallback = sourceLufs?.[hit.item.src] ?? sourceLufs?.[safe];
     if (typeof fallback === "number" && Number.isFinite(fallback)) {
       clipLufs.push({ key: k, lufs: fallback });
-      pooledBlocks.push(lufsToEnergy(fallback));
+      const e = lufsToEnergy(fallback);
+      const count = Math.max(1, Math.min(6000, Math.round(dur * 10)));
+      for (let i = 0; i < count; i++) pooledBlocks.push(e);
     }
   }
   if (!clipLufs.length) throw new Error("selected sound clips have not been measured for loudness yet");
@@ -506,6 +596,7 @@ function runSwapTake(s: NleState, p: Record<string, number>, t: Record<string, s
   const srcKey = findSourceKey(s.tl, rawSrc);
   if (!srcKey) throw new Error(`unknown source \`${rawSrc}\``);
   const src = s.tl.sources[srcKey]!;
+  if (sourceKindLabel(src) === "audio") throw new Error(`audio-only source \`${rawSrc}\` cannot replace a V1 video take`);
   const tlFps = fpsOf(s);
   const srcFps = typeof src.fps === "number" && src.fps > 0 ? src.fps : tlFps;
   const rate = srcFps / tlFps;
@@ -543,20 +634,12 @@ function runSwapTake(s: NleState, p: Record<string, number>, t: Record<string, s
   if (out.tracks.V1) out.tracks.V1.items = out.tracks.V1.items.filter((i) => i._k !== v1Key);
   if (a1Old?._k && out.tracks.A1) out.tracks.A1.items = out.tracks.A1.items.filter((i) => i._k !== a1Old!._k);
 
-  if (delta !== 0) {
-    for (const tr of Object.values(out.tracks)) {
-      if (tr.locked) continue;
-      for (const it of tr.items) if (it.rec >= oldEnd) it.rec = Math.max(0, it.rec + delta);
-    }
-    const floorMark = oldRec + newTotalLen;
-    for (const m of out.markers ?? []) {
-      if (m.frame >= oldEnd) m.frame = Math.max(floorMark, m.frame + delta);
-    }
-  }
+  if (delta > 0) rippleForwardMut(out, oldEnd, delta, new Set());
 
   const includeA1 = !!a1Old && sourceHasAudio(src);
   let cursor = oldRec;
   const newV1Keys: string[] = [];
+  const placedKeys = new Set<string>();
   out.tracks.V1 ??= { name: "V1", items: [] };
   if (includeA1) out.tracks.A1 ??= { name: "A1", items: [] };
 
@@ -578,28 +661,34 @@ function runSwapTake(s: NleState, p: Record<string, number>, t: Record<string, s
     };
     out.tracks.V1.items.push(vItem);
     newV1Keys.push(vk);
+    placedKeys.add(vk);
 
     if (includeA1) {
+      const ak = nextHandle();
       const aItem: NleItem = {
         src: srcKey,
         rec: cursor,
         len: segLen,
         in: segIn,
-        _k: nextHandle(),
+        _k: ak,
         ...(link !== undefined ? { link } : {}),
         ...(a1Old?.gain_db !== undefined ? { gain_db: a1Old.gain_db } : {}),
         ...(a1Old?.norm_db !== undefined ? { norm_db: a1Old.norm_db } : {}),
       };
       out.tracks.A1.items.push(aItem);
+      placedKeys.add(ak);
     }
     cursor += segLen;
   }
+
+  if (delta < 0) rippleNegativeMut(out, oldEnd, delta, placedKeys, oldRec + newTotalLen);
 
   sortTracksMut(out);
   return { ...s, tl: fixTrans(out), sel: newV1Keys };
 }
 
 function runTrimClip(s: NleState, p: Record<string, number>, _t?: Record<string, string>, raw: Record<string, unknown> = {}): NleState {
+  if (s.sel.length !== 1) throw new Error("trimClip targets one clip at a time");
   const key = s.sel[0]!;
   const refLbl = refOfKey(s.tl, key);
   const hit = find(s.tl, key);
@@ -657,18 +746,7 @@ function runTrimClip(s: NleState, p: Record<string, number>, _t?: Record<string,
     it.in = Math.max(0, it.in - headF * r);
   }
 
-  if (ripple && delta < 0) {
-    for (const tr of Object.values(out.tracks)) {
-      if (tr.locked) continue;
-      for (const it of tr.items) {
-        if ((!it._k || !groupKeys.has(it._k)) && it.rec >= oldEnd) it.rec = Math.max(0, it.rec + delta);
-      }
-    }
-    const floorMark = oldRec + newLen;
-    for (const m of out.markers ?? []) {
-      if (m.frame >= oldEnd) m.frame = Math.max(floorMark, m.frame + delta);
-    }
-  }
+  if (ripple && delta < 0) rippleNegativeMut(out, oldEnd, delta, groupKeys, oldRec + newLen);
 
   sortTracksMut(out);
   return { ...s, tl: fixTrans(out) };
@@ -712,6 +790,7 @@ function runSlipClip(s: NleState, p: Record<string, number>): NleState {
 }
 
 function runMoveClip(s: NleState, p: Record<string, number>, t: Record<string, string> = {}): NleState {
+  if (s.sel.length !== 1) throw new Error("moveClip targets one clip at a time");
   if (p.at === undefined && p.delta === undefined && t.track === undefined) {
     throw new Error("moveClip needs at, delta, or track");
   }
@@ -735,59 +814,111 @@ function runMoveClip(s: NleState, p: Record<string, number>, t: Record<string, s
 
   const fps = fpsOf(s);
   const newRec = p.at !== undefined ? Math.round(p.at * fps) : p.delta !== undefined ? Math.max(0, hit.item.rec + Math.round(p.delta * fps)) : hit.item.rec;
+  const shiftF = newRec - hit.item.rec;
+
+  // Check and move linked overlay partners by the same time delta to preserve A/V sync.
+  const linkedPartners: NonNullable<ReturnType<typeof find>>[] = [];
+  if (shiftF !== 0 || destTid !== srcTid) {
+    for (const lk of withLinked(s.tl, [key])) {
+      if (lk === key) continue;
+      const lp = find(s.tl, lk);
+      if (!lp) continue;
+      if (trackNo(lp.track) <= 1) throw new Error(`cannot move overlay clip linked to main track ${lp.track}`);
+      if (lp.track === destTid && lp.track !== srcTid) {
+        throw new Error(`cannot move clip onto ${destTid} with linked partner on ${lp.track}`);
+      }
+      if (shiftF !== 0) {
+        if (s.tl.tracks[lp.track]?.locked) throw new Error(`${lp.track} is locked`);
+        if (lp.item.rec + shiftF < 0) throw new Error(`linked clip on ${lp.track} cannot move before 0s`);
+        linkedPartners.push(lp);
+      }
+    }
+  }
 
   const out = structuredClone(s.tl);
+  const groupKeys = new Set([key, ...linkedPartners.map((lp) => lp.item._k!)]);
+
+  // Remove all moving clips first before clearing target ranges.
+  out.tracks[srcTid].items = out.tracks[srcTid].items.filter((i) => i._k !== key);
+  for (const lp of linkedPartners) {
+    out.tracks[lp.track].items = out.tracks[lp.track].items.filter((i) => i._k !== lp.item._k);
+  }
+
   const moved = structuredClone(hit.item);
   moved.rec = newRec;
-  out.tracks[srcTid].items = out.tracks[srcTid].items.filter((i) => i._k !== key);
   out.tracks[destTid] ??= { name: destTid, items: [] };
-  clearRangeMut(out, destTid, moved.rec, endOf(moved), new Set([key]));
+  clearRangeMut(out, destTid, moved.rec, endOf(moved), groupKeys);
   out.tracks[destTid].items.push(moved);
+
+  for (const lp of linkedPartners) {
+    const copy = structuredClone(lp.item);
+    copy.rec = Math.max(0, copy.rec + shiftF);
+    clearRangeMut(out, lp.track, copy.rec, endOf(copy), groupKeys);
+    out.tracks[lp.track].items.push(copy);
+  }
   sortTracksMut(out);
   return { ...s, tl: fixTrans(out) };
 }
 
 function runSetSpeed(s: NleState, p: Record<string, number>, _t?: Record<string, string>, raw: Record<string, unknown> = {}): NleState {
+  if (s.sel.length !== 1) throw new Error("setSpeed targets one clip at a time");
   const newSpeed = p.speed!;
   if (newSpeed < 0.25 || newSpeed > 4.0) throw new Error("speed must be between 0.25 and 4.0");
+  const appliedSpeed = Math.abs(newSpeed - 1) < 1e-6 ? 1 : r3(newSpeed);
   const key = s.sel[0]!;
   const hit = find(s.tl, key);
   if (!hit) throw new Error("target clip not found");
   const ripple = (raw.ripple as boolean | undefined) ?? (hit.track === "V1");
 
   const group = flushLinkedGroup(s.tl, key);
-  for (const g of group) if (s.tl.tracks[g.track]?.locked) throw new Error(`${g.track} is locked`);
+  for (const g of group) {
+    if (s.tl.tracks[g.track]?.locked) throw new Error(`${g.track} is locked`);
+    const git = find(s.tl, g.key)?.item;
+    if (git?.freeze) throw new Error("cannot change speed of a frozen clip");
+  }
 
-  const oldSpeed = hit.item.speed ?? 1;
+  const oldSpeed = typeof hit.item.speed === "number" && Number.isFinite(hit.item.speed) && hit.item.speed > 0 ? hit.item.speed : 1;
   const oldLen = hit.item.len;
   const oldRec = hit.item.rec;
   const oldEnd = endOf(hit.item);
-  const newLen = Math.max(1, Math.round((oldLen * oldSpeed) / newSpeed));
-  const delta = newLen - oldLen;
+  let newLen = Math.max(1, Math.round((oldLen * oldSpeed) / appliedSpeed));
   const groupKeys = new Set(group.map((g) => g.key));
 
+  // Verify each clip's source has enough duration for the retimed length (matching handCheck's exact 1e-6 tolerance).
+  const tlFps = fpsOf(s);
+  for (const g of group) {
+    const git = find(s.tl, g.key)?.item;
+    if (!git) continue;
+    const src = s.tl.sources[git.src];
+    const dur = boundedDur(src);
+    if (dur !== null) {
+      const sfps = typeof src?.fps === "number" && src.fps > 0 ? src.fps : tlFps;
+      const newRate = (sfps / tlFps) * appliedSpeed;
+      if (git.in + Math.ceil(newLen * newRate - 1e-6) > dur) {
+        const maxLen = Math.floor((dur - git.in) / newRate + 1e-6);
+        if (maxLen >= 1 && newLen - maxLen <= 1) {
+          newLen = maxLen;
+        } else {
+          throw new Error(`retimed length exceeds source duration for ${refOfKey(s.tl, g.key)}`);
+        }
+      }
+    }
+  }
+
+  const delta = newLen - oldLen;
   const out = structuredClone(s.tl);
   if (ripple && delta > 0) rippleForwardMut(out, oldEnd, delta, groupKeys);
 
   for (const g of group) {
     const it = out.tracks[g.track]?.items.find((i) => i._k === g.key);
     if (!it) continue;
-    if (Math.abs(newSpeed - 1) < 1e-6) delete it.speed;
-    else it.speed = r3(newSpeed);
+    if (appliedSpeed === 1) delete it.speed;
+    else it.speed = appliedSpeed;
     it.len = newLen;
   }
 
   if (ripple && delta < 0) {
-    for (const tr of Object.values(out.tracks)) {
-      if (tr.locked) continue;
-      for (const it of tr.items) {
-        if ((!it._k || !groupKeys.has(it._k)) && it.rec >= oldEnd) it.rec = Math.max(0, it.rec + delta);
-      }
-    }
-    const floorMark = oldRec + newLen;
-    for (const m of out.markers ?? []) {
-      if (m.frame >= oldEnd) m.frame = Math.max(floorMark, m.frame + delta);
-    }
+    rippleNegativeMut(out, oldEnd, delta, groupKeys, oldRec + newLen);
   } else if (!ripple && delta > 0) {
     for (const g of group) clearRangeMut(out, g.track, oldEnd, oldRec + newLen, groupKeys);
   }
@@ -927,7 +1058,9 @@ const LIST: NleCommand[] = [
   cmd("rippleEnd", "Ripple trim end to playhead", any, (s) => ({ ...s, tl: rippleToPlayhead(s.tl, s.playhead, "tail", s.sel) })),
   cmd("delete", "Delete (leaves a gap); nothing picked and In and Out marked: lift that range", removable, remove_(false)),
   cmd("rippleDelete", "Ripple delete; nothing picked and In and Out marked: extract that range", removable, remove_(true)),
-  cmd("closeGap", "Close Gap", (s) => !!s.gap, (s) => ({ ...s, tl: closeGap(s.tl, s.gap!), gap: null })),
+  cmd("closeGap", "Close Gap", (s) => !!s.gap, (s) => ({ ...s, tl: closeGap(s.tl, s.gap!), gap: null }), {
+    track: { type: "track", about: "track id (default V1) when closing a gap at the playhead", optional: true },
+  }),
   cmd("freezeFrame", "Freeze Frame: the picked clip on V1 under the playhead holds that frame to its end", (s) => freezeFrame(s.tl, s.sel, s.playhead) !== s.tl,
     (s) => ({ ...s, tl: freezeFrame(s.tl, s.sel, s.playhead) })),
   pageOnly("changeDuration", "Change Clip Duration…"),
@@ -963,11 +1096,11 @@ const LIST: NleCommand[] = [
   pageOnly("mediaPool", "Media Pool"),
   pageOnly("inspector", "Inspector"),
   pageOnly("keyboard", "Keyboard Customization"),
-  cmd("lock", "Lock / unlock a video track", any, (s, p) => {
-    const id = `V${p.track}`;
-    const t = s.tl.tracks[id];
-    return t ? { ...s, tl: setTrack(s.tl, id, { locked: t.locked ? undefined : true }) } : s;
-  }, { track: { type: "number", about: "the video track's number (3 = V3)" } }),
+  cmd("lock", "Lock / unlock a track", any, (s, p, t) => {
+    const id = t?.track ?? (p.track !== undefined ? `V${p.track}` : "");
+    const tr = s.tl.tracks[id];
+    return tr ? { ...s, tl: setTrack(s.tl, id, { locked: tr.locked ? undefined : true }) } : s;
+  }, { track: { type: "track", about: "track id (e.g. V2, A1) or video track number (3 = V3)" } }),
   pageOnly("insertEdit", "Insert from the source viewer"),
   pageOnly("overwriteEdit", "Overwrite from the source viewer"),
   pageOnly("loop", "Loop"),
@@ -1036,12 +1169,9 @@ const LIST: NleCommand[] = [
     pan: { type: "number", about: "horizontal pan in px", optional: true },
     tilt: { type: "number", about: "vertical tilt in px", optional: true },
   }),
-  // sound (loudness.ts): from what the page has measured (its menus measure first) or host audioContext.sourceLufs
+  // sound (loudness.ts): from what the page has measured (its menus measure first) or host audioContext
   cmd("normalize", "Normalize Audio Levels: the picked sound clips to a loudness", (s, ctx) =>
-    soundKeys(s.tl, s.sel).some((k) => {
-      const src = find(s.tl, k)!.item.src;
-      return measured.has(src) || typeof ctx?.audioContext?.sourceLufs?.[src] === "number";
-    }),
+    soundKeys(s.tl, s.sel).some((k) => hasLoudnessFor(s.tl, find(s.tl, k)!.item.src, ctx)),
     (s, p, _t, _raw, ctx) => runNormalizeWithCtx(s, p, ctx), {
       target: { type: "number", about: "LUFS (A1 -15, A4 -30, else -14)", optional: true },
       relative: { type: "number", about: "1: one gain for all, kept level with each other", optional: true },
@@ -1118,13 +1248,13 @@ export const nleCommandSummary = (): string =>
     "  normalize(target?, relative?) [ref] — BS.1770-4 loudness normalization (LUFS)",
     "  lowerUnderVoice(track, amount?, attack?, release?) — duck audio track (e.g. track=4 for A4) under A1 speech",
     "Timeline & navigation:",
-    "  split, delete, rippleDelete, rippleStart, rippleEnd, closeGap, enable, freezeFrame, copy, cut, paste, duplicate, move(frames?|seconds?), nudgeBack/On/Back5/On5, setLength(seconds), lock(track)",
+    "  split, delete, rippleDelete, rippleStart, rippleEnd, closeGap(track?), enable, freezeFrame, copy, cut, paste, duplicate, move(frames?|seconds?), nudgeBack/On/Back5/On5, setLength(seconds), lock(track)",
     "  seek(seconds), select, deselect, selectAll, selectForward, selectBack, frameBack/On, secondBack/On, prevEdit, nextEdit, start, end, markIn, markOut, clearMarks/In/Out",
     "Transitions, keyframes, markers & captions:",
     "  addDissolve, addDipToBlack, addDipToWhite, transition(type?, frames?, at?, sound?)",
-    "  key(prop, value?, ease?), deleteKey(prop), prevKey(prop), nextKey(prop)",
+    "  key(prop: zoom|pan|tilt|rot|opacity|gain_db, value?, ease?), deleteKey(prop), prevKey(prop), nextKey(prop)",
     "  addMarker(name?, color?, note?), editMarker(name?, color?, note?, frames?), deleteMarker, prevMarker, nextMarker",
-    "  makeCaptions, updateCaptions, burnCaptions(on?)",
+    "  burnCaptions(on?)",
   ].join("\n");
 
 /** "V2:3": the third clip on V2 (by where it starts); its handle, or null. */
@@ -1188,6 +1318,18 @@ export function runAll(start: NleState, list: NleRun[], ctx?: NleRunContext): Nl
         if (typeof v !== "string" || (spec.oneOf && !spec.oneOf.includes(v))) throw no(`${k} is ${spec.oneOf ? `one of ${spec.oneOf.join(", ")}` : "text"}`);
         t[k] = v;
         raw[k] = v;
+      } else if (spec.type === "track") {
+        if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 9) {
+          p[k] = v;
+          t[k] = `V${v}`;
+          raw[k] = v;
+        } else if (typeof v === "string" && /^[VA][1-9]$/.test(v.trim())) {
+          const tid = v.trim();
+          t[k] = tid;
+          raw[k] = tid;
+        } else {
+          throw no(`${k} is a track id (e.g. V1, A1) or video track number (1..9)`);
+        }
       } else if (spec.type === "boolean") {
         if (typeof v !== "boolean") throw no(`${k} is a boolean`);
         raw[k] = v;
@@ -1211,6 +1353,12 @@ export function runAll(start: NleState, list: NleRun[], ctx?: NleRunContext): Nl
       const keys = refs.map((x) => clipOfRef(start.tl, String(x)));
       if (keys.some((k) => !k)) throw no(`no clip ${refs[keys.indexOf(null)]}`);
       s = { ...s, sel: keys.filter((k): k is string => !!k && !!find(s.tl, k)), gap: null };
+    }
+    if (r.id === "closeGap" && (t.track !== undefined || !s.gap)) {
+      const track = t.track ?? "V1";
+      const g = gapAt(s.tl, track, s.playhead);
+      if (!g) throw no(`no gap at playhead on ${track}`);
+      s = { ...s, gap: g };
     }
     if (!c.enabled(s, ctx)) throw no("nothing to do it on: pick clips with ref (paste: copy first)");
     try {
@@ -1314,8 +1462,7 @@ export function stateView(s: NleState, opts?: StateViewOptions) {
           const kf: Record<string, unknown[]> = {};
           for (const [prop, list] of Object.entries(i.keys)) {
             if (!list?.length) continue;
-            const pubName = prop === "gain_db" ? "volume" : prop;
-            kf[pubName] = list.map((k) => {
+            kf[prop] = list.map((k) => {
               const tRel = rate > 0 ? r3((k[0] - i.in) / rate / fps) : 0;
               return { t: tRel, v: r3(k[1]), ...(k[2] && k[2] !== "linear" ? { ease: k[2] } : {}) };
             });
@@ -1382,10 +1529,16 @@ export function stateView(s: NleState, opts?: StateViewOptions) {
   }
 
   if (includeSpeechClips) {
-    const speechTid = s.tl.tracks.A1?.items.length ? "A1" : "V1";
-    const tr = s.tl.tracks[speechTid];
+    const a1 = s.tl.tracks.A1;
+    const hasA1 = !!a1?.items.length;
+    const speechTid = !hasA1
+      ? "V1"
+      : a1.enabled !== false && !a1.mute && a1.items.some((i) => i.enabled !== false)
+        ? "A1"
+        : null;
+    const tr = speechTid ? s.tl.tracks[speechTid] : undefined;
     const speechClips: Record<string, unknown>[] = [];
-    if (tr) {
+    if (tr && speechTid) {
       const items = [...tr.items].sort((a, b) => a.rec - b.rec);
       items.forEach((it, idx) => {
         if (!overlapsWindow(it.rec, endOf(it), fromF, toF)) return;

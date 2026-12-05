@@ -415,7 +415,7 @@ final class Shell: NSObject, ObservableObject {
         }
         Places.shared.start()
         // quitting (an update's relaunch too): every server's worker group goes, with one grace for all
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.nativeEditor.terminateSynchronously()
                 self?.runners.stopAll()

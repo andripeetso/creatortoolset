@@ -27,7 +27,8 @@ pub use edj::{
 };
 pub use nle_bridge::{
     NleAudioContext, NleRunCommand, NleRunOutcome, PlaceClipSpec, PlaceMode, RefSpec, StateViewOptions, active_video_clip_refs_at, clip_of_ref,
-    place_clip_on_timeline, run_commands, run_commands_with_context, state_view, state_view_with_options, validate_track_id,
+    gated_lufs, place_clip_on_timeline, run_commands, run_commands_with_context, source_kind_label, state_view, state_view_with_options,
+    validate_track_id,
 };
 pub use relink::{
     LOCAL_PREFIX, LocalSourcesSummary, LocalUsage, SourceRefStats, is_local_key, local_sources_summary, referenced_sources, relink_timeline_source,

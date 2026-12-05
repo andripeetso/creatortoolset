@@ -71,7 +71,7 @@ nleBridgeApp.get("/page", async (c) => {
   return c.json({
     edit: p.edit,
     draft: p.draft,
-    canEdit: mayChange({ ...user, viewOnly: undefined }, "editor"),
+    canEdit: mayChange(user, "editor"),
     ...(workspace ? { workspace } : {}),
   });
 });
@@ -90,7 +90,7 @@ nleBridgeApp.post("/wait", async (c) => {
   if (b.kind !== "state" && b.kind !== "look" && b.kind !== "run") return c.json({ error: "kind is state, look or run" }, 400);
   if (b.kind === "run") {
     const user = c.get("user");
-    if (!mayChange({ ...user, viewOnly: undefined }, "editor")) {
+    if (!mayChange(user, "editor")) {
       return c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403);
     }
     if (!Array.isArray(b.commands) || !b.commands.length || b.commands.length > 50) return c.json({ error: "Give 1 to 50 commands." }, 400);

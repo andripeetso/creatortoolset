@@ -407,9 +407,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         AppDelegate.quitting = true
         Self.shell?.nativeEditor.terminateSynchronously()
-        // the server on this Mac exits before the app does (its stop returns once the process has ended)
-        guard let server = Self.shell?.server else { return .terminateNow }
-        Task { await server.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
+        // the server on this Mac exits before the app does; reply on the main RunLoop (not DispatchQueue.main)
+        // so .terminateLater cannot deadlock even if NSApp.terminate was called from a main-queue block
+        guard let server = Self.shell?.server, server.stopForQuit(then: {
+            let main = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            CFRunLoopWakeUp(main)
+        }) else { return .terminateNow }
         return .terminateLater
     }
 

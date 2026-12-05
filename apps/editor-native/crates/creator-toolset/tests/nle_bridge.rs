@@ -43,7 +43,7 @@ fn run_commands_atomic_batches_cover_nle_and_inspector_ops() {
     tl.ensure_keys();
 
     // Batch 1: seek + markIn, seek + markOut, seek + addMarker/editMarker, seek + deleteMarker,
-    // camera, key, enable, lock
+    // key, enable, lock
     let batch1 = vec![
         cmd("seek", json!({"seconds": 0.6}), None), // frame 15
         cmd("markIn", json!({}), None),
@@ -54,7 +54,6 @@ fn run_commands_atomic_batches_cover_nle_and_inspector_ops() {
         cmd("editMarker", json!({"name": "Punch Edited", "color": "Cyan"}), None),
         cmd("seek", json!({"seconds": 8.0}), None), // frame 200
         cmd("deleteMarker", json!({}), None),
-        cmd("camera", json!({"pick": "slog3"}), Some(RefSpec::One("V2:1".to_string()))),
         cmd("seek", json!({"seconds": 1.2}), None), // frame 30 (inside V1:1)
         cmd("key", json!({"prop": "zoom", "value": 1.4, "ease": "ease"}), Some(RefSpec::One("V1:1".to_string()))),
         cmd("enable", json!({}), Some(RefSpec::One("V2:1".to_string()))),
@@ -66,11 +65,13 @@ fn run_commands_atomic_batches_cover_nle_and_inspector_ops() {
     assert_eq!(out1.out_frame, Some(90));
     assert!(out1.edj.markers.iter().any(|m| { m.frame == 60 && m.name == "Punch Edited" && m.color == "Cyan" }));
     assert!(!out1.edj.markers.iter().any(|m| m.frame == 200));
-    assert_eq!(out1.edj.sources["roll"].camera.as_ref().map(|c| c.on), Some(true));
-    assert_eq!(out1.edj.sources["roll"].camera.as_ref().and_then(|c| c.curve.as_deref()), Some("slog3"));
     assert_eq!(out1.edj.tracks["V2"].items[0].enabled, Some(false));
     assert_eq!(out1.edj.tracks["V3"].locked, Some(true));
     assert!(out1.edj.tracks["V1"].items[0].keys.as_ref().and_then(|k| k.get(&KeyProp::Zoom)).expect("zoom keys").len() >= 3);
+
+    let cam_err = run_commands(&tl, 0, &[], &[cmd("camera", json!({"pick": "slog3"}), Some(RefSpec::One("V2:1".to_string())))])
+        .expect_err("camera must be rejected");
+    assert!(cam_err.contains("not a command here"), "unexpected error: {cam_err}");
 
     // Batch 2: clearMarks + seek(2.4s = frame 60) + split V1:1 + transition on V2:2
     let batch2 = vec![
@@ -119,7 +120,7 @@ fn run_commands_audio_loudness_and_atomic_error_rollback() {
     ctx.speech_spans = vec![(0.0, 125.0), (125.0, 250.0)];
 
     let audio_cmds =
-        vec![cmd("normalize", json!({"target": -16.0}), Some(RefSpec::One("A1:1".to_string()))), cmd("lowerUnderVoice", json!({"track": 4, "by": 10.0}), None)];
+        vec![cmd("normalize", json!({"target": -16.0}), Some(RefSpec::One("A1:1".to_string()))), cmd("lowerUnderVoice", json!({"track": 4, "amount": 10.0}), None)];
     let out = run_commands_with_context(&tl, 0, None, None, &[], &audio_cmds, &ctx).expect("audio commands ok");
     // -22 LUFS normalized to -16 LUFS => +6 dB
     assert_eq!(out.edj.tracks["A1"].items[0].norm_db, Some(6.0));
@@ -379,4 +380,201 @@ fn new_nle_run_commands_cover_place_swap_trim_slip_move_speed_audio_framing() {
     assert_eq!(out3.edj.tracks["A1"].items[1].rec, 75);
     // V2 overlay untouched
     assert_eq!(out3.edj.tracks["V2"].items[0].rec, 40);
+}
+
+#[test]
+fn audit_regressions_unknown_params_ripple_safety_kind_label_and_local_paths() {
+    let mut tl: EdjTimeline = serde_json::from_str(EDJ_FIXTURE).expect("parse fixture");
+    tl.ensure_keys();
+
+    // 1. Unknown param key is rejected instead of silently ignored
+    let unknown_param = run_commands(&tl, 0, &[], &[cmd("lowerUnderVoice", json!({ "track": 4, "by": 10.0 }), None)])
+        .expect_err("unknown param must fail");
+    assert!(unknown_param.contains("takes no by"), "unexpected error: {unknown_param}");
+
+    // 2. StateViewOptions::validate rejects from_s > to_s
+    let bad_opts = filmcraft_creator_toolset::StateViewOptions { from_s: Some(5.0), to_s: Some(2.0), ..Default::default() };
+    assert!(bad_opts.validate().is_err());
+
+    // 3. KeyProp::from_name accepts "volume" alias and state_view emits "gain_db"
+    assert_eq!(KeyProp::from_name("volume"), Some(KeyProp::GainDb));
+    let keyed = run_commands(&tl, 25, &[], &[cmd("key", json!({ "prop": "volume", "value": -4.0 }), Some(RefSpec::One("A1:1".to_string())))])
+        .expect("volume alias ok");
+    let detail_opts = filmcraft_creator_toolset::StateViewOptions { include_details: true, ..Default::default() };
+    let view = filmcraft_creator_toolset::state_view_with_options(&keyed.edj, 25, None, None, &[], &detail_opts);
+    assert!(view["tracks"]["A1"]["clips"][0]["keyframes"].get("gain_db").is_some());
+
+    // 4. Negative ripple on V1 clamps overlay track V2 and keeps linked V2+A2 in sync
+    let mut tl_col = tl.clone();
+    tl_col.sources.insert(
+        "broll_v".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("broll.mp4".to_string()), fps: Some(25.0), dur: Some(200), w: Some(1920), h: Some(1080), ..Default::default() },
+    );
+    // V2:1 is [40..90]; place linked V2:2 + A2:1 at [125..165] (at old_end=125).
+    // Shrinking V1:1 (0..125) by 60 frames must clamp V2:2 to 90 (delta -35) AND keep A2:1 at 90!
+    let mut v2_2 = filmcraft_creator_toolset::EdjItem::new("broll_v", 125, 40, 0.0);
+    v2_2.link = Some(filmcraft_creator_toolset::EdjLink::Num(99));
+    let mut a2_1 = filmcraft_creator_toolset::EdjItem::new("broll_v", 125, 40, 0.0);
+    a2_1.link = Some(filmcraft_creator_toolset::EdjLink::Num(99));
+    tl_col.tracks.get_mut("V2").unwrap().items.truncate(1);
+    tl_col.tracks.get_mut("V2").unwrap().items.push(v2_2);
+    tl_col.tracks.insert("A2".to_string(), filmcraft_creator_toolset::EdjTrack { items: vec![a2_1], ..Default::default() });
+    tl_col.ensure_keys();
+    let out_col = run_commands(&tl_col, 0, &[], &[cmd("trimClip", json!({ "tail": -2.4 }), Some(RefSpec::One("V1:1".to_string())))])
+        .expect("trimClip shrink ok");
+    let v2 = &out_col.edj.tracks["V2"].items;
+    let a2 = &out_col.edj.tracks["A2"].items;
+    assert_eq!(v2[1].rec, 90, "V2:2 should clamp to end of V2:1 (90): {v2:?}");
+    assert_eq!(a2[0].rec, 90, "linked A2:1 must move by the exact same clamped delta as V2:2: {a2:?}");
+
+    // 5. Audio-only source rejected on V1 swapTake
+    let mut tl_aud = tl.clone();
+    tl_aud.sources.insert(
+        "sfx_only".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("boom.wav".to_string()), fps: Some(25.0), dur: Some(50), ..Default::default() },
+    );
+    let swap_aud = run_commands(&tl_aud, 0, &[], &[cmd("swapTake", json!({ "src": "sfx_only" }), Some(RefSpec::One("V1:1".to_string())))])
+        .expect_err("audio-only swapTake on V1 must fail");
+    assert!(swap_aud.contains("audio-only"), "unexpected error: {swap_aud}");
+
+    // 6. source_kind_label classifies video/audio/image edge cases cleanly
+    let mut tl_kind = tl.clone();
+    tl_kind.sources.insert(
+        "vid_no_dims".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("clip.mp4".to_string()), fps: Some(25.0), dur: Some(50), ..Default::default() },
+    );
+    tl_kind.sources.insert(
+        "wav_no_dims".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("pop.wav".to_string()), fps: Some(25.0), dur: Some(50), ..Default::default() },
+    );
+    tl_kind.sources.insert(
+        "zero_dur_audio".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("live.m4a".to_string()), media_kind: Some("audio".to_string()), dur: Some(0), ..Default::default() },
+    );
+    tl_kind.sources.insert(
+        "zero_w_only".to_string(),
+        filmcraft_creator_toolset::EdjSource { path: Some("track.bin".to_string()), w: Some(0), dur: Some(50), ..Default::default() },
+    );
+    let src_view = filmcraft_creator_toolset::state_view_with_options(
+        &tl_kind,
+        0,
+        None,
+        None,
+        &[],
+        &filmcraft_creator_toolset::StateViewOptions { include_sources: true, ..Default::default() },
+    );
+    assert_eq!(src_view["sources"]["vid_no_dims"]["kind"], json!("video"));
+    assert_eq!(src_view["sources"]["wav_no_dims"]["kind"], json!("audio"));
+    assert_eq!(src_view["sources"]["zero_dur_audio"]["kind"], json!("audio"));
+    assert_eq!(src_view["sources"]["zero_w_only"]["kind"], json!("audio"));
+    assert!(!tl_kind.sources["zero_dur_audio"].is_still());
+
+    // 7. EdjSource::strip_local_disk_paths preserves local:true + localPath on un-ingested local clips,
+    //    strips host-injected file_path/proxy_path, and strips localPath when local != Some(true).
+    let mut local_src: filmcraft_creator_toolset::EdjSource = serde_json::from_value(json!({
+        "path": "a.mp4",
+        "local": true,
+        "localPath": "/tmp/a.mp4",
+        "file_path": "/tmp/a.mp4",
+        "proxy_path": "/tmp/p.mp4"
+    }))
+    .expect("parse local source");
+    local_src.strip_local_disk_paths();
+    assert_eq!(local_src.local, Some(true));
+    assert_eq!(local_src.local_path.as_deref(), Some("/tmp/a.mp4"));
+    assert!(!local_src.extra.contains_key("file_path"));
+    assert!(!local_src.extra.contains_key("proxy_path"));
+
+    let mut ingested_src: filmcraft_creator_toolset::EdjSource = serde_json::from_value(json!({
+        "path": "b.mp4",
+        "localPath": "/tmp/b.mp4",
+        "file_path": "/tmp/b.mp4"
+    }))
+    .expect("parse ingested source");
+    ingested_src.strip_local_disk_paths();
+    assert!(ingested_src.local_path.is_none());
+    assert!(!ingested_src.extra.contains_key("file_path"));
+
+    // 8. moveClip moves linked overlay partner (V2 + A2) in sync, rejects same-track collision and V1-linked overlays
+    let mut tl_link = tl.clone();
+    tl_link.tracks.get_mut("V2").unwrap().items[0].link = Some(filmcraft_creator_toolset::EdjLink::Num(42));
+    let mut a2_item = tl_link.tracks["V2"].items[0].clone();
+    a2_item.handle = None;
+    tl_link.tracks.insert(
+        "A2".to_string(),
+        filmcraft_creator_toolset::EdjTrack { items: vec![a2_item], ..Default::default() },
+    );
+    tl_link.ensure_keys();
+    let moved = run_commands(&tl_link, 0, &[], &[cmd("moveClip", json!({ "at": 3.0, "track": "V4" }), Some(RefSpec::One("V2:1".to_string())))])
+        .expect("linked overlay moveClip ok");
+    assert_eq!(moved.edj.tracks["V4"].items[0].rec, 75);
+    assert_eq!(moved.edj.tracks["A2"].items[0].rec, 75);
+
+    // Reject moving onto linked partner's track (V2 -> V3 where V3 holds linked partner)
+    let mut tl_same = tl.clone();
+    tl_same.tracks.get_mut("V2").unwrap().items[0].link = Some(filmcraft_creator_toolset::EdjLink::Num(77));
+    let mut v3_partner = tl_same.tracks["V2"].items[0].clone();
+    v3_partner.handle = None;
+    tl_same.tracks.insert("V3".to_string(), filmcraft_creator_toolset::EdjTrack { items: vec![v3_partner], ..Default::default() });
+    tl_same.ensure_keys();
+    let same_err = run_commands(&tl_same, 0, &[], &[cmd("moveClip", json!({ "track": "V3" }), Some(RefSpec::One("V2:1".to_string())))])
+        .expect_err("moving onto linked partner track must fail");
+    assert!(same_err.contains("linked partner"), "unexpected error: {same_err}");
+
+    // Reject moving overlay clip linked to main track V1
+    let mut tl_main_link = tl.clone();
+    let v1_link = tl_main_link.tracks["V1"].items[0].link.clone().unwrap_or(filmcraft_creator_toolset::EdjLink::Num(1));
+    tl_main_link.tracks.get_mut("V1").unwrap().items[0].link = Some(v1_link.clone());
+    tl_main_link.tracks.get_mut("V2").unwrap().items[0].link = Some(v1_link);
+    tl_main_link.ensure_keys();
+    let main_err = run_commands(&tl_main_link, 0, &[], &[cmd("moveClip", json!({ "at": 3.0 }), Some(RefSpec::One("V2:1".to_string())))])
+        .expect_err("moving overlay linked to V1 must fail");
+    assert!(main_err.contains("main track"), "unexpected error: {main_err}");
+
+    // 9. setSpeed rejects freeze-frame clips, handles speed:0.0 safely, and uses rounded speed for dur check
+    let mut tl_freeze = tl.clone();
+    tl_freeze.tracks.get_mut("V2").unwrap().items[0].freeze = Some(true);
+    let freeze_err = run_commands(&tl_freeze, 0, &[], &[cmd("setSpeed", json!({ "speed": 2.0 }), Some(RefSpec::One("V2:1".to_string())))])
+        .expect_err("freeze-frame setSpeed must fail");
+    assert!(freeze_err.contains("freeze"), "unexpected error: {freeze_err}");
+
+    let mut tl_zero = tl.clone();
+    tl_zero.tracks.get_mut("V2").unwrap().items[0].speed = Some(0.0);
+    let zero_ok = run_commands(&tl_zero, 0, &[], &[cmd("setSpeed", json!({ "speed": 1.3336 }), Some(RefSpec::One("V2:1".to_string())))])
+        .expect("corrupt speed:0.0 falls back to 1.0");
+    assert_eq!(zero_ok.edj.tracks["V2"].items[0].speed, Some(1.334));
+
+    // 10. Muted A1 emits empty speech_clips instead of falling back to V1
+    let mut tl_muted_a1 = tl.clone();
+    tl_muted_a1.tracks.get_mut("A1").unwrap().mute = Some(true);
+    let muted_view = filmcraft_creator_toolset::state_view_with_options(
+        &tl_muted_a1,
+        0,
+        None,
+        None,
+        &[],
+        &filmcraft_creator_toolset::StateViewOptions { include_speech_clips: true, ..Default::default() },
+    );
+    assert_eq!(muted_view["speech_clips"], json!([]));
+
+    // 11. normalize rejects locked tracks and out-of-range LUFS targets
+    let mut tl_lock = tl.clone();
+    tl_lock.tracks.get_mut("A1").unwrap().locked = Some(true);
+    let lock_err = run_commands(&tl_lock, 0, &[], &[cmd("normalize", json!({ "target": -16.0 }), Some(RefSpec::One("A1:1".to_string())))])
+        .expect_err("normalize on locked track must fail");
+    assert!(lock_err.contains("locked"), "unexpected error: {lock_err}");
+
+    let range_err = run_commands(&tl, 0, &[], &[cmd("normalize", json!({ "target": 12.0 }), Some(RefSpec::One("A1:1".to_string())))])
+        .expect_err("normalize out-of-range target must fail");
+    assert!(range_err.contains("-60"), "unexpected error: {range_err}");
+
+    // 12. trimClip / moveClip / setSpeed reject multi-clip selections
+    let multi_err = run_commands(
+        &tl,
+        0,
+        &[],
+        &[cmd("trimClip", json!({ "tail": -0.2 }), Some(RefSpec::Many(vec!["V1:1".to_string(), "V1:2".to_string()])))],
+    )
+    .expect_err("trimClip with 2 refs must fail");
+    assert!(multi_err.contains("one clip"), "unexpected error: {multi_err}");
 }

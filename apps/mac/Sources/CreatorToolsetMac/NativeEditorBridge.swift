@@ -485,10 +485,13 @@ final class NativeEditorBridge {
     /// Strips any local disk path bindings from a source dictionary so they never leak into persisted timelines.
     nonisolated static func stripLocalMediaKeys(from source: [String: Any]) -> [String: Any] {
         var clean = source
-        clean.removeValue(forKey: "file_path")
-        clean.removeValue(forKey: "proxy_path")
-        clean.removeValue(forKey: "filePath")
-        clean.removeValue(forKey: "proxyPath")
+        for key in [
+            "file_path", "proxy_path", "filePath", "proxyPath",
+            "local", "localPath", "localProxyPath", "local_path", "local_proxy_path",
+            "thumb_path", "thumbPath",
+        ] {
+            clean.removeValue(forKey: key)
+        }
         return clean
     }
 
@@ -857,6 +860,7 @@ final class NativeEditorBridge {
         guard isRunning, let port = controlPort, let token = controlToken else {
             return ["ok": false, "error": "Native editor is not running."]
         }
+        let gen = sessionGeneration
         do {
             let result = try await NativeEditorRPC.call(
                 port: port,
@@ -865,6 +869,9 @@ final class NativeEditorBridge {
                 params: options ?? [:],
                 timeout: 8
             )
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
             return ["ok": true, "result": result]
         } catch {
             return ["ok": false, "error": error.localizedDescription]
@@ -875,6 +882,7 @@ final class NativeEditorBridge {
         guard isRunning, let port = controlPort, let token = controlToken else {
             return ["ok": false, "error": "Native editor is not running."]
         }
+        let gen = sessionGeneration
         do {
             let result = try await NativeEditorRPC.call(
                 port: port,
@@ -883,6 +891,9 @@ final class NativeEditorBridge {
                 params: params,
                 timeout: 20
             )
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
             return ["ok": true, "result": result]
         } catch {
             return ["ok": false, "error": error.localizedDescription]
@@ -894,10 +905,12 @@ final class NativeEditorBridge {
         resolvedSources: [String: [String: Any]]? = nil,
         audioContext: [String: Any]? = nil
     ) async -> [String: Any] {
-        guard isRunning, let port = controlPort, let token = controlToken else {
+        guard isRunning, controlPort != nil, controlToken != nil else {
             return ["ok": false, "error": "Native editor is not running."]
         }
         let gen = sessionGeneration
+        // Single shared deadline (23s) across media resolution + RPC so we stay under the server's 25s wait and never fire ghost mutations.
+        let deadline = Date().addingTimeInterval(23)
         var params: [String: Any] = ["commands": commands]
         if let audioContext {
             params["audioContext"] = audioContext
@@ -912,7 +925,10 @@ final class NativeEditorBridge {
                 cleanSources[key] = clean
             }
             var resolvedMedia: [String: NativeEditorMedia.ResolvedMedia] = [:]
-            if !cleanSources.isEmpty, let site = await siteForSession() {
+            if !cleanSources.isEmpty {
+                guard let site = await siteForSession() else {
+                    return ["ok": false, "error": "No matching server connection available to resolve clips."]
+                }
                 guard sessionGeneration == gen else {
                     return ["ok": false, "error": "Editor session changed."]
                 }
@@ -926,6 +942,9 @@ final class NativeEditorBridge {
                 )
                 guard sessionGeneration == gen else {
                     return ["ok": false, "error": "Editor session changed."]
+                }
+                if deadline.timeIntervalSinceNow < 1.0 {
+                    return ["ok": false, "error": "Timed out while downloading media for clip placement."]
                 }
             }
             var sourceBindings: [String: [String: Any]] = [:]
@@ -944,14 +963,21 @@ final class NativeEditorBridge {
         guard isRunning, sessionGeneration == gen, let currentPort = controlPort, let currentToken = controlToken else {
             return ["ok": false, "error": "Editor session changed."]
         }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining >= 0.5 else {
+            return ["ok": false, "error": "Native editor request timed out before running commands."]
+        }
         do {
             let result = try await NativeEditorRPC.call(
                 port: currentPort,
                 token: currentToken,
                 method: "ct.nle.run",
                 params: params,
-                timeout: 25
+                timeout: remaining
             )
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
             return ["ok": true, "result": result]
         } catch {
             return ["ok": false, "error": error.localizedDescription]
@@ -1003,13 +1029,16 @@ final class NativeEditorBridge {
             }
             let editObj = (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any]
 
-            if let marked = (try? await NativeEditorRPC.call(
+            let marked = (try? await NativeEditorRPC.call(
                 port: port,
                 token: token,
                 method: "ct.session.mark_saved",
                 params: ["filed": NSNull()]
-            )) as? [String: Any],
-               let lc = marked["localCount"] as? Int {
+            )) as? [String: Any]
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
+            if let lc = marked?["localCount"] as? Int {
                 self.localCount = lc
             }
             isDirty = false

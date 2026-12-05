@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
+import { Check, CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
 import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { LanguageSelect } from "@/components/LanguageSelect";
-import { aboutTime, gbOf } from "@/components/LibraryProcessing";
+import { aboutTime, gbOf, MovingBar } from "@/components/LibraryProcessing";
 import { Picture } from "@/components/Picture";
 import { ExportGapsNote, gapsLine } from "@/components/ExportGapsNote";
 import { APPROVAL, type Approval, type ReviewView } from "@/lib/review";
@@ -261,7 +261,8 @@ function EditVersions({ id, beside, editor }: { id: string; beside: boolean; edi
   return (
     <section aria-label={e.name} className="grid min-w-0 gap-3">
       {error && <p className="text-sm text-red-400">{error}</p>}
-      <EditNotices e={e} loose={loose} editable={editable} act={act} />
+      {/* with tabs, what runs on the whole edit shows in the panel above them (RunningNow) */}
+      <EditNotices e={e} loose={tabsOf(e).length ? [] : loose} editable={editable} act={act} />
       {versions.length === 0 ? (
         !loose.length && <div className="rounded-xl border border-dashed border-zinc-500/30 p-8 text-center text-sm text-zinc-500">No versions</div>
       ) : (
@@ -668,6 +669,7 @@ function EditTabs({ id, edits, projectName, showCost = false, pick }: { id: stri
           {showCost && !!e.costUsd && <span className="ml-auto shrink-0 px-2 text-xs text-zinc-500">AI so far: ${e.costUsd.toFixed(2)} at the API's prices</span>}
         </div>
       )}
+      <RunningNow e={e} onEdit={edit.set} />
       {tab ? (
         <>
           <nav className="flex gap-1 overflow-x-auto border-b border-zinc-500/15 px-2 [scrollbar-width:none]">
@@ -922,7 +924,58 @@ function BriefTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   );
 }
 
-/** Every step, newest last, with its state; Retry a failed one, Stop what runs, Run again from the start. */
+/** What runs on the edit now, above its tabs: the step working, how far the run is through its steps, and Stop. */
+function RunningNow({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
+  const editable = canChange(useMe(), "editor");
+  const [error, setError] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const now = e.jobs.find((j) => j.state === "running") ?? e.jobs.find(busyJob);
+  if (!now) return null;
+  // this run's steps: from the last one that is not done before the first busy one (earlier runs stay in Activity)
+  const first = e.jobs.indexOf(e.jobs.find(busyJob)!);
+  let from = first;
+  while (from > 0 && e.jobs[from - 1].state === "done") from--;
+  const steps = e.jobs.slice(from);
+  const done = steps.filter((j) => j.state === "done").length;
+  const stop = () => {
+    setStopping(true);
+    stopEdit(e.id).then((x) => { onEdit(x); setError(null); }, (x) => setError(message(x))).finally(() => setStopping(false));
+  };
+  return (
+    <div className="grid gap-2.5 border-b border-zinc-500/15 bg-violet-500/[0.06] px-4 py-3" aria-live="polite">
+      <div className="flex min-w-0 items-center gap-2">
+        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-500" />
+        <span className="min-w-0 truncate text-sm">
+          <span className="font-medium">{STEP_NAME[now.kind] ?? now.kind}</span>
+          {now.variant && <span className="text-zinc-500"> · {versionTitle(e, now.variant)}</span>}
+          {now.state === "queued" && <span className="text-zinc-500"> · queued</span>}
+        </span>
+        <span className="shrink-0 text-xs text-zinc-500">{done} of {steps.length}</span>
+        {editable && (
+          <Button size="sm" variant="outline" className="ml-auto h-7" disabled={stopping} onClick={stop}>
+            <Square className="h-3 w-3" /> Stop
+          </Button>
+        )}
+      </div>
+      <MovingBar value={done / steps.length} />
+      {stepLine(now) && <p className="truncate text-xs text-zinc-500">{stepLine(now)}</p>}
+      <ol className="flex flex-wrap gap-1.5">
+        {steps.map((j) => (
+          <li key={j.id} className={cn("flex items-center gap-1 rounded-full px-2 py-0.5 text-xs",
+            j.state === "done" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+              : j.state === "running" ? "bg-violet-500/15 text-foreground"
+                : j.state === "queued" ? "bg-zinc-500/10 text-zinc-500" : "bg-red-500/10 text-red-500")}>
+            {j.state === "done" ? <Check className="h-3 w-3" /> : j.state === "running" ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+            {STEP_NAME[j.kind] ?? j.kind}
+          </li>
+        ))}
+      </ol>
+      {error && <p className="text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+/** Every step, newest last, with its state; Retry a failed one, Run again from the start. */
 function ActivityTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   const editable = canChange(useMe(), "editor");
   const [error, setError] = useState<string | null>(null);
@@ -931,15 +984,12 @@ function ActivityTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   return (
     <div className="grid gap-3">
       {error && <p className="text-sm text-red-400">{error}</p>}
-      {editable && (busy || !e.handMade) && (
+      {/* while it runs, Stop is in the panel above the tabs */}
+      {editable && !busy && !e.handMade && (
         <div className="flex gap-2">
-          {busy ? (
-            <Button size="sm" variant="outline" onClick={() => void act(stopEdit(e.id))}><Square className="h-3.5 w-3.5" /> Stop</Button>
-          ) : (
-            <Button size="sm" variant="outline" disabled={!e.sources.length} onClick={() => void confirmHeavy("editor").then((go) => { if (go) void act(runEdit(e.id)); })}>
-              <RotateCcw className="h-3.5 w-3.5" /> Run again
-            </Button>
-          )}
+          <Button size="sm" variant="outline" disabled={!e.sources.length} onClick={() => void confirmHeavy("editor").then((go) => { if (go) void act(runEdit(e.id)); })}>
+            <RotateCcw className="h-3.5 w-3.5" /> Run again
+          </Button>
         </div>
       )}
       {e.jobs.length === 0 ? (

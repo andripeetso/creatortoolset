@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { handCheck } from "./check";
 import { COMMANDS, activeVideoClipRefsAt, clipOfRef, commandLines, nleCommandSummary, runAll, stateView, type NleState } from "./commands";
 import { commandOf, KEYS, RESOLVE_KEYS, type KeyAction } from "./keys";
 import { blade, clipsFrom, closeGap, copyOf, endOf, find, lengthOf, move, NO_MARKS, paste, remove, rippleToPlayhead, setItems, setMark, setTrack, toSaved, withKeys, type NleTimeline } from "./model";
@@ -415,5 +416,90 @@ describe("Step 1 NLE parity: stateView window/include, surgical commands, resolv
     ).tl;
     expect(out.tracks.A2.items[0].keys?.gain_db?.length).toBeGreaterThan(0);
     expect(out.tracks.A1.items[0].norm_db).toBe(6);
+  });
+
+  it("handles negative ripple safely on overlays, closeGap at playhead, string lock track, volume alias, muted A1 speech, linked overlay move, and measuredBlocks", () => {
+    // 1. Negative ripple clamps overlay V2 and keeps linked V2+A2 in sync
+    const tlRipple = reel();
+    tlRipple.tracks.V2.items = [
+      { src: "b", rec: 10, len: 50, in: 0, _k: "v2a" },
+      { src: "b", rec: 90, len: 40, in: 0, link: 77, _k: "v2b" },
+    ];
+    tlRipple.tracks.A2.items = [{ src: "b", rec: 90, len: 40, in: 0, link: 77, _k: "a2b" }];
+    // Shrink V1:1 by 40 frames (1.6s) -> V2:2 clamps from 90 to 60 (delta -30) and linked A2:1 must also move to 60
+    const afterTrim = runAll(stateOf(tlRipple), [{ id: "trimClip", ref: "V1:1", params: { tail: -1.6 } }]).tl;
+    expect(afterTrim.tracks.V2.items[0]).toMatchObject({ rec: 10, len: 50 });
+    expect(afterTrim.tracks.V2.items[1].rec).toBe(60);
+    expect(afterTrim.tracks.A2.items[0].rec).toBe(60);
+
+    // 2. closeGap resolves gap at playhead when s.gap is unset AND honors explicit track override over UI-selected gap
+    const tlGap = reel();
+    tlGap.tracks.V1.items[1].rec = 100;
+    tlGap.tracks.A1.items[1].rec = 100;
+    const closed = runAll(stateOf(tlGap, { playhead: 85 }), [{ id: "closeGap" }]).tl;
+    expect(closed.tracks.V1.items[1].rec).toBe(75);
+    expect(closed.tracks.A1.items[1].rec).toBe(75);
+
+    const closedOverride = runAll(
+      stateOf(tlGap, { playhead: 85, gap: { track: "V2", from: 0, to: 90 } }),
+      [{ id: "closeGap", params: { track: "V1" } }],
+    ).tl;
+    expect(closedOverride.tracks.V1.items[1].rec).toBe(75);
+
+    // 3. lock accepts string track IDs ("A1", "V3") and numbers (2 -> V2)
+    const locked = runAll(stateOf(reel()), [{ id: "lock", params: { track: "A1" } }, { id: "lock", params: { track: 2 } }]).tl;
+    expect(locked.tracks.A1.locked).toBe(true);
+    expect(locked.tracks.V2.locked).toBe(true);
+    expect(locked.tracks.A2.locked).toBeUndefined();
+
+    // 4. key accepts "volume" alias writing to gain_db, and stateView emits "gain_db"
+    const keyed = runAll(stateOf(reel(), { playhead: 10 }), [{ id: "key", ref: "A1:1", params: { prop: "volume", value: -4 } }]).tl;
+    expect(keyed.tracks.A1.items[0].keys?.gain_db?.length).toBeGreaterThan(0);
+    const view = stateView(stateOf(keyed), { include: ["details"] });
+    const a1Clip = (view.tracks.A1.clips as Array<Record<string, unknown>>)[0];
+    expect(Object.keys((a1Clip.keyframes as Record<string, unknown>) ?? {})).toContain("gain_db");
+
+    // 5. muted A1 emits empty speech_clips instead of falling back to V1
+    const tlMuted = reel();
+    tlMuted.tracks.A1.mute = true;
+    const mutedView = stateView(stateOf(tlMuted), { include: ["words"] });
+    expect(mutedView.speech_clips).toEqual([]);
+
+    // 6. moveClip moves linked overlay partner (V2 + A2) in sync, and rejects same-track collision or V1-linked overlay
+    const tlLinked = reel();
+    tlLinked.tracks.V2.items[0].link = 9;
+    tlLinked.tracks.A2.items = [{ src: "b", rec: 90, len: 40, in: 0, link: 9, _k: "a2link" }];
+    const moved = runAll(stateOf(tlLinked), [{ id: "moveClip", ref: "V2:1", params: { at: 2.0, track: "V3" } }]).tl;
+    expect(moved.tracks.V3.items[0].rec).toBe(50);
+    expect(moved.tracks.A2.items[0].rec).toBe(50);
+
+    const tlSamePartner = reel();
+    tlSamePartner.tracks.V2.items[0].link = 12;
+    tlSamePartner.tracks.V3 = { name: "V3", items: [{ src: "b", rec: 90, len: 40, in: 0, link: 12, _k: "v3p" }] };
+    expect(() => runAll(stateOf(tlSamePartner), [{ id: "moveClip", ref: "V2:1", params: { track: "V3" } }])).toThrow("linked partner");
+
+    const tlMainLink = reel();
+    tlMainLink.tracks.V2.items[0].link = 1; // linked to V1:1
+    expect(() => runAll(stateOf(tlMainLink), [{ id: "moveClip", ref: "V2:1", params: { at: 2.0 } }])).toThrow("main track");
+
+    // 7. setSpeed rounds speed before dur check so output always passes handCheck
+    const tlEdge = withKeys({
+      timeline: { fps: 25, width: 1080, height: 1920, name: "Edge" },
+      sources: { s: { path: "/m/s.mp4", fps: 25, dur: 100 } },
+      tracks: { V1: { items: [{ src: "s", rec: 0, len: 100, in: 0 }] } },
+    });
+    const spedEdge = runAll(stateOf(tlEdge), [{ id: "setSpeed", ref: "V1:1", params: { speed: 1.3336 } }]).tl;
+    expect(spedEdge.tracks.V1.items[0].speed).toBe(1.334);
+    expect(handCheck(spedEdge, { tracks: { V1: ["speed"] } })).toEqual([]);
+
+    // 8. normalize decodes base64 measuredBlocks from host audioContext
+    const blocks = new Float32Array(100).fill(0.01); // 10s @ 100ms blocks; -0.691 + 10*log10(0.01) = -20.691 LUFS
+    const b64 = Buffer.from(blocks.buffer, blocks.byteOffset, blocks.byteLength).toString("base64");
+    const normed = runAll(
+      stateOf(reel()),
+      [{ id: "normalize", ref: "A1:1", params: { target: -14 } }],
+      { audioContext: { measuredBlocks: { cam: b64 } } },
+    ).tl;
+    expect(normed.tracks.A1.items[0].norm_db).toBeCloseTo(6.7, 0);
   });
 });

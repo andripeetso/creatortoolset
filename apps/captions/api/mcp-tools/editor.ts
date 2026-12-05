@@ -123,25 +123,36 @@ export const editorTools: ToolModule = {
     {
       name: "editor_update",
       description:
-        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (full list of post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear), add_steps (add/update specific steps without clearing others: [{id, values?}] or ["id"]), remove_steps (remove specific step ids without clearing others; editor_get/editor_view list available steps and options; changing steps re-runs post-processing on existing drafts unless render is false), render (set false to stage steps/animation_style without starting a render yet, then call editor_render once all changes are staged), and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
+        "Update an Editor edit's settings, post-processing steps, intro, animation style, or footage. Use add_sources for extra clips on the same video rather than making a new edit. Changing steps or animation_style re-runs on existing drafts unless render is false.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
-          name: str,
-          brief: str,
-          script: str,
-          versions: { type: "integer" },
-          target_s: { type: "integer" },
-          broll_folder: str,
-          animation_style: str,
-          intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] },
-          flags: { type: "object", additionalProperties: { type: "boolean" } },
-          steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
-          add_steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
-          remove_steps: { type: "array", items: str },
-          render: { type: "boolean" },
-          add_sources: { type: "array", items: str },
+          name: { ...str, description: "Edit name." },
+          brief: { ...str, description: "Editorial brief." },
+          script: { ...str, description: "Script text." },
+          versions: { type: "integer", description: "Version count (1-5)." },
+          target_s: { type: "integer", description: "Target length in seconds (0 = natural length)." },
+          broll_folder: { ...str, description: 'Media Library folder id, or "none".' },
+          animation_style: { ...str, description: 'Animation style id or name, or "none".' },
+          intro: {
+            description: 'Opening clip {source, seconds?, reaction?, corner?}, or "none".',
+            anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }],
+          },
+          flags: { type: "object", additionalProperties: { type: "boolean" }, description: "Edit flags {id: true|false}." },
+          steps: {
+            description: 'Replace full post-processing step list (e.g. face refinement): [{id, values?}] or ["id"], [] to clear.',
+            type: "array",
+            items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] },
+          },
+          add_steps: {
+            description: "Add or update specific post-processing steps without clearing others.",
+            type: "array",
+            items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] },
+          },
+          remove_steps: { type: "array", items: str, description: "Remove specific post-processing step ids without clearing others." },
+          render: { type: "boolean", description: "Set false to stage steps/animation_style without rendering yet; call editor_render when ready." },
+          add_sources: { type: "array", items: str, description: "Additional Media Library version_ids (up to 50 total)." },
         },
         required: ["edit"],
       },
@@ -236,7 +247,7 @@ export const editorTools: ToolModule = {
             ? (Object.fromEntries(Object.entries(s.values as Record<string, unknown>).filter(([, v]) => typeof v === "string")) as Record<string, string>)
             : {},
       }));
-      const currentIds = new Set(currentSteps.map((s) => s.id));
+      const currentByLower = new Map(currentSteps.map((s) => [s.id.toLowerCase(), s.id]));
       const unknownStepError = (unknown: string[]) =>
         new ToolError(
           stepDefs.length
@@ -252,8 +263,9 @@ export const editorTools: ToolModule = {
           const rawId = typeof item === "string" ? item.trim() : item && typeof item === "object" && !Array.isArray(item) && typeof (item as Args).id === "string" ? String((item as Args).id).trim() : "";
           if (!rawId) throw new ToolError("Each step must be a step id string or {id, values?}.");
           const def = findStep(rawId);
-          const id = def ? String(def.id) : rawId;
-          if (!def && !currentIds.has(id)) {
+          const curId = currentByLower.get(rawId.toLowerCase());
+          const id = def ? String(def.id) : (curId ?? rawId);
+          if (!def && !curId) {
             unknown.push(rawId);
             continue;
           }

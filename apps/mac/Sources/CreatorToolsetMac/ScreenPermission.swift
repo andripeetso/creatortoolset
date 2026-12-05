@@ -69,16 +69,19 @@ enum ScreenPermission {
     static func watchActivation() {
         guard activation == nil else { return }
         activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                let defaults = UserDefaults.standard
-                let awaiting = defaults.bool(forKey: awaitingKey)
-                defaults.set(false, forKey: awaitingKey)   // one offer per visit to Settings
-                guard offerReopenAfterSettings(awaiting: awaiting, granted: granted) else { return }
-                let a = alert("Quit and reopen to finish",
-                              "Screen recording is still off for Creator Toolset. If you turned it on, macOS needs the app restarted to use it.")
-                a.addButton(withTitle: "Quit & Reopen")
-                a.addButton(withTitle: "Cancel")
-                if a.runModal() == .alertFirstButtonReturn { relaunch() }
+            // RunLoop.main, not a main-queue block: runModal/terminate run nested run loops that block DispatchQueue.main
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    let defaults = UserDefaults.standard
+                    let awaiting = defaults.bool(forKey: awaitingKey)
+                    defaults.set(false, forKey: awaitingKey)   // one offer per visit to Settings
+                    guard offerReopenAfterSettings(awaiting: awaiting, granted: granted) else { return }
+                    let a = alert("Quit and reopen to finish",
+                                  "Screen recording is still off for Creator Toolset. If you turned it on, macOS needs the app restarted to use it.")
+                    a.addButton(withTitle: "Quit & Reopen")
+                    a.addButton(withTitle: "Cancel")
+                    if a.runModal() == .alertFirstButtonReturn { relaunch() }
+                }
             }
         }
     }
@@ -90,7 +93,8 @@ enum ScreenPermission {
         process.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$2\"",
                              "sh", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path]
         try? process.run()
-        NSApp.terminate(nil)
+        // RunLoop.main, not DispatchQueue.main: NSApp.terminate(.terminateLater) runs a nested modal run loop.
+        RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { NSApp.terminate(nil) } }
     }
 
     private static func alert(_ title: String, _ text: String) -> NSAlert {

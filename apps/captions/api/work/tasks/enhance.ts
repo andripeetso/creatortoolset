@@ -154,7 +154,7 @@ taskKind<BlendInput, null>("enhance-blend", {
  */
 export const STEMS_TASK = "editor-stems";
 /** One clip of a part, in seconds: at `at` on the cut, `dur` long, from `from` in input file `file`. */
-export type StemClip = { file: string; at: number; from: number; dur: number; gainDb?: number; fadeIn?: number; fadeOut?: number };
+export type StemClip = { file: string; at: number; from: number; dur: number; speed?: number; gainDb?: number; fadeIn?: number; fadeOut?: number };
 export interface StemsInput {
   edit: string;
   variant: string;
@@ -177,14 +177,22 @@ taskKind<StemsInput, null>(STEMS_TASK, {
   async run(input, ctx) {
     const at: Record<string, string> = {};
     for (const name of new Set(input.parts.flatMap((p) => p.clips.map((c) => c.file)))) at[name] = await ctx.file(name);
+    const { atempo } = await import("../../editor/plan-render");
     return withSignal(ctx.signal, async () => {
       for (const p of input.parts) {
         ctx.beat("Making the voice parts");
-        const chains = p.clips.map((c, k) =>
-          `[${k + 1}:a]asetpts=PTS-STARTPTS,${c.gainDb ? `volume=${c.gainDb}dB,` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`);
+        const chains = p.clips.map((c, k) => {
+          const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
+          const tempo = spd !== 1 ? atempo(spd) : [];
+          const speedFilter = tempo.length ? `${tempo.join(",")},atrim=0:${c.dur.toFixed(6)},` : "";
+          return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${c.gainDb ? `volume=${c.gainDb}dB,` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
+        });
         await ffmpegTo(path.join(ctx.dir, p.name), [
           "-f", "lavfi", "-t", input.secs.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
-          ...p.clips.flatMap((c) => ["-ss", c.from.toFixed(6), "-t", c.dur.toFixed(6), "-i", at[c.file]!]),
+          ...p.clips.flatMap((c) => {
+            const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
+            return ["-ss", c.from.toFixed(6), "-t", (c.dur * spd).toFixed(6), "-i", at[c.file]!];
+          }),
           ...(p.clips.length
             ? ["-filter_complex", `${chains.join(";")}${chains.length ? ";" : ""}[0:a]${p.clips.map((_, k) => `[c${k}]`).join("")}amix=inputs=${p.clips.length + 1}:duration=first:normalize=0[a]`, "-map", "[a]"]
             : ["-map", "0:a"]),

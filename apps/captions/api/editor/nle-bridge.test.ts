@@ -262,5 +262,52 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     const badRes = await bad;
     expect(badRes.error).toBe(true);
     expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
+
+    // nle_state point query (from_s === to_s) includes the word spanning that exact timestamp
+    const pt = call(editor, "nle_state", { from_s: 0.3, to_s: 0.3, include: ["words"] });
+    const [ptAsk] = await pending();
+    await reply({
+      id: ptAsk.id,
+      result: {
+        fps: 30,
+        length: 5,
+        playhead: 0.3,
+        tracks: {},
+        counts: { clips: 1, markers: 0 },
+        speech_clips: [{ ref: "A1:1", rec: 0, len: 1.0, in: 1.0, speed: 2.0, src_key: "ver_nle_1" }],
+      },
+    });
+    const ptRes = JSON.parse((await pt).text);
+    expect(ptRes.result.words).toEqual([["Tiny", 0.25, 0.45]]);
+
+    // nle_look strips data:image/jpeg;base64, prefix and warns on empty jpeg frames
+    const lookPrefix = call(editor, "nle_look", { times: [0.5, 1.0] });
+    const [lpAsk] = await pending();
+    await reply({
+      id: lpAsk.id,
+      result: {
+        fps: 30,
+        playhead: 0,
+        images: [
+          { t: 0.5, frame: 15, width: 320, height: 568, clips: ["V1:1"], jpeg: "data:image/jpeg;base64,STRIPPEDOK" },
+          { t: 1.0, frame: 30, width: 320, height: 568, clips: ["V1:1"], jpeg: "" },
+        ],
+      },
+    });
+    const lpOut = await lookPrefix;
+    expect(lpOut.error).toBe(false);
+    expect(lpOut.content.some((c) => c.type === "image" && c.data === "STRIPPEDOK")).toBe(true);
+    expect(JSON.parse(lpOut.text).warning).toContain("could not be captured");
+
+    // nle_run rejects invalid commands BEFORE running placeSfx side effects
+    const badCombo = await call(editor, "nle_run", {
+      commands: [
+        { id: "placeSfx", params: { prompt: "whoosh", at: 1.0 } },
+        { id: "camera", ref: "V1:1", params: { exposure: 0.3 } },
+      ],
+    });
+    expect(badCombo.error).toBe(true);
+    expect(badCombo.text).toContain("Color grading");
+    expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
   });
 });

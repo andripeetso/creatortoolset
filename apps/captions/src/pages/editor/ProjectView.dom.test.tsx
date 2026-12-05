@@ -81,6 +81,15 @@ describe("the edit's page", () => {
     expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Script", "Media", "Brief", "Activity"]);
   });
 
+  it("while a run works, a panel above the tabs names the step, counts this run's steps and has the one Stop", async () => {
+    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed") => ({ id, kind, variant: "", state, attempts: 1, error: null });
+    const { host, named } = await open(edit({ plans: [{ name: "v1", title: "Short", lines: [] }] as never,
+      jobs: [j(1, "analyze", "failed"), j(2, "analyze", "done"), j(3, "script", "done"), j(4, "cards", "running"), j(5, "sound", "queued")] }), 1);
+    expect(host.textContent).toContain("2 of 4");
+    expect([...host.querySelectorAll("ol li")].map((li) => li.textContent).slice(-4)).toEqual(["Analyze", "Script", "Cards", "Sound"]);
+    expect(named("Stop")).toHaveLength(1);
+  });
+
   it("a timeline cut by hand with nothing on it: no tabs, nothing to send to Review, and the picture's place opens the timeline", async () => {
     const { host, named } = await open(edit({ handMade: true }), 0);
     expect((named("Send to Review")[0] as HTMLButtonElement).disabled).toBe(true);

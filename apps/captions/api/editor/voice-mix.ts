@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource, type EditVoice, type Item, type Timeline } from "../../contracts/editor";
+import { isLocalSource, trackIdsOf, type EditVoice, type Item, type Timeline } from "../../contracts/editor";
 import { sessionOf } from "../auth";
 import { enhanceFile, enhanceResult, usableEngines } from "../enhance";
 import { NeedsKey } from "../library/transcribe";
@@ -58,8 +58,10 @@ export const shareOf = (voice: EditVoice | undefined, src: string): number => (p
 export const stemFiles = (s: StemSet) => ["rest.m4a", ...s.groups.flatMap((g) => ["original", ...s.fx].map((f) => `${g.key}.${f}.m4a`))];
 
 /** What makes a version's stems: its sound tracks and the edit's voice. A cut filed with another key gets none (preview.ts). */
-export const stemsKey = (tl: Timeline, voice: EditVoice | undefined) =>
-  createHash("sha1").update(JSON.stringify([tl.fps, tl.tracks.A1, tl.tracks.A2, tl.tracks.A3, voice ?? null])).digest("hex");
+export const stemsKey = (tl: Timeline, voice: EditVoice | undefined) => {
+  const audioTracks = trackIdsOf(tl.tracks, "A");
+  return createHash("sha1").update(JSON.stringify([tl.fps, ...audioTracks.map((t) => tl.tracks[t]), voice ?? null])).digest("hex");
+};
 
 export const stemsDir = (editId: string, variant: string) => path.join(editDir(editId), "stems", variant || "_");
 
@@ -150,6 +152,7 @@ const clipOf = (tl: Timeline, i: Item, file: string): StemClip => ({
   at: i.rec / tl.fps,
   from: i.in / tl.sources[i.src]!.fps,
   dur: i.len / tl.fps,
+  ...(typeof i.speed === "number" && Number.isFinite(i.speed) && i.speed > 0 && i.speed !== 1 ? { speed: i.speed } : {}),
   ...(i.gainDb ? { gainDb: i.gainDb } : {}),
   ...(i.fade_in ? { fadeIn: i.fade_in / tl.fps } : {}),
   ...(i.fade_out ? { fadeOut: i.fade_out / tl.fps } : {}),
@@ -183,10 +186,11 @@ export async function stemsPlan(edit: EditMeta, variant: string, tl: Timeline, g
     mix[`${key}.original.m4a`] = 1 - shareOf(edit.voice, src);
     if (voice !== "off") mix[`${key}.${voice}.m4a`] = shareOf(edit.voice, src);
   }
-  // the rest: music, sound effects, and an intro's own sound as it is (intro.ts)
+  // the rest: music, sound effects (A2..A9), and an intro's own sound as it is (intro.ts)
+  const audioOverlays = trackIdsOf(tl.tracks, "A", true);
   const rest = [
     ...(tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((i) => on(i) && i.link === "intro")),
-    ...(["A2", "A3"] as const).filter((t) => !tl.tracks[t].mute).flatMap((t) => tl.tracks[t].items.filter(on)),
+    ...audioOverlays.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => (tl.tracks[t]?.items ?? []).filter(on)),
   ];
   const local = rest.length ? await localFiles({ ...tl, sources: Object.fromEntries(rest.map((i) => [i.src, tl.sources[i.src]!])) }, edit.id, true) : {};
   parts.push({ name: "rest.m4a", clips: rest.map((i) => clipOf(tl, i, name(local[i.src]!))) });

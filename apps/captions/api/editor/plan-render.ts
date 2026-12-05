@@ -2,7 +2,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isVertical } from "../../contracts/design";
 import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
-import { isStillSource, type Item, type Timeline, type TrackId } from "../../contracts/editor";
+import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
@@ -219,13 +219,18 @@ export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, 
   return out.join(",");
 }
 
-/** atempo at `k` (it takes 0.5 to 100 at a time). */
+/** atempo at `k` (ffmpeg takes 0.5 to 100 per stage; clamped to [0.05, 1000] to stay finite and bounded). */
 export function atempo(k: number): string[] {
+  if (!Number.isFinite(k) || k <= 0) return [];
   const out: string[] = [];
-  let r = k;
+  let r = Math.min(1000, Math.max(0.05, k));
   while (r < 0.5) {
     out.push("atempo=0.5");
     r /= 0.5;
+  }
+  while (r > 100) {
+    out.push("atempo=100");
+    r /= 100;
   }
   if (Math.abs(r - 1) > 1e-4) out.push(`atempo=${n4(r)}`);
   return out;
@@ -237,7 +242,7 @@ export function atempo(k: number): string[] {
  * is heard. `files`: source key → file. `only`: which of the tracks' clips (a draft's render leaves out the voice it has
  * put under its shot, and a clip of a file with no sound).
  */
-export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: TrackId[] = ["A3"], only: (it: Item) => boolean = () => true): { inputs: string[]; filter: string } | null {
+export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: AnyTrackId[] = ["A3"], only: (it: Item) => boolean = () => true): { inputs: string[]; filter: string } | null {
   // a muted track and a clip switched off are not heard
   const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
   if (!items.length) return null;
@@ -246,8 +251,10 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
   items.forEach((it, k) => {
     inputs.push("-ss", (it.in / tl.sources[it.src]!.fps).toFixed(6), "-i", files[it.src]!);
     const fades = fadeFilter(it, 0, it.len, tl.fps, true).map((f) => `${f},`).join("");
+    const tempo = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? atempo(it.speed) : [];
+    const speed = tempo.length ? `${tempo.join(",")},` : "";
     chains.push(
-      `[${first + k}:a]asetpts=PTS-STARTPTS,atrim=0:${(it.len / tl.fps).toFixed(6)},${it.gainDb ? `volume=${it.gainDb}dB,` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
+      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${it.gainDb ? `volume=${it.gainDb}dB,` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
     );
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
@@ -255,13 +262,17 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
 }
 
 /**
- * The B-roll on V2 that shows (the track not hidden, a clip switched on with a picture and a file here) as ffmpeg inputs
- * (from input `first` on) and a filter that lays each over `[0:v]` for exactly its own frames, into `[v]`. Ungraded, as
- * a draft's cutaways are (preview.ts). Null when V2 draws nothing: the joined picture is then copied as it is.
+ * The B-roll on V2..V9 that shows (the track not hidden, a clip switched on with a picture and a file here) as ffmpeg inputs
+ * (from input `first` on) and a filter that lays each over `[0:v]` in ascending track order (higher track on top) for exactly
+ * its own frames, into `[v]`. Ungraded, as a draft's cutaways are (preview.ts). Null when overlays draw nothing.
  */
 export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, first: number): { inputs: string[]; filter: string } | null {
-  if (tl.tracks.V2?.hidden) return null;
-  const items = (tl.tracks.V2?.items ?? []).filter((it) => it.enabled !== false && !!files[it.src] && !!tl.sources[it.src]?.w).sort((a, b) => a.rec - b.rec);
+  const overlayTracks = trackIdsOf(tl.tracks, "V", true);
+  const items = overlayTracks.flatMap((t) => {
+    const tr = tl.tracks[t];
+    if (!tr || tr.hidden) return [];
+    return tr.items.filter((it) => it.enabled !== false && !!files[it.src] && !!tl.sources[it.src]?.w).sort((a, b) => a.rec - b.rec);
+  });
   if (!items.length) return null;
   const [num, den] = frameDuration(tl.fps);
   const secs = (frames: number) => ((frames * num) / den).toFixed(6);
@@ -271,13 +282,14 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
   items.forEach((it, k) => {
     const src = tl.sources[it.src]!;
     const still = isStillSource(src);
+    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
     // a frame more than the clip is read, then cut to the frame (trim): a source at another rate never ends one short
-    inputs.push(...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(it.len + 1)]), "-i", files[it.src]!);
+    inputs.push(...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(Math.ceil((it.len + 1) * spd))]), "-i", files[it.src]!);
     // smaller than the frame it sits over the shot; any other takes the shot's place, as in a draft's render
     const clear = (it.zoom ?? 1) < 1;
-    const hold = still ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
+    const hold = still ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : spd !== 1 ? `setpts=(PTS-STARTPTS)/${spd},` : "";
     // it has frames only where it lies on the timeline (round: setpts cuts a fraction off, a frame early), and the overlay passes the shot elsewhere
-    chains.push(`[${first + k}:v]${hold}${shotFilter(tl, it, undefined, undefined, 0, clear)},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")},setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2_${k}]`);
+    chains.push(`[${first + k}:v]${hold}${shotFilter(tl, it, undefined, undefined, 0, clear, spd)},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")},setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2_${k}]`);
     chains.push(`${k ? `[v2m_${k - 1}]` : "[v2b]"}[v2_${k}]overlay=eof_action=pass${k === items.length - 1 ? `,${TAIL}[v]` : `[v2m_${k}]`}`);
   });
   return { inputs, filter: chains.join(";") };
@@ -289,7 +301,8 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
  */
 export async function soundless(tl: Timeline, files: Record<string, string>): Promise<Set<string>> {
   const out = new Set<string>();
-  for (const src of new Set((["A1", "A2", "A3"] as const).flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src))))
+  const audioTracks = trackIdsOf(tl.tracks, "A");
+  for (const src of new Set(audioTracks.flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src))))
     if (files[src] && !(await hasSound(files[src]!))) out.add(src);
   return out;
 }
@@ -383,8 +396,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         },
       },
     };
-    // the music (A2) and sound effects (A3) mix under the shots' sound (sfxMix)
-    const sfx = sfxMix(a2Tl, files, 1, "[0:a]", ["A2", "A3"], (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
+    // the music (A2) and sound effects (A3..A9) mix under the shots' sound (sfxMix)
+    const audioOverlays = timelineTrackIds(a2Tl.tracks).filter((t) => t.startsWith("A") && t !== "A1");
+    const sfx = sfxMix(a2Tl, files, 1, "[0:a]", audioOverlays, (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
     // nothing heard at all (every shot's sound off, no song, no sfx): silence stays silence, as levelling it divides by zero
     const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     const mix = sfx ? `${sfx.filter};[sfxm]${norm}[a]` : `[0:a]${norm}[a]`;

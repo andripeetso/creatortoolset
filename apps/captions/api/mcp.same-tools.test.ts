@@ -123,9 +123,9 @@ describe.skipIf(serverPlugins.length > 0)("an account with no editing style", ()
     // editor_timeline adds 378 (make a timeline directly with optional sources laid end to end on v1, no AI cut: its
     // 203-byte description, name and sources); upload_file moved to OUTSIDE_ADDED (dock drops 240 bytes)
     // editor_style_save's animation_style adds 119 (81 bytes of description + escaped quotes + the field)
-    // the chat as the editor (mcp-tools/editor-agent.ts: editor_view … editor_step_use, fourteen tools, including render staging, editor_render, editor_history, editor_restore) adds 8317
-    expect(bytes(dock) - bytes(main(dock))).toBe(19251);
+    // the chat as the editor (mcp-tools/editor-agent.ts: editor_view … editor_step_use, fourteen tools, including render staging, editor_render, editor_history, editor_restore, multi-track/speed editor_patch, edit-scoped editor_step_use) adds 9304
+    expect(bytes(dock) - bytes(main(dock))).toBe(20238);
     // an outside key gets those and use_file (1427, as the dock lists it, with its sound for a song or a sound effect): a file its AI sent with upload_file goes on from there
-    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(19389);
+    expect(bytes(outside) - bytes(mainOutside(outside))).toBe(20376);
   });
 });

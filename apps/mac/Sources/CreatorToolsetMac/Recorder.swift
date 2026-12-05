@@ -774,8 +774,14 @@ final class Recorder: ObservableObject {
             CameraPreview.close()
             closeBar()
             phase = .idle
-            // without the permission, the failure is the permission flow's to show (check() asks or alerts once)
-            if ScreenPermission.check() { alert("Couldn't start recording", error.localizedDescription) }
+            // without the permission, the failure is the permission flow's to show (check() asks or alerts once);
+            // hop to RunLoop.main so runModal() never holds DispatchQueue.main while open
+            let message = error.localizedDescription
+            RunLoop.main.perform { [weak self] in
+                MainActor.assumeIsolated {
+                    if ScreenPermission.check() { self?.alert("Couldn't start recording", message) }
+                }
+            }
         }
     }
 

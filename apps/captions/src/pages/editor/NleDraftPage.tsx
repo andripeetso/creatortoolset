@@ -490,8 +490,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   useEffect(() => {
     if (!inNativeMode) return;
     let on = true;
+    let chain: Promise<void> = Promise.resolve();
     const handleAsks = async (asks: NleAsk[]) => {
       for (const a of asks) {
+        if (!on) return;
         const reply = (r: { result?: unknown; error?: string }) => void nleReply({ id: a.id, ...r }).catch(() => {});
         if (a.edit !== id || a.draft !== name) {
           reply({ error: `This window has draft ${name} of edit ${id} open, not draft ${a.draft} of edit ${a.edit}.` });
@@ -537,9 +539,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     };
     const take = () =>
       void nlePending(clientId).then(({ requests }) => {
+        if (!on) return;
         const fresh = requests.filter((a) => !nativeTaken.has(a.id));
         fresh.forEach((a) => markNativeTaken(a.id));
-        if (on && fresh.length) void handleAsks(fresh);
+        if (fresh.length) {
+          const runFresh = () => (on ? handleAsks(fresh) : undefined);
+          chain = chain.then(runFresh, runFresh);
+        }
       }, () => {});
     const off = onTopic(`nle:${clientId}`, take);
     take();

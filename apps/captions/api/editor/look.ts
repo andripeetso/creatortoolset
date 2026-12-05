@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource, isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isLocalSource, isStillSource, timelineTrackIds, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { Device } from "../../contracts/providers";
 import { offOf } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
@@ -58,14 +58,15 @@ const isAudioOnly = (s: TimelineSource | undefined): boolean => !!s && (s.mediaK
 function visibleItemAt(tl: Timeline, t: number): { key: string; src: string; inS: number; item: Item } | undefined {
   // the frame the time is in; the epsilon keeps a frame's own time (f / fps) from floating just under f
   const f = Math.floor(t * tl.fps + 1e-6);
-  for (const track of ["V2", "V1"] as const) {
+  const videoTracks = timelineTrackIds(tl.tracks).filter((id) => id.startsWith("V")).reverse();
+  for (const track of videoTracks) {
     const tr = tl.tracks[track];
     if (!tr || tr.hidden) continue;
     const item = tr.items.find((i) => {
       if (i.enabled === false) return false;
       if (i.rec > f || f >= i.rec + i.len) return false;
       const src = tl.sources[i.src];
-      if (track === "V2" && !hasPicture(src)) return false;
+      if (track !== "V1" && !hasPicture(src)) return false;
       if (track === "V1" && isAudioOnly(src)) return false;
       return true;
     });
@@ -90,7 +91,7 @@ function visibleItemAt(tl: Timeline, t: number): { key: string; src: string; inS
   return undefined;
 }
 
-/** The timeline item the viewer sees at `t` seconds: V2 over V1, skipping disabled/hidden/audio-only items; undefined where nothing plays. */
+/** The timeline item the viewer sees at `t` seconds: highest V2..V9 over V1, skipping disabled/hidden/audio-only items; undefined where nothing plays. */
 export function visibleAt(tl: Timeline, t: number): { key: string; src: string; inS: number } | undefined {
   const v = visibleItemAt(tl, t);
   return v ? { key: v.key, src: v.src, inS: v.inS } : undefined;
@@ -130,20 +131,17 @@ export function spreadTimes(xs: number[], n: number): number[] {
 
 /** The times a look checks by default: two frames of each shot the viewer sees (shotFrames), spread to at most `max`. */
 export function lookTimes(tl: Timeline, max = LOOK_MAX): number[] {
-  const visibleTl: Timeline = {
-    ...tl,
-    tracks: {
-      ...tl.tracks,
-      V1: {
-        ...tl.tracks.V1,
-        items: tl.tracks.V1.hidden ? [] : tl.tracks.V1.items.filter((i) => i.enabled !== false && !isAudioOnly(tl.sources[i.src])),
-      },
-      V2: {
-        ...tl.tracks.V2,
-        items: tl.tracks.V2.hidden ? [] : tl.tracks.V2.items.filter((i) => i.enabled !== false && hasPicture(tl.sources[i.src])),
-      },
-    },
-  };
+  const filteredTracks = { ...tl.tracks };
+  for (const tid of timelineTrackIds(tl.tracks)) {
+    if (!tid.startsWith("V")) continue;
+    const tr = tl.tracks[tid];
+    if (!tr) continue;
+    filteredTracks[tid] = {
+      ...tr,
+      items: tr.hidden ? [] : tr.items.filter((i) => i.enabled !== false && (tid === "V1" ? !isAudioOnly(tl.sources[i.src]) : hasPicture(tl.sources[i.src]))),
+    };
+  }
+  const visibleTl: Timeline = { ...tl, tracks: filteredTracks };
   // unrounded: a time rounded to ms can fall just before its frame (at 30 fps, 10 frames → 0.333 s → frame 9)
   const frames = shotFrames({ fps: tl.fps, shots: pictureShots(visibleTl) });
   return spreadTimes(

@@ -35,11 +35,16 @@ final class QuitGuard {
         }
     }
 
-    private func terminateApp() {
+    var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
+
+    func terminateApp() {
         warnedAt = nil
         held = false
         hide()
-        DispatchQueue.main.async { NSApp.terminate(nil) }
+        let run = terminate
+        // RunLoop.main, not DispatchQueue.main: NSApp.terminate(.terminateLater) runs a nested modal run loop,
+        // which keeps the serial main dispatch queue blocked and deadlocks any main-queue/@MainActor work.
+        RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { run() } }
     }
 
     private func press(_ event: NSEvent) {
