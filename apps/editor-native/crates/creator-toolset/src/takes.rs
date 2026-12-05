@@ -502,10 +502,10 @@ pub fn swap_take(
         let mut prev_end: i64 = 0;
         for i in sorted {
             let mut out = ripple_clip_around_swap(tl, i, a, b, c, d);
-            if d < 0 && i.rec >= c && i.rec < b {
-                let shifted_rec = out.rec;
-                let new_rec = shifted_rec.max(prev_end);
-                if i.end() <= b {
+            if d < 0 {
+                if i.rec >= c && i.rec < b && i.end() <= b {
+                    let shifted_rec = out.rec;
+                    let new_rec = shifted_rec.max(prev_end);
                     if new_rec >= c {
                         continue;
                     }
@@ -518,13 +518,13 @@ pub fn swap_take(
                     out.in_frame += trim as f64 * tl.rate_of(i);
                     out.rec = new_rec;
                     out.len = new_len;
-                } else {
-                    let trim = new_rec - shifted_rec;
+                } else if out.rec < prev_end {
+                    let trim = prev_end - out.rec;
                     if trim >= out.len {
                         continue;
                     }
                     out.in_frame += trim as f64 * tl.rate_of(i);
-                    out.rec = new_rec;
+                    out.rec = prev_end;
                     out.len -= trim;
                 }
             }
@@ -602,7 +602,7 @@ pub fn ripple_tail_trim(tl: &EdjTimeline, key: &str, delta_frames: i64) -> Resul
 
     let skip: BTreeSet<String> = group.iter().cloned().collect();
     let mut out = tl.clone();
-    let shift = apply_ripple(&mut out, at, d, &skip);
+    let shift = crate::nle_bridge::ripple_tracks(&mut out, at, d, &skip, false);
     if shift == 0 {
         return Ok(tl.clone());
     }
@@ -618,49 +618,6 @@ pub fn ripple_tail_trim(tl: &EdjTimeline, key: &str, delta_frames: i64) -> Resul
     }
     out.fix_trans();
     Ok(out)
-}
-
-fn apply_ripple(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<String>) -> i64 {
-    if d < 0 {
-        for tr in tl.tracks.values().filter(|t| !t.is_locked()) {
-            let before_max = tr
-                .items
-                .iter()
-                .filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec < at)
-                .map(EdjItem::end)
-                .max()
-                .unwrap_or(0);
-            let later_min = tr
-                .items
-                .iter()
-                .filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec >= at)
-                .map(|i| i.rec)
-                .min();
-            if let Some(lm) = later_min {
-                d = d.max((before_max - at).min(0));
-                d = d.max((-at.min(lm)).min(0));
-            } else {
-                d = d.max((-at).min(0));
-            }
-        }
-    }
-    if d == 0 {
-        return 0;
-    }
-    for tr in tl.tracks.values_mut().filter(|t| !t.is_locked()) {
-        for it in &mut tr.items {
-            if !it.handle.as_ref().is_some_and(|h| skip.contains(h)) && it.rec >= at {
-                it.rec += d;
-            }
-        }
-    }
-    let cut = at + d.min(0);
-    for m in &mut tl.markers {
-        if m.frame >= cut {
-            m.frame = (m.frame + d).max(cut);
-        }
-    }
-    d
 }
 
 /// Find the next script line after `current_line` (in marker frame order) and its first V1 clip.

@@ -1150,7 +1150,7 @@ fn clear_range_on_track(tl: &mut EdjTimeline, track: &str, a: i64, b: i64, keep:
     }
 }
 
-fn ripple_tracks(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<String>, head: bool) -> i64 {
+pub(crate) fn ripple_tracks(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<String>, head: bool) -> i64 {
     if d < 0 {
         for tr in tl.tracks.values().filter(|t| !t.is_locked()) {
             let before_max =

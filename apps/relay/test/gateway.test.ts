@@ -452,10 +452,6 @@ test('brand names require every redirect_uri to match that brand, and malformed 
 
 test('third-party grant isolation by host, ai-grant jti replay, and openPage action blocking', async () => {
   const c = addComputer();
-  // Legitimate third-party client "Cursor" connects via the computer's Allow page
-  const regGood = (await (await post('/oauth/register', { client_name: 'Cursor', redirect_uris: ['https://cursor.sh/cb'] })).json()) as { client_id: string };
-  const sGood = await startSignIn('https://cursor.sh/cb');
-  // startSignIn registers with client_name 'anything', so test directly with two named registrations
   const startNamed = async (clientName: string, redirect: string) => {
     const reg = (await (await post('/oauth/register', { client_name: clientName, redirect_uris: [redirect] })).json()) as { client_id: string; client_name: string };
     const verifier = 'v'.repeat(43);
@@ -464,8 +460,6 @@ test('third-party grant isolation by host, ai-grant jti replay, and openPage act
     const req = new URL(r.headers.get('location')!).searchParams.get('req')!;
     return { reg, verifier, req };
   };
-  void regGood;
-  void sGood;
   const good = await startNamed('Cursor', 'https://cursor.sh/cb');
   const aGood = await approve(good.req, c.id);
   const st = new URL(aGood.json.redirect!).searchParams.get('state')!;

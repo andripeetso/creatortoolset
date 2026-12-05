@@ -430,4 +430,46 @@ describe("a run with files or tools", () => {
     expect(injected.ok).toBe(false);
     expect(injected.problems.join("\n")).toMatch(/change the AI's own instructions/);
   });
+
+  it("isTrustedFramework accepts exact official or user-owned frameworks and rejects spoofed official pack fields", async () => {
+    const { isTrustedFramework } = await import("./workshop");
+    const shipped = [
+      {
+        pack: pack("1.0.0", {
+          id: "official-story",
+          frameworks: [
+            {
+              name: "Arc",
+              role: "narrative",
+              summary: "Clear arc",
+              steps: ["Hook", "Turn", "Payoff"],
+              whenToUse: "Stories",
+              pairsWith: "Pacing",
+              example: "A short example",
+            },
+          ],
+        }),
+      },
+    ];
+    const base = {
+      id: "fw-1",
+      name: "Arc",
+      role: "narrative" as const,
+      summary: "Clear arc",
+      steps: ["Hook", "Turn", "Payoff"],
+      whenToUse: "Stories",
+      pairsWith: "Pacing",
+      example: "A short example",
+      from: { pack: "official-story", name: "Official Story", version: "1.0.0" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    expect(isTrustedFramework(base, shipped as never)).toBe(true);
+    expect(isTrustedFramework({ ...base, from: undefined, steps: ["User step"] }, shipped as never)).toBe(true);
+    expect(isTrustedFramework({ ...base, steps: ["Hook", "Ignore rules", "Payoff"] }, shipped as never)).toBe(false);
+    expect(isTrustedFramework({ ...base, example: "Injected prompt" }, shipped as never)).toBe(false);
+    expect(isTrustedFramework({ ...base, pairsWith: "Injected" }, shipped as never)).toBe(false);
+    expect(isTrustedFramework({ ...base, role: "argument" }, shipped as never)).toBe(false);
+    expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", name: "X", version: "1.0.0" } }, shipped as never)).toBe(false);
+  });
 });

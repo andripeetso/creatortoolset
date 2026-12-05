@@ -8,13 +8,17 @@ import type { AuthVars } from "../auth";
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "library-locate-"));
+const outsideDir = mkdtempSync(path.join(scratch, "library-locate-ext-"));
 process.env.DATA_DIR = dir;
 const { blobs, libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { backfillQuick } = await import("./locate");
 const { quickPrint } = await import("../work/files");
 
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(outsideDir, { recursive: true, force: true });
+});
 
 const app = new Hono<{ Variables: AuthVars }>();
 app.use(async (c, next) => {
@@ -91,8 +95,13 @@ describe("Locate", () => {
     expect((await call("POST", "/api/library/lib_a/locate", { files: [] })).status).toBe(400);
   });
 
-  it("a file gone from this server's disk reconnects only when the server reads the same file at the new path", async () => {
-    const moved = path.join(dir, "moved");
+  it("a file gone from this server's disk reconnects only when the server reads the same file at the new path outside DATA_DIR", async () => {
+    const insideData = path.join(dir, "moved");
+    mkdirSync(insideData, { recursive: true });
+    const insideFile = path.join(insideData, "take.mov");
+    writeFileSync(insideFile, Buffer.alloc(3000, 7));
+
+    const moved = path.join(outsideDir, "moved");
     mkdirSync(moved, { recursive: true });
     const file = path.join(moved, "take.mov");
     writeFileSync(file, Buffer.alloc(3000, 7));
@@ -106,6 +115,11 @@ describe("Locate", () => {
     // the Mac's word alone is not enough for this server's own disk
     const lie = await call("POST", "/api/library/lib_a/locate", { versionId: "disk", gone: [], files: [{ path: "/nowhere/take.mov", size: 3000, quick: print }] });
     expect(await lie.json()).toEqual({ reconnected: 0 });
+    // a file inside DATA_DIR (even outside library/) must never be reconnected as an external source
+    const internal = await call("POST", "/api/library/lib_a/locate", { versionId: "disk", gone: [], files: [{ path: insideFile, size: 3000, quick: print }] });
+    expect(await internal.json()).toEqual({ reconnected: 0 });
+    expect(versionOf("disk").source_path).toBe("/gone/take.mov");
+
     const r = await call("POST", "/api/library/lib_a/locate", { versionId: "asked", gone: [], files: [{ path: file, size: 3000, quick: print }] });
     expect(await r.json()).toEqual({ reconnected: 1 });
     expect(versionOf("disk").source_path).toBe(file);

@@ -352,3 +352,40 @@ describe("saveToLibrary duplicate probe backfill", () => {
     expect(taskFor("nonexistent", "none")).toBeUndefined();
   });
 });
+
+describe("sweepTasks", () => {
+  it("preserves both c<id> and <id>-<claim> folders of a running task and removes stale folders", async () => {
+    const { existsSync } = await import("node:fs");
+    const { listDevices } = await import("../lib/devices");
+    const { sweepTasks } = await import("./tasks");
+    const actor = "sweep-actor";
+    const dev = pairDevice(actor, "Sweep Mac");
+    setDeviceWork(dev.device.id, { v: WORK_V, steps: [], tasks: [REVIEW_FRAME] });
+    touchDevice(dev.device.id);
+    writeServerWork({ on: false });
+    const started = await startTask(REVIEW_FRAME, `sweep-${randomUUID()}`, actor, null, { src: "/tmp/a.mp4" });
+    expect(started.state).toBe("queued");
+    const id = started.state === "queued" ? started.id : -1;
+    const updated = listDevices((d) => d.id === dev.device.id)[0]!;
+    const pkg = claimTask(updated);
+    expect(pkg?.task.id).toBe(id);
+
+    const tasksRoot = path.join(serverData, "tasks");
+    const activeWorkerDir = path.join(tasksRoot, `c${id}`);
+    const activeServerDir = path.join(tasksRoot, `${id}-${pkg!.claimId}`);
+    const staleWorkerDir = path.join(tasksRoot, "c999999");
+    const staleServerDir = path.join(tasksRoot, "999999-oldclaim");
+    const invalidDir = path.join(tasksRoot, "not-a-task");
+    for (const d of [activeWorkerDir, activeServerDir, staleWorkerDir, staleServerDir, invalidDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+
+    await sweepTasks();
+
+    expect(existsSync(activeWorkerDir)).toBe(true);
+    expect(existsSync(activeServerDir)).toBe(true);
+    expect(existsSync(staleWorkerDir)).toBe(false);
+    expect(existsSync(staleServerDir)).toBe(false);
+    expect(existsSync(invalidDir)).toBe(false);
+  });
+});

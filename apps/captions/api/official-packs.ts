@@ -11,7 +11,10 @@ export interface OfficialPack {
   level: PackLevel;
   publishedAt: number;
 }
+let cachedOfficial: OfficialPack[] | undefined;
+
 export function readOfficialPacks(dir = OFFICIAL_DIR): OfficialPack[] {
+  if (dir === OFFICIAL_DIR && cachedOfficial) return cachedOfficial;
   let files: string[];
   try {
     files = readdirSync(dir).filter((f) => f.endsWith(".ctpack.json")).sort();
@@ -41,6 +44,7 @@ export function readOfficialPacks(dir = OFFICIAL_DIR): OfficialPack[] {
     seen.add(r.pack.id);
     out.push({ pack: r.pack, level: r.level ?? 0, publishedAt: Math.floor(statSync(file).mtimeMs) });
   }
+  if (dir === OFFICIAL_DIR) cachedOfficial = out;
   return out;
 }
 

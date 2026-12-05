@@ -220,13 +220,25 @@ const loaded = (async () => {
         await readFile(path.join(jobDir(id), "job.json"), "utf-8"),
       );
       const task = taskFor(EXPORT_TASK, id)?.state;
-      if ((job.status === "queued" || job.status === "running") && task !== "queued" && task !== "running" && task !== "done") {
-        job.status = move(EXPORT_MOVES, job.status, "error", "export job");
-        job.error = "Interrupted by a server restart — export again.";
-        job.finishedAt = Date.now();
-        if (job.finals?.status === "waiting") job.finals = undefined; // it never got to Finals: nothing is on its way there
-        await persist(job);
-        chatHears(job);
+      if (job.status === "queued" || job.status === "running") {
+        const outStat = task === "done" ? await stat(outPath(job)).catch(() => null) : null;
+        if (outStat?.isFile()) {
+          if (job.status === "queued") job.status = move(EXPORT_MOVES, job.status, "running", "export job");
+          job.status = move(EXPORT_MOVES, job.status, "done", "export job");
+          job.progress = 1;
+          job.bytes = outStat.size;
+          job.finishedAt = job.finishedAt ?? Math.floor(outStat.mtimeMs);
+          delete job.note;
+          await persist(job);
+          if (onItsWay(job.finals)) cutOff.push(job);
+        } else if (task !== "queued" && task !== "running") {
+          job.status = move(EXPORT_MOVES, job.status, "error", "export job");
+          job.error = "Interrupted by a server restart — export again.";
+          job.finishedAt = Date.now();
+          if (job.finals?.status === "waiting") job.finals = undefined; // it never got to Finals: nothing is on its way there
+          await persist(job);
+          chatHears(job);
+        }
       } else if (job.status === "done" && onItsWay(job.finals)) cutOff.push(job);
       // jobs persisted before the engine field existed are DOM renders
       if (!job.engine) job.engine = "wysiwyg";

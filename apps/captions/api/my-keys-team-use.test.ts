@@ -78,3 +78,28 @@ it("the team's limits: a tool the admin left out, and a team budget used up, ref
   setTeamAi(w, { budgetUsd: null });
   await teamUse(false);
 });
+
+it("team spend on the server's Anthropic key counts toward the server key's monthly budget cap", async () => {
+  const { recordService, setBudget } = await import("./lib/service-usage");
+  await teamUse(true);
+  setBudget("ANTHROPIC_API_KEY", "server", 2);
+  try {
+    const key = teamAiKey("bea", "notes").key;
+    expect(key).toMatch(/^sk-/);
+    await recordService({
+      service: "ANTHROPIC_API_KEY",
+      key,
+      label: "Video Notes",
+      units: 1000,
+      unit: "tokens",
+      costUsd: 2,
+      actor: "bea",
+      whose: "team",
+    });
+    expect(teamAiKey("bea", "notes").key).toBe("");
+    expect(teamAiKey("bea", "notes").missing).toMatch(/monthly budget/i);
+  } finally {
+    setBudget("ANTHROPIC_API_KEY", "server", null);
+    await teamUse(false);
+  }
+});

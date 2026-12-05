@@ -546,6 +546,26 @@ function withRole(f: Framework): Framework {
   return { ...f, role: seed?.role ?? "narrative", pairsWith: f.pairsWith ?? seed?.pairsWith };
 }
 
+/** Whether a framework may enter a tool-enabled AI turn folder: the user's own, or an exact match to a shipped official pack. */
+export function isTrustedFramework(f: Framework, official = readOfficialPacks()): boolean {
+  if (!f.from) return true;
+  return official.some(
+    (o) =>
+      o.pack.id === f.from!.pack &&
+      (o.pack.frameworks ?? []).some(
+        (pf) =>
+          pf.name === f.name &&
+          pf.role === f.role &&
+          pf.summary === f.summary &&
+          pf.whenToUse === f.whenToUse &&
+          (pf.pairsWith ?? "") === (f.pairsWith ?? "") &&
+          (pf.example ?? "") === (f.example ?? "") &&
+          pf.steps.length === f.steps.length &&
+          pf.steps.every((s, i) => s === f.steps[i]),
+      ),
+  );
+}
+
 async function readFramework(id: string, user: SessionUser): Promise<Framework | null> {
   if (!okId(id)) return null;
   const f = await readJson<Framework>(frameworkPath(id));
@@ -1240,21 +1260,16 @@ async function turnFolder(
   if (index) files["sessions/INDEX.md"] = index;
   Object.assign(files, libraryFiles(await libraryForWorkshop(user, session.projectId)));
   await ensureSeeds(user.username);
-  const trustedFramework = (f: Framework) =>
-    !f.from ||
-    readOfficialPacks().some(
-      (o) =>
-        o.pack.id === f.from!.pack &&
-        (o.pack.frameworks ?? []).some((pf) => pf.name === f.name && pf.summary === f.summary && pf.whenToUse === f.whenToUse),
-    );
+  const official = readOfficialPacks();
   Object.assign(
     files,
     frameworkFiles(
       onFor(
         allIn(
           (await listRecords<Framework>(DIRS.frameworks, user))
-            .filter((f) => f.owner === user.username && trustedFramework(f))
-            .map(withRole),
+            .filter((f) => f.owner === user.username)
+            .map(withRole)
+            .filter((f) => isTrustedFramework(f, official)),
           project?.id,
         ),
         project,

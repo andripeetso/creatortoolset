@@ -150,6 +150,53 @@ describe("OAuth for the MCP server", () => {
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: "invalid_client" });
   });
+
+  it("refuses /oauth/authorize (GET and POST) for an unlinked member whose workspace requires provider sign-in", async () => {
+    const { linkIdentity } = await import("./users");
+    const { addMember, setSignInWith, workspaceOf } = await import("./lib/workspaces");
+    const reg = (await (await register()).json()) as { client_id: string };
+    createUser("unlinked", "password1");
+    const uLogin = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "unlinked", password: "password1" }),
+    });
+    const uCookie = (uLogin.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: reg.client_id,
+      redirect_uri: REDIRECT,
+      code_challenge: "a".repeat(43),
+      code_challenge_method: "S256",
+      state: "st9",
+    });
+    // Obtain a valid signed ask form before the workspace rule turns on so we can also test POST enforcement.
+    const beforeHtml = await (await app.request(`/oauth/authorize?${q}`, { headers: { cookie: uCookie } })).text();
+    const ask = /name="ask" value="([^"]+)"/.exec(beforeHtml)?.[1];
+    expect(ask).toBeTruthy();
+
+    const admin = findUser("admin")!;
+    linkIdentity(admin, { provider: "google", sub: "g-admin-oauth", email: "admin@example.com" });
+    const ws = workspaceOf("admin")!;
+    addMember(ws, "unlinked");
+    setSignInWith(ws, "admin", ["google"]);
+    try {
+      const getRes = await app.request(`/oauth/authorize?${q}`, { headers: { cookie: uCookie } });
+      expect(getRes.status).toBe(400);
+      expect(await getRes.text()).toContain("Google or Apple");
+
+      const postRes = await app.request("/oauth/authorize", {
+        method: "POST",
+        headers: { cookie: uCookie, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ ask: ask!, do: "allow" }),
+      });
+      expect(postRes.status).toBe(400);
+      expect(postRes.headers.get("location")).toBeNull();
+      expect(await postRes.text()).toContain("Google or Apple");
+    } finally {
+      setSignInWith(ws, "admin", []);
+    }
+  });
 });
 
 it("names a known app's key after its Settings row, and connecting again replaces the key", async () => {

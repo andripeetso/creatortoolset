@@ -124,7 +124,7 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
   const took = new Set<string>();
   const onComputer: { versionId: string; path: string; quick: string }[] = [];
   const canReadDisk = watchAllowed(by);
-  const internalLibDir = await realpath(path.join(env.dataDir, "library")).catch(() => path.resolve(env.dataDir, "library"));
+  const internalDataDir = await realpath(env.dataDir).catch(() => path.resolve(env.dataDir));
   for (const r of rows) {
     const all = byPrint.get(`${r.bytes}:${r.quick}`);
     if (!all) continue;
@@ -133,7 +133,7 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
       // the first candidate this server reads with the same size and fingerprint
       for (const at of pickOf(all, r.source_path)) {
         const real = await realpath(at).catch(() => null);
-        if (!real || real === internalLibDir || isInside(real, [internalLibDir])) continue;
+        if (!real || real === internalDataDir || isInside(real, [internalDataDir])) continue;
         const st = await stat(real).catch(() => null);
         if (!st?.isFile() || st.size !== r.bytes || (await quickPrint(real)) !== r.quick) continue;
         // back in place: watch.ts refreshMissing finds it there on its next scan and brings the clip back

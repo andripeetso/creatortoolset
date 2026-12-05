@@ -226,6 +226,33 @@ describe("GitHub sign-in (hosted mode, GitHub's endpoints faked)", () => {
     expect(res.status).toBe(200);
     expect(findByIdentity("github", "4242")).toBeNull();
   });
+
+  it("sets anti-framing headers on link-confirm page and refuses cross-origin POST /api/auth/link-confirm", async () => {
+    const login = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "cy", password: "cypass123" }),
+    });
+    const cookie = cookieOf(login);
+    const start = await app.request("/api/account/login/github?for=link", { headers: { cookie } });
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const confirmPage = await app.request(`/api/auth/github/callback?code=good-code&state=${state}`);
+    expect(confirmPage.headers.get("x-frame-options")).toBe("DENY");
+    expect(confirmPage.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+    const html = await confirmPage.text();
+    const id = /name="id" value="([^"]+)"/.exec(html)?.[1];
+    expect(id).toBeTruthy();
+
+    const cross = await app.request("/api/auth/link-confirm", {
+      method: "POST",
+      headers: { origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ id: id! }),
+    });
+    expect(cross.status).toBe(403);
+    expect(cross.headers.get("x-frame-options")).toBe("DENY");
+    expect(cross.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+    expect(findByIdentity("github", "4242")).toBeNull();
+  });
 });
 
 describe("first sign-in (hosted mode, GitHub faked): refused unless the server opened sign-ups, then it makes the account", () => {

@@ -382,5 +382,25 @@ fn negative_ripple_never_flips_positive_and_swap_shrink_never_overlaps_overlays(
     for w in v2.windows(2) {
         assert!(w[0].end() <= w[1].rec, "overlay clips overlapped: {:?} and {:?}", w[0], w[1]);
     }
+
+    // 3. Shrinking swap_take must also trim clips starting at or spanning b when an earlier
+    //    overlay extends up to c = a + new_len.
+    let mut tl3 = sample_takes_timeline();
+    tl3.tracks.get_mut("V2").unwrap().items = vec![
+        EdjItem::new("broll", 0, 70, 0.0),    // starts < c (50), ends < b (100) -> tail-trimmed to [0, 50)
+        EdjItem::new("broll", 75, 55, 75.0),  // spans b=100 -> shifted [25, 80) -> must head-trim to [50, 80)
+        EdjItem::new("broll", 130, 30, 130.0), // >= b=100 -> shifted [80, 110)
+    ];
+    tl3.ensure_keys();
+    let swapped3 = swap_take(&tl3, "L01", &lines, &shorter, None).expect("swap shrink trailing");
+    let v2_3 = &swapped3.tracks["V2"].items;
+    assert_eq!(v2_3.len(), 3);
+    assert_eq!((v2_3[0].rec, v2_3[0].len), (0, 50));
+    assert_eq!((v2_3[1].rec, v2_3[1].len), (50, 30));
+    assert!((v2_3[1].in_frame - 100.0).abs() < 1e-6);
+    assert_eq!((v2_3[2].rec, v2_3[2].len), (80, 30));
+    for w in v2_3.windows(2) {
+        assert!(w[0].end() <= w[1].rec, "trailing overlay clips overlapped: {:?} and {:?}", w[0], w[1]);
+    }
 }
 

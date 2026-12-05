@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { cookieSiteWrites, ownFailure, readOnlyFor } from "./boot";
+import app, { cookieSiteWrites, ownFailure, readOnlyFor, TOOL_GATES } from "./boot";
 import { env } from "./lib/env";
 import type { SessionUser, Tool } from "./users";
 
@@ -24,6 +24,13 @@ describe("readOnlyFor: an app set to Read refuses writes, AI keys included", () 
     expect(readOnlyFor(account(["captions"]), "POST", "/api/exports/abc/library")).toBe("captions");
     expect(readOnlyFor(account(), "POST", "/api/exports")).toBeNull();
   });
+
+  it("gates /api/workshop-share and /api/folders/design and blocks workshop-share writes when workshop is read-only", () => {
+    expect(TOOL_GATES.find(([p]) => p === "/api/workshop-share")?.[1]).toEqual(["instagram", "workshop"]);
+    expect(TOOL_GATES.find(([p]) => p === "/api/folders/design")?.[1]).toEqual(["design"]);
+    expect(readOnlyFor(account(["workshop"]), "POST", "/api/workshop-share/abc/answers/refresh")).toBe("workshop");
+    expect(readOnlyFor(account(["workshop"]), "GET", "/api/workshop-share/abc")).toBeNull();
+  });
 });
 
 describe("COOKIE_DOMAIN: a write from another site is refused on every route", () => {
@@ -46,5 +53,29 @@ describe("COOKIE_DOMAIN: a write from another site is refused on every route", (
     } finally {
       env.cookieDomain = before;
     }
+  });
+});
+
+describe("sameSiteWrites: auth logout and invite CSRF protection", () => {
+  it("refuses cross-origin POST /api/auth/logout and cross-origin or non-JSON POST /api/auth/invite/:token", async () => {
+    const logoutCross = await app.request("http://app.example.com/api/auth/logout", {
+      method: "POST",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(logoutCross.status).toBe(403);
+
+    const inviteCross = await app.request("http://app.example.com/api/auth/invite/tok123", {
+      method: "POST",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(inviteCross.status).toBe(403);
+
+    const inviteForm = await app.request("http://app.example.com/api/auth/invite/tok123", {
+      method: "POST",
+      headers: { origin: "http://app.example.com", "content-type": "application/x-www-form-urlencoded" },
+      body: "a=1",
+    });
+    expect(inviteForm.status).toBe(403);
   });
 });
