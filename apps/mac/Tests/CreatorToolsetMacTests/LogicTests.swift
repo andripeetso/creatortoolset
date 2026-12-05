@@ -73,4 +73,25 @@ final class LogicTests: XCTestCase {
         XCTAssertTrue(fittedSize(width: 1000, height: 4000) == (500, 2000))
         XCTAssertTrue(fittedSize(width: 1440, height: 900) == (1440, 900))   // small enough: as it is
     }
+
+    func testIsSiteAndOriginRequireMatchingSchemeHostAndPort() {
+        let httpsSite = URL(string: "https://tools.example.com")!
+        XCTAssertTrue(isSite(URL(string: "https://tools.example.com/review")!, httpsSite))
+        XCTAssertTrue(isSite(URL(string: "https://TOOLS.EXAMPLE.COM:443/review")!, httpsSite))
+        XCTAssertFalse(isSite(URL(string: "http://tools.example.com:443/review")!, httpsSite))
+        XCTAssertFalse(isSite(URL(string: "http://tools.example.com/review")!, httpsSite))
+        XCTAssertFalse(isSite(URL(string: "https://tools.example.com:8443/review")!, httpsSite))
+        XCTAssertFalse(isSite(URL(string: "data:text/html,hi")!, httpsSite))
+
+        XCTAssertTrue(isSiteOrigin(scheme: "https", host: "tools.example.com", port: 0, site: httpsSite))
+        XCTAssertTrue(isSiteOrigin(scheme: "https", host: "tools.example.com", port: 443, site: httpsSite))
+        XCTAssertFalse(isSiteOrigin(scheme: "http", host: "tools.example.com", port: 443, site: httpsSite))
+        XCTAssertFalse(isSiteOrigin(scheme: "http", host: "tools.example.com", port: 80, site: httpsSite))
+        XCTAssertFalse(isSiteOrigin(scheme: "https", host: "tools.example.com", port: 8443, site: httpsSite))
+
+        let localSite = URL(string: "http://127.0.0.1:4123")!
+        XCTAssertTrue(isSiteOrigin(scheme: "http", host: "127.0.0.1", port: 4123, site: localSite))
+        XCTAssertFalse(isSiteOrigin(scheme: "http", host: "127.0.0.1", port: 9999, site: localSite))
+        XCTAssertFalse(isSiteOrigin(scheme: "https", host: "127.0.0.1", port: 4123, site: localSite))
+    }
 }

@@ -102,7 +102,17 @@ extension Shell {
         let arg = parts.count > 1 ? parts[1] : ""
         var problem: String?
         switch parts[0] {
-        case "ai": setAI(arg == "on")
+        case "ai":
+            if arg == "on" {
+                guard !aiOn else { break }
+                confirmStart { [weak self] agreed in
+                    guard let self else { return }
+                    if agreed { self.setAI(true) }
+                    self.pushThisMac()
+                }
+                return
+            }
+            setAI(false)
         case "select": select(arg)
         // the address may hold colons itself (https://…): everything after "add:"
         case "add": problem = addServer(String(what.dropFirst(4)))

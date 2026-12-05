@@ -14,14 +14,26 @@ func siteURL(from text: String) -> URL? {
     return URL(string: "\(scheme)://\(host)\(port)")
 }
 
-/// Same host and port as the site: the window keeps these links, anything else opens in the default browser, and only
-/// such a page may ask the app for anything (the snapshot and thisMac handlers, TitleBar.swift). The port counts: the
-/// server on this Mac is 127.0.0.1 on one port, and any other program on the Mac can serve a page on another.
+/// Same scheme, host and port as the site: the window keeps these links, anything else opens in the default browser,
+/// and only such a page may ask the app for anything (TitleBar.swift). The scheme and port count: http:// must never
+/// match https://, and on 127.0.0.1 another program can serve a page on another port.
 func isSite(_ url: URL, _ site: URL) -> Bool {
+    guard let urlScheme = url.scheme?.lowercased(), let siteScheme = site.scheme?.lowercased(),
+          urlScheme == siteScheme else { return false }
     func port(_ u: URL) -> Int? {
         u.port ?? ["https": 443, "http": 80][u.scheme?.lowercased() ?? ""]
     }
     return url.host?.lowercased() == site.host?.lowercased() && port(url) == port(site)
+}
+
+/// Same scheme, host and port check for a WKSecurityOrigin (where port == 0 means the scheme's default port).
+func isSiteOrigin(scheme: String, host: String, port: Int, site: URL) -> Bool {
+    let s = scheme.lowercased()
+    guard let siteScheme = site.scheme?.lowercased(), s == siteScheme else { return false }
+    let defaults = ["https": 443, "http": 80]
+    let originPort = port != 0 ? port : defaults[s]
+    let sitePort = site.port ?? defaults[siteScheme]
+    return host.lowercased() == site.host?.lowercased() && originPort == sitePort
 }
 
 /// Links the page hands to macOS: web and mail only. A page's own link to smb://, file:// or another app's scheme is refused.

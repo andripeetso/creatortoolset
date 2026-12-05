@@ -102,7 +102,7 @@ struct CatalogAPI {
         // the proxy's own 401: the library doesn't know this sign-in; the computer's sign-in still holds
         if status == 401, CatalogRules.libraryRefused(message) { return .server(403, message) }
         if status == 401 {
-            let (id, refused) = (api.server.absoluteString, api.cookie)
+            let (id, refused) = (api.key ?? api.server.absoluteString, api.credential?.token ?? api.cookie)
             await MainActor.run { if Servers.shared.currentId == id { Servers.shared.sessionExpired(refused) } }
             return .signedOut
         }
@@ -375,7 +375,7 @@ enum CatalogRules {
         case .relayPatch:
             switch status {
             case 200, 204:
-                guard let offset = uploadOffset else { return .resync }
+                guard let offset = uploadOffset, offset >= 0 else { return .resync }
                 return offset >= size ? .complete : .send(from: offset)
             case 409: return .resync
             case 401, 403, 404, 410: return .newSession("The upload link expired")
@@ -393,7 +393,7 @@ enum CatalogRules {
         case .catalogPatch:
             switch status {
             case 204, 409:
-                guard let offset = uploadOffset else { return .resync }
+                guard let offset = uploadOffset, offset >= 0 else { return .resync }
                 return offset >= size ? .complete : .send(from: offset)
             case 401: return .signedOut
             case 400, 404, 410, 413: return .newSession("The server refused a piece (HTTP \(status))")
@@ -627,8 +627,10 @@ extension UploadEngine {
 
     /// The library says it has the file: taken only when its sha256 is the phone's.
     private func acceptServerCopy(_ id: UUID, sha: String?, duplicate: Bool) {
-        if let sha, let mine = store.item(id)?.sha256, sha.lowercased() != mine.lowercased() {
-            return catalogRestart(id, "The library's copy didn't match: sending it again")
+        if let mine = store.item(id)?.sha256 {
+            guard let sha, sha.lowercased() == mine.lowercased() else {
+                return catalogRestart(id, "The library's copy didn't match: sending it again")
+            }
         }
         landed(id, duplicate: duplicate)
     }

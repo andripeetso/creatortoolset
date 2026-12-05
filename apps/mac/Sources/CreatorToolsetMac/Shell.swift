@@ -651,12 +651,15 @@ final class Shell: NSObject, ObservableObject {
             guard base == self.base else { return }
             siteSignIn.window = { [weak self] in self?.webView.window }
             siteSignIn.start(provider: provider, site: base, back: back,
-                             run: { [weak self] script in self?.webView.evaluateJavaScript(script) },
+                             run: { [weak self] script in
+                                 guard let self, self.base == base, let current = self.webView.url, isSite(current, base) else { return }
+                                 self.webView.evaluateJavaScript(script)
+                             },
                              show: { [weak self] back, error in
-                                 guard let self, let target = URL(string: back, relativeTo: self.base)?.absoluteURL,
+                                 guard let self, self.base == base, let target = URL(string: back, relativeTo: base)?.absoluteURL,
                                        var parts = URLComponents(url: target, resolvingAgainstBaseURL: false) else { return }
                                  parts.queryItems = (parts.queryItems ?? []).filter { $0.name != "error" } + [URLQueryItem(name: "error", value: error)]
-                                 if let to = parts.url, isSite(to, self.base) { self.webView.load(URLRequest(url: to)) }
+                                 if let to = parts.url, isSite(to, base) { self.webView.load(URLRequest(url: to)) }
                              })
         }
     }
@@ -1033,8 +1036,8 @@ final class Shell: NSObject, ObservableObject {
     }
 
     /// The site's cookies from the web view's store, for the requests below.
-    func client() async -> Site {
-        let base = self.base   // the site open when asked, not the one opened while the cookies were read
+    func client(for site: URL? = nil) async -> Site {
+        let base = site ?? self.base   // the site open when asked, not the one opened while the cookies were read
         let all: [HTTPCookie] = await withCheckedContinuation { continuation in
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
         }
@@ -1084,9 +1087,12 @@ final class Shell: NSObject, ObservableObject {
     /// The "start" ask's alert, naming the server (pluginAlert: Cancel first, no default button). `then` gets the answer.
     func confirmStart(then: @escaping (Bool) -> Void) {
         guard let window = webView.window else { return then(false) }
-        let name = base.host == "127.0.0.1" ? "This Mac" : MediaFiles.serverKey(base)
+        let site = self.base
+        let name = site.host == "127.0.0.1" ? "This Mac" : MediaFiles.serverKey(site)
         let alert = pluginAlert(message: "Turn on this Mac's AI for \(name)?", detail: "This Mac pairs with \(name) and takes its AI work.", agree: "Turn On")
-        alert.beginSheetModal(for: window) { response in then(response == .alertSecondButtonReturn) }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            then(response == .alertSecondButtonReturn && self?.base == site)
+        }
     }
 
     /// The page's Connect (TitleBar.swift, bridge "thisMac" start): turns the AI on, pairs this Mac and waits for that,
@@ -1197,7 +1203,8 @@ final class Shell: NSObject, ObservableObject {
 
     /// "Remove this Mac from the account": stops it, drops its token here and asks the site to remove the device.
     func forgetThisMac() {
-        let host = base.host ?? ""
+        let siteBase = self.base
+        let host = siteBase.host ?? ""
         let id = DeviceVault.deviceID(for: host)
         setAIOff(host: host, nil)
         DeviceVault.remove(for: host)
@@ -1205,12 +1212,12 @@ final class Shell: NSObject, ObservableObject {
         markDevice()
         guard let id else { return }
         Task {
-            let client = await client()
+            let client = await client(for: siteBase)
             do {
                 try await client.delete("/api/devices/\(id)")
-                notice = "This Mac was forgotten"
+                if self.base == siteBase { notice = "This Mac was forgotten" }
             } catch {
-                notice = "Forgotten here; the site did not answer: \(error.localizedDescription)"
+                if self.base == siteBase { notice = "Forgotten here; the site did not answer: \(error.localizedDescription)" }
             }
         }
     }
@@ -1231,15 +1238,23 @@ final class Shell: NSObject, ObservableObject {
         }
         Task { await refreshReach() }   // a slow or down broker must not hold up the badge and notes
         let client = await client()
-        sessions = (try? await client.get("/api/workshop/sessions/summary")) ?? []
+        let site = client.base
+        let fetchedSessions: [SessionRow] = (try? await client.get("/api/workshop/sessions/summary")) ?? []
+        guard base == site else { return }
+        sessions = fetchedSessions
         let rows: [PluginRow] = (try? await client.get("/api/activity")) ?? []
+        guard base == site else { return }
         activityLogLines(before: pluginRows, after: rows).forEach(AppLog.write)
         pluginRows = rows
         let items: [PluginMenuItem] = (try? await client.get("/api/activity/menu")) ?? []
+        guard base == site else { return }
         pluginMenu = pluginMenuItems(items)
-        appTools = appToolItems((try? await client.get("/api/activity/tools")) ?? [])
+        let tools: [AppToolItem] = (try? await client.get("/api/activity/tools")) ?? []
+        guard base == site else { return }
+        appTools = appToolItems(tools)
         do {
             let notes: NotesResponse = try await client.get("/api/review/notifications")
+            guard base == site else { return }
             unread = notes.unread
             NSApplication.shared.dockTile.badgeLabel = notes.unread > 0 ? "\(notes.unread)" : nil
             let seen = UserDefaults.standard.stringArray(forKey: seenKey)
@@ -1248,10 +1263,13 @@ final class Shell: NSObject, ObservableObject {
                 // the first note that needs a Mac notification is when macOS is asked (with a line first); the seen list
                 // waits too, so a note is not lost while the app is in the background
                 let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+                guard base == site else { return }
                 switch notePostStep(undetermined: status == .notDetermined, appActive: NSApp.isActive,
                                     asked: UserDefaults.standard.bool(forKey: notesAskedKey)) {
                 case .wait: return
-                case .askFirst: await askForNotifications()
+                case .askFirst:
+                    await askForNotifications()
+                    guard base == site else { return }
                 case .post: break
                 }
                 if let one = macNote(fresh) { post(one) }
@@ -1446,13 +1464,13 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(origin.host.lowercased() == base.host?.lowercased() ? .grant : .deny)
+        decisionHandler(isSiteOrigin(scheme: origin.protocol, host: origin.host, port: origin.port, site: base) ? .grant : .deny)
     }
 
     /// target=_blank and window.open go to the default browser, not a second window.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = action.request.url { NSWorkspace.shared.open(url) }
+        if let url = action.request.url, opensOutside(url) { NSWorkspace.shared.open(url) }
         return nil
     }
 

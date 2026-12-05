@@ -112,7 +112,7 @@ struct UploadItem: Codable, Identifiable, Hashable {
         let partSize: Int64
         let urls: [URL]
         var etags: [Int: String] = [:]
-        var nextPart: Int? { (1...urls.count).first { etags[$0] == nil } }
+        var nextPart: Int? { guard !urls.isEmpty else { return nil }; return (1...urls.count).first { etags[$0] == nil } }
     }
 
     var isWorking: Bool { state == .preparing || state == .sending || state == .finishing || state == .confirming }
@@ -287,6 +287,9 @@ enum AppFiles {
 
     /// Bytes [offset, offset+length) of `source` into `destination`, 8 MB at a time.
     static func copy(_ source: URL, from offset: Int64, length: Int64, to destination: URL) throws {
+        guard offset >= 0, length >= 0 else {
+            throw NSError(domain: "AppFiles", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid upload slice range"])
+        }
         try? FileManager.default.removeItem(at: destination)
         FileManager.default.createFile(atPath: destination.path, contents: nil,
                                        attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -302,6 +305,10 @@ enum AppFiles {
             guard let data = try input.read(upToCount: Int(min(remaining, 8 << 20))), !data.isEmpty else { break }
             try output.write(contentsOf: data)
             remaining -= Int64(data.count)
+        }
+        if remaining > 0 {
+            try? FileManager.default.removeItem(at: destination)
+            throw NSError(domain: "AppFiles", code: 2, userInfo: [NSLocalizedDescriptionKey: "The file ended before its slice finished"])
         }
     }
 }
@@ -363,10 +370,10 @@ enum Rules {
         if let line = APIError.refusal(status, json) { return .failed(line) }
         switch step.kind {
         case .patch:
-            if status == 204 || status == 200, let at = uploadOffset {
+            if status == 204 || status == 200, let at = uploadOffset, at >= 0 {
                 return at >= size ? .finish : .send(from: at)
             }
-            if status == 409, let at = bodyOffset { return .send(from: at) }
+            if status == 409, let at = bodyOffset, at >= 0 { return at >= size ? .finish : .send(from: at) }
             if status == 404 { return .startOver("The server dropped the upload: sending it again") }
         case .part:
             if (200..<300).contains(status), let etag, !etag.isEmpty { return .partDone(step.part, etag: etag) }
@@ -377,7 +384,7 @@ enum Rules {
                 if json?["duplicateOf"] != nil { return .done(duplicate: true) }
                 if json?["assetId"] != nil { return .done(duplicate: false) }
             }
-            if status == 409, let at = bodyOffset { return at >= size ? .finish : .send(from: at) }
+            if status == 409, let at = bodyOffset, at >= 0 { return at >= size ? .finish : .send(from: at) }
             // "Already finished": the answer to an earlier finish was lost. Sent again, the server answers that it
             // has the file (duplicateOf), so the upload ends either way.
             if status == 409 { return .startOver("Checking that the server has it") }

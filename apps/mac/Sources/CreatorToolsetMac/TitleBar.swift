@@ -294,6 +294,12 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     fileprivate var mediaPanelOpen = false
     private lazy var chatWave = ChatWaveHost(self)
 
+    /// Whether a script message came from the active site's own main frame.
+    private func isFromSiteMainFrame(_ message: WKScriptMessage) -> Bool {
+        guard message.frameInfo.isMainFrame, let page = message.frameInfo.request.url ?? url, let site else { return false }
+        return isSite(page, site())
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         if message.name == "snapshot" { return snapshot(message, replyHandler) }
@@ -301,52 +307,54 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         if message.name == "publishPack" { return publishPack(message, replyHandler) }
         if message.name == "mediaAccess" { return mediaAccess(message, replyHandler) }
         if message.name == "chatWave" {
-            guard message.frameInfo.isMainFrame, let page = message.frameInfo.request.url ?? url, let site, isSite(page, site()) else {
+            guard isFromSiteMainFrame(message) else {
                 return replyHandler(false, nil)
             }
             return chatWave.handle(message.body) { replyHandler($0, $1) }
         }
-        guard let ask = accountAsk(message.body, mainFrame: message.frameInfo.isMainFrame), let onAccount else { return replyHandler(["state": "off"], nil) }
+        guard isFromSiteMainFrame(message), let ask = accountAsk(message.body, mainFrame: message.frameInfo.isMainFrame), let onAccount else {
+            return replyHandler(["state": "off"], nil)
+        }
         onAccount(ask) { replyHandler($0, nil) }
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "appLog", let line = message.body as? String {
             AppLog.write(line)
-            if line.hasPrefix("blank:") { onBlank?() }
+            if line.hasPrefix("blank:"), isFromSiteMainFrame(message) { onBlank?() }
             return
         }
         if message.name == "wheel" {
-            wheelSnaps = message.body as? String == "snap"
+            if isFromSiteMainFrame(message) { wheelSnaps = message.body as? String == "snap" }
             return
         }
         // The Workshop's replies waiting for you (WorkshopSidebar): the count on the Dock icon, "" clears it
         if message.name == "badge", let count = message.body as? String {
-            NSApp.dockTile.badgeLabel = count.isEmpty ? nil : count
+            if isFromSiteMainFrame(message) { NSApp.dockTile.badgeLabel = count.isEmpty ? nil : count }
             return
         }
         // The provider page's sign-in button: {driver, home}, from the site's own main frame only
         if message.name == "signIn" {
-            if message.frameInfo.isMainFrame, let body = message.body as? [String: String],
+            if isFromSiteMainFrame(message), let body = message.body as? [String: String],
                let driver = body["driver"], let home = body["home"] { onSignIn?(driver, home) }
             return
         }
         guard let window else { return }
         switch message.body as? String {
         case "drag":
-            if let event = lastMouseDown { window.performDrag(with: event) }
+            if message.frameInfo.isMainFrame, let event = lastMouseDown { window.performDrag(with: event) }
         case "this-mac":
-            onThisMac?()
+            if isFromSiteMainFrame(message) { onThisMac?() }
         case "update-install":
             // the page's Restart to update (NewVersionPill.tsx), from the site's own page only
-            if message.frameInfo.isMainFrame { UpdateWhenIdle.shared.installNow() }
+            if isFromSiteMainFrame(message) { UpdateWhenIdle.shared.installNow() }
         case "update-check":
             // the server has new pages (NewVersionPill.tsx): a release made with them is held, and the page's Update
             // becomes Restart to update, one restart for both
-            if message.frameInfo.isMainFrame { UpdateWhenIdle.shared.checkNow() }
+            if isFromSiteMainFrame(message) { UpdateWhenIdle.shared.checkNow() }
         case "cut", "copy", "paste", "selectAll":
             // the page's own right-click menu in a text field (AppMenu.tsx): the field it focused does it, with no paste prompt
-            guard message.frameInfo.isMainFrame, let m = message.body as? String else { break }
+            guard isFromSiteMainFrame(message), let m = message.body as? String else { break }
             if m == "paste" {
                 // a paste reads the clipboard into the page: only as the answer to a right-click, once
                 guard let at = rightClickAt, Date().timeIntervalSince(at) < 30 else { break }
@@ -355,12 +363,13 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
             NSApp.sendAction(NSSelectorFromString(m + ":"), to: nil, from: self)
         case let m? where m.hasPrefix("thismac-"):
             // only the site's own page, never a frame inside it (ThisMacBridge.swift)
-            if message.frameInfo.isMainFrame { onThisMacCommand?(String(m.dropFirst(8))) }
+            if isFromSiteMainFrame(message) { onThisMacCommand?(String(m.dropFirst(8))) }
         case let m? where m.hasPrefix("record-"):
             // only the site's own page, never a frame inside it
-            if message.frameInfo.isMainFrame { onRecord?(String(m.dropFirst(7))) }
+            if isFromSiteMainFrame(message) { onRecord?(String(m.dropFirst(7))) }
         case "zoom":
             // System Settings › Desktop & Dock › "Double-click a window's title bar to"
+            guard message.frameInfo.isMainFrame else { break }
             switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
             case "Minimize": window.performMiniaturize(nil)
             case "None": break

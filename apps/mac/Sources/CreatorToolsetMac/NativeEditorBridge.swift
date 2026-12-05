@@ -719,6 +719,7 @@ final class NativeEditorBridge {
 
     func closeSession() async {
         sessionGeneration &+= 1
+        let gen = sessionGeneration
         librarySearchGeneration &+= 1
         stopPolling()
         cancelEventTasks()
@@ -729,6 +730,8 @@ final class NativeEditorBridge {
         if let port = controlPort, let token = controlToken {
             _ = try? await NativeEditorRPC.call(port: port, token: token, method: "ct.session.close", params: [:], timeout: 3)
         }
+        // another openSession started while waiting for ct.session.close: do not wipe its state or schedule an unload
+        guard sessionGeneration == gen else { return }
         clearSessionState()
         if let prevEdit, let prevDraft {
             emitEvent(["type": "closed", "editId": prevEdit, "draftName": prevDraft])

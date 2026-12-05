@@ -136,6 +136,34 @@ final class CatalogRulesTests: XCTestCase {
         XCTAssertEqual(CatalogRules.maxPiece, 16 << 20)
         XCTAssertEqual(CatalogAPI.path("api/uploads"), Studio.path("/media/api/uploads"))
     }
+
+    func testUploadSliceAndOffsetInvariants() throws {
+        // empty direct part URLs must return nil instead of trapping on 1...0
+        XCTAssertNil(UploadItem.Direct(partSize: 1024, urls: []).nextPart)
+
+        // 409 on PATCH with offset >= size must finish instead of looping 0-byte PATCHes forever
+        let step = TransferStep(itemId: UUID(), kind: .patch, offset: 100)
+        let atEnd = try JSONSerialization.data(withJSONObject: ["offset": 100])
+        XCTAssertEqual(Rules.after(step, status: 409, uploadOffset: nil, etag: nil, size: 100, body: atEnd, networkError: false), .finish)
+
+        // negative server offsets are never passed to UInt64 / send(from:)
+        let negBody = try JSONSerialization.data(withJSONObject: ["offset": -5])
+        XCTAssertNotEqual(Rules.after(step, status: 409, uploadOffset: nil, etag: nil, size: 100, body: negBody, networkError: false), .send(from: -5))
+        XCTAssertEqual(after(.catalogPatch, 204, offset: -5), .resync)
+        XCTAssertEqual(after(.relayPatch, 204, offset: -5), .resync)
+
+        // AppFiles.copy rejects negative offset and premature EOF instead of trapping or silently truncating
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-copy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let src = dir.appendingPathComponent("src.bin")
+        let dst = dir.appendingPathComponent("dst.bin")
+        try Data("hello".utf8).write(to: src)
+        XCTAssertThrowsError(try AppFiles.copy(src, from: -1, length: 3, to: dst))
+        XCTAssertThrowsError(try AppFiles.copy(src, from: 0, length: 10, to: dst))
+        try AppFiles.copy(src, from: 1, length: 3, to: dst)
+        XCTAssertEqual(try Data(contentsOf: dst), Data("ell".utf8))
+    }
 }
 
 final class CatalogBrowseTests: XCTestCase {

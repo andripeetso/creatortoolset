@@ -17,6 +17,8 @@ test("inFolder matches the folder and its subfolders only", () => {
   assert.equal(inFolder("Tiny Acrobatics/Scriptsx/a.md", folder), false);
   assert.equal(inFolder("Scripts/a.md", ""), false);
   assert.equal(inFolder("Scripts/a.md", "/Scripts/"), true);
+  assert.equal(inFolder("Notes/../Secret/a.md", "Notes"), false);
+  assert.equal(inFolder("Notes/sub/../../Secret/a.md", "Notes"), false);
 });
 
 test("isSynced: the synced statuses go, the rest only when linked", () => {

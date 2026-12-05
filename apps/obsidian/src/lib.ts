@@ -28,8 +28,14 @@ export function readNote(fm: Record<string, unknown> | undefined, keys: NoteKeys
 
 /** Is the note inside the watched folder (any depth)? */
 export function inFolder(path: string, folder: string): boolean {
-  const dir = folder.replace(/^\/+|\/+$/g, "");
-  return dir !== "" && path.startsWith(dir + "/");
+  const clean = (raw: string) => {
+    const parts = raw.replace(/\\/g, "/").split("/").filter((s) => s !== "" && s !== ".");
+    return parts.some((s) => s === "..") ? null : parts;
+  };
+  const dir = clean(folder);
+  const target = clean(path);
+  if (!dir || dir.length === 0 || !target || target.length <= dir.length) return false;
+  return dir.every((seg, i) => target[i] === seg);
 }
 
 /** Does this note go to the site: its status syncs by itself, or it is already linked to a session. */

@@ -383,12 +383,16 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// The provider of the sign-in in flight, kept with the account once it goes through.
     private var signingInWith = ""
     private var bindTried = false
+    /// Monotonic counter bumped on sign-out, account server switch, or session replacement so stale awaits never clobber newer state.
+    private var generation: UInt64 = 0
 
     var server: URL? { accountServerURL(UserDefaults.standard.string(forKey: serverKey)) }
     /// The text This Mac shows ("" when off).
     var serverText: String { server?.absoluteString ?? "" }
 
     func setServer(_ text: String) {
+        generation &+= 1
+        bindTried = false
         UserDefaults.standard.set(text.trimmingCharacters(in: .whitespaces), forKey: serverKey)
     }
 
@@ -424,19 +428,29 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// Signed in (the token checked with the server when it answers), signed out, or why there is no sign-in.
     func status() async -> AccountReply {
         guard let server else { return ["state": "off"] }
+        let savedHost = host
         let client = AccountClient(server: server, key: DPoPKey.shared)
         if let token = await token() {
+            let gen = generation
+            guard host == savedHost else { return ["state": "signedOut"] }
             do {
                 let fresh = try await client.me(token)
+                guard generation == gen, host == savedHost,
+                      DeviceVault.token(for: savedHost, service: Self.vault) == token else {
+                    return await status()
+                }
                 keep(fresh)
                 // the sign-ins on offer too, so Settings can link one more to the account
                 var signedIn = reply(fresh)
                 if let up = try? await offered(client) { signedIn["providers"] = up.joined(separator: ",") }
                 return signedIn
             } catch AccountError.signedOut {
-                ended()
+                if generation == gen, host == savedHost,
+                   DeviceVault.token(for: savedHost, service: Self.vault) == token {
+                    ended()
+                }
             } catch {
-                if let profile { return reply(profile) }   // offline: the account it had
+                if generation == gen, host == savedHost, let profile { return reply(profile) }   // offline: the account it had
             }
         }
         do {
@@ -463,6 +477,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// The account server ended this Mac's token (it no longer takes it, or a copy of it was used elsewhere): it goes
     /// from here, and the account step says "Sign in again" until the person does.
     private func ended() {
+        generation &+= 1
         AppLog.write("the account server ended this Mac's sign-in: it asks to sign in again")
         DeviceVault.remove(for: host, service: Self.vault)
         UserDefaults.standard.removeObject(forKey: profileKey)
@@ -476,11 +491,16 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     func token() async -> String? {
         guard let server, let token = DeviceVault.token(for: host, service: Self.vault) else { return nil }
         guard !bindTried, !BoundTokens.contains(token), DPoPKey.shared != nil else { return token }
+        let gen = generation
+        let savedHost = host
         bindTried = true
         switch await AccountClient(server: server, key: DPoPKey.shared).bind(token) {
-        case .bound, .later: return token
+        case .bound, .later:
+            return generation == gen && host == savedHost && DeviceVault.token(for: savedHost, service: Self.vault) == token ? token : nil
         case .refused:
-            ended()
+            if generation == gen && host == savedHost && DeviceVault.token(for: savedHost, service: Self.vault) == token {
+                ended()
+            }
             return nil
         }
     }
@@ -488,19 +508,27 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// Sign out: the token leaves the Keychain and the kept name and email go with it. The name this Mac's own server
     /// shows stays as it is. Answers as `status` does for a signed-out person.
     func signOut() async -> AccountReply {
+        generation &+= 1
+        let gen = generation
+        let savedHost = host
+        let savedServer = server
         session?.cancel()
         session = nil
         answer(["state": "cancelled"])
         pkce = nil
-        if let old = DeviceVault.token(for: host, service: Self.vault) {
+        let old = DeviceVault.token(for: savedHost, service: Self.vault)
+        if let old {
             await leaving(old, nil)
             // the account server forgets the token too (best effort: offline, it is still gone from this Mac)
-            if let server { await AccountClient(server: server, key: DPoPKey.shared).signOut(old) }
+            if let savedServer { await AccountClient(server: savedServer, key: DPoPKey.shared).signOut(old) }
         }
-        DeviceVault.remove(for: host, service: Self.vault)
-        UserDefaults.standard.removeObject(forKey: profileKey)
-        UserDefaults.standard.removeObject(forKey: providerKey)
-        UserDefaults.standard.removeObject(forKey: endedKey)
+        // Only wipe local state if no newer sign-in or server switch took over while waiting on leaving/signOut.
+        if generation == gen && host == savedHost {
+            DeviceVault.remove(for: savedHost, service: Self.vault)
+            UserDefaults.standard.removeObject(forKey: profileKey)
+            UserDefaults.standard.removeObject(forKey: providerKey)
+            UserDefaults.standard.removeObject(forKey: endedKey)
+        }
         return await status()
     }
 
@@ -508,9 +536,11 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     func unlink(_ provider: String) async -> AccountReply {
         guard let server else { return ["state": "off"] }
         guard let token = DeviceVault.token(for: host, service: Self.vault) else { return ["state": "signedOut"] }
+        let gen = generation
+        let savedHost = host
         do {
             let fresh = try await AccountClient(server: server, key: DPoPKey.shared).unlink(provider, token: token)
-            keep(fresh)
+            if generation == gen && host == savedHost { keep(fresh) }
             return reply(fresh)
         } catch {
             return reply(error)
@@ -549,7 +579,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
             }
             let sheet = ASWebAuthenticationSession(url: client.loginURL(provider, challenge: pair.challenge, link: ticket), callbackURLScheme: "creatortoolset") { [weak self] url, error in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.pkce?.verifier == pair.verifier else { return }
                     self.session = nil
                     if let url, let code = accountCode(from: url) {
                         await self.finish(code: code)
@@ -557,15 +587,20 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
                         self.pkce = nil
                         self.answer(["state": "error", "message": why])
                     } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                        self.pkce = nil
                         self.answer(["state": "cancelled"])
                     } else {
+                        self.pkce = nil
                         self.answer(["state": "error", "message": error?.localizedDescription ?? "The sign-in didn't finish."])
                     }
                 }
             }
             sheet.presentationContextProvider = self
             session = sheet
-            if !sheet.start() { answer(["state": "error", "message": "The sign-in sheet didn't open."]) }
+            if !sheet.start() {
+                pkce = nil
+                answer(["state": "error", "message": "The sign-in sheet didn't open."])
+            }
         }
     }
 
@@ -621,18 +656,25 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     private func finish(code: String) async -> AccountReply {
         guard let server else { return answer(["state": "off"]) }
         guard let pair = pkce else { return answer(["state": "error", "message": "No sign-in is in progress. Sign in from the app."]) }
+        let gen = generation
+        let savedHost = host
+        let savedProvider = signingInWith
         pkce = nil   // one try per sign-in: the server burns the code on a wrong verifier anyway
         do {
             let (token, profile) = try await AccountClient(server: server, key: DPoPKey.shared).exchange(code, verifier: pair.verifier)
-            if let old = DeviceVault.token(for: host, service: Self.vault), old != token { await leaving(old, token) }
-            guard DeviceVault.save(token, for: host, service: Self.vault) else {
+            guard generation == gen, host == savedHost else { return ["state": "cancelled"] }
+            if let old = DeviceVault.token(for: savedHost, service: Self.vault), old != token { await leaving(old, token) }
+            guard generation == gen, host == savedHost else { return ["state": "cancelled"] }
+            generation &+= 1
+            guard DeviceVault.save(token, for: savedHost, service: Self.vault) else {
                 return answer(["state": "error", "message": "The Keychain didn't keep the sign-in."])
             }
-            UserDefaults.standard.set(signingInWith, forKey: providerKey)
+            UserDefaults.standard.set(savedProvider, forKey: providerKey)
             UserDefaults.standard.removeObject(forKey: endedKey)
             keep(profile)
             return answer(reply(profile))
         } catch {
+            guard generation == gen, host == savedHost else { return ["state": "cancelled"] }
             return answer(reply(error))
         }
     }

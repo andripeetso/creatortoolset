@@ -40,6 +40,8 @@ final class AccountServers: ObservableObject {
     @Published private(set) var traceId: String?
 
     private var relay: Credential?
+    /// Monotonic counter bumped on sign-out so in-flight refreshes never resurrect a signed-out account's servers.
+    private var generation: UInt64 = 0
     /// Lists that failed in a row, and the quiet retry after the last one.
     private var failures = 0
     private var retry: Task<Void, Never>?
@@ -55,9 +57,11 @@ final class AccountServers: ObservableObject {
     /// The account's relay token traded for a DPoP-bound one (`connect status mobile`), kept until its last minute.
     func relayAccess() async throws -> String {
         if let relay, !relay.expired(Date().addingTimeInterval(60)) { return relay.token }
+        let gen = generation
         guard let account = try await Account.shared.relayToken(orNone: true) else {
             throw AccountError.refused("Your account has no connect service yet")
         }
+        guard generation == gen, Account.shared.profile != nil else { throw AccountError.signedOut }
         var request = URLRequest(url: API(server: Account.connectService, cookie: nil).url("/v1/client/dpop-token"))
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -68,6 +72,7 @@ final class AccountServers: ObservableObject {
         ]).utf8)
         let data = try await Self.send(request)
         let credential = try JSONDecoder().decode(TokenResponse.self, from: data).credential()
+        guard generation == gen, Account.shared.profile != nil else { throw AccountError.signedOut }
         relay = credential
         return credential.token
     }
@@ -135,17 +140,22 @@ final class AccountServers: ObservableObject {
         #if DEBUG
         if ConnectionDemo.on { return }
         #endif
+        let gen = generation
         loading = true
         defer { loading = false }
         if let listed = try? await Account.shared.hosted() {
+            guard generation == gen, Account.shared.profile != nil else { return }
             await adoptHosted(listed)
+            guard generation == gen, Account.shared.profile != nil else { return }
             hosted = listed
         }
+        guard generation == gen, Account.shared.profile != nil else { return }
         var step = "/v1/client/dpop-token" // which call failed, for the trace
         do {
             _ = try await relayAccess()
             step = "/v1/computers"
             let listed = try JSONDecoder().decode(Listed.self, from: try await call(step))
+            guard generation == gen, Account.shared.profile != nil else { return }
             computers = listed.computers.compactMap { one in
                 guard one.id.wholeMatch(of: #/[A-Za-z0-9_-]{8,128}/#) != nil else { return nil }
                 let old = computers.first { $0.id == one.id }
@@ -154,6 +164,7 @@ final class AccountServers: ObservableObject {
                                        linkedAt: one.created_at)
             }
         } catch {
+            guard generation == gen, Account.shared.profile != nil else { return }
             failures += 1
             traceId = "\(step) \(Self.trace(error))"
             if computers.isEmpty { computers = known() }
@@ -175,6 +186,7 @@ final class AccountServers: ObservableObject {
                 }
             }
             for await (id, health) in group {
+                guard generation == gen, Account.shared.profile != nil else { break }
                 guard let i = computers.firstIndex(where: { $0.id == id }) else { continue }
                 computers[i].status = health?.status == "online" ? .online : .offline
                 computers[i].offlineReason = health?.offlineReason
@@ -296,6 +308,7 @@ final class AccountServers: ObservableObject {
     private func adoptHosted(_ list: [Computer]) async {
         // a token from before binding gets no tickets: those servers keep Sign in until the next account sign-in
         guard Account.shared.bound else { return }
+        let gen = generation
         let here = Set(Connections.shared.servers.flatMap { $0.routes.map(\.origin) })
         let new = list.filter { !here.contains(Routes.origin($0.url)) }
         let found = await withTaskGroup(of: (Computer, ServerDescriptor?).self) { group in
@@ -306,6 +319,7 @@ final class AccountServers: ObservableObject {
             for await (server, d) in group { if let d, d.takesAccount { out.append((server, d)) } }
             return out
         }
+        guard generation == gen, Account.shared.profile != nil else { return }
         for (server, d) in found {
             Connections.shared.add(serverId: d.serverId, label: d.label, route: .account(server.url), credential: nil, username: nil,
                                    descriptor: d, shown: false)
@@ -350,11 +364,15 @@ final class AccountServers: ObservableObject {
     /// (`pick`); when it can't tell, the one shown stays. None linked: the first-run screen says to set it up on the
     /// computer.
     func afterSignIn() async {
+        let gen = generation
         let lastUsed = Connections.shared.current?.serverId   // before the account's computers are added
         await AccountPush.register()
+        guard generation == gen, Account.shared.profile != nil else { return }
         await refresh()
+        guard generation == gen, Account.shared.profile != nil else { return }
         let online = computers.filter { $0.status == .online }
         let here = await answeringHere(online.map(\.id))
+        guard generation == gen, Account.shared.profile != nil else { return }
         if let id = Self.pick(computers, answersHere: here, lastUsed: lastUsed),
            let key = Connections.shared.entry(id)?.key {
             Connections.shared.use(key: key)
@@ -394,6 +412,7 @@ final class AccountServers: ObservableObject {
 
     /// Signed out: the account's routes go; a computer still reachable another way stays saved.
     func signedOut() {
+        generation &+= 1
         retry?.cancel()
         failures = 0
         problem = nil

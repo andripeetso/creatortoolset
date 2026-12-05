@@ -29,6 +29,8 @@ final class Account: ObservableObject {
     private let boundKey = "account.bound"
     var bound: Bool { UserDefaults.standard.bool(forKey: boundKey) }
     private var credential: Credential? { token.map { Credential(kind: bound ? .dpop : .bearer, token: $0) } }
+    /// Monotonic counter bumped on sign-in and sign-out so stale awaits never wipe a newer session or resurrect a signed-out profile.
+    private var generation: UInt64 = 0
 
     #if DEBUG
     /// `-signinDemo list|none|password|old|add|problem|partly|code|wrong|setup` at launch: a made-up account and its
@@ -59,6 +61,7 @@ final class Account: ObservableObject {
         let data = try await Self.send(Self.site, "/api/account/token", method: "POST", json: ["code": code, "verifier": pkce.verifier],
                                        headers: ["DPoP": try DPoP.proof(method: "POST", url: tokenURL)])
         let reply = try JSONDecoder().decode(AccountToken.self, from: data)
+        generation &+= 1
         Keychain.set(key, reply.token)
         guard token != nil else { throw AccountError.refused("The Keychain didn't keep the sign-in") }
         UserDefaults.standard.set(true, forKey: boundKey)
@@ -74,12 +77,15 @@ final class Account: ObservableObject {
 
     /// The connect service stops pushing to this phone first (it needs the account to ask), then the account goes.
     func signOutNow() async {
+        let gen = generation
+        let oldCredential = credential
         await AccountPush.signingOut()
         // the account's site forgets this token too (best effort: offline, it is still gone from this phone)
-        if let credential {
+        if let oldCredential {
             let url = API(server: Self.site, cookie: nil).url("/api/account/sign-out")
-            _ = try? await Self.send(Self.site, "/api/account/sign-out", method: "POST", json: [:], headers: credential.headers(method: "POST", url: url))
+            _ = try? await Self.send(Self.site, "/api/account/sign-out", method: "POST", json: [:], headers: oldCredential.headers(method: "POST", url: url))
         }
+        guard generation == gen, token == oldCredential?.token else { return }
         forgetHere()
     }
 
@@ -88,12 +94,16 @@ final class Account: ObservableObject {
     func deleteAccount() async throws {
         // a token from before binding is refused (403): stop before notifications are switched off
         guard bound else { throw APIError.server(403, "Sign in again to delete the account") }
+        let gen = generation
+        let oldToken = token
         await AccountPush.signingOut()
         _ = try await ask("/api/account/me", method: "DELETE")
+        guard generation == gen, token == oldToken else { return }
         forgetHere()
     }
 
     private func forgetHere() {
+        generation &+= 1
         Keychain.set(key, nil)
         UserDefaults.standard.removeObject(forKey: key)
         UserDefaults.standard.removeObject(forKey: boundKey)
@@ -103,8 +113,12 @@ final class Account: ObservableObject {
 
     /// The hosted servers this account signed in to.
     func hosted() async throws -> [Computer] {
+        let gen = generation
+        let usedToken = token
         let me = try JSONDecoder().decode(AccountMe.self, from: try await ask("/api/account/me"))
-        keep(Profile(name: me.name ?? "", email: me.email ?? "", provider: profile?.provider ?? ""))
+        if generation == gen, token == usedToken, profile != nil {
+            keep(Profile(name: me.name ?? "", email: me.email ?? "", provider: profile?.provider ?? ""))
+        }
         return Computer.list(hosted: me.servers?.map(\.host) ?? [], added: [])
     }
 
@@ -147,11 +161,13 @@ final class Account: ObservableObject {
     /// The account server, as this account. 401 = the token no longer works: the account is forgotten here.
     private func ask(_ path: String, method: String = "GET", json: [String: String]? = nil) async throws -> Data {
         guard let credential else { throw AccountError.signedOut }
+        let gen = generation
+        let usedToken = credential.token
         do {
             return try await Self.send(Self.site, path, method: method, json: json,
                                        headers: credential.headers(method: method, url: API(server: Self.site, cookie: nil).url(path)))
         } catch APIError.server(401, _) {
-            signOut()
+            if generation == gen && token == usedToken { signOut() }
             throw AccountError.signedOut
         }
     }
