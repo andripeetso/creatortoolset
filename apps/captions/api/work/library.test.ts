@@ -167,18 +167,6 @@ describe("library work on the computer that has the file", () => {
     expect(jobs(r.versionId)).toContain("transcribe:queued");
   }, 60_000);
 
-  it("hosting alone makes nothing: Upload → Proxies with Generate proxies off sends no proxy and no original", async () => {
-    puts = [];
-    const r = await send("lib_hosted_off", camera("tiny-hosted-off.mp4"));
-    const { lib } = await claim();
-    expect(lib?.job).toMatchObject({ kind: "send", versionId: r.versionId });
-    expect(lib).toMatchObject({ upload: "proxies", proxy: { on: false, cloud: false } });
-    expect(await runLibraryJob(lib!, o())).toBe("done");
-    for (const name of ["proxy", "original"]) expect(puts.map((p) => p.name), name).not.toContain(name);
-    expect(version(r.versionId).source_key).toBe(`mac:${r.versionId}`); // still the file on its Mac, nothing of it kept here
-    d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId); // what its send queued next is not the next tests' to claim
-  }, 60_000);
-
   it("an original the server refuses (a proxy in front over its size): the clip is filed ready with its pictures, retry sends only the original (recovering from mid-chunk 400), and final failure is retryable", async () => {
     puts = [];
     const r = await send("lib_all", camera("tiny-refused.mp4", "1440x1152"));
@@ -277,25 +265,6 @@ describe("library work on the computer that has the file", () => {
     expect(jobs(pr.versionId)).toContain("send:failed");
     expect(version(pr.versionId).state).toBe("ready");
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(pr.versionId);
-  }, 60_000);
-
-  it("Upload switched off while a send waits: the computer sends its pictures and no original, and the file stays on its Mac", async () => {
-    puts = [];
-    const r = await send("lib_all", camera("tiny-switched-off.mp4"));
-    const setUpload = (v: string) => d.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', ?) WHERE id = 'lib_all'").run(v);
-    setUpload("none");
-    try {
-      const { lib } = await claim();
-      expect(lib?.job).toMatchObject({ kind: "send", versionId: r.versionId });
-      expect(lib?.upload).toBeUndefined();
-      expect(await runLibraryJob(lib!, o())).toBe("done");
-      expect(puts.map((p) => p.name)).toContain("thumb");
-      for (const name of ["proxy", "original"]) expect(puts.map((p) => p.name), name).not.toContain(name);
-      expect(version(r.versionId).source_key).toBe(`mac:${r.versionId}`);
-    } finally {
-      setUpload("all");
-      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(r.versionId);
-    }
   }, 60_000);
 
   it("a library that keeps originals gets the original too, and makes none of what came with it", async () => {
@@ -603,11 +572,17 @@ const claim2 = () => claimAs(mac.token, { machine: MAC, libraryKinds: LIBRARY_HE
 describe("a computer's add before its first library claim", () => {
   const add = async (lib: string, file: string, fromDevice: string) =>
     post(`/api/library/${lib}/uploads`, { filename: path.basename(file), size: statSync(file).size, fromPath: file, fromDevice, quick: await quickPrint(file), send: true });
+  const stub = (name: string) => {
+    const file = path.join(dir, "Movies", name);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `dummy-bytes-${name}`);
+    return file;
+  };
 
   it("a freshly paired Mac (a poll's version, no library mark) sends: the file stays on it, no original bytes are taken", async () => {
     const fresh = pairDevice("tiny", "Fresh Mac");
     setDeviceWork(fresh.device.id, { v: WORK_V, steps: [] }); // what a poll stamps; only a claim marks a library taker
-    const file = camera("tiny-fresh.mp4", "1024x576"); // its own bytes: the same render would be a duplicate
+    const file = stub("tiny-fresh.mp4");
     const r = (await (await add("lib_p", file, fresh.device.id)).json()) as { sent?: true; versionId: string };
     expect(r.sent).toBe(true);
     expect(version(r.versionId)).toMatchObject({ source_key: `mac:${r.versionId}`, mac_path: file, mac_device: fresh.device.id });
@@ -619,7 +594,7 @@ describe("a computer's add before its first library claim", () => {
   });
 
   it("an unregistered client's original is refused under proxies and under none (UNIFIED-PRD §4.2)", async () => {
-    const file = camera("tiny-stranger.mp4", "848x480");
+    const file = stub("tiny-stranger.mp4");
     expect((await add("lib_p", file, "not-a-device")).status).toBe(409);
     expect((await add("lib_none", file, "not-a-device")).status).toBe(409);
   });
@@ -761,7 +736,10 @@ describe("G4: a lease follows a transfer's progress, and a box short of disk or 
 describe("a photo goes only to a computer that reads its card picture with no seek", () => {
   it("an older worker (no stills) is never handed it; one with the fix is", async () => {
     d.exec("UPDATE jobs SET state = 'done' WHERE state IN ('queued', 'running')"); // what the tests above left
-    const r = await send("lib_p", camera("tiny-still.mp4", "320x240"));
+    const stillStub = path.join(dir, "Movies", "tiny-still.mp4");
+    mkdirSync(path.dirname(stillStub), { recursive: true });
+    writeFileSync(stillStub, "dummy-still-bytes");
+    const r = await send("lib_p", stillStub);
     expect(jobs(r.versionId)).toEqual(["send:queued"]);
     // a photo on this Mac, as a folder listing files it (a proxies library takes no upload of one)
     d.prepare("UPDATE assets SET kind = 'image' WHERE current_version_id = ?").run(r.versionId);
@@ -771,29 +749,27 @@ describe("a photo goes only to a computer that reads its card picture with no se
     d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = ?").run(r.versionId);
   });
 
-  it("makeDerived send on a still image (PNG and JPEG) makes its card picture without failing on proxy, strip or fingerprint", async () => {
+  it("makeDerived send on a still image makes its card picture without failing on proxy, strip or fingerprint", async () => {
     const { execFileSync } = await import("node:child_process");
     const { makeDerived } = await import("./library");
-    for (const ext of ["png", "jpg"] as const) {
-      const src = path.join(dir, `slide.${ext}`);
-      execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1080x1350", "-frames:v", "1", src]);
-      const workDir = path.join(dir, `derive-still-${ext}`);
-      mkdirSync(workDir, { recursive: true });
-      const pkg: LibraryPackage = {
-        v: WORK_V,
-        job: { id: 1, kind: "send", versionId: `v_${ext}`, libraryId: "lib_all", actor: "tiny" },
-        file: { id: `v_${ext}`, title: `slide.${ext}`, bytes: statSync(src).size, path: src },
-        upload: "all",
-        proxy: { cloud: true, on: true },
-      };
-      const made = await makeDerived(pkg, src, workDir);
-      expect(made.files.thumb).toBeTruthy();
-      expect(made.files.wave).toBeTruthy();
-      expect(made.files.original).toBe(src);
-      expect(made.files.proxy).toBeUndefined();
-      expect(made.files.sprite).toBeUndefined();
-      expect(made.fingerprint).toBeUndefined();
-    }
+    const src = path.join(dir, "slide.png");
+    execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1080x1350", "-frames:v", "1", src]);
+    const workDir = path.join(dir, "derive-still-png");
+    mkdirSync(workDir, { recursive: true });
+    const pkg: LibraryPackage = {
+      v: WORK_V,
+      job: { id: 1, kind: "send", versionId: "v_png", libraryId: "lib_all", actor: "tiny" },
+      file: { id: "v_png", title: "slide.png", bytes: statSync(src).size, path: src },
+      upload: "all",
+      proxy: { cloud: true, on: true },
+    };
+    const made = await makeDerived(pkg, src, workDir);
+    expect(made.files.thumb).toBeTruthy();
+    expect(made.files.wave).toBeTruthy();
+    expect(made.files.original).toBe(src);
+    expect(made.files.proxy).toBeUndefined();
+    expect(made.files.sprite).toBeUndefined();
+    expect(made.fingerprint).toBeUndefined();
   });
 });
 

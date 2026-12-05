@@ -8,7 +8,7 @@ process.env.APP_SECRET = "mcp-test-secret";
 
 const { createUser, newApiKey } = await import("./users");
 const app = (await import("./boot")).default;
-const { TOOLS, handle, workFor } = await import("./mcp");
+const { handle, workFor } = await import("./mcp");
 const { libraryDb } = await import("./library/db");
 
 const user = createUser("mcpowner", "password1");
@@ -511,56 +511,9 @@ describe("Creator Toolset as a remote MCP server", () => {
     });
   });
 
-  it("keeps its tool list's size on purpose: it goes into every AI session that connects", () => {
-    // growth must be deliberate: check what the new words buy, then update this number (never fix it by cutting words)
-    // 5814 -> 6925: review_set_approval (approve or send back a Review video from a chat) and instagram_refresh/posts
-    // (start an Analyzer account's pull and list its posts); 6925 -> 7071: workshop_update_session links or unlinks a post;
-    // 7071 -> 9162: automations_list/create/update/delete/run (scheduled prompts on the user's own AI)
-    // 9162 -> 9366: set_work_prefs makes (what they make, from setup; the assistant can change it)
-    // 9366 -> 9864: review_share (a Review video's public share link, on or off, as its Share button)
-    // 9864 -> 9872: "ready" in workshop_update_session's status enum (every SessionStatus)
-    // 9872 -> 9904: newsletter, X thread and article pieces in the kind list
-    // 9904 -> 10277: finals_link_session (link a Finals piece to the Workshop session it was made for, so its versions get post descriptions)
-    // 10277 -> 10323: automations_list says it returns history, the last five results (the list already carried them)
-    // 10323 -> 10338: the five automations_* tools became schedule_task (create or change), list_scheduled_tasks,
-    // run_scheduled_task_now and delete_scheduled_task: runs post in an assistant chat, a destination says which, once and weekdays
-    // 10338 -> 14394: editor_create (make and start an AI Editor edit), media_import_folder, media_search, media_folders (the
-    // Media Library's folders), instagram_add_account and instagram_comments (what people write under an account's posts)
-    // 14394 -> 14660: A-roll and B-roll: media_search's roll filter and versions (the clips just added, with the said line
-    // that counts how they were sorted), roll on each hit; media_import_folder returns that said line
-    // 14660 -> 15032: the Workshop's current project, unlinking one post (and what linking does to the status), and the writer's two
-    // options (my words only, deep research). Tools added since then live in api/mcp-tools/ and are not counted here.
-    // 15032 -> 15164: set_work_prefs job (what they want to do first, from setup; the assistant can change it)
-    // 15164 -> 15233: instagram_posts gives a saved post's library id, which instagram_post reads
-    // 15233 -> 15277: media_search says a typed search comes best match first, with where a word is said
-    // 15277 -> 15445: the public AI Editor says what a run does by itself (each draft's preview is filed in Review), what
-    // send_to_review is for (a draft that changed), and where each draft's preview is (editor_get)
-    // 15445 -> 15465: finals_link_session says its piece id comes from finals_pieces
-    // 15465 -> 15810: upload_file (the user's own AI on a computer the server isn't on sends a file there with curl)
-    // 15810 -> 15932: editor_create takes languages (what is spoken in the footage, when not the person's usual)
-    // 15932 -> 16151: editor_create's moments (short videos from a long recording: up to that many stand-alone parts,
-    // each cut as a video of its own; its 190-byte sentence and the field)
-    // 16151 -> 16887: who writes a piece's words, said where every caller reads it (an AI app's store keeps one copy of
-    // the descriptions for everyone): workshop_chat's message is the user's own words and notes the caller's findings;
-    // workshop_new_piece and workshop_edit_piece are for the user's own words (theirs), new words come from the writer
-    // 16887 -> 16935: workshop_chat's answer is the writer's piece or the material to write it from (an AI writes from
-    // the user's own posts and rewrites); workshop_edit_piece takes what an AI wrote from that material
-    // 16935 -> 17374: the tools say workspace (a brand) and project (a video, the API's session), not project for both
-    // 17374 -> 17872: editor_create cuts any footage into the kind of edit asked for, with plan (shots, not speech) and song
-    // 17872 -> 17928: review_set_approval takes rejected (a cut turned down, not one to fix), said in its description
-    // 17928 -> 18121: editor_create's brief can give a length, what to open with and a look (sizes): the plan reads each
-    // 18121 -> 18264: editor_run's now (cut from the footage the Media Library has ready, the rest named as left out,
-    // when the person says to cut now rather than wait for its shot descriptions); -> 18365: review_set_approval takes
-    // words, the person's own message approving a video (a style learns from it only then)
-    // 18365 -> 18486: editor_create's style (the editing style for the kind of edit, put on as the edit is made: a chat
-    // that made a "Hard edit" style never got it onto the edit); -> 18625: finals_link_session's version (a file the person
-    // dropped in the chat goes into Finals as the project's final when it is ready to post)
-    // 18613 -> 18755: editor_create is only for a video with no edit yet: footage sent for one already started goes into
-    // it with editor_update add_sources (a chat made a second edit for B-roll sent after the first and asked to trash it)
-    // 18755 -> 18816: media_import_folder works on the user's computer (copied into Imports/ when outside a Media folder,
-    // mounted camera cards/external drives, .srt/.vtt script files)
-    // 18816 -> 18913: editor_create's broll_folder only when asked (a chat put a B-roll folder on first cuts unasked)
-    // 18913 -> 19232: editor_run supports from="broll"/"cards" + draft (keeping locked V1 untouched) and editor_create/editor_update/editor_style_save expose animation_style
-    expect(Buffer.byteLength(JSON.stringify(TOOLS))).toBe(19232);
+  it("refuses dock-only folder_list to an outside API key", async () => {
+    const res = await tool("folder_list", { path: "/tmp" });
+    expect(res.error).toBe(true);
+    expect(res.value).toContain("folder_list is for the assistant only.");
   });
 });

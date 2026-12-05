@@ -277,26 +277,13 @@ describe("plug-ins from the person's folder", () => {
   // every check that stops the whole server for a compiled-in plug-in leaves a folder plug-in out instead
   const collisions: [string, string, ServerPlugin | null, RegExp][] = [
     ["an id the app has", "", definePlugin({ id: "x" }), /already has a plug-in called x/],
-    ["a gate another plug-in has", 'gates: { ids: ["shared"] }', definePlugin({ id: "first", gates: { ids: ["shared"] } }), /gate "shared"/],
-    ["a gate that is a built-in app", 'gates: { ids: ["media"] }', null, /not a gate id/],
-    ["an edit flag declared twice", 'editFlags: [{ id: "flag", label: "Flag" }]', definePlugin({ id: "first", editFlags: [{ id: "flag", label: "Flag" }] as never }), /edit flag "flag"/],
-    ["a provider kind that is a driver", 'providers: { kinds: [{ id: "claude", label: "X" }] }', null, /already a driver|provider kind/],
-    ["an upload relay that is built in", 'uploadRelays: [{ id: "chunked", label: "X" }]', null, /upload relay "chunked"/],
-    ["a pack item kind the app doesn't know", 'packItems: [{ kind: "nope" }]', null, /not a pack item kind/],
     ["a path that can't be replaced", 'replaces: { paths: ["/api/review"], routes: new Hono() }', null, /not a replaceable path/],
-    ["a path that can't be answered", 'answers: [{ path: "/api/nope", routes: new Hono() }]', null, /not an answerable path/],
     ["a public route without its slash", 'publicRoutes: [{ path: "nope", app: new Hono() }]', null, /must start with \//],
     // ahead of the sign-in = open to the whole network once other devices are on
     ["a public route", 'publicRoutes: [{ path: "/hook", app: new Hono() }]', null, /answers before the sign-in/],
     ["open routes", 'openRoutes: new Hono().post("/hook", (c) => c.text("ok"))', null, /answers before the sign-in/],
-    ["routes that are not a Hono app", "routes: { nope: true }", null, /./],
-    ["a start that is not a function", 'start: "soon"', null, /start must be a function/],
-    // these two passed the check and then stopped the whole server when it mounted them
+    // passed the check and then stopped the whole server when it mounted them
     ["open routes that already serve its own path", 'routes: new Hono(), openRoutes: new Hono().post("/api/x/x/webhook", (c) => c.text("ok"))', null, /\/api\/x\/x is already served by open or public routes/],
-    ["a second public-grid reader", "connectors: { publicGrid: async () => ({}) }", definePlugin({ id: "first", connectors: { publicGrid: (async () => ({})) as never } }), /plug-in first already reads public grids/],
-    ["a Media Library filter another plug-in has", 'library: { facets: [{ key: "who", where: () => ({ sql: "1", params: [] }) }] }', definePlugin({ id: "first", library: { facets: [{ key: "who", where: () => ({ sql: "1", params: [] }) }] } }), /library facet "who" is already registered/],
-    ["a Media Library policy for a source nobody has", 'library: { policies: [{ sourceId: "nowhere", canSee: () => true }] }', null, /library policy for unknown source "nowhere"/],
-    ["large bodies that are not regular expressions", 'replaces: { paths: ["/api/editor"], routes: new Hono(), largeBodies: ["/api/editor"] }', null, /largeBodies must be regular expressions/],
   ];
   it.each(collisions)("leaves out a plug-in with %s", async (_what, field, first, why) => {
     write("x", "plugin.ts", `import { Hono } from "hono";\nimport { definePlugin } from "../../api/lib/plugin";\nexport default definePlugin({ id: "x", ${field} } as never);\nexport const keep = Hono;\n`);

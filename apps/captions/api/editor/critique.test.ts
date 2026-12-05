@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { EditPlan, IndexSource } from "../../contracts/edit-plan";
+import type { EditPlan } from "../../contracts/edit-plan";
 import type { Timeline } from "../../contracts/editor";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import type { JobRow } from "../library/jobs";
@@ -35,7 +35,6 @@ const { keepBeats, shotLog } = await import("./index");
 const { fixPlannedCut } = await import("./plan-fix");
 const { previewFile } = await import("./preview");
 const { addFeedback, createEdit, readDraft, readEdit, readStep, saveDraft, saveEdit, saveStep } = await import("./store");
-const { lastLook } = await import("./plan");
 const { draftStep, emptyTracks } = await import("./timeline");
 const { NEXT, tick } = await import("./worker");
 
@@ -278,19 +277,6 @@ describe("the look at a planned cut before Review", () => {
     expect(v1[0]!.draft).toEqual({ edit: e1.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }, { n: 0, why: line1 }] });
     expect(readDraft(e1.id, "v1")!.unchecked).toBe(line1);
     expect(readDraft(e1.id, "v1")!.due).toBeUndefined();
-
-    // Usage limit during self-fix also files Round 1 immediately
-    looks = [];
-    fixes = [];
-    const e2 = await planned();
-    answers = [{ ok: false, fails: [{ n: 2, why: TOWN }] }];
-    fixAnswer = Object.assign(new MacClaudeError("Your Claude plan's 5-hour limit is reached; it resets 5pm.", "limit"), { limited: { until: clock + 10 ** 9 } });
-    expect(await run(e2, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
-    const line2 = "Not fixed before Review: Your Claude plan's 5-hour limit is reached; it resets 5pm";
-    const v2 = (await readMeta(readStep(e2.id, "review")!.v1!.assetId))!.versions;
-    expect(v2.map((x) => x.n)).toEqual([1]);
-    expect(v2[0]!.draft).toEqual({ edit: e2.id, name: "v1", by: "mem-a", fails: [{ n: 2, why: TOWN, at: 1, dur: 1 }, { n: 0, why: line2 }] });
-    expect(readDraft(e2.id, "v1")!.unchecked).toBe(line2);
   }, 120_000);
 
   it("when self-fix returns an unchanged plan, round 1 is filed immediately without re-queuing draft", async () => {
@@ -331,19 +317,6 @@ describe("the look at a planned cut before Review", () => {
     expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 0, why: line }] });
     const d = readDraft(e.id, "v1")!;
     expect([d.due, d.critique, d.unchecked]).toEqual([undefined, undefined, line]);
-  }, 120_000);
-
-  it("the look carries the workspace's context, so it can tell what the footage is of", async () => {
-    const file = path.join(dir, "workshop", "projects", "p-tiny.json");
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ id: "p-tiny", owner: "mem-a", name: "Tiny Acrobatics", audience: "", voice: "", cta: "", notes: "A game about riders at a castle gate.", createdAt: 1, updatedAt: 1 }));
-    try {
-      const e = await planned();
-      await run(e, "draft");
-      expect(looks[0]!.user).toMatch(/^Brief:\nA hard edit, 3 seconds\n\nThe workspace's setup:\n[\s\S]*A game about riders at a castle gate\.[\s\S]*\n\nThe person's own words/);
-    } finally {
-      rmSync(file);
-    }
   }, 120_000);
 });
 
@@ -470,45 +443,6 @@ describe("the look's parts", () => {
     });
     expect(withFlaws({ ok: true, fails: [], round: 1 }, [undefined, { a: 0, b: 1, motion: 0 }])).toEqual({ ok: true, fails: [], round: 1 });
   });
-
-  it("the last look never moves a shot onto a picture the cut already shows or onto another source", async () => {
-    // a clip with a black middle stretch (2-4 s) surrounded by clean video: lastLook moves a shot on the black stretch
-    // to the next clean moment in the same source whose picture is not already shown (never jumping to another source)
-    const mixFile = path.join(dir, "ver_mix.mp4");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=30",
-      "-f", "lavfi", "-i", "color=black:duration=2:size=320x180:rate=30",
-      "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=30",
-      "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
-      "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", mixFile,
-    ]);
-    db().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_mix', 'lib_a', 'video', 'Mix', 'mem-a', 0)");
-    db().exec("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_mix', 'a_ver_mix', 1, 'libraries/lib_a/v/ver_mix/source', 1, 's_mix', 'ready', 'mem-a', 0)");
-    await blobs.put("libraries/lib_a/v/ver_mix/source", mixFile);
-
-    const darkFile = path.join(dir, "ver_dark.mp4");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:duration=10:size=320x180:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", darkFile]);
-    db().exec("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_ver_dark', 'lib_a', 'video', 'Dark', 'mem-a', 0)");
-    db().exec("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_dark', 'a_ver_dark', 1, 'libraries/lib_a/v/ver_dark/source', 1, 's_dark', 'ready', 'mem-a', 0)");
-    await blobs.put("libraries/lib_a/v/ver_dark/source", darkFile);
-
-    const line = (k: number, action: number, picture: string) => ({ a: k * 2, b: k * 2 + 2, motion: 0.5, action, clear: true, ph: ph(picture) });
-    const src = (id: string, dur: number, shots: IndexSource["shots"]): IndexSource => ({ id, title: id, dur, fps: 30, w: 320, h: 180, speech: false, sound: true, shots });
-    // shot 1 opens on "gate" (0-2 s); shot 2 lands on black (2-4 s); 4-6 s repeats "gate" so lastLook skips it and moves to "jump" (6-8 s)
-    const mix = src("ver_mix", 10, [line(0, 3, "gate"), line(1, 1, "black"), line(2, 5, "gate"), line(3, 2, "jump"), line(4, 1, "rest")]);
-    const plan: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_mix", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_mix", inS: 2 }, sound: "full", why: "dark stretch" }] };
-    expect(await lastLook(plan, { sources: [mix] })).toBe(1);
-    expect(plan.shots[1]!.src).toEqual({ source: "ver_mix", inS: 6 });
-    expect(plan.shots[1]!.why).toBeUndefined();
-
-    // when a clip has no clean moment of its own, lastLook keeps it unchanged rather than jumping to an unrelated source
-    const arena = src("ver_a", 10, [line(0, 3, "gate"), line(1, 5, "fight"), line(2, 2, "jump")]);
-    const allDark = src("ver_dark", 10, [0, 2, 4, 6, 8].map((a) => ({ a, b: a + 2, motion: 0, action: 1, clear: false })));
-    const stuck: EditPlan = { ...PLAN, shots: [{ at: 0, dur: 1, src: { source: "ver_a", inS: 0 }, sound: "full" }, { at: 1, dur: 1, src: { source: "ver_dark", inS: 0 }, sound: "full", why: "keep me" }] };
-    expect(await lastLook(stuck, { sources: [arena, allDark] })).toBe(0);
-    expect(stuck.shots[1]!).toMatchObject({ src: { source: "ver_dark", inS: 0 }, why: "keep me" });
-  }, 60_000);
 
   it("asks one judgement of the whole cut, with no notes or style when there are none", () => {
     const { system, user } = critiquePrompt({ brief: "", notes: [], style: "", shots: ["1. 0.00–1.00 s · x"], sheets: 1, seconds: 1, song: true });

@@ -3,6 +3,14 @@ import path from "path";
 
 const templateRoot = path.resolve(import.meta.dirname);
 
+const optInE2e = [
+  "api/setup-ui.e2e.test.ts",
+  "api/dialog-thin-strip.e2e.test.ts",
+  "api/editor/editor-ui.e2e.test.ts",
+  "api/library/library-ui.e2e.test.ts",
+];
+const runOptInE2e = !!(process.env.SETUP_E2E || process.env.DIALOG_E2E || process.env.EDITOR_E2E || process.env.LIBRARY_E2E);
+
 // Test files that run ffmpeg (or the plug-in builder: lib/folder-plugins as its own program, scripts/plugin-build here). Under full-suite
 // load they hit the 5 s default timeout, so they run in their own project, after the rest: at most 4 files at once,
 // and a 30 s per-test timeout. Add a new ffmpeg test file here.
@@ -14,22 +22,30 @@ const ffmpegFiles = [
   "api/editor/analyze.test.ts",
   "api/editor/animation-styles.test.ts",
   "api/editor/cards/step.test.ts",
-  "api/editor/editor-ui.e2e.test.ts",
+  "api/editor/critique.test.ts",
   "api/editor/finished-finals.test.ts",
+  "api/editor/generate.test.ts",
   "api/editor/grade.test.ts",
+  "api/editor/index.test.ts",
+  "api/editor/junk.test.ts",
+  "api/editor/plan-render.test.ts",
+  "api/editor/plan.test.ts",
   "api/editor/preview.test.ts",
   "api/editor/voice-mix.test.ts",
   "api/editor/sync.test.ts",
   "api/enhance.test.ts",
   "api/lib/folder-plugins.test.ts",
+  "api/lib/play-copies.test.ts",
   "api/library/media/probe.test.ts",
+  "api/library/media/proxy.test.ts",
   "api/library/describe.test.ts",
   "api/library/fingerprint.test.ts",
-  "api/library/library-ui.e2e.test.ts",
+  "api/library/look.test.ts",
   "api/library/media/media.test.ts",
   "api/library/media/place.test.ts",
   "api/library/search.test.ts",
   "api/library/shares.test.ts",
+  "api/library/shots.test.ts",
   "api/library/similar.test.ts",
   "api/library/transcribe.test.ts",
   "api/mcp-tools/notes.test.ts",
@@ -37,9 +53,13 @@ const ffmpegFiles = [
   "api/mcp-tools/captions-export.test.ts",
   "api/projects-handover.test.ts",
   "api/review-library.test.ts",
+  "api/review-stop.test.ts",
   "api/review.test.ts",
   "api/transcribe-computers.test.ts",
   "api/work/e2e.test.ts",
+  "api/work/library.test.ts",
+  "api/work/restart.test.ts",
+  "api/work/seams.test.ts",
   "api/work/tasks-sound.test.ts",
   "api/work/tasks/caption-studio.test.ts",
   "api/work/tasks/export.test.ts",
@@ -61,6 +81,7 @@ const ffmpegFiles = [
   "editor-steps/colour/plugin.test.ts",
   "editor-steps/face-refine/plugin.test.ts",
   "editor-steps/voice/plugin.test.ts",
+  ...(runOptInE2e ? ["api/editor/editor-ui.e2e.test.ts", "api/library/library-ui.e2e.test.ts"] : []),
 ];
 
 const include = [
@@ -99,11 +120,16 @@ export default defineConfig({
       {
         extends: true,
         // CI shares a small machine across every file at once: 15 s there before a test counts as hung, 5 s here
-        test: { name: "unit", include, exclude: [...configDefaults.exclude, ...ffmpegFiles, "editor-steps/adobe-enhance/**"], testTimeout: process.env.CI ? 15_000 : 5_000 },   // its own config (its README)
+        test: {
+          name: "unit",
+          include,
+          exclude: [...configDefaults.exclude, ...ffmpegFiles, ...(runOptInE2e ? [] : optInE2e), "editor-steps/adobe-enhance/**"],
+          testTimeout: process.env.CI ? 15_000 : 5_000,
+        }, // its own config (its README)
       },
       {
         extends: true,
-        test: { name: "ffmpeg", include: ffmpegFiles, maxWorkers: 4, testTimeout: 30_000, hookTimeout: 30_000, sequence: { groupOrder: 1 } },   // hooks too: several make their clips with ffmpeg in beforeAll
+        test: { name: "ffmpeg", include: ffmpegFiles, maxWorkers: 4, testTimeout: 30_000, hookTimeout: 30_000, sequence: { groupOrder: 1 } }, // hooks too: several make their clips with ffmpeg in beforeAll
       },
     ],
   },

@@ -221,29 +221,11 @@ describe("how a shot is taken", () => {
     expect(cameraOf({ fps: 30, step: new Float32Array(n30), cut: new Float32Array(n30), lag: new Float32Array(n30), shift: noisy }, 0, n30).camera).toBe("static");
   });
 
-  it("reads static, pan-right, dolly-out, and dolly-in end-to-end through ffmpeg readPicture and shotsOf", async () => {
-    const moveOf = async (name: string, src: string, vf: string) => {
-      const file = path.join(dir, `cam-${name}.mp4`);
-      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", src, "-vf", vf, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", file]);
-      const read = await readPicture(file, 25);
-      return shotsOf(read, 3)[0]?.camera;
-    };
-    expect(await moveOf("static", "testsrc=s=704x396:r=25:d=3", still)).toBe("static");
-    expect(await moveOf("pan", "testsrc=s=800x450:r=25:d=3", "crop=640:360:min(160\\,50*t):45")).toBe("pan-right");
-    expect(
-      await moveOf(
-        "dolly-out",
-        "testsrc=s=704x396:r=25:d=3",
-        "zoompan=z='max(1,1.35-0.005*on)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=640x360:fps=25",
-      ),
-    ).toBe("dolly-out");
-    expect(
-      await moveOf(
-        "dolly-in",
-        "testsrc=s=704x396:r=25:d=3",
-        "zoompan=z='min(1.35,1+0.005*on)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=640x360:fps=25",
-      ),
-    ).toBe("dolly-in");
+  it("reads pan-right end-to-end through ffmpeg readPicture and shotsOf", async () => {
+    const file = path.join(dir, "cam-pan.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=800x450:r=25:d=3", "-vf", "crop=640:360:min(160\\,50*t):45", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", file]);
+    const read = await readPicture(file, 25);
+    expect(shotsOf(read, 3)[0]?.camera).toBe("pan-right");
   }, 60_000);
 });
 

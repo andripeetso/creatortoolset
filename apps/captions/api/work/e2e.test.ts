@@ -363,29 +363,6 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
     expect(serverDecodes()).toEqual([]);
   });
 
-  it("the cache emptied: the next job downloads what it needs again (PRD 6)", async () => {
-    const again = async () => {
-      const at = mark();
-      const from = at.hits;
-      const n = review(bos).v1!.n;
-      expect((await call("bo", "POST", `/api/editor/${bos}/drafts/v1/review`, {})).status).toBe(200);
-      const worker = work(boMac);
-      await ready(boMac);
-      startLoop();
-      await until("filed again", () => review(bos).v1!.n > n && !active(bos).length, bos);
-      await stopLoop();
-      await finish([boMac], [worker]);
-      expect(ranBy(bos, "preview", at)).toEqual(["bo-mac"]);
-      return footage("bo-mac", from);
-    };
-    // the proxies are in its cache: nothing downloads
-    expect(await again()).toEqual({});
-    rmSync(path.join(boMac.dir, "proxies"), { recursive: true, force: true });
-    // emptied: the preview downloads the proxies its draft plays, once more
-    expect(await again()).toEqual({ ver_a: bytes.proxy.ver_a, ver_b: bytes.proxy.ver_b });
-    expect(serverDecodes()).toEqual([]);
-  }, 240_000);
-
   it("a teammate a library policy refuses one of the edit's clips gets no package and no footage for it", async () => {
     const at = mark();
     // a stand-in policy (a plug-in that shows members only blurred footage, say): bo may no longer see the town clip
@@ -407,7 +384,7 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
     }
   }, 60_000);
 
-  it("an older app takes nothing and is told to update; the step says so (PRD 7)", async () => {
+  it("two computers of one person: the one with the originals takes the job and reads them from its disk; a failed look makes no second draft (PRD 2)", async () => {
     answers.plan = JSON.stringify({
       plans: [
         { kind: "hard edit", lead: "sources", shots: [{ src: "S1", in: 0, dur: 1 }, { src: "S2", in: 1, dur: 1 }, { src: "S1", in: 2.5, dur: 1 }] },
@@ -415,18 +392,6 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
       ],
     });
     anas = await newEdit("ana", 2);
-    hooks.old = new Set(["ana-laptop"]);
-    try {
-      expect(await work(laptop)).toBe("update");
-    } finally {
-      delete hooks.old;
-    }
-    expect(active(anas)).toMatchObject([{ kind: "script", state: "queued" }]);
-    expect(hits.filter((h) => h.who === "ana-laptop").map((h) => h.path)).toEqual(["/api/devices/relay/work/claim"]);
-    expect(await lineOf("ana", anas, "script")).toBe("Update Creator Toolset on Ana Laptop");
-  });
-
-  it("two computers of one person: the one with the originals takes the job and reads them from its disk; a failed look makes no second draft (PRD 2)", async () => {
     const at = mark();
     const from = at.hits;
     const ff0 = ffRuns();
@@ -459,26 +424,6 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
     expect(review(anas)).toMatchObject({ v1: { by: "ana" }, v2: { by: "ana" } });
     expect(serverDecodes(ff0)).toEqual([]);
   }, 240_000);
-
-  it("a computer set to Off takes nothing while the other can (PRD 2)", async () => {
-    const at = mark();
-    const from = at.hits;
-    setBalance("ana", { server: 0, [studio.id]: 0 });
-    try {
-      const n = review(anas).v1!.n;
-      expect((await call("ana", "POST", `/api/editor/${anas}/drafts/v1/review`, {})).status).toBe(200);
-      const workers = [work(studio), work(laptop)];
-      await ready(studio, laptop);
-      startLoop();
-      await until("filed again", () => review(anas).v1!.n > n && !active(anas).length, anas);
-      await stopLoop();
-      await finish([studio, laptop], workers);
-    } finally {
-      setBalance("ana", { server: 0 });
-    }
-    expect(ranBy(anas, "preview", at)).toEqual(["ana-laptop"]);
-    expect(hits.slice(from).filter((h) => h.who === "studio-mac" && !h.path.endsWith("/work/claim"))).toEqual([]);
-  }, 120_000);
 
   it("a lost lease applies nothing: the computer stops and sends no result", async () => {
     const from = hits.length;

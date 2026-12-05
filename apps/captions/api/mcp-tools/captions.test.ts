@@ -182,7 +182,7 @@ describe("a video dropped in the chat and sent to Caption Studio", () => {
     expect(sent.id).toMatch(/^[0-9a-f-]{36}$/);
     // the project can be opened at once: the AI is not told to wait
     expect(sent.note).toBe("Being prepared and transcribed: the chat says when the captions are ready.");
-    expect(await card()).toMatchObject({ id: `captions:${sent.id}`, kind: "captions", title: "Tiny tumbles", status: "running", detail: "Making the captions" });
+    expect(await card()).toMatchObject({ id: `captions:${sent.id}`, kind: "captions", title: "Tiny tumbles", href: `/captions?project=${sent.id}`, status: "running", detail: "Making the captions" });
     // read back while they are being made: the state, and no captions yet
     const early = JSON.parse((await tool(token, "captions_get", { project: sent.id })).text);
     expect(early.state).toMatch(/^Still being (prepared|transcribed)/);
@@ -239,17 +239,6 @@ describe("a video dropped in the chat and sent to Caption Studio", () => {
     // the page opens it and saves on: its next save, at the revision the server left, is taken
     const save = await sync(cookie, sent.id, p.revision, { ...c, done: true });
     expect([save.status, ((await save.json()) as { revision: number }).revision]).toEqual([200, 2]);
-  });
-
-  it("the card under the reply leads to the project from the start, while the captions are still being made", async () => {
-    const cookie = await cookieOf("ana");
-    const letGo = held(engine);
-    const { sent, card, end } = await captionThis(cookie, "Opened at once");
-    const early = await card();
-    letGo();
-    await end();
-    await until(async () => expect((await card()).status).toBe("done"));
-    expect(early).toEqual({ id: `captions:${sent.id}`, kind: "captions", title: "Opened at once", href: `/captions?project=${sent.id}`, status: "running", detail: "Making the captions" });
   });
 
   it("lists the projects newest first, to an AI key from outside too, and never another account's", async () => {

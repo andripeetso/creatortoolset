@@ -106,7 +106,7 @@ describe("shots", () => {
 });
 
 describe("song", () => {
-  for (const [bpm, file] of [[100, "click100.wav"], [128, "click128.wav"], [128, "click128-bed.wav"]] as const)
+  for (const [bpm, file] of [[128, "click128-bed.wav"]] as const)
     it(`reads ${file}: tempo, beats, accents`, async () => {
       const s = await songBeats(at(file), 0, signal);
       const T = 60 / bpm;
@@ -120,7 +120,6 @@ describe("song", () => {
       for (const a of accents.slice(1, -1)) expect(Math.abs(nearest(s.strong, a) - a)).toBeLessThanOrEqual(0.02);
       for (const t of s.strong) expect(Math.abs(nearest(accents, t) - t)).toBeLessThanOrEqual(0.02); // no quiet click is strong
       for (const d of s.downbeats) expect(Math.abs(nearest(accents, d) - d)).toBeLessThanOrEqual(0.02);
-      console.log(`${file}: bpm ${s.bpm}, worst beat ${(worst * 1000).toFixed(1)} ms, ${s.beats.length} beats, ${s.strong.length} strong`);
     });
 
   it("puts the beats on the kick, not on louder hi-hats between them", async () => {

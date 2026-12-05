@@ -330,12 +330,12 @@ describe("a planned edit drawn", () => {
     ff(
       "-f", "lavfi", "-i",
       "color=c=black@0:s=320x180:r=30:d=1,format=rgba,drawbox=x=110:y=40:w=100:h=100:color=0xff0000@1:t=fill:replace=1,format=yuva420p",
-      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", ovWebm,
+      "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", ovWebm,
     );
     ff(
       "-f", "lavfi", "-i",
       "color=c=0xff0000@0:s=320x180:r=30:d=1,format=rgba,drawbox=x=110:y=40:w=100:h=100:color=0xff0000@0.5:t=fill:replace=1,format=yuva420p",
-      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiV1,
+      "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiV1,
     );
     const rgbAt = (file: string, n: number, x: number, y: number) => {
       const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);

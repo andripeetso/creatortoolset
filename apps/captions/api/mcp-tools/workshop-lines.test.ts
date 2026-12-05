@@ -19,7 +19,6 @@ const { streamWithFallback } = await import("../ai-complete");
 const { pairDevice, touchDevice } = await import("../lib/devices");
 const { saveSettings } = await import("../lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
-const { TOOLS } = await import("../mcp");
 
 const ana = createUser("ana", "password1");
 const key = `Bearer ${newApiKey(ana, "full")}`;
@@ -91,8 +90,4 @@ describe("the lines for api/mcp.ts", () => {
     await route(`/api/workshop/sessions/${String(s.id)}/chat/${String((deep.reply as Row).id)}/stop`, "POST", {});
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${mac.token}` }, body: JSON.stringify({ text: "Done." }) });
   }, 30_000);
-
-  it("the tool list's new size", () => {
-    console.log(`TOOLS bytes: ${Buffer.byteLength(JSON.stringify(TOOLS))}`);
-  });
 });

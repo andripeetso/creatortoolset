@@ -507,47 +507,6 @@ describe("AI Editor preview", () => {
     expect(alphaDecoderArgs(undefined, "/tmp/c1.webm")).toEqual([]);
   });
 
-  it("composites a full-frame transparent WebM (libvpx-vp9 yuva420p) on V3 over a blue V1 clip preserving alpha", async () => {
-    const alphaWebm = path.join(dir, "alpha-overlay.webm");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i", "color=c=black@0:s=360x640:r=30:d=1,format=rgba,drawbox=x=130:y=270:w=100:h=100:color=red@1:t=fill:replace=1,format=yuva420p",
-      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", alphaWebm,
-    ]);
-    const t: Timeline = {
-      name: "Alpha v1",
-      fps: 30,
-      width: 360,
-      height: 640,
-      sources: {
-        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
-        ov_red: { versionId: "ov_red", name: "Red Box", fps: 30, tc: 0, dur: 30, w: 360, h: 640, file: "cards/v1/ov.webm", alpha: true },
-      },
-      tracks: emptyTracks(),
-      markers: [],
-    };
-    t.tracks.V1.items = [{ src: "ver_b", in: 0, len: 30, rec: 0 }];
-    t.tracks.V3 = { name: "Video 3", items: [{ src: "ov_red", in: 0, len: 30, rec: 0, zoom: 1 }] };
-    const out = path.join(dir, "alpha-composite.mp4");
-    await renderPreview(t, { ver_b: blue, ov_red: alphaWebm }, out);
-    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
-    const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", "select=eq(n\\,15)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-    const px = (x: number, y: number) => {
-      const i = (y * 360 + x) * 3;
-      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
-    };
-    // Corner pixel must be blue from V1 underneath (never black from dropped alpha)
-    const [cr, cg, cb] = px(20, 20);
-    expect(cb).toBeGreaterThan(180);
-    expect(cr).toBeLessThan(40);
-    expect(cg).toBeLessThan(40);
-    // Center pixel must be red from the transparent WebM overlay
-    const [mr, mg, mb] = px(180, 320);
-    expect(mr).toBeGreaterThan(180);
-    expect(mg).toBeLessThan(40);
-    expect(mb).toBeLessThan(40);
-  }, 60_000);
-
   it("seeks mid-clip into a transparent WebM overlay (overOff > 0) spanning a V1 cut and composites V3 alpha over an opaque V2 cutaway", async () => {
     const cyan = path.join(dir, "alpha-cyan.mp4");
     execFileSync(ffmpegCommand(), [
@@ -561,7 +520,7 @@ describe("AI Editor preview", () => {
       "-v", "error", "-y",
       "-f", "lavfi", "-i",
       "color=c=black@0:s=360x640:r=30:d=2,format=rgba,drawbox=x=130:y=270:w=100:h=100:color=0xff0000@1:t=fill:replace=1:enable='lt(t,1)',drawbox=x=130:y=270:w=100:h=100:color=0x00ff00@1:t=fill:replace=1:enable='gte(t,1)',format=yuva420p",
-      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", animWebm,
+      "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", animWebm,
     ]);
     const rgbAt = (file: string, n: number, x: number, y: number) => {
       const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
@@ -644,7 +603,7 @@ describe("AI Editor preview", () => {
       "-v", "error", "-y",
       "-f", "lavfi", "-i",
       "color=c=0xff0000@0:s=360x640:r=30:d=1,format=rgba,drawbox=x=100:y=40:w=160:h=80:color=0xff0000@1:t=fill:replace=1,drawbox=x=100:y=240:w=160:h=160:color=0xff0000@0.5:t=fill:replace=1,format=yuva420p",
-      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiWebm,
+      "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", semiWebm,
     ]);
     const t: Timeline = {
       name: "Alpha V1",

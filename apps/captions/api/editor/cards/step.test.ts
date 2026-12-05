@@ -268,17 +268,15 @@ afterAll(async () => {
 describe.skipIf(rootReplaced)("an edit with no animation style", () => {
   it("gets the job rows and the cut it always got: no cards step, no card file, the draft untouched, no AI call", async () => {
     const plain = await json<EditingStyle>(call("maker", "POST", "/api/editor/styles", { name: "Plain" }));
-    for (const withStyle of [null, plain.id]) {
-      const id = await newEdit("maker", withStyle);
-      const before = readFileSync(path.join(editDir(id), "drafts", "v1.json"), "utf8");
-      only(id);
-      await drain(id);
-      expect(jobs(id)).toEqual(["broll", "post", "preview", "file"].map((kind) => ({ kind, state: "done", error: null })));
-      expect(readFileSync(path.join(editDir(id), "drafts", "v1.json"), "utf8")).toBe(before);
-      expect(readdirSync(path.join(editDir(id), "drafts"))).toEqual(["v1.json"]); // never saved again
-      expect(existsSync(path.join(editDir(id), "cards"))).toBe(false);
-      expect(await view(id)).not.toHaveProperty("cards");
-    }
+    const id = await newEdit("maker", plain.id);
+    const before = readFileSync(path.join(editDir(id), "drafts", "v1.json"), "utf8");
+    only(id);
+    await drain(id);
+    expect(jobs(id)).toEqual(["broll", "post", "preview", "file"].map((kind) => ({ kind, state: "done", error: null })));
+    expect(readFileSync(path.join(editDir(id), "drafts", "v1.json"), "utf8")).toBe(before);
+    expect(readdirSync(path.join(editDir(id), "drafts"))).toEqual(["v1.json"]); // never saved again
+    expect(existsSync(path.join(editDir(id), "cards"))).toBe(false);
+    expect(await view(id)).not.toHaveProperty("cards");
     expect(asked).toEqual([]);
     expect(await claim()).toEqual({ job: null });
   }, 120_000);

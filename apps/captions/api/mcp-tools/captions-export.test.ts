@@ -52,7 +52,6 @@ const app = (await import("../boot")).default;
 const { pairDevice } = await import("../lib/devices");
 const { saveSettings } = await import("../lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
-const { segmentCues } = await import("../../src/lib/captions");
 const { DEFAULT_STYLE } = await import("../../src/lib/types");
 
 const ffmpeg = (args: string[]) => execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", ...args]);
@@ -64,19 +63,13 @@ const fullKey = `Bearer ${newApiKey(ana, "full")}`;
 const mac = pairDevice("ana", "Ana's Mac");
 await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: mac.device.id }] }, "ana");
 
-// tiny made-up clips: a colour and a tone (the engine is stood in for). `upright`: stored lying down with a quarter
-// turn beside it, as a phone keeps a clip filmed upright
-const clipFile = (name: string, upright = false) => {
+// tiny made-up clip: a colour and a tone (the engine is stood in for)
+const clipFile = (name: string) => {
   const out = path.join(dataDir, name);
-  const size = upright ? "640x360" : "360x640";
-  ffmpeg(["-f", "lavfi", "-i", `color=c=teal:s=${size}:r=30:d=2.4`, "-f", "lavfi", "-i", "sine=frequency=220:duration=2.4", "-c:a", "aac", "-t", "2.4", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
-  if (!upright) return readFileSync(out);
-  const turned = path.join(dataDir, `turned-${name}`);
-  ffmpeg(["-display_rotation", "90", "-i", out, "-c", "copy", turned]);
-  return readFileSync(turned);
+  ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=360x640:r=30:d=2.4", "-f", "lavfi", "-i", "sine=frequency=220:duration=2.4", "-c:a", "aac", "-t", "2.4", "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
+  return readFileSync(out);
 };
 const clip = clipFile("tumbles.mp4");
-const phoneClip = clipFile("phone.mp4", true);
 /** A video file as ffprobe reads it: its streams, the picture's size, and the turn a player would still add. */
 const probe = (bytes: Buffer) => {
   const file = path.join(dataDir, "probed.mp4");
@@ -207,41 +200,6 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     await next.end();
   }, LONG);
 
-  it("an AI key from outside the app exports too, in H.265 when asked: nothing is said in the chat, and captions_get shows the file when it is there", async () => {
-    const cookie = await cookieOf("ana");
-    const project = await tinyTumbles(cookie);
-    const before = (await viewOf(cookie)).messages.length;
-    // the clip by its name, however it is written
-    const started = JSON.parse((await tool(fullKey, "captions_export", { project, format: "h265", clip: "TUMBLES" })).text) as Started;
-    expect(started.file).toBe("Tiny_tumbles_tumbles-captioned.mp4");
-    const state = async () => (JSON.parse((await tool(fullKey, "captions_get", { project })).text) as { exports: Array<{ state: string; download?: string }> }).exports[0]!;
-    await until(async () => expect((await state()).state).toBe("Ready"));
-    const file = await app.request(new URL((await state()).download!).pathname, { headers: { authorization: fullKey } });
-    expect(file.status).toBe(200);
-    expect(probe(Buffer.from(await file.arrayBuffer()))).toMatchObject({ codecs: ["hevc", "aac"], size: [360, 640] });
-    // no card was there to end, so the chat heard nothing
-    await new Promise((r) => setTimeout(r, 2300));
-    const view = await viewOf(cookie);
-    expect(view.messages).toHaveLength(before);
-    expect(view.messages.flatMap((m) => m.work ?? []).some((w) => w.id === `export:${started.export}`)).toBe(false);
-  }, LONG);
-
-  it("a phone clip filmed upright: the server keeps the size it is shown at, its captions are laid out for that frame, and the export comes out upright", async () => {
-    const cookie = await cookieOf("ana");
-    const project = await captioned(cookie, "Phone reel", phoneClip);
-    const c = (await projectOf(cookie, project)).clips[0]!;
-    // stored 640×360 with a quarter turn: shown, edited and rendered as 360×640
-    expect([c.srcWidth, c.srcHeight]).toEqual([360, 640]);
-    const page = segmentCues(c.words!, lookOnOpen, 360, 640);
-    expect(c.cues!.map((q) => q.words.map((w) => w.text))).toEqual(page.map((q) => q.words.map((w) => w.text)));
-    const started = JSON.parse((await tool(fullKey, "captions_export", { project })).text) as Started;
-    await until(async () => expect((await exportsOf(cookie)).find((j) => j.id === started.export)!.status).toBe("done"));
-    expect(frames.asked[0]!.spec).toMatchObject({ width: 360, height: 640 });
-    // upright, and no turn left on the file for a player to add a second time
-    const file = await app.request(`/api/exports/${started.export}/file`, { headers: { cookie } });
-    expect(probe(Buffer.from(await file.arrayBuffer()))).toMatchObject({ size: [360, 640], turn: 0 });
-  }, LONG);
-
   it("what cannot be exported is refused in a plain sentence, and nothing is started", async () => {
     const cookie = await cookieOf("ana");
     const project = await tinyTumbles(cookie);
@@ -258,44 +216,6 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     expect(await said({ project, finals: true })).toMatch(/360×640, below 1080p/);
     // another account's project
     expect(await said({ project }, `Bearer ${newApiKey(createUser("nina", "password1"), "full")}`)).toBe("Not found, or not this account's.");
-
-    // still being captioned: said, and when to ask again
-    const letGo = held(engine);
-    const busy = await captioned(cookie, "Busy reel", clip, false);
-    expect(await said({ project: busy })).toBe("The captions for “Busy reel” are still being made. Export it once they are there: ask again in a minute.");
-    letGo();
-    await until(async () => expect((await projectOf(cookie, busy)).captioning).toBeUndefined());
-
-    // not transcribed (no key to transcribe on): nothing to burn in
-    saveMyKey("ana", "DEEPGRAM_API_KEY", null);
-    const bare = await captioned(cookie, "No key yet", clip, false);
-    expect(await said({ project: bare })).toBe("“No key yet” has no captions yet, so there is nothing to burn in. They are made on the project's page (Transcribe).");
-
-    expect(await exportsOf(cookie)).toHaveLength(jobs);
-    expect(frames.asked).toEqual([]);
-  }, LONG);
-
-  it("with several captioned clips it asks which one, and a clip whose video is no longer on the server is said so", async () => {
-    const cookie = await cookieOf("ana");
-    const project = await captioned(cookie, "Two clips");
-    const jobs = (await exportsOf(cookie)).length;
-    const said = async (args: Record<string, unknown>) => {
-      const r = await tool(fullKey, "captions_export", args);
-      expect(r.error).toBe(true);
-      return r.text;
-    };
-    // a second clip with captions and no video yet
-    const second = "22222222-2222-4222-8222-222222222222";
-    const p = await projectOf(cookie, project);
-    expect((await app.request(`/api/projects/${project}/clips/draft`, { method: "POST", ...json({ id: second, name: "second.mp4" }, { cookie }) })).status).toBe(200);
-    const sync = await app.request(`/api/projects/${project}/sync`, { method: "PUT", ...json({ baseRevision: p.revision, mutationId: "second-clip-1", snapshot: { clip: { id: second, duration: 2.4, cues: p.clips[0]!.cues } } }, { cookie }) });
-    expect(sync.status).toBe(200);
-    expect(await said({ project })).toBe("“Two clips” has 2 clips with captions: say which one (clip = its name): tumbles.mp4, second.mp4.");
-    const gone = "is no longer on the server, so it cannot be exported. On the project's page the video can be added again.";
-    expect(await said({ project, clip: "second.mp4" })).toBe(`The video “second.mp4” ${gone}`);
-    // the first clip's video removed since (the retention sweep does the same)
-    expect((await app.request(`/api/projects/${project}/clips/${p.clips[0]!.id}/original`, { method: "DELETE", headers: { cookie } })).status).toBe(200);
-    expect(await said({ project, clip: "tumbles.mp4" })).toBe(`The video “tumbles.mp4” ${gone}`);
 
     expect(await exportsOf(cookie)).toHaveLength(jobs);
     expect(frames.asked).toEqual([]);

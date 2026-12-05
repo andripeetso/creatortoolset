@@ -160,5 +160,6 @@ describe("a chat that keeps no workspace while the person has several", () => {
       ["B.mp4", STORE_WS],
     ]);
     await app.request(`/api/devices/relay/${job.id}/done`, { method: "POST", ...json({ text: "Done." }, { authorization: `Bearer ${mac.token}` }) });
+    await app.request(`/api/assistant/chats/${chat}/stop`, { method: "POST", headers: { cookie } });
   });
 });
