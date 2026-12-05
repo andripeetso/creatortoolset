@@ -89,6 +89,9 @@ struct RelayRequest {
     /// The assistant with someone there to answer: this Mac's tools, and each permission question goes to the site
     /// (only with `mcp`; the Workshop, automations and the rest never get it).
     let asks: Bool
+    /// Claude Code `--permission-mode` for an assistant turn (`"manual"`, `"auto"`, or `"bypassPermissions"`).
+    /// Non-manual modes are honored only when this Mac has granted chat-approval consent (effectivePermissionMode).
+    var permissionMode: String
     /// The assistant's own folder on this Mac for this server (assistantFolder), set by the runner when `asks`.
     var workdir: URL?
 
@@ -121,6 +124,8 @@ struct RelayRequest {
             mcp = nil
         }
         asks = mcp != nil && obj["asks"] as? Bool == true
+        let rawMode = obj["permissionMode"] as? String ?? "manual"
+        permissionMode = asks && claudePermissionModes.contains(rawMode) ? rawMode : "manual"
     }
 
     /// The id of a request this Mac can't read as JSON, from its first characters (the site writes `{"id":"…"` first),
@@ -321,8 +326,18 @@ func homeEnv(_ home: String) -> [String: String] {
 /// don't ask mode"), and the folder's files, a picture there, a resumed session and the app's MCP tools still worked.
 /// With `asks`, Read, Glob, Grep and read-only shell commands (ls, pwd, cat of a file) inside the folder ran unasked, as
 /// did the web and the app's tools; every path outside, a write and an edit were asked first.
+/// Allowed Claude Code `--permission-mode` values for an assistant turn (`asks`).
+let claudePermissionModes = ["manual", "auto", "bypassPermissions"]
+
+/// Effective `--permission-mode` for an assistant turn: non-manual modes require this Mac's chat-approval
+/// consent (`consent.chatAnswers()`) so a remote server can never bypass local Mac permission alerts.
+func effectivePermissionMode(_ req: RelayRequest, chatAnswers: () -> Bool) -> String {
+    guard req.asks, req.permissionMode != "manual", claudePermissionModes.contains(req.permissionMode) else { return "manual" }
+    return chatAnswers() ? req.permissionMode : "manual"
+}
+
 func claudeArguments(model: String, effort: String, systemFile: String, tools: String, session: Bool, resume: String,
-                     mcpConfigFile: String = "", asks: Bool = false) -> [String] {
+                     mcpConfigFile: String = "", asks: Bool = false, permissionMode: String = "manual") -> [String] {
     var args = ["-p", "--model", model, "--effort", effort,
                 "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config",
@@ -334,7 +349,8 @@ func claudeArguments(model: String, effort: String, systemFile: String, tools: S
     let upFront = tools.split(separator: ",").filter { web.contains($0) }.joined(separator: ",")
     let allowed = [upFront, mcpConfigFile.isEmpty ? "" : mcpTools].filter { !$0.isEmpty }.joined(separator: ",")
     if asks {
-        args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--permission-mode", "manual"]
+        let mode = claudePermissionModes.contains(permissionMode) ? permissionMode : "manual"
+        args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--permission-mode", mode]
     } else {
         args += ["--permission-mode", "dontAsk"]   // anything that would ask is refused
     }

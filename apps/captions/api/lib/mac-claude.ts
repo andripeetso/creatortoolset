@@ -102,6 +102,8 @@ export interface MacOpts {
    * seconds (/:id/ask) until the answer is no longer "waiting"; anything but "allowed" is a no.
    */
   onAsk?: (ask: MacAsk) => MacAskStatus;
+  /** Claude Code `--permission-mode` for an assistant turn with `onAsk` (absent = "manual"). */
+  permissionMode?: "manual" | "auto" | "bypassPermissions";
   /** The caller can take this answer up again after a restart of the server: what it needs for that (onAdopt). */
   keep?: Kept;
   /** Max time the CLI may run after being claimed (defaults to TOTAL_MS = 20 min). */
@@ -308,6 +310,7 @@ interface Req {
   session?: MacOpts["session"];
   mcp?: MacOpts["mcp"];
   onAsk?: MacOpts["onAsk"];
+  permissionMode?: MacOpts["permissionMode"];
   keep?: Kept;
   timeoutMs?: number;
   skipFailOutcome?: boolean;
@@ -393,13 +396,13 @@ function claim(r: Req): Req {
 /* ---- claimed requests kept on disk, so a restart doesn't lose their answers ---- */
 
 /** What the file holds: who runs it and for whom. The Mac already has the prompt, the files and the token. */
-type Saved = Pick<Req, "id" | "device" | "web" | "background" | "label" | "model" | "provider" | "workspace" | "session"> & { keep: Kept };
+type Saved = Pick<Req, "id" | "device" | "web" | "background" | "label" | "model" | "provider" | "workspace" | "session" | "timeoutMs"> & { keep: Kept };
 const openDir = () => path.join(env.dataDir, "mac-claude-open");
 const openFile = (id: string) => path.join(openDir(), `${id}.json`);
 
 function keepOpen(r: Req): void {
   if (!r.keep || !keepsOverRestart()) return;
-  const saved: Saved = { id: r.id, device: r.device, web: r.web, background: r.background, label: r.label, model: r.model, provider: r.provider, workspace: r.workspace, session: r.session, keep: r.keep };
+  const saved: Saved = { id: r.id, device: r.device, web: r.web, background: r.background, label: r.label, model: r.model, provider: r.provider, workspace: r.workspace, session: r.session, ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}), keep: r.keep };
   try {
     mkdirSync(openDir(), { recursive: true, mode: 0o700 });
     const tmp = `${openFile(r.id)}.tmp-${process.pid}`;
@@ -522,7 +525,7 @@ export function streamMacClaude(
   // ponytail: no device = nothing to run it: an unclaimed miss, so an API-key fallback may still answer
   if (!opts.provider?.device) return Promise.reject(new MacClaudeError("No Mac runs this provider: pick one in Settings → Providers", "unclaimed"));
   return wait(
-    { id: randomUUID(), device: opts.provider.device, system, user, web: !!opts.web, background: !!opts.background, label: opts.label ?? "other", files: opts.files, once: opts.once, model: opts.model, provider: opts.provider, workspace: usageWorkspace(), sink: jobTally.getStore(), session: opts.session, mcp: opts.mcp, keep: opts.keep, timeoutMs: opts.timeoutMs, skipFailOutcome: opts.skipFailOutcome },
+    { id: randomUUID(), device: opts.provider.device, system, user, web: !!opts.web, background: !!opts.background, label: opts.label ?? "other", files: opts.files, once: opts.once, model: opts.model, provider: opts.provider, workspace: usageWorkspace(), sink: jobTally.getStore(), session: opts.session, mcp: opts.mcp, permissionMode: opts.permissionMode, keep: opts.keep, timeoutMs: opts.timeoutMs, skipFailOutcome: opts.skipFailOutcome },
     false,
     cancel,
     onDelta,
@@ -531,7 +534,7 @@ export function streamMacClaude(
   );
 }
 
-type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "keep" | "timeoutMs" | "skipFailOutcome">;
+type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "permissionMode" | "keep" | "timeoutMs" | "skipFailOutcome">;
 type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
@@ -873,7 +876,7 @@ const pack = (r: Req) => ({
   ...(r.model || r.provider ? { model: askedModel(r) } : {}),
   ...(r.session ? { session: r.session.key, ...(r.session.resume ? { resume: r.session.resume } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),
-  ...(r.onAsk ? { asks: true } : {}),
+  ...(r.onAsk ? { asks: true, ...(r.permissionMode && r.permissionMode !== "manual" ? { permissionMode: r.permissionMode } : {}) } : {}),
 });
 const body = (c: { req: { json: () => Promise<unknown> } }) =>
   c.req.json().then((b) => (b && typeof b === "object" ? (b as Record<string, unknown>) : {})).catch(() => ({}) as Record<string, unknown>);

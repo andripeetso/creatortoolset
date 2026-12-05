@@ -91,7 +91,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. For a new video, start clean from the user's brief and footage — do NOT read or copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision), look with editor_look, and take a verdict from editor_critique. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: face on camera in the first 1.5 s (when there is A-roll), call to action on camera, vary cut rhythm across the arc (snappy 0.8–1.6 s beats in hook/lists, 3–5 s holds on key points — never identical-length cuts in a row, never cut mid-word), cohesive multi-beat animated scenes over disconnected slides, and intentional SFX on transitions/accents at -12 dB (check find_sound_effects first). A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. For a new video, start clean from the user's brief and footage — do NOT read or copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision). Whenever editor_patch, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply immediately — never wait or poll editor_get; the chat resumes automatically when it finishes, and you run editor_look and editor_critique in that resumed turn. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: face on camera in the first 1.5 s (when there is A-roll), call to action on camera, vary cut rhythm across the arc (snappy 0.8–1.6 s beats in hook/lists, 3–5 s holds on key points — never identical-length cuts in a row, never cut mid-word), cohesive multi-beat animated scenes over disconnected slides, and intentional SFX on transitions/accents at -12 dB (check find_sound_effects first). A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -130,7 +130,7 @@ ${LINK_LOCAL}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
-Look at the user's files with folder_list and the app's tools, never with Bash (ls, find, stat, afinfo, dd, curl): each command is a question the user must answer. Before saying a file is not there, or asking what it is called, look with folder_list (match: words from what they said, like song): it sees every subfolder.`;
+Look at the user's files with folder_list and the app's tools, never with Bash (ls, find, stat, afinfo, dd, curl): each command is a question the user must answer. Before saying a file is not there, or asking what it is called, look with folder_list (match: words from what they said, like song): it sees every subfolder. Never use Bash, Write, Edit, Node, Python, Chrome, or ffmpeg to probe installed tools (which, ls /Applications) or to test, preview, or render card_make scripts or animations locally: pass them straight to card_make (the Mac sandbox renders them) and inspect the result with editor_look. Only use Bash when the user explicitly asks to run a command on their computer or to fetch a link with yt-dlp.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -624,6 +624,8 @@ const messageOf = (username: string, id: string) => {
 export function noteStep(username: string, turn: string, step: string): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
+  // an active multi-step turn keeps its MCP job token alive past JOB_TOKEN_MS (throttled to 1 write/min in auth.ts)
+  touchJobTokens(turn);
   const steps = (m.steps ??= []);
   // waiting for the writer calls the same tool again and again: one line
   if (steps.at(-1) === step || steps.length >= 40) return;
@@ -1154,6 +1156,15 @@ export function approvalSummary(ask: Pick<MacAsk, "tool" | "description" | "reas
 export function approvalFor(username: string, turn: string, ask: MacAsk): MacAskStatus {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return "denied";
+  if (readWorkPrefs(username).macPermissions === "allow") {
+    const existing = m.approvals?.find((x) => x.id === ask.id);
+    if (existing?.status === "waiting") {
+      existing.status = "allowed";
+      save(username);
+      tell(username, turn);
+    }
+    return "allowed";
+  }
   const list = (m.approvals ??= []);
   let a = list.find((x) => x.id === ask.id);
   if (!a) {
@@ -1611,6 +1622,9 @@ export function promptFor(username: string, messages: AssistantMessage[], input?
  * either way, and never appears in a thrown message. Used by the dock's turns and by scheduled runs (runInChat).
  * streamMacClaude queues the job synchronously, so the Mac's next poll gets it.
  */
+/** Max active time for an assistant tool-using turn (the Mac relay's 5-min silence watchdog and 60s SILENT_MS still catch hung runs). */
+export const ASSISTANT_TIMEOUT_MS = 60 * 60_000;
+
 export async function answerWithTools(
   username: string,
   route: Route,
@@ -1644,6 +1658,8 @@ export async function answerWithTools(
   // only where the reply has the tool that opens a skill
   if (token && opts.skills) system += `\n\n${opts.skills}`;
   const asks = claude ? opts.onAsk : undefined;
+  const permPref = asks ? readWorkPrefs(username).macPermissions : undefined;
+  const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
   return ended(
     opts.turn,
     usageIn(workspace, () => streamMacClaude(system + (opts.memory ?? ""), prompt, opts.cancel, (t) => opts.onDelta?.(t), undefined, {
@@ -1653,6 +1669,8 @@ export async function answerWithTools(
       provider: { instance: route.instance.id, driver: route.instance.driver, home: route.instance.home, model: route.selection.model, effort: route.selection.effort, device: route.device, scope: route.scope, ...runFields(route.instance) },
       mcp: token ? { url, token } : undefined,
       files: opts.files,
+      permissionMode,
+      timeoutMs: ASSISTANT_TIMEOUT_MS,
       // what the reply needs to go on after a restart of the server (onAdopt below)
       keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
       ...hooksFor(username, opts.turn, asks),

@@ -27,6 +27,10 @@ export type Job = (typeof JOBS)[number];
 
 export const KEY_PRESETS = ["default", "resolve"] as const;
 
+/** When the assistant asks before running commands or changing files on the computer (absent = ask). */
+export const MAC_PERMISSIONS = ["ask", "auto", "allow"] as const;
+export type MacPermissionMode = (typeof MAC_PERMISSIONS)[number];
+
 export interface WorkPrefs {
   talk: (typeof TALK)[number];
   check: (typeof CHECK)[number];
@@ -40,6 +44,8 @@ export interface WorkPrefs {
   autoResume?: boolean;
   /** A chat a usage limit stopped is put away until the limit resets (absent = off). */
   snoozeLimited?: boolean;
+  /** When the assistant asks before running commands or changing files on the computer (absent = "ask"). */
+  macPermissions?: MacPermissionMode;
   /** The editor's key preset (absent = default). */
   keyPreset?: (typeof KEY_PRESETS)[number];
   /** The editor's keys changed over the preset: chord → command id, "" = none. */

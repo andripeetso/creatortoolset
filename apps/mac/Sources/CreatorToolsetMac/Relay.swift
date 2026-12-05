@@ -624,6 +624,7 @@ final class RelayRunner {
                 let folder = assistantFolder(host: [api.base.host, api.base.port.map(String.init)].compactMap { $0 }.joined(separator: "-"), home: home)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 req.workdir = URL(fileURLWithPath: realPath(folder.path))
+                req.permissionMode = effectivePermissionMode(req) { consent.chatAnswers() }
             }
             let cli = binary(opts.driver, home: home) ?? opts.driver
             let answer = try runAnswer(req, opts, cli: cli, work: work, send: { [self] text in

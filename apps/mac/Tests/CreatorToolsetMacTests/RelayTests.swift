@@ -1366,6 +1366,48 @@ final class RelayTests: XCTestCase {
         XCTAssertFalse(args.contains("--dangerously-skip-permissions"))
     }
 
+    func testPermissionModeParsingArgsAndConsentGate() {
+        let mcp = #"{"url":"https://example.test/api/mcp","token":"\#(jobToken)"}"#
+        let autoReq = request(#"{"id":"p1","asks":true,"permissionMode":"auto","mcp":\#(mcp)}"#)
+        let bypassReq = request(#"{"id":"p2","asks":true,"permissionMode":"bypassPermissions","mcp":\#(mcp)}"#)
+        let badReq = request(#"{"id":"p3","asks":true,"permissionMode":"evil","mcp":\#(mcp)}"#)
+        let noAsks = request(#"{"id":"p4","asks":false,"permissionMode":"bypassPermissions","mcp":\#(mcp)}"#)
+        let manualReq = request(#"{"id":"p5","asks":true,"mcp":\#(mcp)}"#)
+
+        XCTAssertEqual(autoReq.permissionMode, "auto")
+        XCTAssertEqual(bypassReq.permissionMode, "bypassPermissions")
+        XCTAssertEqual(badReq.permissionMode, "manual")
+        XCTAssertEqual(noAsks.permissionMode, "manual")
+        XCTAssertEqual(manualReq.permissionMode, "manual")
+
+        // non-manual modes require Mac chat-approval consent
+        XCTAssertEqual(effectivePermissionMode(autoReq) { true }, "auto")
+        XCTAssertEqual(effectivePermissionMode(autoReq) { false }, "manual")
+        XCTAssertEqual(effectivePermissionMode(bypassReq) { true }, "bypassPermissions")
+        XCTAssertEqual(effectivePermissionMode(bypassReq) { false }, "manual")
+        // default manual mode never triggers the consent check upfront
+        var asked = false
+        XCTAssertEqual(effectivePermissionMode(manualReq) { asked = true; return true }, "manual")
+        XCTAssertFalse(asked)
+
+        let autoArgs = claudeArguments(model: "claude-opus-5-5", effort: "xhigh", systemFile: "/tmp/s.txt", tools: macTools,
+                                       session: false, resume: "", mcpConfigFile: "/tmp/m.json", asks: true, permissionMode: "auto")
+        XCTAssertEqual(autoArgs[autoArgs.firstIndex(of: "--permission-mode")! + 1], "auto")
+        XCTAssertEqual(autoArgs[autoArgs.firstIndex(of: "--permission-prompt-tool")! + 1], "stdio")
+
+        let bypassArgs = claudeArguments(model: "claude-opus-5-5", effort: "xhigh", systemFile: "/tmp/s.txt", tools: macTools,
+                                         session: false, resume: "", mcpConfigFile: "/tmp/m.json", asks: true, permissionMode: "bypassPermissions")
+        XCTAssertEqual(bypassArgs[bypassArgs.firstIndex(of: "--permission-mode")! + 1], "bypassPermissions")
+
+        let invalidArgs = claudeArguments(model: "claude-opus-5-5", effort: "xhigh", systemFile: "/tmp/s.txt", tools: macTools,
+                                          session: false, resume: "", mcpConfigFile: "/tmp/m.json", asks: true, permissionMode: "bogus")
+        XCTAssertEqual(invalidArgs[invalidArgs.firstIndex(of: "--permission-mode")! + 1], "manual")
+
+        let nonAskArgs = claudeArguments(model: "claude-opus-5-5", effort: "xhigh", systemFile: "/tmp/s.txt", tools: readTools,
+                                         session: false, resume: "", asks: false, permissionMode: "bypassPermissions")
+        XCTAssertEqual(nonAskArgs[nonAskArgs.firstIndex(of: "--permission-mode")! + 1], "dontAsk")
+    }
+
     func testTheStreamReadsAQuestionItsCancelAndTheResult() throws {
         var stream = ClaudeStream(cwd: "/tmp")
         let line = #"{"type":"control_request","request_id":"r-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch made.txt","description":"Make it"},"description":"Make it","decision_reason":"needs approval","permission_suggestions":[{"type":"addRules"}]}}"#

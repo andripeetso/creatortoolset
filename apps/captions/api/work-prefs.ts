@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { env } from "./lib/env";
 import type { AuthVars } from "./auth";
-import { CHECK, DEFAULT_WORK_PREFS, EDITORS, JOBS, KEY_PRESETS, MAKES, TALK, type WorkPrefs } from "../contracts/work-prefs";
+import { CHECK, DEFAULT_WORK_PREFS, EDITORS, JOBS, KEY_PRESETS, MAC_PERMISSIONS, MAKES, TALK, type WorkPrefs } from "../contracts/work-prefs";
 
 /** One record per account: $DATA_DIR/work-prefs/<user>.json (contracts/work-prefs.ts). */
 const fileOf = (username: string) => path.join(env.dataDir, "work-prefs", `${username}.json`);
@@ -47,6 +47,10 @@ export function writeWorkPrefs(username: string, b: Record<string, unknown>): Wo
     if (b[k] === undefined) continue;
     if (typeof b[k] !== "boolean") return `${k} is true or false`;
     next[k] = b[k];
+  }
+  if (b.macPermissions !== undefined) {
+    if (!MAC_PERMISSIONS.includes(b.macPermissions as never)) return `macPermissions is one of ${MAC_PERMISSIONS.join(", ")}`;
+    next.macPermissions = b.macPermissions as WorkPrefs["macPermissions"];
   }
   if (b.keyPreset !== undefined) {
     if (!KEY_PRESETS.includes(b.keyPreset as never)) return `keyPreset is one of ${KEY_PRESETS.join(", ")}`;

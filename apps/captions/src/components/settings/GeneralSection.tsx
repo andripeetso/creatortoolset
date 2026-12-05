@@ -7,8 +7,9 @@ import { persistConfirmDeletes, persistStatusBars, storedConfirmDeletes, storedS
 import { canRecordScreen } from "@/lib/mac-record";
 import { useNavigate } from "react-router";
 import { needsLine } from "@contracts/tools";
+import type { MacPermissionMode } from "@contracts/work-prefs";
 import { hideReminders, setupGaps, useReminders, useSetup, useWorkPrefs } from "@/lib/setup";
-import { Card, markSave, Row, Section, saveFailed } from "./ui";
+import { Card, markSave, Row, Section, saveFailed, SettingsSelect } from "./ui";
 import { hasThisMac, tell, useThisMac, type ThisMacState } from "./ThisMacSection";
 
 /** A work pref changed at once, marked in the header; a save the server refused says so. */
@@ -102,6 +103,7 @@ function Working() {
           }
         />
         <AskFit />
+        <CommandApprovals />
         <UsageLimits />
         <SetupRows />
       </Card>
@@ -121,6 +123,33 @@ function AskFit() {
       title="Footage workspace prompt"
       description="The assistant asks when dropped footage does not fit the open workspace."
       control={<Switch checked={prefs.askFit !== false} aria-label="Footage workspace prompt" onCheckedChange={(on) => putPref({ askFit: on })} />}
+    />
+  );
+}
+
+const PERMISSION_OPTIONS = [
+  { value: "ask", label: "Ask" },
+  { value: "auto", label: "Auto" },
+  { value: "allow", label: "Allow all" },
+] as const;
+
+/** When the assistant asks before running commands or changing files on the computer (work-prefs macPermissions). */
+function CommandApprovals() {
+  const prefs = useWorkPrefs((s) => s.prefs);
+  if (!prefs) return null;
+  return (
+    <Row
+      id="mac-permissions"
+      title="Command approvals"
+      description="Controls when the assistant asks before running commands or changing files on the computer."
+      control={
+        <SettingsSelect
+          label="Command approvals"
+          value={prefs.macPermissions ?? "ask"}
+          onValueChange={(v) => putPref({ macPermissions: v as MacPermissionMode })}
+          options={PERMISSION_OPTIONS}
+        />
+      }
     />
   );
 }

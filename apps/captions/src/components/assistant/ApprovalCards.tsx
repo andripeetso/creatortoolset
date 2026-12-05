@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Clock, ShieldQuestion, X } from "lucide-react";
 import type { AssistantApproval } from "@contracts/assistant";
 import { answerApproval } from "@/lib/assistant";
+import { useWorkPrefs } from "@/lib/setup";
 import { cn } from "@/lib/utils";
 
 /**
@@ -34,6 +35,21 @@ function Approval({ a }: { a: AssistantApproval }) {
       setError(r.error);
     }
   };
+  const allowAll = async () => {
+    setError(null);
+    setClicked("allowed");
+    const saved = await useWorkPrefs.getState().put({ macPermissions: "allow" });
+    if (!saved) {
+      setClicked(null);
+      setError("Could not save preference");
+      return;
+    }
+    const r = await answerApproval(a.id, true);
+    if (!r.ok) {
+      setClicked(null);
+      setError(r.error);
+    }
+  };
   return (
     <li
       className={cn(
@@ -51,13 +67,20 @@ function Approval({ a }: { a: AssistantApproval }) {
             <pre className="mt-1 max-h-40 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre-wrap break-all text-foreground">{a.detail}</pre>
           )}
           {waiting ? (
-            <div className="mt-2 flex gap-1.5">
+            <div className="mt-2 flex flex-wrap gap-1.5">
               <button
                 type="button"
                 onClick={() => void send(true)}
                 className="rounded-full bg-[var(--tint)] px-3.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)] focus-visible:ring-offset-1"
               >
                 Allow
+              </button>
+              <button
+                type="button"
+                onClick={() => void allowAll()}
+                className="rounded-full border px-3.5 py-1 text-xs font-medium transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
+              >
+                Allow all
               </button>
               <button
                 type="button"

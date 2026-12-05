@@ -261,7 +261,8 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     let tools = [req.asks ? macTools : folder ? readTools : nil, req.web ? webTools : nil].compactMap { $0 }.joined(separator: ",")
     let resume = req.session.isEmpty ? "" : opts.resume
     let args = claudeArguments(model: opts.model, effort: opts.effort, systemFile: systemFile.path,
-                               tools: tools, session: !req.session.isEmpty, resume: resume, mcpConfigFile: mcpFile, asks: req.asks)
+                               tools: tools, session: !req.session.isEmpty, resume: resume, mcpConfigFile: mcpFile,
+                               asks: req.asks, permissionMode: req.permissionMode)
     let home = claudeConfigDir(home: opts.home)
     // asks: the chat's text streams as it comes (only a Workshop folder waits for its JSON answer)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env),

@@ -34,6 +34,7 @@ const STATIC_ROWS = [
   { section: "general", id: "confirm-deletes", title: "Confirm deletes", keywords: ["trash", "delete", "confirm", "comment"] },
   { section: "general", id: "status-colours", title: "Workshop status colours", keywords: ["status", "colour", "color", "sidebar", "workshop"] },
   { section: "general", id: "ask-fit", title: "Footage workspace prompt", keywords: ["assistant", "drop", "footage", "workspace", "ask"] },
+  { section: "general", id: "mac-permissions", title: "Command approvals", description: "Controls when the assistant asks before running commands or changing files on the computer", keywords: ["assistant", "command", "approval", "permission", "bash", "auto", "allow", "ask", "mac"] },
   { section: "general", id: "auto-resume-limited", title: "Auto-resume", keywords: ["assistant", "chat", "limit", "rate", "continue", "auto"] },
   { section: "general", id: "snooze-limited", title: "Limit snooze", keywords: ["assistant", "chat", "limit", "rate", "snooze"] },
   { section: "general", id: "recording-shortcut", title: "Recording shortcut", description: "Starts and stops a screen recording from any app (Mac app)", keywords: ["record", "screen", "shortcut", "hotkey", "keyboard", "key", "mac app"], needs: "mac" },

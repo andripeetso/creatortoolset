@@ -44,3 +44,15 @@ describe("the editor's keys (keyPreset, keys)", () => {
     expect(readWorkPrefs("tiny").keys).toEqual({ X: "cut", W: "" });
   });
 });
+
+describe("command approvals (macPermissions)", () => {
+  it("saves ask, auto, and allow, and refuses unknown values", () => {
+    expect(readWorkPrefs("perm-user").macPermissions).toBeUndefined();
+    expect(writeWorkPrefs("perm-user", { macPermissions: "auto" })).toMatchObject({ macPermissions: "auto" });
+    expect(readWorkPrefs("perm-user").macPermissions).toBe("auto");
+    expect(writeWorkPrefs("perm-user", { macPermissions: "allow" })).toMatchObject({ macPermissions: "allow" });
+    expect(writeWorkPrefs("perm-user", { macPermissions: "yolo" })).toMatch(/^macPermissions is one of/);
+    expect(readWorkPrefs("perm-user").macPermissions).toBe("allow");
+    expect(writeWorkPrefs("perm-user", { macPermissions: "ask" })).toMatchObject({ macPermissions: "ask" });
+  });
+});
