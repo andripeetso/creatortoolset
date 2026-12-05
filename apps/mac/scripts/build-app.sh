@@ -121,7 +121,7 @@ if [ -f "$src" ]; then
   rm -rf "$set_dir"
 fi
 
-cp "$repo/LICENSE" "$repo/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"   # the licences travel with the app
+cp "$repo/LICENSE" "$repo/TRADEMARK.md" "$repo/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"   # the licences travel with the app
 cp "$here/wave-wee.wav" "$app/Contents/Resources/"   # the chat-mode wave's pop (WaveSound.swift)
 
 # ---- the server the app runs (Server.swift starts server/bin/node dist/boot.js in server/) ----

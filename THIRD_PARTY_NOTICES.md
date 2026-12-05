@@ -33,8 +33,8 @@ The Mac app carries `ffmpeg` and `ffprobe` in `Contents/Resources/server/runtime
   inside it, as published at https://ffmpeg.org/releases/. The scripts that make the build, with the libraries it
   links, are at https://git.martin-riedl.de/ffmpeg/build-script.
 
-The app also bundles Node.js (its licence is `server/NODE-LICENSE` inside the app). This file and the app's own
-`LICENSE` are in `Contents/Resources/`.
+The app also bundles Node.js (its licence is `server/NODE-LICENSE` inside the app). This file, `LICENSE`, and
+`TRADEMARK.md` are in `Contents/Resources/`.
 
 ## npm dependencies
 
