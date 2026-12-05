@@ -342,7 +342,7 @@ export const editorAgentTools: ToolModule = {
                 script: {
                   type: "string",
                   description:
-                    "Optional plain JS defining kitFrame(t, card) (Mac sandbox only; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, Chrome, or ffmpeg — pass them to card_make and inspect with editor_look after rendering.",
+                    "Optional plain JS defining kitFrame(t, card) (Mac sandbox only; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, a local browser, or video encoders — pass them to card_make and inspect with editor_look after rendering.",
                 },
               },
               required: ["from", "to"],

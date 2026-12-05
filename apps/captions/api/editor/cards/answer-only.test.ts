@@ -146,7 +146,7 @@ describe("on an AI of the account's own Mac", () => {
       const asked = answer("onmac", c.prompt, [...c.images], c.parse as (t: string) => unknown);
       const job = (await (await relay("wait", {})).json()) as Job;
       // the request as the Mac gets it: these keys and no other
-      const known = ["id", "device", "system", "user", "web", "instance", "driver", "effort", "model", "scope", ...(c.images.length ? ["files"] : []), ...(driver === "acp" ? ["acp"] : [])];
+      const known = ["id", "device", "system", "user", "web", "instance", "driver", "effort", "model", "scope", "timeoutMs", ...(c.images.length ? ["files"] : []), ...(driver === "acp" ? ["acp"] : [])];
       expect(Object.keys(job).sort(), c.name).toEqual(known.sort());
       expect(job).toMatchObject({ driver, web: false, system: c.prompt.system });
       for (const never of ["session", "resume", "mcp", "asks"]) expect(job, c.name).not.toHaveProperty(never);

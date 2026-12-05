@@ -6,7 +6,8 @@ import { IllegalTransition, move } from "./lib/transition";
 
 const dataDir = mkdtempSync(path.join(tmpdir(), "exports-state-"));
 process.env.DATA_DIR = dataDir;
-const { EXPORT_MOVES, persist } = await import("./exports");
+const { EXPORT_MOVES, persist, resumeFinalsSends } = await import("./exports");
+await resumeFinalsSends();
 
 describe("export job moves", () => {
   it("a job renders once and ends done or error; done never goes back to rendering", () => {
