@@ -270,7 +270,7 @@ to run, and the rules for each app. Found a bug or want a feature? Open an issue
 
 ## License and credits
 
-Creator Toolset is [MIT](LICENSE), copyright 2026 Creator Toolset contributors. The fonts in `apps/captions/public/fonts/` are Google Fonts under the SIL Open Font License 1.1. Other
+Creator Toolset's source code is [MIT](LICENSE), copyright 2026 Creator Toolset contributors. The MIT license covers source code only and does not grant rights to the Creator Toolset name, logos, or icons — see [TRADEMARK.md](TRADEMARK.md). The fonts in `apps/captions/public/fonts/` are Google Fonts under the SIL Open Font License 1.1. Other
 third-party parts, including the GPL FFmpeg build that the Docker image downloads, are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
