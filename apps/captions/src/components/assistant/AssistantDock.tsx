@@ -1949,7 +1949,8 @@ export function Message({
       <RotateCcw className="size-3.5" /> Retry
     </button>
   );
-  if (m.status === "error" && !m.text)
+  const errLine = m.error ?? m.text;
+  if (m.status === "error" && !errLine)
     return (
       <div>
         <WorkCards work={m.work} hidden={served} />
@@ -1972,20 +1973,31 @@ export function Message({
       <VideoCards media={m.media} />
       {/* a used-up plan is a wait, said in grey (the first one only in the bar over the message box: quiet); a real failure in red */}
       {m.status === "error" ? (
-        quiet ? null : (
-          <p className={m.limit || isLimitLine(m.text) ? "text-muted-foreground" : "text-destructive"}>
-            <LinkedText text={m.text} />
-          </p>
-        )
+        <>
+          {m.error && m.text.trim() && (
+            <div data-cite>
+              <ReplyText text={m.text} />
+            </div>
+          )}
+          <ApprovalCards approvals={answered(m.approvals)} />
+          <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
+          {quiet ? null : (
+            <p className={cn(m.error && m.text.trim() && "mt-2", m.limit || isLimitLine(errLine) ? "text-muted-foreground" : "text-destructive")}>
+              <LinkedText text={errLine} />
+            </p>
+          )}
+        </>
       ) : (
-        <div data-cite>
-          <ReplyText text={m.text} />
-        </div>
+        <>
+          <div data-cite>
+            <ReplyText text={m.text} />
+          </div>
+          {/* the questions waiting for a press come under the words, as the reply says ("the card below"): the words
+              written meanwhile go above them, and the list keeps to its end, so a card stays where it is pressed */}
+          <ApprovalCards approvals={answered(m.approvals)} />
+          <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
+        </>
       )}
-      {/* the questions waiting for a press come under the words, as the reply says ("the card below"): the words
-          written meanwhile go above them, and the list keeps to its end, so a card stays where it is pressed */}
-      <ApprovalCards approvals={answered(m.approvals)} />
-      <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
       <ActionCard action={m.action} />
       {again}
       {onFolder && (

@@ -96,7 +96,7 @@ async function patch(
       ? "Nothing changed on the cut: the edits made no difference. Read the timeline (editor_view) before trying again."
       : !render
         ? "Changes staged without rendering; call editor_render when ready."
-        : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved.",
+        : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
     link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
   };
 }
@@ -342,7 +342,7 @@ export const editorAgentTools: ToolModule = {
                 script: {
                   type: "string",
                   description:
-                    "Optional plain JS defining kitFrame(t, card) (Mac sandbox only; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start)}; for overlay mode #stage starts transparent.",
+                    "Optional plain JS defining kitFrame(t, card) (Mac sandbox only; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, Chrome, or ffmpeg — pass them to card_make and inspect with editor_look after rendering.",
                 },
               },
               required: ["from", "to"],
@@ -611,7 +611,7 @@ export const editorAgentTools: ToolModule = {
         link: `${ctx.origin}/editor/${String(a.edit)}`,
         note: !render
           ? "Changes staged without rendering; call editor_render when ready."
-          : "Cards queued for rendering on the Mac and will be placed on the cut and filed in Review when done.",
+          : "Cards queued for rendering on the Mac and will be placed on the cut and filed in Review when done. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
       };
     },
 
@@ -796,7 +796,7 @@ export const editorAgentTools: ToolModule = {
         draft,
         queued: true,
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
-        note: "The version is being rendered with its staged changes and will be filed in Review.",
+        note: "The version is being rendered with its staged changes and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
       };
     },
 
@@ -869,7 +869,7 @@ export const editorAgentTools: ToolModule = {
         note: !render
           ? "Changes staged without rendering; call editor_render when ready."
           : queued
-            ? "The prior version was restored and is being rendered to file in Review."
+            ? "The prior version was restored and is being rendered to file in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling."
             : "The prior version was restored, but rendering was not queued.",
       };
     },
@@ -906,9 +906,9 @@ export const editorAgentTools: ToolModule = {
           ...(crit.flow ? { flow: crit.flow } : {}),
         };
       }
-      if (busy) return { draft, queued: false, note: "The look is being made now: editor_critique again when it is done." };
+      if (busy) return { draft, queued: false, note: "Work is already running on this version. End your reply rather than polling — the chat reports when it finishes." };
       await ctx.json(`${draftOf(path, draft)}/critique`, "POST");
-      return { id: a.edit, name: e.name, draft, queued: true, note: "The look is queued and its verdict is filed on the version in Review. Its card ends when it is done." };
+      return { id: a.edit, name: e.name, draft, queued: true, note: "The look is queued and its verdict is filed on the version in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling." };
     },
 
     editor_rebuild: async (a, ctx) => {

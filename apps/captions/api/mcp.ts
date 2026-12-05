@@ -1028,13 +1028,14 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     },
     editor_run: async (a) => {
       const edit = encodeURIComponent(String(a.edit));
+      const note = "Queued in the background; the chat reports when it finishes — end your reply rather than waiting or polling.";
       if (a.kind === "send_to_review") {
         if (!a.draft) throw new ToolError("send_to_review needs the draft's name (editor_get lists them).");
         await json(`/api/editor/${edit}/drafts/${encodeURIComponent(String(a.draft))}/review`, "POST", {});
-        return { status: "queued", draft: a.draft };
+        return { status: "queued", draft: a.draft, note };
       }
       const e = await json(`/api/editor/${edit}/run`, "POST", { from: a.kind, ...(a.draft ? { draft: String(a.draft) } : {}), ...(a.now === true ? { now: true } : {}) });
-      return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}) };
+      return { status: "queued", from: a.kind, ...(a.draft ? { draft: a.draft } : {}), ...(a.now === true ? { now: true } : {}), ...(typeof e.name === "string" && e.name ? { name: e.name } : {}), note };
     },
     editor_create: async (a) => {
       const turn = jobTurn(auth.get("authorization") ?? undefined);

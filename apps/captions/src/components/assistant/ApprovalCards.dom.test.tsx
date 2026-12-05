@@ -15,7 +15,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   setDialogHost(null);
   vi.unstubAllGlobals();
-  useWorkPrefs.setState({ prefs: null, loading: false, saving: false, error: null });
+  useWorkPrefs.setState({ prefs: null });
 });
 
 const waiting: AssistantApproval = {

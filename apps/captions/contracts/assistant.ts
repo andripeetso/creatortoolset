@@ -38,6 +38,8 @@ export interface AssistantMessage {
   at: number;
   /** An assistant reply: thinking until it's done or fails. */
   status?: "thinking" | "done" | "error";
+  /** A reply that failed after streaming partial text (status "error"): the failure line shown below `text` (when absent, `text` itself is the error). */
+  error?: string;
   /** A reply: when it began working (one queued or waiting for its videos starts later than `at`). The dock's "Working for" counts from it. */
   started?: number;
   /** A reply a usage limit stopped (status "error"): `until` is when the limit resets (absent: it didn't say), `resume`

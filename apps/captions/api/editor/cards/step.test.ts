@@ -980,11 +980,13 @@ describe.skipIf(rootReplaced)("the caps", () => {
   });
 
   it("a script of 60,000 characters is taken, one character more is refused, and a code fence is dropped", () => {
-    const at = (n: number) => `function kitFrame(t, card) {}${" ".repeat(n - 30)}.`;
+    const at = (n: number) => `function kitFrame(t, card) {}${" ".repeat(n - 30)};`;
     expect(parseScript(at(SCRIPT_MAX))).toHaveLength(SCRIPT_MAX);
     expect(() => parseScript(at(SCRIPT_MAX + 1))).toThrow("over 60,000 characters");
     expect(parseScript("```javascript\nfunction kitFrame() {}\n```")).toBe("function kitFrame() {}");
     expect(() => parseScript("Here is some advice.")).toThrow("not a card script");
+    expect(() => parseScript("// kitFrame without a function")).toThrow("not a card script");
+    expect(() => parseScript("function kitFrame(t, card) { const x = ; }")).toThrow(/Invalid card script syntax \(line 1\)/);
   });
 
   it("8 pictures in the make call, the liked ones first; the look gets its sheet and 4; the sheet is at most 2048 px and 600 KB", async () => {
@@ -2150,10 +2152,24 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(st).toMatchObject({ calls: 2, draws: 0, drawn: [], done: true, note: "timed out making animation cards" });
     const edit = readEdit(e)!;
     const miss = cardsMissNote(edit, "v1");
-    expect(miss).toBe("Animation note: Draft 1 drew 0 animation cards (timed out making animation cards) — draw them directly with card_make.");
+    expect(miss).toBe("Animation note: Draft 1 drew 0 animation cards (timed out making animation cards) — fix or draw them directly with card_make.");
     expect(directorPrompt(edit.name, "v1", undefined, miss)).toContain(miss!);
-    // No note once a card is drawn or when no animation style is attached
-    await saveCards(e, "v1", { ...st, drawn: ["c1"] });
+    // Partial draws (1 of 2 drawn) also surface the failure note
+    const cards = st.cards!;
+    expect(cards.length).toBeGreaterThanOrEqual(2);
+    await saveCards(e, "v1", {
+      ...st,
+      drawn: [cards[0]!.id],
+      note: "Card 2 threw ReferenceError",
+    });
+    expect(cardsMissNote(edit, "v1")).toBe(`Animation note: Draft 1 only drew 1 of ${cards.length} animation cards (Card 2 threw ReferenceError) — fix or draw them directly with card_make.`);
+    // Custom-script cards (style: "custom") surface failures even when no animation style is attached to the edit
+    await saveCards(e, "v1", { ...st, style: "custom", drawn: [], note: "SyntaxError on line 4" });
+    expect(cardsMissNote({ ...edit, animation: null, style: undefined }, "v1")).toBe(
+      "Animation note: Draft 1 drew 0 animation cards (SyntaxError on line 4) — fix or draw them directly with card_make.",
+    );
+    // No note once all cards are drawn or when no animation style / custom script is attached
+    await saveCards(e, "v1", { ...st, drawn: cards.map((c) => c.id) });
     expect(cardsMissNote(edit, "v1")).toBeUndefined();
     await saveCards(e, "v1", st);
     expect(cardsMissNote({ ...edit, animation: null, style: undefined }, "v1")).toBeUndefined();

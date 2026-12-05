@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -250,5 +250,23 @@ describe("a restart of the server while the Mac writes a reply", () => {
     expect((await kai(before).relay(job.id, "done", { text: "All set." })).status).toBe(200);
     await tick();
     expect(await kai(before).reply()).toMatchObject({ status: "done", text: "All set." });
+  });
+
+  it("preserves already-streamed partial text when a restart ends an unowned thinking reply", async () => {
+    const before = await boot();
+    const leo = await person(before, "leo");
+    await leo(before).send("Write a long plan");
+    const job = await leo(before).claim();
+    expect((await leo(before).relay(job.id, "text", { text: "Part 1 already written." })).status).toBe(200);
+    await tick(1100); // wait for saveSoon flush to disk
+    // Simulate the Mac dropping / open relay file gone on restart
+    rmSync(path.join(DATA, "mac-claude-open", `${job.id}.json`), { force: true });
+
+    const after = await boot();
+    expect(await leo(after).reply()).toMatchObject({
+      status: "error",
+      text: "Part 1 already written.",
+      error: "The server restarted during the reply. Send the message again.",
+    });
   });
 });

@@ -35,7 +35,10 @@ export function chatView(username: string, edit: string): EditorChatView {
   return {
     chat: chat.id,
     messages: said.map((m) => ({
-      id: m.id, role: m.role as "user" | "assistant", text: m.text, at: m.at,
+      id: m.id,
+      role: m.role as "user" | "assistant",
+      text: m.error ? (m.text.trim() ? `${m.text}\n\n${m.error}` : m.error) : m.text,
+      at: m.at,
       ...(m.steps?.length ? { steps: m.steps } : {}),
       ...(m.status === "error" ? { error: true } : {}),
       ...(m.internal ? { internal: true as const } : {}),
@@ -89,7 +92,7 @@ export function directorPrompt(name: string, variant: string, rhythm?: string, c
   return [
     `Director's pass on "${name}", ${variant}: its first cut is in Review. Check it against the brief as a checklist, one line per thing the brief asks for:`,
     "pacing & rhythm (fix any flat metronomic stretches or mid-word visual cuts, varying tempo across hook, lists, and holds), animations / on-screen words synced to exact spoken beats (use cohesive multi-beat scenes and transparent overlays when appropriate), fitting B-roll on visual lines, intentional sound effects on transitions and accents (check find_sound_effects / sfx_add first), the call to action, and the end card.",
-    "Read the cut with editor_view, then fix each missing line with the tools (editor_patch, broll_search, sfx_add, card_make; pass render: false when chaining several edits, then finish with editor_render), looking before you report.",
+    "Read the cut with editor_view, then fix each missing line with the tools (editor_patch, broll_search, sfx_add, card_make; pass render: false when chaining several edits, then finish with editor_render). Whenever editor_patch, card_make, sfx_add, or editor_render queues a render on the Mac, end your reply immediately — the chat resumes automatically once the new version is filed in Review, and you inspect with editor_look in that resumed turn rather than waiting or polling.",
     "At most two fix rounds. Then report every line as Done or Not done, and why. Never say Done without seeing it.",
     HOUSE_RULES,
     ...(rhythm ? ["\n" + rhythm] : []),
@@ -143,15 +146,19 @@ function rhythmContext(editId: string, variant: string): string | undefined {
   }
 }
 
-/** One-line handoff note when an edit with an animation style drew 0 animation cards on Draft 1. */
-export function cardsMissNote(edit: Pick<EditMeta, "id" | "animation" | "style">, variant: string): string | undefined {
-  if (!animationOf(edit)) return undefined;
+/** One-line handoff note when a draft drew 0 or fewer than planned animation cards (including custom scripts that threw). */
+export function cardsMissNote(edit: Pick<EditMeta, "id" | "animation" | "style">, variant: string, label = "Draft 1"): string | undefined {
   const cards = readCards(edit.id, variant);
-  if (!cards || cards.drawn.length > 0 || !cards.note) return undefined;
-  return `Animation note: Draft 1 drew 0 animation cards (${cards.note}) — draw them directly with card_make.`;
+  if (!cards?.note) return undefined;
+  const total = cards.cards?.length ?? 0;
+  if (total > 0 && cards.drawn.length >= total) return undefined;
+  const hasCustom = cards.style === "custom" || (cards.cards?.some((c) => !!c.customScript) ?? false);
+  if (!animationOf(edit) && !hasCustom) return undefined;
+  const drew = cards.drawn.length === 0 ? "drew 0 animation cards" : `only drew ${cards.drawn.length} of ${total} animation cards`;
+  return `Animation note: ${label} ${drew} (${cards.note}) — fix or draw them directly with card_make.`;
 }
 
-/** Starts the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
+/** Starts (or queues behind a busy turn) the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
 export async function directorPass(edit: EditMeta, variant: string, start = true): Promise<void> {
   await serial(async () => {
     const now = readEdit(edit.id);
@@ -162,6 +169,7 @@ export async function directorPass(edit: EditMeta, variant: string, start = true
           now,
           directorPrompt(now.name, variant, rhythmContext(now.id, variant), cardsMissNote(now, variant)),
           isAdminHere(now.createdBy),
+          { queueIfBusy: true },
         )
       : null;
     const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };

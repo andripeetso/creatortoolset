@@ -555,6 +555,13 @@ const stampOf = (username: string): number => {
   }
 };
 
+/** Marks a reply failed without erasing text it already streamed (stores the reason in `m.error` when partial text exists). */
+function markError(m: AssistantMessage | undefined, errText: string, extra?: Partial<AssistantMessage>): void {
+  if (!m) return;
+  const hasPartial = !!m.text?.trim();
+  Object.assign(m, { status: "error" as const, ...(hasPartial ? { error: errText } : { text: errText }), ...extra });
+}
+
 function load(username: string): Conv {
   const hit = cache.get(username);
   const stamp = stampOf(username); // before the read: a write that lands after it is seen at the next load
@@ -576,7 +583,7 @@ function load(username: string): Conv {
   let kept: Set<string> | undefined;
   for (const m of [conv.messages, ...(conv.past ?? []).map((p) => p.messages)].flat()) if (m.status === "thinking" && !conv.held?.[m.id] && !runsOf(username).has(m.id)) {
     if ((kept ??= keptTurns()).has(m.id)) continue;
-    Object.assign(m, { status: "error", text: RESTARTED });
+    markError(m, RESTARTED);
     expireApprovals(m, 0);
   }
   cache.set(username, conv);
@@ -627,8 +634,9 @@ export function noteStep(username: string, turn: string, step: string): void {
   // an active multi-step turn keeps its MCP job token alive past JOB_TOKEN_MS (throttled to 1 write/min in auth.ts)
   touchJobTokens(turn);
   const steps = (m.steps ??= []);
-  // waiting for the writer calls the same tool again and again: one line
-  if (steps.at(-1) === step || steps.length >= 40) return;
+  // waiting for the writer calls the same tool again and again: one line; keep the latest 120 steps so long turns stay visible
+  if (steps.at(-1) === step) return;
+  if (steps.length >= 120) steps.splice(0, steps.length - 119);
   steps.push(step);
   saveSoon(username, turn);
 }
@@ -846,7 +854,7 @@ const chatForList = (conv: Conv, list: AssistantMessage[]): Chat | undefined =>
  * its own words, once. With `wake` (work that failed), the chat then answers that line by itself (wake). Returns
  * whether a card was running.
  */
-export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; resume?: string; redone?: boolean; error?: string }): boolean {
+export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; resume?: string; resumeNote?: string; redone?: boolean; error?: string }): boolean {
   // every tool's work ends here, started in the chat or not: a failure is kept for the person's next report
   // (`error`: what failed as a program printed it, where the card's `detail` leaves that out)
   if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.error ?? end.detail, ref: idStart });
@@ -874,7 +882,8 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
         for (const w of m.work ?? []) if (w.status === "failed" && cardOf(w.id, root)) Object.assign(w, { status: "done", detail: "Done on a later try" });
     }
     // the chat goes on by itself after the work (`resume`: from the caller, else the cards', joined, and only once the work is done); not for a stopped one or a scheduled run
-    const cardResume = end.status === "done" && texts.length ? texts.join("\n\n") : undefined;
+    const baseCardResume = end.status === "done" && texts.length ? texts.join("\n\n") : undefined;
+    const cardResume = baseCardResume && end.resumeNote ? `${end.resumeNote}\n\n${baseCardResume}` : baseCardResume;
     const resume = end.status !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
     const capped = !!resume && resumesInRow(list) >= RESUME_MAX;
     const activeResume = resume && !capped ? resume : undefined;
@@ -951,7 +960,7 @@ function carryFor(username: string, conv: Conv, list: AssistantMessage[], ask: P
 }
 
 /** A chat takes at most this many turns in a row that the app starts after work ended (workEnded `resume`); the person's message resets it. */
-export const RESUME_MAX = 3;
+export const RESUME_MAX = 8;
 /** What a chat that has used up its RESUME_MAX turns says instead: the work is ready, and it waits for the person. */
 const READY = "The work is ready.";
 const STOPPED = "That work stopped on an error.";
@@ -1114,6 +1123,27 @@ function sayLater(username: string, replyId: string): void {
 /** Unanswered this long = no. */
 export const APPROVAL_MS = 10 * 60_000;
 const MAX_APPROVALS = 30;
+/** Time spent waiting on unanswered Mac approvals per active reply, so m.took excludes approval waits. */
+const approvalWait = new Map<string, { since?: number; pausedMs: number }>();
+
+function syncApprovalWait(turn: string, m: AssistantMessage, now = Date.now()): void {
+  const waiting = m.approvals?.some((a) => a.status === "waiting") ?? false;
+  const st = approvalWait.get(turn);
+  if (waiting) {
+    if (!st) approvalWait.set(turn, { since: now, pausedMs: 0 });
+    else if (st.since === undefined) st.since = now;
+  } else if (st?.since !== undefined) {
+    st.pausedMs += Math.max(0, now - st.since);
+    st.since = undefined;
+  }
+}
+
+function takeApprovalWaitMs(turn: string, now = Date.now()): number {
+  const st = approvalWait.get(turn);
+  if (!st) return 0;
+  approvalWait.delete(turn);
+  return st.pausedMs + (st.since !== undefined ? Math.max(0, now - st.since) : 0);
+}
 
 /** Waiting approvals older than maxAge become expired; true when one did. */
 function expireApprovals(m: AssistantMessage, maxAge = APPROVAL_MS, now = Date.now()): boolean {
@@ -1160,6 +1190,7 @@ export function approvalFor(username: string, turn: string, ask: MacAsk): MacAsk
     const existing = m.approvals?.find((x) => x.id === ask.id);
     if (existing?.status === "waiting") {
       existing.status = "allowed";
+      syncApprovalWait(turn, m);
       save(username);
       tell(username, turn);
     }
@@ -1171,10 +1202,12 @@ export function approvalFor(username: string, turn: string, ask: MacAsk): MacAsk
     if (list.length >= MAX_APPROVALS) return "denied";
     a = { id: ask.id, tool: ask.tool, summary: approvalSummary(ask), detail: ask.detail, at: Date.now(), status: "waiting" };
     list.push(a);
+    syncApprovalWait(turn, m);
     save(username);
     tell(username, turn);
     attend(username, turn, "asks", `Needs approval · ${a.summary}`);
   } else if (expireApprovals(m)) {
+    syncApprovalWait(turn, m);
     save(username);
     tell(username, turn);
   }
@@ -1190,6 +1223,7 @@ export function answerApproval(username: string, id: string, allow: boolean): As
     if (!a) continue;
     if (expireApprovals(m) || a.status === "waiting") {
       if (a.status === "waiting") a.status = allow ? "allowed" : "denied";
+      syncApprovalWait(m.id, m);
       save(username);
     }
     return a;
@@ -1611,7 +1645,7 @@ export function promptFor(username: string, messages: AssistantMessage[], input?
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
   const lines = enrichMessages(messages.filter((m) => m.status !== "thinking"))
     .slice(-HISTORY)
-    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
+    .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
   const facts = input ? newestFacts(input, newest?.id ?? "") : [];
   return `${lines.join("\n\n")}${facts.length ? `\n\n${facts.join("\n")}` : ""}\n\nAnswer the user's last message.`;
 }
@@ -1755,13 +1789,13 @@ async function turnKnows(username: string, reply: string): Promise<{ memory: str
   };
 }
 
-/** One turn of the dock, told what it knows (above) once that is read. */
-const runTurn = (username: string, replyId: string, route: Route, url: string, prompt: string, knows: ReturnType<typeof turnKnows>, files?: Record<string, string>): Promise<void> =>
+/** One turn of the dock, told what it knows (above) once that is read. `internal`: automated server turns (directorPass, revisePrompt, auto-resumes) never get Mac Bash/Edit/Write asks or bypassPermissions. */
+const runTurn = (username: string, replyId: string, route: Route, url: string, prompt: string, knows: ReturnType<typeof turnKnows>, files?: Record<string, string>, internal = false): Promise<void> =>
   runReply(username, replyId, async (run) => {
     const known = await knows;
     // stopped while that was read: nothing is asked of the Mac
     if (run.cancel.aborted) throw new Error("Stopped");
-    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run });
+    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(internal ? { onAsk: undefined } : {}) });
   });
 
 /** The server restarted under a reply and it could not go on (nothing was running on the Mac yet, or the Mac is gone too). */
@@ -1798,7 +1832,7 @@ onAdopt("assistant", (open) => {
         save(username);
         tell(username);
       }
-      if (task && m) runEnded?.(username, task.id, { status: m.status === "error" ? "error" : "done", text: m.text, chat: chatOfTurn(username, turn) ?? undefined });
+      if (task && m) runEnded?.(username, task.id, { status: m.status === "error" ? "error" : "done", text: m.status === "error" ? (m.error ?? m.text) : m.text, chat: chatOfTurn(username, turn) ?? undefined });
     });
   }
 });
@@ -1807,8 +1841,9 @@ onAdopt("assistant", (open) => {
 async function runReply(username: string, replyId: string, answer: (run: { cancel: AbortSignal; onAsk: (ask: MacAsk) => MacAskStatus; onDelta: (text: string) => void }) => Promise<string>): Promise<void> {
   const stop = new AbortController();
   runsOf(username).set(replyId, stop);
-  const started = Date.now();
-  Object.assign(messageOf(username, replyId) ?? {}, { started });
+  const existing = messageOf(username, replyId);
+  const started = existing?.started ?? Date.now();
+  Object.assign(existing ?? {}, { started });
   try {
     const text = await answer({
       cancel: stop.signal,
@@ -1819,24 +1854,27 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
         saveSoon(username, replyId);
       },
     });
-    Object.assign(messageOf(username, replyId) ?? {}, { status: "done", text });
+    Object.assign(messageOf(username, replyId) ?? {}, { status: "done", text, error: undefined });
   } catch (e) {
     const m = messageOf(username, replyId);
     // stopped: what it had written stays, marked as stopped
-    if (stop.signal.aborted) Object.assign(m ?? {}, { status: "done", text: m?.text ? `${m.text}\n\n*Stopped.*` : "*Stopped.*" });
+    if (stop.signal.aborted) Object.assign(m ?? {}, { status: "done", text: m?.text ? `${m.text}\n\n*Stopped.*` : "*Stopped.*", error: undefined });
     else {
-      Object.assign(m ?? {}, { status: "error", text: (e instanceof Error ? e.message : String(e)).slice(0, 300) || "Reply failed", ...limitOf(username, e) });
-      noteFailure(username, "work", "Assistant reply", { error: m?.text });
+      const errText = (e instanceof Error ? e.message : String(e)).slice(0, 300) || "Reply failed";
+      markError(m, errText, limitOf(username, e));
+      noteFailure(username, "work", "Assistant reply", { error: errText });
     }
   } finally {
     // what it asked and nobody answered can't be done any more
     const m = messageOf(username, replyId);
+    const now = Date.now();
+    const waited = takeApprovalWaitMs(replyId, now);
     if (m) {
-      expireApprovals(m, 0);
-      m.took = Date.now() - started;
+      expireApprovals(m, 0, now);
+      m.took = Math.max(0, now - started - waited);
       // stopped by a usage limit: put away till it resets, when the person asked for that (Settings)
       const chat = chatWith(load(username), replyId);
-      if (chat && m.limit?.until && m.limit.until > Date.now() && readWorkPrefs(username).snoozeLimited) chat.snooze = { until: m.limit.until, at: Date.now() };
+      if (chat && m.limit?.until && m.limit.until > now && readWorkPrefs(username).snoozeLimited) chat.snooze = { until: m.limit.until, at: now };
     }
     sayLater(username, replyId);
     runsOf(username).delete(replyId);
@@ -1851,7 +1889,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     tell(username, replyId);
     nameIfUnnamed(username, chatWith(load(username), replyId));
     // the person hears it ended (a Stop is their own doing), and the next message's turn starts
-    if (m && !stop.signal.aborted) attend(username, replyId, m.status === "error" ? "failed" : "done", m.text);
+    if (m && !stop.signal.aborted) attend(username, replyId, m.status === "error" ? "failed" : "done", m.status === "error" ? (m.error ?? m.text) : m.text);
     void pump(username);
   }
 }
@@ -2255,7 +2293,7 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
   // the chat's earlier pictures go to Claude only, which opens one when it needs it: Grok takes no picture, and Codex is
   // handed every picture in the folder on every turn
   const keeps = route.instance.driver === "claude";
-  void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps), knows, filesFor(username, chat, asked.id, input, keeps)).then(() => {
+  void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps), knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
     (load(username).resume ??= {})[reply.id] = { url: h.url, admin: h.admin, ...(h.ai ? { ai: h.ai } : {}) };
@@ -2499,8 +2537,13 @@ export async function runInChat(
     Object.assign(messageOf(username, reply.id) ?? {}, { status: "done", text });
     return { chat: chatId, text };
   } catch (e) {
+    const m = messageOf(username, reply.id);
     const why = stop.signal.aborted ? "Stopped." : (e instanceof Error ? e.message : String(e)).slice(0, 300) || "The run failed.";
-    Object.assign(messageOf(username, reply.id) ?? {}, { status: stop.signal.aborted ? "done" : "error", text: why });
+    if (stop.signal.aborted) {
+      Object.assign(m ?? {}, { status: "done", text: m?.text ? `${m.text}\n\n*Stopped.*` : why, error: undefined });
+    } else {
+      markError(m, why);
+    }
     // its chat, so a one-chat task keeps the chat a stopped or failed first run made (automations.ts)
     throw Object.assign(new Error(why), { chat: chatId });
   } finally {
@@ -2783,11 +2826,14 @@ export interface StartEditTurnOpts {
   images?: AssistantImage[];
   pasted?: AssistantPaste[];
   files?: string[];
+  /** Queue behind an in-flight reply in this edit's chat instead of returning null when busy. */
+  queueIfBusy?: boolean;
 }
 
-/** True when startEditTurn can immediately launch a turn on this edit's chat (AI route exists and chat is not busy). */
-export function canStartEditTurn(username: string, editId: string, admin: boolean): boolean {
+/** True when startEditTurn can launch (or queue, when `queueIfBusy`) a turn on this edit's chat. */
+export function canStartEditTurn(username: string, editId: string, admin: boolean, opts?: { queueIfBusy?: boolean }): boolean {
   if (!toolsUrl() || !routeOf(username, admin)) return false;
+  if (opts?.queueIfBusy) return everyChat(load(username)).flat().filter((m) => m.status === "thinking").length <= MAX_WAITING;
   const existing = editChat(username, editId);
   if (existing && chatBusy(username, existing.id)) return false;
   return true;
@@ -2795,8 +2841,8 @@ export function canStartEditTurn(username: string, editId: string, admin: boolea
 
 /**
  * The server starts a turn in an edit's chat, with `text` as the prompt (Review's revise, the director's pass):
- * the same held turn a message makes, answered with the editor's tools. Returns the chat's id when started, or null
- * when no AI is connected, no tools address is known, or the chat is answering already (nothing is started then).
+ * the same held turn a message makes, answered with the editor's tools. Returns the chat's id when started or queued,
+ * or null when no AI is connected, no tools address is known, or the chat is answering already (unless `queueIfBusy`).
  */
 export function startEditTurn(
   username: string,
@@ -2808,10 +2854,11 @@ export function startEditTurn(
   const url = toolsUrl();
   if (!url || !routeOf(username, admin)) return null;
   const id = editChat(username, edit.id)?.id ?? newEditChat(username, edit.id, edit.name, edit.projectId);
-  if (chatBusy(username, id)) return null;
+  if (!opts?.queueIfBusy && chatBusy(username, id)) return null;
   const conv = load(username);
   const chat = chatOf(conv, id);
   if (!chat) return null;
+  if (opts?.queueIfBusy && everyChat(conv).flat().filter((m) => m.status === "thinking").length > MAX_WAITING) return null;
   const now = Date.now();
   const savedImages: Array<{ id: string; name: string }> = [];
   for (const im of (opts?.images ?? []).slice(0, 12)) {

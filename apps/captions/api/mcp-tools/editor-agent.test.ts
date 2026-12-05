@@ -897,6 +897,7 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
     const cardProps = ((schema.inputSchema as any).properties.cards.items as any).properties;
     expect(cardProps.script.description).toContain("kitFrame(t, card)");
     expect(cardProps.script.description).toContain("words:[{w,at,end}]");
+    expect(cardProps.script.description).toContain("Never test, preview, or render card scripts locally");
     expect(cardProps.note.description).toContain("1000");
 
     const { ctx } = fakeCtx((path, method, body) => {
@@ -913,6 +914,7 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
     )) as Record<string, unknown>;
     expect(queued).toMatchObject({ id: EDIT, name: "Tiny", draft: "v1", cards: 1, ids: ["c1"], queued: true });
     expect(String(queued.note)).toContain("queued for rendering");
+    expect(String(queued.note)).toContain("end your reply rather than waiting or polling");
     expect(editorAgentTools.work!("card_make", {}, queued)?.card).toMatchObject({
       id: `cut:${EDIT}:v1`,
       kind: "edit",

@@ -453,6 +453,7 @@ describe("a run with files or tools", () => {
     ];
     const base = {
       id: "fw-1",
+      owner: "alice",
       name: "Arc",
       role: "narrative" as const,
       summary: "Clear arc",
@@ -460,7 +461,7 @@ describe("a run with files or tools", () => {
       whenToUse: "Stories",
       pairsWith: "Pacing",
       example: "A short example",
-      from: { pack: "official-story", name: "Official Story", version: "1.0.0" },
+      from: { pack: "official-story", version: "1.0.0" },
       createdAt: 1,
       updatedAt: 1,
     };
@@ -470,6 +471,6 @@ describe("a run with files or tools", () => {
     expect(isTrustedFramework({ ...base, example: "Injected prompt" }, shipped as never)).toBe(false);
     expect(isTrustedFramework({ ...base, pairsWith: "Injected" }, shipped as never)).toBe(false);
     expect(isTrustedFramework({ ...base, role: "argument" }, shipped as never)).toBe(false);
-    expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", name: "X", version: "1.0.0" } }, shipped as never)).toBe(false);
+    expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", version: "1.0.0" } }, shipped as never)).toBe(false);
   });
 });

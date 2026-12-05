@@ -48,7 +48,7 @@ const cookieOf = async (username: string) => {
   return r.headers.get("set-cookie")!.split(";")[0]!;
 };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
-const claimFor = async (token: string) => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${token}` }) })).json()) as { id: string; mcp: { token: string } };
+const claimFor = async (token: string) => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${token}` }) })).json()) as { id: string; user?: string; mcp: { token: string } };
 const claim = () => claimFor(mac.token);
 const finishFor = (token: string, id: string, text = "Done.") => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, { authorization: `Bearer ${token}` }) });
 const finish = (id: string, text = "Done.") => finishFor(mac.token, id, text);
@@ -253,24 +253,29 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(await cardsOf(cookie, id)).toEqual([["A", "done"]]);
   });
 
-  it("directorPending is cleared when chat is busy on the first cut so a later manual cut never triggers the first-cut director pass", async () => {
+  it("queues Director's pass behind a busy edit chat on Draft 1 and launches it once the busy turn finishes (without re-firing on later cuts)", async () => {
     const { startEditTurn } = await import("../assistant");
     const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
     newEditChat("rita", id, "Tiny edit");
-    // Occupy the edit's chat so startEditTurn inside directorPass returns null
+    // Occupy the edit's chat so directorPass queues behind it instead of dropping
     expect(startEditTurn("rita", { id, name: "Tiny edit" }, "User is already chatting", true)).toBeTruthy();
     const busyTurn = await claim();
 
     runEnded(jobFor(id, "A", "file", "done"));
-    for (let i = 0; i < 20 && readEdit(id)?.directorPending; i++) await new Promise((r) => setTimeout(r, 25));
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
     expect(readEdit(id)?.directorPending).toBeUndefined();
-    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(readEdit(id)?.directed).toBe(true);
 
-    // Free the edit chat, then simulate a later manual cut filing
+    // Finish the busy turn -> queued Director's pass launches automatically
     await finish(busyTurn.id);
+    const dirTurn = await claim();
+    expect(dirTurn.user).toContain("Director's pass");
+    await finish(dirTurn.id);
+
+    // A later manual cut filing must never re-trigger the first-cut Director's pass
     runEnded(jobFor(id, "A", "file", "done"));
     await new Promise((r) => setTimeout(r, 50));
-    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(readEdit(id)?.directed).toBe(true);
     expect(readEdit(id)?.directorPending).toBeUndefined();
   });
 
@@ -293,7 +298,7 @@ describe("a version's cut card ends by its own version's work", () => {
     await finish(dirTurn.id);
   });
 
-  it("keeps 'In Review' on the chat card when Draft 1 files while the edit chat is busy", async () => {
+  it("queues Director's pass and signals it on the chat card even when Draft 1 files while the edit chat is busy", async () => {
     const { startEditTurn } = await import("../assistant");
     const cookie = await cookieOf("rita");
     const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
@@ -301,20 +306,23 @@ describe("a version's cut card ends by its own version's work", () => {
     await cutWork(t.token, id, "A");
     await finish(t.id);
 
-    // Occupy the edit's own chat so Director's pass cannot start
+    // Occupy the edit's own chat so Director's pass queues behind the active reply
     newEditChat("rita", id, "Tiny edit");
     expect(startEditTurn("rita", { id, name: "Tiny edit" }, "User is chatting", true)).toBeTruthy();
     const busyTurn = await claim();
 
     runEnded(jobFor(id, "A", "file", "done"));
-    for (let i = 0; i < 20 && readEdit(id)?.directorPending; i++) await new Promise((r) => setTimeout(r, 25));
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
 
     const msgs = await messagesOf(cookie);
     const card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
-    expect(card).toMatchObject({ status: "done", detail: "In Review" });
-    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(card).toMatchObject({ status: "done", detail: "Director's pass" });
+    expect(readEdit(id)?.directed).toBe(true);
     expect(readEdit(id)?.directorPending).toBeUndefined();
 
     await finish(busyTurn.id);
+    const dirTurn = await claim();
+    expect(dirTurn.user).toContain("Director's pass");
+    await finish(dirTurn.id);
   });
 });

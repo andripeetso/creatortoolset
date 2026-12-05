@@ -877,6 +877,7 @@ const pack = (r: Req) => ({
   ...(r.session ? { session: r.session.key, ...(r.session.resume ? { resume: r.session.resume } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),
   ...(r.onAsk ? { asks: true, ...(r.permissionMode && r.permissionMode !== "manual" ? { permissionMode: r.permissionMode } : {}) } : {}),
+  ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}),
 });
 const body = (c: { req: { json: () => Promise<unknown> } }) =>
   c.req.json().then((b) => (b && typeof b === "object" ? (b as Record<string, unknown>) : {})).catch(() => ({}) as Record<string, unknown>);

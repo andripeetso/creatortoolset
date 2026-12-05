@@ -88,6 +88,15 @@ let askGiveUpSeconds: TimeInterval = 11 * 60
 /// The site's answer to a permission question: "waiting", "allowed", "denied", "expired", "gone" (nobody waits), or nil (unreachable: ask again).
 typealias AskSite = (PermissionAsk) -> String?
 
+/// Adjusts the hard ACP prompt ceiling to match a server-specified turn timeout (plus 60s grace),
+/// while leaving silence/single-shot watchdogs intact.
+func watchdogFor(_ req: RelayRequest, base: RunWatchdog = RunWatchdog()) -> RunWatchdog {
+    guard let ms = req.timeoutMs, ms > 0 else { return base }
+    var w = base
+    w.promptTimeout = max(60, min(TimeInterval(ms) / 1000.0 + 60, 4 * 3600))
+    return w
+}
+
 /// the Mac relay answer() for the request's driver: Gemini, Codex, Grok, or Claude (the default).
 func runAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil) throws -> ClaudeAnswer {
@@ -208,7 +217,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     }
     let answer: AcpAnswer
     do {
-        answer = try run.prompt(prompt, isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
+        answer = try run.prompt(prompt, isSingleShot: isSingleShotRequest(req), watchdog: watchdogFor(req, base: watchdog), label: driverLabel(opts.driver))
     } catch let error as AcpError {
         speech.lock.lock()
         let wasStopped = speech.stopped
@@ -264,9 +273,9 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
                                tools: tools, session: !req.session.isEmpty, resume: resume, mcpConfigFile: mcpFile,
                                asks: req.asks, permissionMode: req.permissionMode)
     let home = claudeConfigDir(home: opts.home)
-    // asks: the chat's text streams as it comes (only a Workshop folder waits for its JSON answer)
+    // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env),
-                                prompt: requestText(req.user, folder: folder), folder: folder && !req.asks, send: send, step: step, tmp: tmp,
+                                prompt: requestText(req.user, folder: folder), folder: folder && !req.asks && req.mcp == nil, send: send, step: step, tmp: tmp,
                                 stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     let stream = outcome.stream

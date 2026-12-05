@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { isVertical, REEL_BAND } from "../../../contracts/design";
 import { wordBudget, wordCount } from "../../../contracts/reading";
 import { parseJsonObject } from "../../lib/instagram/vision";
@@ -142,11 +143,21 @@ export function fixPrompt(i: FrameInput & { script: string; error: string }): { 
   return { system: `${FIX}\n\n${stage(i.width, i.height, hasOverlay, hasCutaway)}\n\n${CODE_ONLY}`, user: `${look(i.brief)}\n\n${frame(i)}\n\nThe script:\n${i.script}\n\nWhat the Mac said:\n${i.error.slice(0, ERROR_MAX)}` };
 }
 
-/** The script out of an answer: a code fence around it is dropped. Throws when it is no card script or over the cap. */
+const KIT_FRAME_DEF = /(?:function\s+kitFrame\b|(?:const|let|var)\s+kitFrame\b|(?:window|globalThis|self)\.kitFrame\s*=|\bkitFrame\s*=)/;
+
+/** The script out of an answer: a code fence around it is dropped. Throws when it is no card script, has a JS syntax error, or is over the cap. */
 export function parseScript(text: string): string {
   const script = text.trim().replace(/^```[a-z]*\s*\n/i, "").replace(/\n```$/, "").trim();
-  if (!/\bkitFrame\b/.test(script)) throw new Error("the AI's answer was not a card script");
+  if (!KIT_FRAME_DEF.test(script)) throw new Error("the AI's answer was not a card script");
   if (script.length > SCRIPT_MAX) throw new Error(`the AI's card script is over ${SCRIPT_MAX.toLocaleString("en-US")} characters`);
+  try {
+    // compile-only syntax check (never executes the script on the server)
+    new vm.Script(script, { filename: "card.js" });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lineMatch = err instanceof Error && err.stack ? /card\.js:(\d+)/.exec(err.stack) : null;
+    throw new Error(`Invalid card script syntax${lineMatch ? ` (line ${lineMatch[1]})` : ""}: ${msg}`);
+  }
   return script;
 }
 

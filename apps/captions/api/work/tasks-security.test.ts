@@ -372,7 +372,7 @@ describe("sweepTasks", () => {
 
     const tasksRoot = path.join(serverData, "tasks");
     const activeWorkerDir = path.join(tasksRoot, `c${id}`);
-    const activeServerDir = path.join(tasksRoot, `${id}-${pkg!.claimId}`);
+    const activeServerDir = path.join(tasksRoot, `${id}-${pkg!.task.claim}`);
     const staleWorkerDir = path.join(tasksRoot, "c999999");
     const staleServerDir = path.join(tasksRoot, "999999-oldclaim");
     const invalidDir = path.join(tasksRoot, "not-a-task");

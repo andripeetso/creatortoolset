@@ -47,7 +47,16 @@ const cookieOf = async (username: string) => {
   return r.headers.get("set-cookie")!.split(";")[0]!;
 };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
-const claim = async () => (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as { id: string; mcp: { token: string }; user?: string; files?: Record<string, string> };
+const claim = async () =>
+  (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as {
+    id: string;
+    mcp: { token: string };
+    user?: string;
+    files?: Record<string, string>;
+    asks?: boolean;
+    permissionMode?: string;
+    timeoutMs?: number;
+  };
 const finish = (id: string, text = "Done.") => app.request(`/api/devices/relay/${id}/done`, { method: "POST", ...json({ text }, { authorization: `Bearer ${mac.token}` }) });
 const viewOf = async (cookie: string) => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as AssistantView;
 const chatViewOf = async (cookie: string, id: string) => (await (await app.request(`/api/assistant/chats/${id}`, { headers: { cookie } })).json()) as AssistantView;
@@ -358,5 +367,114 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     const list = (await listRes.json()) as { chats: Array<{ id: string; preview?: string }> };
     const imgChat = list.chats.find((c) => c.id === chatId);
     expect(imgChat?.preview ?? "").not.toContain("Revise this cut from Review comments.");
+  });
+
+  it("workEnded prepends resumeNote, RESUME_MAX is 8, and internal turns never get asks or bypassPermissions even under macPermissions=allow", async () => {
+    expect(RESUME_MAX).toBe(8);
+    const cookie = await cookieOf("rita");
+    const setPerm = (macPermissions: string) => app.request("/api/work-prefs", { method: "PUT", ...json({ macPermissions }, { cookie }) });
+    try {
+      expect((await setPerm("allow")).status).toBe(200);
+      // Human turn gets asks + bypassPermissions + 60m timeoutMs
+      expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Human turn with allow" }, { cookie }) })).status).toBe(202);
+      const humanJob = await claim();
+      expect(humanJob.asks).toBe(true);
+      expect(humanJob.permissionMode).toBe("bypassPermissions");
+      expect(humanJob.timeoutMs).toBe(60 * 60_000);
+      await work(`Bearer ${humanJob.mcp.token}`, "tiny_resume", "rn1");
+      await finish(humanJob.id, "Queued.");
+
+      // Auto-resume via workEnded prepends resumeNote and is internal (no asks, no permissionMode)
+      expect(workEnded("rita", "edit:rn1", { status: "done", resumeNote: "IMPORTANT — Animation note: Draft 1 drew 0 animation cards (SyntaxError)" })).toBe(true);
+      const resumeJob = await claim();
+      expect(resumeJob.user).toContain("IMPORTANT — Animation note: Draft 1 drew 0 animation cards (SyntaxError)");
+      expect(resumeJob.user).toContain(RESUME_TEXT);
+      expect(resumeJob.asks).toBeUndefined();
+      expect(resumeJob.permissionMode).toBeUndefined();
+      expect(resumeJob.timeoutMs).toBe(60 * 60_000);
+      await finish(resumeJob.id, "Fixed.");
+
+      // startEditTurn (e.g. Director's pass / Review revision) is also internal (no asks, no permissionMode)
+      expect(startEditTurn("rita", { id: "ed-sec-1", name: "Sec Edit" }, "Director's pass on untrusted review comment", true)).toBeTruthy();
+      const internalJob = await claim();
+      expect(internalJob.asks).toBeUndefined();
+      expect(internalJob.permissionMode).toBeUndefined();
+      await finish(internalJob.id, "Reviewed.");
+    } finally {
+      expect((await setPerm("ask")).status).toBe(200);
+    }
+  });
+
+  it("preserves streamed m.text into m.error on mid-stream failure, keeps latest 120 steps, and excludes approval wait from m.took", async () => {
+    const cookie = await cookieOf("rita");
+    const dev = { authorization: `Bearer ${mac.token}` };
+    const t = await sent(cookie, "Long multi-step run");
+    // Stream partial text and 130 steps (exceeding old 40 cap and sliding past 120)
+    expect((await app.request(`/api/devices/relay/${t.id}/text`, { method: "POST", ...json({ text: "Halfway through editing." }, dev) })).status).toBe(200);
+    for (let i = 1; i <= 130; i++) {
+      expect((await app.request(`/api/devices/relay/${t.id}/step`, { method: "POST", ...json({ label: `Step ${i}` }, dev) })).status).toBe(200);
+    }
+    // Fail mid-stream -> streamed text stays in m.text, failure goes to m.error, and steps keep tail 11..130
+    expect((await app.request(`/api/devices/relay/${t.id}/fail`, { method: "POST", ...json({ error: "Claude took over 60 minutes" }, dev) })).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const failed = (await messagesOf(cookie)).at(-1)!;
+    expect(failed.status).toBe("error");
+    expect(failed.text).toBe("Halfway through editing.");
+    expect(failed.error).toContain("Claude took over 60 minutes");
+    expect(failed.steps).toHaveLength(120);
+    expect(failed.steps![0]).toBe("Step 11");
+    expect(failed.steps!.at(-1)).toBe("Step 130");
+
+    // Next turn sees the preserved error in conversation history and active m.took excludes unanswered approval wait
+    const t2 = await sent(cookie, "Keep going");
+    expect((await app.request(`/api/devices/relay/${t2.id}/ask`, { method: "POST", ...json({ ask_id: "ask-wait-1", tool: "Bash", detail: "echo ok" }, dev) })).status).toBe(200);
+    // Advance wall clock by 5 minutes while approval is unanswered, then allow and finish immediately
+    const origNow = Date.now;
+    const base = origNow();
+    Date.now = () => base + 5 * 60_000;
+    try {
+      expect((await app.request("/api/assistant/approvals/ask-wait-1", { method: "POST", ...json({ allow: true }, { cookie }) })).status).toBe(200);
+      await finish(t2.id, "Finished cleanly.");
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      Date.now = origNow;
+    }
+    const done = (await messagesOf(cookie)).at(-1)!;
+    expect(done.status).toBe("done");
+    // Without subtracting the 5-minute approval wait, took would be >= 300_000ms
+    expect(done.took ?? 0).toBeLessThan(10_000);
+  });
+
+  it("chatView includes m.error on mid-stream edit-chat failures and canStartEditTurn respects MAX_WAITING when queueIfBusy is set", async () => {
+    const { canStartEditTurn } = await import("./assistant");
+    const dev = { authorization: `Bearer ${mac.token}` };
+    expect(startEditTurn("rita", { id: "ed-err-view", name: "Err View" }, "Check edit", true)).toBeTruthy();
+    const job = await claim();
+    expect((await app.request(`/api/devices/relay/${job.id}/text`, { method: "POST", ...json({ text: "Partial edit notes." }, dev) })).status).toBe(200);
+    expect((await app.request(`/api/devices/relay/${job.id}/fail`, { method: "POST", ...json({ error: "Timed out after 60m" }, dev) })).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const edView = chatView("rita", "ed-err-view");
+    const errMsg = edView.messages.at(-1)!;
+    expect(errMsg.error).toBe(true);
+    expect(errMsg.text).toContain("Partial edit notes.");
+    expect(errMsg.text).toContain("Timed out after 60m");
+
+    // Fill 11 waiting/thinking turns across an edit chat so > MAX_WAITING (10) are active
+    const jobs: string[] = [];
+    for (let i = 0; i <= 10; i++) {
+      expect(canStartEditTurn("rita", "ed-cap", true, { queueIfBusy: true })).toBe(true);
+      expect(startEditTurn("rita", { id: "ed-cap", name: "Cap Edit" }, `Queued ${i}`, true, { queueIfBusy: true })).toBeTruthy();
+    }
+    expect(canStartEditTurn("rita", "ed-cap", true, { queueIfBusy: true })).toBe(false);
+    expect(startEditTurn("rita", { id: "ed-cap", name: "Cap Edit" }, "Over cap", true, { queueIfBusy: true })).toBeNull();
+    // Drain the 11 turns cleanly so subsequent state is idle
+    for (let i = 0; i <= 10; i++) {
+      const j = await claim();
+      jobs.push(j.id);
+      await finish(j.id, "Ok.");
+    }
+    expect(jobs).toHaveLength(11);
   });
 });

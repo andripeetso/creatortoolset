@@ -339,5 +339,42 @@ it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports
   expect(answers[0]!.body).toEqual({ error: 'The disk "LaCie" isn\'t connected. Connect it and try again.' });
 });
 
+it("renders answered approval cards above the error message on a failed reply", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({
+    id: "r-err",
+    role: "assistant",
+    text: "Claude took over 60 minutes",
+    at: 2,
+    status: "error",
+    approvals: [{ id: "a1", status: "allowed", summary: "Run a command: Check tools", detail: "which ffmpeg" }],
+  });
+  const text = document.body.textContent ?? "";
+  const approvalIdx = text.indexOf("Run a command: Check tools");
+  const errorIdx = text.indexOf("Claude took over 60 minutes");
+  expect(approvalIdx).toBeGreaterThan(-1);
+  expect(errorIdx).toBeGreaterThan(approvalIdx);
+});
+
+it("renders preserved partial text above approval cards and m.error below when a reply fails mid-stream", async () => {
+  useChatMode.setState({ on: true });
+  await mountDock({
+    id: "r-partial-err",
+    role: "assistant",
+    text: "Step 1 done — waiting on draw now.",
+    error: "Claude took over 60 minutes",
+    at: 2,
+    status: "error",
+    approvals: [{ id: "a1", status: "allowed", summary: "Run a command: Download clip", detail: "yt-dlp ..." }],
+  });
+  const text = document.body.textContent ?? "";
+  const partialIdx = text.indexOf("Step 1 done — waiting on draw now.");
+  const approvalIdx = text.indexOf("Run a command: Download clip");
+  const errorIdx = text.indexOf("Claude took over 60 minutes");
+  expect(partialIdx).toBeGreaterThan(-1);
+  expect(approvalIdx).toBeGreaterThan(partialIdx);
+  expect(errorIdx).toBeGreaterThan(approvalIdx);
+});
+
 
 

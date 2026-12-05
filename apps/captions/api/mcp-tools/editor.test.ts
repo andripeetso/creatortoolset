@@ -255,7 +255,11 @@ describe.skipIf(rootReplaced)("an edit the assistant started ends in the chat", 
     expect((await editOf(id)).previews.v1!.n).toBe(1);
 
     const t = await turn("Send v1 to Review");
-    expect((await tool(t.token, "editor_run", { edit: id, kind: "send_to_review", draft: "v1" })).value).toEqual({ status: "queued", draft: "v1" });
+    expect((await tool(t.token, "editor_run", { edit: id, kind: "send_to_review", draft: "v1" })).value).toMatchObject({
+      status: "queued",
+      draft: "v1",
+      note: expect.stringContaining("end your reply"),
+    });
     await t.end();
     const from = (await chat()).length;
     expect(await cardOf(`edit:${id}:review:v1`)).toMatchObject({ title: "v1 to Review", status: "running" });
@@ -332,7 +336,13 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     // attaching an animation style directly to the edit queues cards on existing drafts
     const anim = (await tool(anaKey, "animation_style_save", { name: "Tiny pop" })).value;
     const withAnim = (await tool(anaKey, "editor_update", { edit: id, animation_style: "Tiny pop" })).value;
-    expect(withAnim).toMatchObject({ changed: ["animation_style"], animation_style: anim.id, note: "Animated cards are queued for the existing drafts and will update Review once finished." });
+    expect(withAnim).toMatchObject({
+      changed: ["animation_style"],
+      animation_style: anim.id,
+      queued: true,
+      note: expect.stringContaining("Animated cards are queued for the existing drafts and will update Review once finished."),
+    });
+    expect(withAnim.note).toContain("End your reply");
     expect((await editOf(id)).jobs.some((j) => j.kind === "cards" && j.variant === "v1")).toBe(true);
     await drain();
 

@@ -337,6 +337,7 @@ export const editorTools: ToolModule = {
         ...pick(e, ["id", "name"]),
         changed,
         ...(staged && changed.length ? { staged: true } : {}),
+        ...(postQueued || cardsQueued ? { queued: true } : {}),
         ...(sent.includes("versions") ? { versions: e.versions } : {}),
         ...(sent.includes("target_s") ? { target_s: e.targetS } : {}),
         ...(sent.includes("broll_folder") ? { broll_folder: e.brollCollectionId ?? "none" } : {}),
@@ -357,11 +358,11 @@ export const editorTools: ToolModule = {
                         : `The drafts are as they were: editor_run from ${from} cuts them again with this.`,
                 }
               : postQueued
-                ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files)." }
+                ? { note: "Post-processing is queued for the existing drafts and will update Review once finished (runs on the computer that has the step and original files). End your reply rather than waiting or polling — the chat reports when it finishes." }
                 : cardsQueued
-                  ? { note: "Animated cards are queued for the existing drafts and will update Review once finished." }
+                  ? { note: "Animated cards are queued for the existing drafts and will update Review once finished. End your reply rather than waiting or polling — the chat reports when it finishes." }
                   : readWithout
-                    ? { note: "The run under way started without this footage: once editor_get shows it done, editor_run from analyze cuts it in." }
+                    ? { note: "The run under way started without this footage: wait for the chat to report it finished, then call editor_run from analyze to cut it in." }
                     : {}),
         link: linkOf(ctx, e),
       };
@@ -417,7 +418,7 @@ export const editorTools: ToolModule = {
         from_version: p.n,
         edits: edits.length,
         now,
-        note: "Its next version is being made from these edits and will be filed in Review. editor_get says when: the draft's preview is being made, then in Review.",
+        note: "Its next version is being made from these edits and will be filed in Review. The chat reports when it is ready — end your reply rather than waiting or polling.",
         link: `${ctx.origin}/review/${p.assetId}`,
       };
     },
@@ -466,8 +467,8 @@ export const editorTools: ToolModule = {
   work: (name, _a, r) =>
     name === "voice_make" && r.save
       ? { card: { id: `library-save:${String(r.save)}`, kind: "link", title: "Media Library", href: "/library", status: "running", detail: String(r.said) } }
-      : (name === "editor_retry" || (name === "editor_feedback" && r.queued === true)) && r.id
-      ? { card: { id: `edit:${String(r.id)}:retry`, kind: "edit", title: String(r.name ?? "Edit"), href: `/editor/${encodeURIComponent(String(r.id))}`, status: "running", detail: "The Editor is working on it" } }
+      : (name === "editor_retry" || (name === "editor_feedback" && r.queued === true) || (name === "editor_update" && r.queued === true)) && r.id
+      ? { card: { id: `edit:${String(r.id)}:${name === "editor_update" ? "update" : "retry"}`, kind: "edit", title: String(r.name ?? "Edit"), href: `/editor/${encodeURIComponent(String(r.id))}`, status: "running", detail: name === "editor_update" ? "Updating the cut" : "The Editor is working on it" } }
       // a cut made from timeline edits: its card opens the cut in Review, and ends when the new version is filed
       : name === "editor_cut" && r.id && r.from_version
         ? { card: { id: `cut:${String(r.id)}:${String(r.draft)}`, kind: "edit", title: String(r.name ?? "Edit"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, ""), status: "running", detail: "Making the next version from the timeline edits" } }

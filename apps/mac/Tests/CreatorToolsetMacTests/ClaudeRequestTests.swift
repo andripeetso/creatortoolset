@@ -29,6 +29,25 @@ final class ClaudeRequestTests: XCTestCase {
         XCTAssertFalse(isSingleShotRequest(withMcp))
     }
 
+    func testTimeoutMsDecodingAndWatchdogFor() {
+        let none = RelayRequest(json: Data(#"{"id":"t1","system":"S","user":"U"}"#.utf8))!
+        XCTAssertNil(none.timeoutMs)
+        XCTAssertEqual(watchdogFor(none).promptTimeout, RunWatchdog().promptTimeout)
+
+        let zero = RelayRequest(json: Data(#"{"id":"t2","system":"S","user":"U","timeoutMs":0}"#.utf8))!
+        XCTAssertNil(zero.timeoutMs)
+
+        let sixtyMin = RelayRequest(json: Data(#"{"id":"t3","system":"S","user":"U","timeoutMs":3600000}"#.utf8))!
+        XCTAssertEqual(sixtyMin.timeoutMs, 3_600_000)
+        let scaled = watchdogFor(sixtyMin)
+        XCTAssertEqual(scaled.promptTimeout, 3660, accuracy: 0.01)
+        XCTAssertEqual(scaled.silenceTimeout, RunWatchdog().silenceTimeout)
+        XCTAssertEqual(scaled.singleShotNoOutputTimeout, RunWatchdog().singleShotNoOutputTimeout)
+
+        let huge = RelayRequest(json: Data(#"{"id":"t4","system":"S","user":"U","timeoutMs":99999999}"#.utf8))!
+        XCTAssertEqual(watchdogFor(huge).promptTimeout, 4 * 3600, accuracy: 0.01)
+    }
+
     func testRunStreamSilenceWatchdogThrowsTimedOutAndKillsDescendantTree() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("claude-wd-tree-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -153,5 +172,56 @@ final class ClaudeRequestTests: XCTestCase {
         )
         XCTAssertFalse(outcome.killed)
         XCTAssertEqual(outcome.stream.text, "ok")
+    }
+
+    func testClaudeAnswerStreamsTextForInternalMcpTurnWithFilesWithoutMacTools() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("claude-internal-mcp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let argsFile = dir.appendingPathComponent("argv.json")
+        let fakeCli = dir.appendingPathComponent("fake-claude")
+        let script = """
+        #!/usr/bin/env python3
+        import json, sys, time
+        with open(\(String(reflecting: argsFile.path)), "w") as f:
+            json.dump(sys.argv[1:], f)
+        sys.stdout.write(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Checking screenshot..."}}}) + "\\n")
+        sys.stdout.flush()
+        time.sleep(0.05)
+        sys.stdout.write(json.dumps({"type": "result", "is_error": False, "result": "Checking screenshot... Done.", "modelUsage": {"claude-sonnet-4-6": {"inputTokens": 10, "outputTokens": 5}}}) + "\\n")
+        sys.stdout.flush()
+        """
+        try script.write(to: fakeCli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCli.path)
+
+        let token = "ctj_" + String(repeating: "b", count: 48)
+        let req = RelayRequest(json: Data(#"""
+        {"id":"int-1","system":"S","user":"Revise from drawing","model":"claude-sonnet-4-6","files":{"drawing.txt":"hello"},"mcp":{"url":"http://127.0.0.1:3773/api/mcp","token":"\#(token)"}}
+        """#.utf8))!
+        XCTAssertFalse(req.asks)
+        XCTAssertNotNil(req.mcp)
+
+        let lock = NSLock()
+        var streamed: [String] = []
+        let answer = try claudeAnswer(req, try requestOptions(req), cli: fakeCli.path, work: dir, send: { chunk in
+            lock.lock()
+            streamed.append(chunk)
+            lock.unlock()
+            return true
+        }, step: { _ in })
+
+        XCTAssertEqual(answer.text, "Checking screenshot... Done.")
+        XCTAssertTrue(streamed.contains("Checking screenshot..."), "internal MCP turn with files must stream text instead of waiting for Workshop JSON")
+
+        let argv = try JSONDecoder().decode([String].self, from: Data(contentsOf: argsFile))
+        let toolsIdx = argv.firstIndex(of: "--tools") ?? argv.firstIndex(of: "--allowedTools")
+        XCTAssertNotNil(toolsIdx)
+        let toolsArg = toolsIdx.map { argv[$0 + 1] } ?? ""
+        XCTAssertTrue(toolsArg.contains("Read"))
+        XCTAssertFalse(toolsArg.contains("Bash"))
+        XCTAssertFalse(toolsArg.contains("Edit"))
+        XCTAssertFalse(toolsArg.contains("Write"))
+        XCTAssertFalse(argv.contains("bypassPermissions"))
     }
 }
