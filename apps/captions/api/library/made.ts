@@ -112,8 +112,9 @@ const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: str
   roll: { of: "a.kind = 'video'", have: "a.roll IS NOT NULL" },
 };
 
-/** The library's files now: current versions read, out of the trash, not hidden, footage only (Review/Finals left out). */
-const LIVE = `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
+/** The library's files now: current versions read, out of the trash, not hidden, footage only (Review/Finals left out).
+ * A function, as unreadable() is: query.ts can still be loading when this file does (each imports the other), and its FINISHED is not set yet. */
+const live = () => `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
   WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND v.probe IS NOT NULL AND v.state NOT IN ('failed', 'missing')`;
 
 /** `kind`'s spec for `username`: search by meaning counts only vectors of the model their route makes now (a search compares only those). */
@@ -137,7 +138,7 @@ function missingOf(libraryId: string, kind: MadeKind, username: string): Missing
   const s = specOf(kind, username);
   const rows = libraryDb()
     .prepare(
-      `SELECT v.id, v.probe, v.source_key, IFNULL(json_extract(v.probe, '$.duration'), 0) AS seconds ${LIVE} AND ${s.of} AND NOT ${s.have} AND NOT ${s.open} AND NOT ${s.failed} AND NOT ${s.stopped}${s.can ? ` AND ${s.can}` : ""}`,
+      `SELECT v.id, v.probe, v.source_key, IFNULL(json_extract(v.probe, '$.duration'), 0) AS seconds ${live()} AND ${s.of} AND NOT ${s.have} AND NOT ${s.open} AND NOT ${s.failed} AND NOT ${s.stopped}${s.can ? ` AND ${s.can}` : ""}`,
     )
     .all(libraryId) as { id: string; probe: string; source_key: string; seconds: number }[];
   if (kind !== "proxy") return rows;
@@ -158,11 +159,11 @@ export async function libraryMade(libraryId: string, username: string): Promise<
            IFNULL(SUM(NOT have AND NOT open AND NOT failed AND stopped), 0) AS stopped,
            IFNULL(SUM(NOT have AND NOT open AND NOT failed AND NOT stopped AND can), 0) AS missing,
            IFNULL(AVG(CASE WHEN NOT have AND NOT open AND NOT failed AND NOT stopped AND can THEN seconds END), 0) AS seconds
-         FROM (SELECT ${s.have} AS have, ${s.open} AS open, ${s.failed} AS failed, ${s.stopped} AS stopped, ${s.can ?? "1"} AS can, IFNULL(json_extract(v.probe, '$.duration'), 0) AS seconds ${LIVE} AND ${s.of})`,
+         FROM (SELECT ${s.have} AS have, ${s.open} AS open, ${s.failed} AS failed, ${s.stopped} AS stopped, ${s.can ?? "1"} AS can, IFNULL(json_extract(v.probe, '$.duration'), 0) AS seconds ${live()} AND ${s.of})`,
       )
       .get(libraryId) as { have: number; queued: number; failed: number; stopped: number; missing: number; seconds: number };
     const skip = SKIP[kind];
-    const skipped = skip ? (db.prepare(`SELECT COUNT(*) AS n ${LIVE} AND ${skip.of} AND NOT (${s.of})`).get(libraryId) as { n: number }).n : 0;
+    const skipped = skip ? (db.prepare(`SELECT COUNT(*) AS n ${live()} AND ${skip.of} AND NOT (${s.of})`).get(libraryId) as { n: number }).n : 0;
     // a proxy is missing only where one is wanted: the rows read once more, filtered as the worker would
     const missing = kind === "proxy" ? missingOf(libraryId, kind, username) : null;
     const n = missing ? missing.length : r.missing;
@@ -207,7 +208,7 @@ const SKIP: Partial<Record<MadeKind, { of: string; why: string }>> = {
 /** Of `kind`'s missing and queued files, the B-roll ones (videos nobody talks in: roll.ts). */
 function brollOf(libraryId: string, kind: MadeKind, username: string): number {
   const s = specOf(kind, username);
-  return (libraryDb().prepare(`SELECT COUNT(*) AS n ${LIVE} AND ${s.of} AND NOT ${s.have} AND NOT ${s.failed} AND a.roll = 'b'`).get(libraryId) as { n: number }).n;
+  return (libraryDb().prepare(`SELECT COUNT(*) AS n ${live()} AND ${s.of} AND NOT ${s.have} AND NOT ${s.failed} AND a.roll = 'b'`).get(libraryId) as { n: number }).n;
 }
 
 /** `username`'s computers online that claimed library work here (library-package.ts takesLibrary; imported, it would load before the worker). */
@@ -282,7 +283,7 @@ export function stopQueued(libraryId: string, kind: MadeKind, username: string, 
   if (MADE_KINDS.find((k) => k.kind === kind)?.ready) return 0;
   const db = libraryDb();
   if (kind === "pictures" || kind === "timeline") {
-    const n = (db.prepare(`SELECT COUNT(*) AS n ${LIVE} AND ${SPEC[kind].of} AND NOT ${specOf(kind, username).have} AND ${pressed(kind)}`).get(libraryId) as { n: number }).n;
+    const n = (db.prepare(`SELECT COUNT(*) AS n ${live()} AND ${SPEC[kind].of} AND NOT ${specOf(kind, username).have} AND ${pressed(kind)}`).get(libraryId) as { n: number }).n;
     db.prepare(`UPDATE libraries SET settings = json_remove(settings, '$.${kind}Asked') WHERE id = ?`).run(libraryId);
     if (kind === "timeline") {
       // what waits now is left to Make for the missing: the sweep and a finished look take only a look that starts after
@@ -330,7 +331,7 @@ export function waitOf(libraryId: string, kind: MadeKind, username: string): Pic
   const s = specOf(kind, username);
   const jobs = libraryDb()
     .prepare(
-      `SELECT j.id, j.state, j.held_by, j.error, j.actor ${LIVE.replace("WHERE", `JOIN jobs j ON j.version_id IN ${jobVersions(s.job!)} AND j.kind = '${s.job}' AND j.state IN ('queued', 'running') WHERE`)} AND ${s.of} AND NOT ${s.have} ORDER BY j.id LIMIT 500`,
+      `SELECT j.id, j.state, j.held_by, j.error, j.actor ${live().replace("WHERE", `JOIN jobs j ON j.version_id IN ${jobVersions(s.job!)} AND j.kind = '${s.job}' AND j.state IN ('queued', 'running') WHERE`)} AND ${s.of} AND NOT ${s.have} ORDER BY j.id LIMIT 500`,
     )
     .all(libraryId) as { id: number; state: string; held_by: string | null; error: string | null; actor: string | null }[];
   let snap: ReturnType<NonNullable<typeof leaveToComputers.status>> | undefined;
@@ -446,14 +447,14 @@ export function retryFailedPictures(now = Date.now()): number {
 }
 
 // the files Library status counts as unreadable (estimate.ts libraryStatus): a live clip whose current version failed
-const UNREADABLE = `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+const unreadable = () => `FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
   WHERE a.library_id = ? AND a.trashed_at IS NULL AND NOT ${FINISHED} AND v.state = 'failed'`;
 
 /** Library status's Unreadable list: each file with the step that failed last and its error, by title. */
 export function unreadableOf(libraryId: string, limit = 500): LibraryUnreadable[] {
   return libraryDb()
     .prepare(
-      `SELECT a.id, a.title, IFNULL(j.kind, 'probe') AS step, IFNULL(j.error, '') AS error ${UNREADABLE.replace("WHERE", `LEFT JOIN jobs j ON j.id = (SELECT id FROM jobs WHERE version_id = v.id AND state = 'failed' ORDER BY id DESC LIMIT 1) WHERE`)}
+      `SELECT a.id, a.title, IFNULL(j.kind, 'probe') AS step, IFNULL(j.error, '') AS error ${unreadable().replace("WHERE", `LEFT JOIN jobs j ON j.id = (SELECT id FROM jobs WHERE version_id = v.id AND state = 'failed' ORDER BY id DESC LIMIT 1) WHERE`)}
        ORDER BY a.title LIMIT ?`,
     )
     .all(libraryId, limit) as LibraryUnreadable[];
@@ -463,7 +464,7 @@ export function unreadableOf(libraryId: string, limit = 500): LibraryUnreadable[
 export function retryUnreadable(libraryId: string): number {
   const db = libraryDb();
   const rows = db
-    .prepare(`SELECT j.version_id, j.kind, j.actor FROM jobs j WHERE j.state = 'failed' AND j.version_id IN (SELECT v.id ${UNREADABLE})`)
+    .prepare(`SELECT j.version_id, j.kind, j.actor FROM jobs j WHERE j.state = 'failed' AND j.version_id IN (SELECT v.id ${unreadable()})`)
     .all(libraryId) as { version_id: string; kind: string; actor: string | null }[];
   for (const r of rows) enqueueJob(db, libraryId, r.version_id, r.kind, r.actor);
   return new Set(rows.map((r) => r.version_id)).size;
