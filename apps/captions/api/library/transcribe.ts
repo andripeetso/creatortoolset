@@ -16,6 +16,7 @@ import { isAdminActor, keyFor } from "../my-keys";
 import { findUser } from "../users";
 import { accountOf } from "./access";
 import { libraryDb } from "./db";
+import { indexAsset } from "./query";
 import { ffmpegTo, NO_DECODER } from "./media/run";
 import { libraryWorkspace, serverWorks } from "../work/server-work";
 
@@ -85,11 +86,12 @@ export function wordsToSegments(words: { text: string; start: number; end: numbe
 export function saveTranscript(db: DatabaseSync, versionId: string, provider: string, language: string | null, segments: Segment[], words?: TimedWord[], model?: string): void {
   db.exec("BEGIN");
   try {
+    const text = segments.map((s) => s.text).join(" ");
     db.prepare("INSERT OR REPLACE INTO transcripts (version_id, provider, language, text, segments, created_at, words, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
       versionId,
       provider,
       language,
-      segments.map((s) => s.text).join(" "),
+      text,
       JSON.stringify(segments),
       Date.now(),
       words ? JSON.stringify(words) : null,
@@ -98,7 +100,20 @@ export function saveTranscript(db: DatabaseSync, versionId: string, provider: st
     db.prepare("DELETE FROM search_segments WHERE version_id = ?").run(versionId);
     const add = db.prepare("INSERT INTO search_segments (version_id, seg, text) VALUES (?, ?, ?)");
     segments.forEach((s, i) => add.run(versionId, i, s.text));
+    // A voiceover ingested before transcription (or indexed on a Mac without Gemini listen) may have been auto-tagged
+    // "music" by length alone. Once real speech is transcribed, clear any AI-added music tag (never touching user tags).
+    let reindexAsset: string | null = null;
+    if (text.trim().split(/\s+/).filter(Boolean).length >= 5) {
+      const audio = db
+        .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind = 'audio'")
+        .get(versionId) as { id: string } | undefined;
+      if (audio) {
+        const res = db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND tag = 'music' AND source = 'ai'").run(audio.id);
+        if (res.changes > 0) reindexAsset = audio.id;
+      }
+    }
     db.exec("COMMIT");
+    if (reindexAsset) indexAsset(db, reindexAsset);
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;

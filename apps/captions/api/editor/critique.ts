@@ -456,8 +456,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   const round: 1 | 2 = due === 2 ? 2 : 1;
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
   const saved = readStep(edit.id, "shots")?.[variant];
-  // words for the checks: none when they can't be read (a server too old to give them a computer)
-  const words = saved ? {} : await spokenOf(d.timeline).catch(() => ({}));
+  // words for checks & rhythm diagnostics: load for talking cuts and any planned cut that has A1 spoken audio
+  const words = !saved || d.timeline.tracks.A1?.items.length ? await spokenOf(d.timeline).catch(() => ({})) : {};
   let cut: LookCut;
   try {
     cut = saved ? await plannedCut(saved.plan, d) : talkingCut(d.timeline, words);

@@ -66,4 +66,61 @@ describe("AI Editor chat", () => {
     noteWork("ed-chat", reply, { id: `edit:${id}:new`, kind: "edit", title: "Roll", href: `/editor/${id}`, status: "running" });
     expect(((await (await get(`/api/editor/chat?edit=${id}`)).json()) as EditorChatView).chat).toBe(chat);
   });
+
+  it("directorPass includes measured Rhythm check and Spoken beat sheet in the queued turn prompt", async () => {
+    process.env.PUBLIC_ORIGIN = "https://tiny.example";
+    const { directorPass } = await import("./chat");
+    const { readEdit, saveDraft, saveEdit } = await import("./store");
+    const { emptyTracks } = await import("./timeline");
+    const { libraryDb } = await import("../library/db");
+    const { saveTranscript } = await import("../library/transcribe");
+
+    const db = libraryDb();
+    db.exec(`
+      INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_chat', 'ed-chat', 'Lib', 'local', 0);
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_vo', 'lib_chat', 'audio', 'Voiceover', 'ed-chat', 0);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_vo', 'ast_vo', 1, 'k', 1, 'sha-vo', 'ready', 'ed-chat', 0);
+    `);
+    saveTranscript(
+      db,
+      "ver_vo",
+      "whisper",
+      "en",
+      [{ start: 0.1, end: 2.5, text: "Tiny Acrobatics turns rugs into playgrounds." }],
+      [
+        { w: "Tiny", s: 0.1, e: 0.45 },
+        { w: "Acrobatics", s: 0.5, e: 1.1 },
+        { w: "turns", s: 1.15, e: 1.45 },
+        { w: "rugs", s: 1.5, e: 1.8 },
+        { w: "into", s: 1.85, e: 2.05 },
+        { w: "playgrounds.", s: 2.1, e: 2.6 },
+      ],
+    );
+
+    const id = await newEdit("Tiny Acrobatics rhythm test");
+    const edit = readEdit(id)!;
+    await saveEdit({ ...edit, directorPending: true, flags: { director: true } });
+    const tracks = emptyTracks();
+    tracks.V1.items = [{ src: "ver_vo", in: 0, len: 90, rec: 0 }];
+    tracks.A1.items = [{ src: "ver_vo", in: 0, len: 90, rec: 0 }];
+    await saveDraft(id, "v1", {
+      timeline: {
+        name: "v1",
+        fps: 30,
+        width: 1080,
+        height: 1920,
+        sources: { ver_vo: { versionId: "ver_vo", name: "Voiceover", fps: 30, tc: 0, dur: 90, w: 0, h: 0 } },
+        tracks,
+        markers: [],
+      },
+      notes: [],
+    });
+
+    await directorPass(readEdit(id)!, "v1");
+    const view = (await (await get(`/api/editor/chat?edit=${id}`)).json()) as EditorChatView;
+    const promptMsg = view.messages.find((m) => m.role === "user" && m.text.includes("Director's pass"));
+    expect(promptMsg?.text).toContain("Rhythm check:");
+    expect(promptMsg?.text).toContain("Spoken beat sheet");
+    expect(promptMsg?.text).toContain("Tiny Acrobatics turns rugs into playgrounds.");
+  });
 });

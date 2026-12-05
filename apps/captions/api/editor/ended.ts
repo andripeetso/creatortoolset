@@ -1,6 +1,6 @@
 import type { AssistantMedia } from "../../contracts/assistant";
 import { draftName } from "../../contracts/editor";
-import { workEnded } from "../assistant";
+import { canStartEditTurn, isAdminHere, workEnded } from "../assistant";
 import { libraryDb } from "../library/db";
 import { emitEvent } from "../lib/events";
 import { checkWork } from "../lib/work-checks";
@@ -71,7 +71,7 @@ export function runEnded(job: JobRow): void {
     const who = job.actor || edit.createdBy;
     const recipients = who !== edit.createdBy ? [who, edit.createdBy] : [who];
     const variant = variantOf(row);
-    const willDirect =
+    const directorDueNow =
       row.kind === "file" &&
       row.state === "done" &&
       !!variant &&
@@ -79,6 +79,7 @@ export function runEnded(job: JobRow): void {
       !!edit.directorPending &&
       edit.flags?.director !== false &&
       !edit.directed;
+    const willDirect = directorDueNow && canStartEditTurn(edit.createdBy, edit.id, isAdminHere(edit.createdBy));
     // a draft someone sent to Review: its version's card (cut:<editId>:<variant>) ends when its preview is there, whatever
     // else still runs. The line is said once per user: an older edit:<id>:review card of this version says it only when
     // that same user had no cut card do so.
@@ -99,9 +100,10 @@ export function runEnded(job: JobRow): void {
       }
     }
     // the director's pass (chat.ts): starts only after the file step finishes and no queued/running jobs remain for this
-    // variant (avoiding the 409 race with editor_patch while preview/file still runs)
-    if (willDirect) {
-      void import("./chat").then((m) => m.directorPass(edit, variant)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
+    // variant (avoiding the 409 race with editor_patch while preview/file still runs); still runs when chat is busy so
+    // stale directorPending is cleared and never fires on a later manual cut
+    if (directorDueNow) {
+      void import("./chat").then((m) => m.directorPass(edit, variant, willDirect)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
     }
     let end: Parameters<typeof workEnded>[2] = { status: "done", detail: willDirect ? "Director's pass" : "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
@@ -134,8 +136,8 @@ export function runEnded(job: JobRow): void {
       }).filter(Boolean).join(" ");
       const all = planned.length;
       const name = `“${edit.name}”`;
-      // Don't send a premature "Ready for review" phone ping while Director's pass is actively polishing Draft 1
-      if (n && !willDirect) waits = n === all ? "Ready for review" : `${n} of ${all} versions ready for review`;
+      // Don't send a premature "Ready for review" phone ping while Director's pass is actively polishing a single-version Draft 1
+      if (n && !(willDirect && n === 1)) waits = n === all ? "Ready for review" : `${n} of ${all} versions ready for review`;
       if (n) {
         const baseSay =
           n < all
@@ -144,7 +146,9 @@ export function runEnded(job: JobRow): void {
               ? willDirect
                 ? `${cutName(edit, ready[0]!)} of ${name} is in Review — running Director's pass now to polish it against your brief.`
                 : `${cutName(edit, ready[0]!)} of ${name} is ready.`
-              : `${headline(ready.map((v) => readStep(edit.id, "review")?.[v]?.n ?? 1), name)} is ready in ${n} versions.`;
+              : willDirect
+                ? `${headline(ready.map((v) => readStep(edit.id, "review")?.[v]?.n ?? 1), name)} is ready in ${n} versions — running Director's pass on ${cutName(edit, variant)} now.`
+                : `${headline(ready.map((v) => readStep(edit.id, "review")?.[v]?.n ?? 1), name)} is ready in ${n} versions.`;
         end = {
           status: "done",
           detail: willDirect ? "Director's pass" : n === all ? "Done" : `${n} of ${all} versions done`,

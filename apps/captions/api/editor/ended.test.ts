@@ -292,4 +292,29 @@ describe("a version's cut card ends by its own version's work", () => {
     const dirTurn = await claim();
     await finish(dirTurn.id);
   });
+
+  it("keeps 'In Review' on the chat card when Draft 1 files while the edit chat is busy", async () => {
+    const { startEditTurn } = await import("../assistant");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
+    const t = await sent(cookie, "Start edit while chatting");
+    await cutWork(t.token, id, "A");
+    await finish(t.id);
+
+    // Occupy the edit's own chat so Director's pass cannot start
+    newEditChat("rita", id, "Tiny edit");
+    expect(startEditTurn("rita", { id, name: "Tiny edit" }, "User is chatting", true)).toBeTruthy();
+    const busyTurn = await claim();
+
+    runEnded(jobFor(id, "A", "file", "done"));
+    for (let i = 0; i < 20 && readEdit(id)?.directorPending; i++) await new Promise((r) => setTimeout(r, 25));
+
+    const msgs = await messagesOf(cookie);
+    const card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
+    expect(card).toMatchObject({ status: "done", detail: "In Review" });
+    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(readEdit(id)?.directorPending).toBeUndefined();
+
+    await finish(busyTurn.id);
+  });
 });

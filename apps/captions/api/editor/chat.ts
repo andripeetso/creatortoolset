@@ -135,17 +135,18 @@ function rhythmContext(editId: string, variant: string): string | undefined {
         .map((id) => [id, wordsOf(db, id) ?? []]),
     );
     return formatRhythmForPrompt(rhythmReport(draft.timeline, spoken));
-  } catch {
+  } catch (e) {
+    console.warn(`[editor] rhythm context ${editId}:`, e);
     return undefined;
   }
 }
 
 /** Starts the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
-export async function directorPass(edit: EditMeta, variant: string): Promise<void> {
+export async function directorPass(edit: EditMeta, variant: string, start = true): Promise<void> {
   await serial(async () => {
     const now = readEdit(edit.id);
     if (!now || !directorDue(now)) return;
-    const started = startEditTurn(now.createdBy, now, directorPrompt(now.name, variant, rhythmContext(now.id, variant)), isAdminHere(now.createdBy));
+    const started = start ? startEditTurn(now.createdBy, now, directorPrompt(now.name, variant, rhythmContext(now.id, variant)), isAdminHere(now.createdBy)) : null;
     const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };
     delete next.directorPending;
     await saveEdit(next);

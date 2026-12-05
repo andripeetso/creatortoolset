@@ -190,4 +190,41 @@ describe("speech-synced rhythm engine (rhythm.ts)", () => {
     expect(shots[0]!.src).toBe("base");
     expect(shots[0]!.durS).toBeCloseTo(6, 2);
   });
+
+  it("rhythmicCoverWindows handles overlapping word timestamps and separate A1 voiceover tracks cleanly", () => {
+    const tl = voiceOnlyTimeline(360, 30); // 12 s
+    tl.sources.vo_a1 = src("vo_a1", "Separate Mic", 0, 0, 360, 30);
+    tl.tracks.V1.items = []; // A1-only voiceover without matching V1 item
+    tl.tracks.A1.items = [{ src: "vo_a1", in: 0, len: 360, rec: 0 }];
+    // Overlapping word alignments (common in Whisper/Deepgram) mixed with real pauses
+    const words: TimedWord[] = [
+      { w: "First", s: 0.1, e: 0.6 },
+      { w: "overlap", s: 0.45, e: 1.0 }, // overlaps First by 0.15s
+      { w: "beat.", s: 1.05, e: 1.5 },
+      { w: "Second", s: 1.85, e: 2.3 },
+      { w: "slurred", s: 2.1, e: 2.7 }, // overlaps Second by 0.2s
+      { w: "phrase.", s: 2.75, e: 3.2 },
+      { w: "Third", s: 3.6, e: 4.1 },
+      { w: "clean", s: 4.15, e: 4.6 },
+      { w: "pause.", s: 4.65, e: 5.2 },
+      { w: "Fourth", s: 5.65, e: 6.2 },
+      { w: "phrase", s: 6.25, e: 6.8 },
+      { w: "holds", s: 6.85, e: 7.4 },
+      { w: "steady.", s: 7.45, e: 8.1 },
+      { w: "Final", s: 8.6, e: 9.2 },
+      { w: "landing", s: 9.25, e: 10.0 },
+      { w: "here.", s: 10.05, e: 10.8 },
+    ];
+    const slots = rhythmicCoverWindows(tl, { vo_a1: words }, 15);
+    expect(slots).not.toBeNull();
+    expect(slots!.length).toBeGreaterThanOrEqual(4);
+    expect(slots![0]!.rec).toBe(0);
+    expect(slots!.at(-1)!.rec + slots!.at(-1)!.len).toBe(360);
+    // No internal cut slices inside any word
+    for (let i = 1; i < slots!.length; i++) {
+      const cutS = slots![i]!.rec / tl.fps;
+      const sliced = words.find((w) => cutS > w.s + 0.08 && cutS < w.e - 0.08);
+      expect(sliced, `cut at ${cutS.toFixed(2)}s sliced "${sliced?.w}"`).toBeUndefined();
+    }
+  });
 });

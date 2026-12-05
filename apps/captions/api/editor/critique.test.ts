@@ -173,6 +173,7 @@ describe("the look at a planned cut before Review", () => {
     expect(u).toContain('2. 1.00–2.00 s · "Tiny Acrobatics town" at 0:02 · a1 clear · walk, town · a person walks through town, part 1 · picked: town scenery');
     expect(u).toContain("picture 1 holds shots 1–3");
     expect(critiquePrompt({ brief: "", notes: [], style: "", shots: Array.from({ length: 9 }, (_, k) => `${k + 1}.`), sheets: 2, seconds: 9, song: false }).user).toContain("picture 2 holds shot 9.");
+    expect(critiquePrompt({ brief: "", notes: [], style: "", shots: ["1."], sheets: 1, seconds: 3, song: false, rhythm: "5 visual shots · FLAT PACING" }).user).toContain("Measured pacing & rhythm: 5 visual shots · FLAT PACING");
     const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
     expect(v.map((x) => x.n)).toEqual([1]);
     expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a" });

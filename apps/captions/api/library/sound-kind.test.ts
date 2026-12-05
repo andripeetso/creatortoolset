@@ -70,16 +70,38 @@ describe("settleSoundKind", () => {
     expect([tags("talk"), tags("old")]).toEqual([[], [{ tag: "sound effect", source: "ai" }]]);
   });
 
-  it("voiceover filenames and already-transcribed speech are not mis-tagged as music when listen is unavailable", async () => {
+  it("voiceover filenames, titles, and transcripts prevent music mistagging while songs with 'read' still tag as music", async () => {
+    const { saveTranscript } = await import("./transcribe");
     sound("vo-name", "/Users/tiny/Downloads/tiny-acrobatics-voiceover-take3.m4a", 52);
-    sound("vo-transcript", "/Users/tiny/Downloads/recording-03.m4a", 52);
+    sound("rec-transcript", "/Users/tiny/Downloads/recording-03.m4a", 52);
+    sound("take-late", "/Users/tiny/Downloads/holiday-video-3.m4a", 52);
+    sound("user-song", "/Users/tiny/Downloads/song-with-vocals.m4a", 52, [["music", "user"]]);
+    sound("read-song", "/Users/tiny/Downloads/Read My Mind.mp3", 180);
+    // Browser upload with title "Voiceover 3" and no local path
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('vo-title', 'lib', 'audio', 'Voiceover 3', 'v-vo-title', 'local', 1)").run();
+    d.prepare(
+      "INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('v-vo-title', 'vo-title', 1, 'k', 1, 'sha-vo-title', '{\"duration\":52}', 'ready', 'local', 1)",
+    ).run();
+
     d.prepare("INSERT INTO transcripts (version_id, provider, text, segments, created_at) VALUES (?, 'whisper', ?, '[]', 1)").run(
-      "v-vo-transcript",
+      "v-rec-transcript",
       "Tiny Acrobatics builds real strength and balance every day.",
     );
     expect(await settleSoundKind(d, "v-vo-name", { song: false, seconds: 52 })).toBeNull();
-    expect(await settleSoundKind(d, "v-vo-transcript", { song: false, seconds: 52 })).toBeNull();
+    expect(await settleSoundKind(d, "v-rec-transcript", { song: false, seconds: 52 })).toBeNull();
+    expect(await settleSoundKind(d, "v-vo-title", { song: false, seconds: 52 })).toBeNull();
+    expect(await settleSoundKind(d, "v-read-song", { song: false, seconds: 180 })).toBe("music");
     expect(tags("vo-name")).toEqual([]);
-    expect(tags("vo-transcript")).toEqual([]);
+    expect(tags("rec-transcript")).toEqual([]);
+    expect(tags("vo-title")).toEqual([]);
+    expect(tags("read-song")).toEqual([{ tag: "music", source: "ai" }]);
+
+    // Voiceover probed before transcription gets auto-tagged music, then saveTranscript clears the AI music tag (never user tags)
+    expect(await settleSoundKind(d, "v-take-late", { song: false, seconds: 52 })).toBe("music");
+    expect(tags("take-late")).toEqual([{ tag: "music", source: "ai" }]);
+    saveTranscript(d, "v-take-late", "whisper", "en", [{ start: 0, end: 3, text: "Tiny Acrobatics turns your living room into a playground." }]);
+    saveTranscript(d, "v-user-song", "whisper", "en", [{ start: 0, end: 3, text: "Lyrics sung over a real backing music track." }]);
+    expect(tags("take-late")).toEqual([]);
+    expect(tags("user-song")).toEqual([{ tag: "music", source: "user" }]);
   });
 });

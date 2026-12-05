@@ -71,14 +71,15 @@ export type Heard = Sound | "speech" | null;
 interface Row {
   asset: string;
   kind: string;
+  title: string | null;
   paths: (string | null)[];
 }
 
 const rowOf = (d: DatabaseSync, versionId: string): Row | undefined => {
   const r = d
-    .prepare("SELECT a.id, a.kind, v.source_path, v.from_path, v.mac_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
-    .get(versionId) as { id: string; kind: string; source_path: string | null; from_path: string | null; mac_path: string | null } | undefined;
-  return r && { asset: r.id, kind: r.kind, paths: [r.source_path, r.from_path, r.mac_path] };
+    .prepare("SELECT a.id, a.kind, a.title, v.source_path, v.from_path, v.mac_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .get(versionId) as { id: string; kind: string; title: string | null; source_path: string | null; from_path: string | null; mac_path: string | null } | undefined;
+  return r && { asset: r.id, kind: r.kind, title: r.title, paths: [r.source_path, r.from_path, r.mac_path] };
 };
 
 /** The sound tag the asset has (the person's first), or null; and the sound tags taken off it. */
@@ -90,7 +91,7 @@ function tagsOf(d: DatabaseSync, assetId: string): { has: Sound | null; off: Set
   return { has: has ? TAG_KIND[has.tag] : null, off: new Set(off.map((o) => o.tag)) };
 }
 
-/** Words in a filename or folder that indicate spoken voiceover/dialogue (never auto-tag as music by length alone). */
+/** Words in a filename, title, or folder that indicate spoken voiceover/dialogue (never auto-tag as music by length alone). */
 const SPEECH_WORDS = new Set([
   "vo",
   "voiceover",
@@ -105,10 +106,9 @@ const SPEECH_WORDS = new Set([
   "podcast",
   "commentary",
   "spoken",
-  "read",
 ]);
 
-/** True when any path segment names a voiceover/speech recording (e.g. "video-3-vo.wav" or "Voiceovers/take1.m4a"). */
+/** True when any path segment or title names a voiceover/speech recording (e.g. "video-3-vo.wav" or "Voiceovers/take1.m4a"). */
 export function looksLikeSpeechPath(paths: readonly (string | null | undefined)[]): boolean {
   for (const p of paths) {
     if (!p) continue;
@@ -122,14 +122,9 @@ export function looksLikeSpeechPath(paths: readonly (string | null | undefined)[
 
 /** True when this version already has a non-trivial spoken transcript (>= 5 words) in the library database. */
 function hasSpokenTranscript(d: DatabaseSync, versionId: string): boolean {
-  try {
-    const row = d.prepare("SELECT text FROM transcripts WHERE version_id = ? LIMIT 1").get(versionId) as { text?: string | null } | undefined;
-    const text = (row?.text ?? "").trim();
-    if (!text) return false;
-    return text.split(/\s+/).filter(Boolean).length >= 5;
-  } catch {
-    return false;
-  }
+  const row = d.prepare("SELECT text FROM transcripts WHERE version_id = ? LIMIT 1").get(versionId) as { text?: string | null } | undefined;
+  const text = (row?.text ?? "").trim();
+  return !!text && text.split(/\s+/).filter(Boolean).length >= 5;
 }
 
 /**
@@ -155,7 +150,7 @@ export async function settleSoundKind(d: DatabaseSync, versionId: string, e: { s
       for (const t of TAGS) d.prepare("INSERT OR IGNORE INTO tag_rejections (asset_id, tag) VALUES (?, ?)").run(r.asset, t);
       return null;
     }
-    if (heard === null && (looksLikeSpeechPath(r.paths) || hasSpokenTranscript(d, versionId))) return null;
+    if (heard === null && (looksLikeSpeechPath([...r.paths, r.title]) || hasSpokenTranscript(d, versionId))) return null;
     kind = heard ?? byLength(e.seconds);
   }
   if (!kind || off.has(SOUNDS[kind].tag)) return null;

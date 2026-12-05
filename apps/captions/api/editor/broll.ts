@@ -1075,7 +1075,8 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   if (signal.aborted) return;
   // a cut with a picture of its own: its look-aways first, so its B-roll covers them (a voice cut is all cover anyway)
   const look = cover ? { spans: [], notes: [] } : lookAways(edit, job.actor ?? "", variant, own);
-  const spoken = Object.fromEntries([...new Set(own.tracks.V1.items.map((i) => i.src))].map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
+  const spokenIds = [...new Set([...own.tracks.V1.items, ...(own.tracks.A1?.items ?? [])].map((i) => i.src))];
+  const spoken = Object.fromEntries(spokenIds.map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
   const said = saidUnder(own, spoken);
   const topic = (
     broad

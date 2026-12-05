@@ -183,7 +183,7 @@ export function rhythmicCoverWindows(
   spoken: Record<string, TimedWord[]>,
   minFrames: number,
 ): CoverSlot[] | null {
-  const end = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
+  const end = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len), ...(tl.tracks.A1?.items ?? []).map((i) => i.rec + i.len));
   if (end <= 0 || tl.fps <= 0) return null;
   const words = timelineWords(tl, spoken);
   if (!words.length) return null;
@@ -197,16 +197,17 @@ export function rhythmicCoverWindows(
   const markerFrames = tl.markers.map((m) => m.rec);
   const nearMarker = (f: number) => markerFrames.some((m) => Math.abs(m - f) <= Math.round(0.25 * fps));
 
-  // Build candidate cut frames strictly between consecutive words
+  // Build strictly ascending candidate cut frames between non-overlapping consecutive words
   const cuts: CutPoint[] = [];
   for (let i = 0; i < words.length - 1; i++) {
     const prev = words[i]!;
     const next = words[i + 1]!;
+    if (next.at < prev.end - MID_WORD_MARGIN_S) continue; // overlapping alignment: never slice through prev
     const gap = Math.max(0, next.at - prev.end);
     // Place cut slightly before next word onset (or midpoint of a short pause) so the visual lands crisp on speech
-    const cutS = gap > 0.04 ? prev.end + Math.min(gap * 0.5, 0.14) : next.at;
+    const cutS = gap > 0.04 ? prev.end + Math.min(gap * 0.5, 0.14) : Math.max(prev.end, next.at);
     const frame = Math.max(1, Math.min(end - 1, Math.round(cutS * fps)));
-    if (cuts.length && cuts.at(-1)!.frame === frame) continue;
+    if (cuts.length && frame <= cuts.at(-1)!.frame) continue;
 
     let score = 0;
     if (gap >= STRONG_PAUSE_S) score += 6;

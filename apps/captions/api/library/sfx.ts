@@ -16,7 +16,7 @@ import { nameWords } from "./sfx-type";
 
 const EFFECT = SOUNDS.effect.tag;
 const TYPE_TAGS = new Set<string>(SFX_TYPES);
-export function resolveSfxDir(baseDir = import.meta.dirname): string | null {
+export function sfxDir(baseDir = import.meta.dirname): string | null {
   const candidates = [
     path.resolve(baseDir, "public/sfx"), // bundled dist/boot.js -> dist/public/sfx
     path.resolve(baseDir, "../public/sfx"), // bundled in nested subdir -> public/sfx
@@ -24,10 +24,6 @@ export function resolveSfxDir(baseDir = import.meta.dirname): string | null {
     path.resolve(baseDir, "../../public/sfx"), // dev tsx api/library/sfx.ts -> public/sfx
   ];
   return candidates.find((d) => existsSync(path.join(d, "manifest.json"))) ?? null;
-}
-
-export function sfxDir(): string | null {
-  return resolveSfxDir();
 }
 
 let cached: SfxManifest | null = null;
