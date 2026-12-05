@@ -863,7 +863,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   const runOn = (list: NleRun[], on?: string[]) => {
     const s = stateNow();
     try {
-      const next = runAll(on ? { ...s, sel: on } : s, list);
+      const next = runAll(on ? { ...s, sel: on } : s, list, { ui: true });
       apply(s, { ...next, sel: s.sel }, [...new Set(list.map((r) => COMMANDS[r.id]?.title ?? r.id))].join(", "));
     } catch (e) {
       toast.error((e as Error).message);

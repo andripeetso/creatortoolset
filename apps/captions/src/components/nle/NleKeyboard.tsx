@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 
 /** What a key can run: every command that needs nothing but the key (Add Marker asks for the rest), and each video track's lock. */
 export const KEYABLE: { id: string; title: string }[] = [
-  ...Object.values(COMMANDS).filter((c) => c.id === "addMarker" || (c.id !== "select" && !Object.keys(c.params).length)).map(({ id, title }) => ({ id, title })),
+  ...Object.values(COMMANDS).filter((c) => c.id === "addMarker" || c.id === "closeGap" || (c.id !== "select" && !Object.keys(c.params).length)).map(({ id, title }) => ({ id, title })),
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({ id: `lock:V${n}`, title: `Lock / unlock V${n}` })),
 ];
 const titleOf = (id: string) => KEYABLE.find((c) => c.id === id)?.title ?? id;

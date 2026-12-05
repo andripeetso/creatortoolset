@@ -34,6 +34,8 @@ export interface NleState {
 }
 
 export interface NleRunContext {
+  /** True when invoked by the human UI (e.g. Inspector) rather than AI chat nle_run. */
+  ui?: boolean;
   resolvedSources?: Record<string, NleSource | Partial<NleSource> | { [k: string]: unknown } | object>;
   audioContext?: {
     speechSpans?: [number, number][];
@@ -1306,7 +1308,7 @@ export function runAll(start: NleState, list: NleRun[], ctx?: NleRunContext): Nl
   list.forEach((r, n) => {
     const c = COMMANDS[r.id];
     const no = (why: string) => new Error(`Command ${n + 1} (${r.id}): ${why}`);
-    if (!c || !c.chat) throw no("not a command here");
+    if (!c || (!c.chat && !ctx?.ui)) throw no("not a command here");
     const p: Record<string, number> = {};
     const t: Record<string, string> = {};
     const raw: Record<string, unknown> = {};
