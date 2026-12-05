@@ -1573,6 +1573,14 @@ export function AssistantDock() {
             onFiles={(fs) => void addFiles(fs)}
             onRemoveFile={removeFile}
             onPaste={handlePaste}
+            onPickRef={(ref) => {
+              if (!centred || forcedFull.current || ref.kind !== "workshop") return;
+              const cm = useChatMode.getState();
+              if (!cm.on || (cm.page && !cm.bare)) return;
+              const path = `/workshop/sessions/${ref.id}`;
+              pickDraftWork(path);
+              if (routeRef.current !== path) navigate(path);
+            }}
             quote={activeQuote}
             onDropQuote={() => (activeDraftId ? useChatDrafts.getState().updateDraft(activeDraftId, { quote: null }) : setQuote(null))}
             waiting={activeDraft ? busy : busy || thinking}

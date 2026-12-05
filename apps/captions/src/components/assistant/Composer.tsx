@@ -30,6 +30,7 @@ export function Composer({
   onFiles,
   onRemoveFile,
   onPaste,
+  onPickRef,
   quote,
   onDropQuote,
   waiting,
@@ -47,6 +48,8 @@ export function Composer({
   onRemoveFile?: (file: Draft["files"][number]) => void;
   /** A paste the dock takes as pictures or a file chip; true = taken, so it doesn't go in the box. */
   onPaste: (data: DataTransfer) => boolean;
+  /** Called after an `@` / `/` ref is picked from the mention menu. */
+  onPickRef?: (ref: AssistantRef) => void;
   quote: string | null;
   onDropQuote: () => void;
   waiting: boolean;
@@ -107,6 +110,7 @@ export function Composer({
     if (!trigger) return;
     const next = stripTrigger(text, trigger);
     setDraft((d) => ({ ...d, text: next.text, refs: withRefs(d.refs, [ref]) }));
+    onPickRef?.(ref);
     setDismissed(null);
     restoreCaret(next.caret);
   };

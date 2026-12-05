@@ -9,6 +9,7 @@ import { useChatMode } from "@/lib/chat-mode";
 import { useWorkspace } from "@/lib/workspace";
 import { AssistantDock } from "./AssistantDock";
 import { useChatDrafts } from "./chat-drafts";
+import { clearMentionCache } from "./mention-data";
 import { keptChatPages } from "./useChatPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -23,6 +24,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   localStorage.clear();
   sessionStorage.clear();
+  clearMentionCache();
   vi.unstubAllGlobals();
   useAssistant.setState({ collapsed: true, notice: null, quote: null });
   useAuth.setState({ me: null });
@@ -162,6 +164,24 @@ function setupApi(opts?: ApiOpts) {
       return Response.json(current);
     }
     if (/^\/api\/assistant\/chats\/[^/]+\/seen$/.test(url) && method === "POST") return Response.json({ ok: true });
+    if (url.startsWith("/api/workshop/sessions/summary")) {
+      return Response.json([
+        { id: "ses-xmas", title: "ChristmasGiftDiscount", updatedAt: 20 },
+        { id: "ses-other", title: "OtherProject", updatedAt: 10 },
+      ]);
+    }
+    if (url.startsWith("/api/workshop/sessions")) {
+      return Response.json([
+        { id: "ses-xmas", title: "ChristmasGiftDiscount", createdAt: 1, updatedAt: 20 },
+        { id: "ses-other", title: "OtherProject", createdAt: 1, updatedAt: 10 },
+      ]);
+    }
+    if (url.startsWith("/api/library/lib-1/collections")) {
+      return Response.json({ collections: [{ id: "col-xmas", name: "ChristmasGiftDiscount", parentId: null, kind: "manual", count: 5 }] });
+    }
+    if (url.startsWith("/api/library")) {
+      return Response.json({ libraries: [{ id: "lib-1", name: "Library", storageKind: "local", settings: {} }] });
+    }
     return new Response(null, { status: 404 });
   });
 
@@ -604,5 +624,67 @@ describe("chat drafts in AssistantDock", () => {
     expect(draft?.pagePath).toBe("/workshop");
     expect(route.current).toBe("/workshop");
     expect(useChatMode.getState().bare).toBe(false);
+  });
+
+  it("populates the new-chat project picker when @-mentioning a project while empty, without overwriting a picked project", async () => {
+    const { route } = await mountChatMode();
+
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!.click());
+    await flush();
+    expect(useChatMode.getState().bare).toBe(true);
+    const picker = () => document.querySelector<HTMLButtonElement>('button[title="What this chat works on"]');
+    expect(picker()?.textContent).toContain("Something new");
+
+    const typeMention = async (value: string) => {
+      const box = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      await act(async () => {
+        setTextarea(box, value);
+        box.setSelectionRange(value.length, value.length);
+        box.dispatchEvent(new Event("select", { bubbles: true }));
+      });
+      await flush();
+    };
+
+    // Tagging a Media Library folder leaves the project picker empty
+    await typeMention("@Christmas");
+    const folderOpt = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.includes("ChristmasGiftDiscount") && el.textContent?.includes("Library"),
+    )!;
+    expect(folderOpt).toBeTruthy();
+    await act(async () => folderOpt.click());
+    await flush();
+    expect(useChatMode.getState().bare).toBe(true);
+    expect(route.current).toBe("/");
+
+    // Tagging a Project while empty populates the top WorkPicker and opens it beside the chat
+    await typeMention("@Christmas");
+    const projectOpt = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.includes("ChristmasGiftDiscount") && el.textContent?.includes("Project"),
+    )!;
+    expect(projectOpt).toBeTruthy();
+    await act(async () => projectOpt.click());
+    await flush();
+
+    const activeId = useChatDrafts.getState().activeDraftId!;
+    const draftAfterFirst = useChatDrafts.getState().drafts.find((d) => d.id === activeId);
+    expect(draftAfterFirst?.pagePath).toBe("/workshop/sessions/ses-xmas");
+    expect(route.current).toBe("/workshop/sessions/ses-xmas");
+    expect(useChatMode.getState().bare).toBe(false);
+    expect(useChatMode.getState().page).toBe(true);
+    expect(picker()?.textContent).toContain("ChristmasGiftDiscount");
+
+    // Tagging a second Project once one is already picked does not overwrite it
+    await typeMention("@Other");
+    const otherOpt = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.includes("OtherProject"),
+    )!;
+    expect(otherOpt).toBeTruthy();
+    await act(async () => otherOpt.click());
+    await flush();
+
+    const draftAfterSecond = useChatDrafts.getState().drafts.find((d) => d.id === activeId);
+    expect(draftAfterSecond?.pagePath).toBe("/workshop/sessions/ses-xmas");
+    expect(route.current).toBe("/workshop/sessions/ses-xmas");
+    expect(draftAfterSecond?.draft.refs.map((r) => r.id)).toContain("ses-other");
   });
 });
