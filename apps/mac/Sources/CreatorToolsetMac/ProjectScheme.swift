@@ -109,6 +109,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         guard let url = request.url else { return urlSchemeTask.didFailWithError(CocoaError(.fileReadUnknown)) }
         let task = urlSchemeTask
         live[ObjectIdentifier(task)] = task
+        if request.httpMethod == "OPTIONS" {
+            return DispatchQueue.global(qos: .userInitiated).async { self.reply(task, url, 204) }
+        }
         if url.host == ThumbCache.host { return serveThumb(url, page: webView.url, store: webView.configuration.websiteDataStore.httpCookieStore, task: task) }
         // with the proxy cache of the account signed in on the page's own server (ProxyCache.swift)
         let workspace = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "ws" }?.value
@@ -201,7 +204,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
 
     func serve(_ url: URL, method: String?, range: String?, root: URL, granted: [String], cache: String?,
                        ask: (() async -> String?)? = nil, key: String? = nil, task: WKURLSchemeTask) {
-        guard method == "GET" else { return reply(task, url, 405, ["Allow": "GET"]) }
+        if method == "OPTIONS" { return reply(task, url, 204) }
+        guard method == "GET" || method == "HEAD" else { return reply(task, url, 405, ["Allow": "GET, HEAD, OPTIONS"]) }
+        let headOnly = method == "HEAD"
         if url.host == MediaFiles.host {
             guard let path = MediaFiles.path(from: url) else { return reply(task, url, 404) }
             switch MediaFiles.gate(path, granted: granted, cache: cache, firstRead: true) {
@@ -219,6 +224,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             case .status(let status): return reply(task, url, status)
             case .diskAway(let disk):
                 let body = (try? JSONSerialization.data(withJSONObject: ["state": "disk_away", "disk": disk])) ?? Data()
+                if headOnly { return reply(task, url, 409, ["Content-Type": "application/json", "Content-Length": "\(body.count)"]) }
                 deliver(task, last: true) { t in
                     t.didReceive(Self.response(url, 409, ["Content-Type": "application/json", "Content-Length": "\(body.count)"]))
                     t.didReceive(body)
@@ -227,7 +233,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 return
             case .file(let real, let type):
                 let cacheable = Self.mayCache(real, disks: Places.shared.diskList())
-                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: cacheable ? key : nil)
+                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: cacheable ? key : nil, headOnly: headOnly)
                 return
             }
         }
@@ -235,7 +241,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         guard let type = Self.types[name] ?? Self.cursorType(name), let project = ProjectStore.project(id: url.host ?? "", root: root) else {
             return reply(task, url, 404)
         }
-        stream(project.folder.appendingPathComponent(name), type: type, url, range: range, task: task)
+        stream(project.folder.appendingPathComponent(name), type: type, url, range: range, task: task, headOnly: headOnly)
     }
 
     /// One file as the answer to `url`: all of it, or the one range asked for, in 4 MB pieces. The response goes with
@@ -245,7 +251,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// that one. `keep`: the key the gate's answer is kept under (`passed`).
     @discardableResult
     private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask,
-                        only: Passed? = nil, keep: String? = nil) -> Bool {
+                        only: Passed? = nil, keep: String? = nil, headOnly: Bool = false) -> Bool {
         var info = stat()
         guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
             if only == nil { reply(task, url, 404) }
@@ -274,6 +280,10 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             headers["Content-Range"] = "bytes \(start)-\(end)/\(size)"
         }
         headers["Content-Length"] = "\(end - start + 1)"
+        if headOnly {
+            reply(task, url, status, headers)
+            return true
+        }
         guard (try? handle.seek(toOffset: UInt64(start))) != nil else {
             reply(task, url, 500)
             return true
@@ -331,7 +341,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private static func response(_ url: URL, _ status: Int, _ headers: [String: String]) -> HTTPURLResponse {
         var all = [
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range",
+            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Content-Type, Accept-Ranges",
         ]
         all.merge(headers) { _, new in new }
         return HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: all)!

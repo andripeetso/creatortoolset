@@ -225,7 +225,7 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   const o = r.outcome;
   const moved = () => (announce(job.actor ?? "", "editor"), runEnded(job));
   if ("done" in o) doneForDevice(deviceId, jobId);
-  else if ("error" in o) failForDevice(deviceId, jobId, o.error);
+  else if ("error" in o) failForDevice(deviceId, jobId, o.error, o.terminal === true);
   else {
     db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(jobId);
     if ("needsKey" in o) parkJob(db, jobId, o.needsKey, "edit_jobs");

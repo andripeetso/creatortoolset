@@ -5,10 +5,11 @@ import { editChat, forgetEditChat, isAdminHere, newEditChat, sendEditTurn, start
 import type { AuthVars } from "../auth";
 import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
+import { readCards } from "./cards/state";
 import { HOUSE_RULES } from "./house";
 import { reviseText, type ReviseComment } from "./revise";
 import { formatRhythmForPrompt, rhythmReport } from "./rhythm";
-import { editRole, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
+import { animationOf, editRole, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
 
 /**
  * The AI Editor's chat (contracts EditorChatView): an edit's chat is one of the person's chats with the assistant, so the
@@ -84,7 +85,7 @@ export function directorDue(edit: EditMeta): boolean {
   return !!edit.directorPending && edit.flags?.director !== false && !edit.directed;
 }
 
-export function directorPrompt(name: string, variant: string, rhythm?: string): string {
+export function directorPrompt(name: string, variant: string, rhythm?: string, cardsNote?: string): string {
   return [
     `Director's pass on "${name}", ${variant}: its first cut is in Review. Check it against the brief as a checklist, one line per thing the brief asks for:`,
     "pacing & rhythm (fix any flat metronomic stretches or mid-word visual cuts, varying tempo across hook, lists, and holds), animations / on-screen words synced to exact spoken beats (use cohesive multi-beat scenes and transparent overlays when appropriate), fitting B-roll on visual lines, intentional sound effects on transitions and accents (check find_sound_effects / sfx_add first), the call to action, and the end card.",
@@ -92,6 +93,7 @@ export function directorPrompt(name: string, variant: string, rhythm?: string): 
     "At most two fix rounds. Then report every line as Done or Not done, and why. Never say Done without seeing it.",
     HOUSE_RULES,
     ...(rhythm ? ["\n" + rhythm] : []),
+    ...(cardsNote ? ["\n" + cardsNote] : []),
   ].join(" ");
 }
 
@@ -141,12 +143,27 @@ function rhythmContext(editId: string, variant: string): string | undefined {
   }
 }
 
+/** One-line handoff note when an edit with an animation style drew 0 animation cards on Draft 1. */
+export function cardsMissNote(edit: Pick<EditMeta, "id" | "animation" | "style">, variant: string): string | undefined {
+  if (!animationOf(edit)) return undefined;
+  const cards = readCards(edit.id, variant);
+  if (!cards || cards.drawn.length > 0 || !cards.note) return undefined;
+  return `Animation note: Draft 1 drew 0 animation cards (${cards.note}) — draw them directly with card_make.`;
+}
+
 /** Starts the director's pass when it is due (directorDue): once per edit, serialized so concurrent variant filings never double-fire or lose updates. */
 export async function directorPass(edit: EditMeta, variant: string, start = true): Promise<void> {
   await serial(async () => {
     const now = readEdit(edit.id);
     if (!now || !directorDue(now)) return;
-    const started = start ? startEditTurn(now.createdBy, now, directorPrompt(now.name, variant, rhythmContext(now.id, variant)), isAdminHere(now.createdBy)) : null;
+    const started = start
+      ? startEditTurn(
+          now.createdBy,
+          now,
+          directorPrompt(now.name, variant, rhythmContext(now.id, variant), cardsMissNote(now, variant)),
+          isAdminHere(now.createdBy),
+        )
+      : null;
     const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };
     delete next.directorPending;
     await saveEdit(next);

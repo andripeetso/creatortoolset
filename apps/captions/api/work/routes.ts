@@ -43,13 +43,20 @@ const NL = enc.encode("\n");
  * and bytes right away instead of timing out with 524, while `res.json()` ignores leading whitespace. The ndjson type
  * keeps nginx gzip from buffering the small keepalive chunks.
  */
-function keepaliveJson(run: () => Promise<unknown>): Response {
+function keepaliveJson(run: (signal: AbortSignal) => Promise<unknown>, reqSignal?: AbortSignal): Response {
+  const ac = new AbortController();
+  const onReqAbort = () => ac.abort();
+  if (reqSignal) {
+    if (reqSignal.aborted) ac.abort();
+    else reqSignal.addEventListener("abort", onReqAbort, { once: true });
+  }
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   const stop = () => {
     closed = true;
     if (timer) clearInterval(timer);
     timer = undefined;
+    reqSignal?.removeEventListener("abort", onReqAbort);
   };
   const stream = new ReadableStream<Uint8Array>({
     start(ctl) {
@@ -59,12 +66,14 @@ function keepaliveJson(run: () => Promise<unknown>): Response {
           ctl.enqueue(chunk);
         } catch {
           stop();
+          ac.abort();
         }
       };
       push(NL);
       timer = setInterval(() => push(NL), AI_KEEPALIVE.ms);
       timer.unref?.();
-      void run()
+      void Promise.resolve()
+        .then(() => run(ac.signal))
         .then(
           (v) => v ?? null,
           (e) => ({ error: e instanceof Error ? e.message : String(e) }),
@@ -79,10 +88,12 @@ function keepaliveJson(run: () => Promise<unknown>): Response {
           } catch {
             // client left mid-call
           }
-        });
+        })
+        .finally(stop);
     },
     cancel() {
       stop();
+      ac.abort();
     },
   });
   return new Response(stream, {
@@ -298,7 +309,7 @@ workApp.post("/:id/ai", async (c) => {
   if (!job) return c.json({ error: "Not found" }, 404);
   const b = await c.req.json().catch(() => null);
   // the step's spend, as a step on the server adds it up (editor/store.ts spending); stream keepalives while AI runs
-  return keepaliveJson(() => spending(job, () => serveAi(job, b)));
+  return keepaliveJson((signal) => spending(job, () => serveAi(job, b, signal)), c.req.raw.signal);
 });
 workApp.post("/:id/call", async (c) => {
   const d = caller(c);
@@ -307,7 +318,7 @@ workApp.post("/:id/call", async (c) => {
   if (!job) return c.json({ error: "Not found" }, 404);
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (typeof b?.fn !== "string") return c.json({ error: "fn: a name" }, 400);
-  return keepaliveJson(() => spending(job, () => serveCall(job, b.fn as string, Array.isArray(b.args) ? b.args : [])));
+  return keepaliveJson(() => spending(job, () => serveCall(job, b.fn as string, Array.isArray(b.args) ? b.args : [])), c.req.raw.signal);
 });
 
 workApp.get("/:id/own", (c) => {

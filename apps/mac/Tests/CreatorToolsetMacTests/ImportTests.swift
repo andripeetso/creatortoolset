@@ -31,10 +31,14 @@ final class ImportTests: XCTestCase {
 
     func testAsksParsed() {
         XCTAssertEqual(importAsk(#"import:copy:{"id":"c1","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#),
-                       .copy(id: "c1", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")]))
+                       .copy(id: "c1", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")], workspace: nil))
         // the page names the default folder from the home folder, which only this app knows
         XCTAssertEqual(importAsk(#"import:copy:{"id":"c2","files":[{"from":"/a/b.mov","to":"~/Movies/Creator Toolset/Lib/b.mov"}]}"#),
-                       .copy(id: "c2", files: [ImportPair(from: "/a/b.mov", to: NSHomeDirectory() + "/Movies/Creator Toolset/Lib/b.mov")]))
+                       .copy(id: "c2", files: [ImportPair(from: "/a/b.mov", to: NSHomeDirectory() + "/Movies/Creator Toolset/Lib/b.mov")], workspace: nil))
+        XCTAssertEqual(importAsk(#"import:copy:{"id":"c3","workspace":"ws-a","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#),
+                       .copy(id: "c3", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")], workspace: "ws-a"))
+        XCTAssertNil(importAsk(#"import:copy:{"id":"c4","workspace":"","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#))
+        XCTAssertNil(importAsk(#"import:copy:{"id":"c5","workspace":123,"files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#))
         XCTAssertEqual(importAsk("import:progress:c1"), .progress("c1"))
         XCTAssertEqual(importAsk("import:cancel:c1"), .cancel("c1"))
         XCTAssertEqual(importAsk(#"import:scan:{"path":"/Volumes/Footage"}"#), .scan("/Volumes/Footage"))
@@ -341,5 +345,118 @@ final class ImportTests: XCTestCase {
         try Imports.copyOne(from: src, to: dst, onBytes: { chunks.append($0) })
         XCTAssertEqual(chunks, [1 << 20, 1 << 20, 512 << 10])
         XCTAssertEqual(chunks.reduce(0, +), Int64(size))
+    }
+
+    /// When a source is not in ephemeral window drops/picks (`sources`), `import:copy` allows only a regular non-hidden
+    /// media file approved by `MediaFiles.gate` for the active server + explicit workspace, while preserving all refusals.
+    func testCopyAllowsGrantedRegularMediaFileForActiveWorkspaceAndRejectsUnsafeSources() throws {
+        let suite = "import-granted-tests-\(UUID().uuidString)"
+        let was = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        let tmpClip = "/tmp/ct-import-test-\(UUID().uuidString).mp4"
+        try Data("tmp".utf8).write(to: URL(fileURLWithPath: tmpClip))
+        defer {
+            try? FileManager.default.removeItem(atPath: tmpClip)
+            MediaFiles.defaults.removePersistentDomain(forName: suite)
+            MediaFiles.defaults = was
+        }
+
+        let mine = at("Mine")
+        let exportsA = at("ExportsA")
+        let exportsB = at("ExportsB")
+        let exportsOther = at("ExportsOther")
+        for d in [mine, exportsA, exportsB, exportsOther] {
+            try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+        }
+        MediaFiles.setServerFolders([
+            .init(id: "m1", path: mine, workspaces: ["ws-a"], use: "media"),
+            .init(id: "e1", path: exportsA, workspaces: ["ws-a"], use: "exports"),
+            .init(id: "e2", path: exportsB, workspaces: ["ws-b"], use: "exports"),
+        ], server: "s")
+        MediaFiles.setServerFolders([
+            .init(id: "o1", path: exportsOther, workspaces: ["*"], use: "exports"),
+        ], server: "other.test")
+        MediaFiles.allow(mine, server: "s")
+        MediaFiles.allow(exportsA, server: "s")
+        MediaFiles.allow(exportsB, server: "s")
+        MediaFiles.allow(exportsOther, server: "other.test")
+
+        let good = try write("ExportsA/clip.mp4", Data("video".utf8))
+        let envFile = try write("ExportsA/.env", Data("SECRET=1".utf8))
+        let txtFile = try write("ExportsA/notes.txt", Data("hello".utf8))
+        let hiddenMedia = try write("ExportsA/.secret.mp4", Data("hidden".utf8))
+        let dirPlain = at("ExportsA/Subdir")
+        let dirNamedMedia = at("ExportsA/Folder.mp4")
+        try FileManager.default.createDirectory(atPath: dirPlain, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: dirNamedMedia, withIntermediateDirectories: true)
+        let linkToTxt = at("ExportsA/disguised.mp4")
+        let linkToHidden = at("ExportsA/visible.mp4")
+        let linkToTmp = at("ExportsA/escape.mp4")
+        try FileManager.default.createSymbolicLink(atPath: linkToTxt, withDestinationPath: txtFile)
+        try FileManager.default.createSymbolicLink(atPath: linkToHidden, withDestinationPath: hiddenMedia)
+        try FileManager.default.createSymbolicLink(atPath: linkToTmp, withDestinationPath: tmpClip)
+        let otherWsClip = try write("ExportsB/other-ws.mp4", Data("ws-b".utf8))
+        let otherServerClip = try write("ExportsOther/other-server.mp4", Data("other".utf8))
+        let mediaFolderClip = try write("Mine/library-clip.mp4", Data("lib".utf8))
+
+        // End-to-end via Imports.answer with explicit workspace: allows granted regular media file even when `sources` is empty
+        let dest = mine + "/Imports/Reel/clip.mp4"
+        let askPayload = try JSONSerialization.data(withJSONObject: [
+            "id": "ws-ok-1",
+            "workspace": "ws-a",
+            "files": [["from": good, "to": dest]],
+        ])
+        let ask = "import:copy:" + String(decoding: askPayload, as: UTF8.self)
+        let okExp = expectation(description: "granted copy succeeds")
+        Imports().answer(ask, sources: [], server: "s") { reply in
+            XCTAssertEqual((reply["copied"] as? [[String: String]])?.map { $0["to"] }, [dest])
+            XCTAssertEqual((reply["failed"] as? [[String: String]])?.count, 0)
+            okExp.fulfill()
+        }
+        wait(for: [okExp], timeout: 5)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: dest)), Data("video".utf8))
+
+        // Without explicit workspace in `import:copy`, `sources: []` MUST NOT widen to `workspace: nil`
+        let noWsPayload = try JSONSerialization.data(withJSONObject: [
+            "id": "ws-nil-1",
+            "files": [["from": good, "to": mine + "/Imports/Reel/no-ws.mp4"]],
+        ])
+        let noWsAsk = "import:copy:" + String(decoding: noWsPayload, as: UTF8.self)
+        let noWsExp = expectation(description: "missing workspace refuses granted fallback")
+        Imports().answer(noWsAsk, sources: [], server: "s") { reply in
+            XCTAssertEqual((reply["copied"] as? [[String: String]])?.count, 0)
+            XCTAssertEqual((reply["failed"] as? [[String: String]])?.map { $0["error"] }, ["Not a file from a drop or a pick in this window."])
+            noWsExp.fulfill()
+        }
+        wait(for: [noWsExp], timeout: 5)
+
+        // All unsafe or out-of-scope paths are rejected with the uniform refusal error
+        let grantedA = MediaFiles.granted(server: "s", workspace: "ws-a")
+        let rejected = [envFile, txtFile, hiddenMedia, dirPlain, dirNamedMedia, linkToTxt, linkToHidden, tmpClip, linkToTmp, otherWsClip, otherServerClip]
+        let rejectedPairs = rejected.enumerated().map { i, path in
+            ImportPair(from: path, to: mine + "/Imports/Rejected/file-\(i).mp4")
+        }
+        let refused = Imports().copy(id: "ws-rej-1", rejectedPairs, sources: [], granted: grantedA, destinations: Imports.copyDestinations(server: "s"), media: [mine]) { _ in }
+        XCTAssertEqual((refused["copied"] as? [[String: String]])?.count, 0)
+        XCTAssertEqual((refused["failed"] as? [[String: String]])?.map { $0["error"] },
+                       Array(repeating: "Not a file from a drop or a pick in this window.", count: rejected.count))
+
+        // Existing `signedInMediaFolders` and `copyDestinations` checks are preserved for granted sources
+        let mediaAndDest = Imports().copy(
+            id: "ws-preserve-1",
+            [
+                ImportPair(from: mediaFolderClip, to: mine + "/Imports/Reel/lib.mp4"),
+                ImportPair(from: good, to: at("Unallowed/clip.mp4")),
+            ],
+            sources: [],
+            granted: grantedA,
+            destinations: Imports.copyDestinations(server: "s"),
+            media: [mine]
+        ) { _ in }
+        XCTAssertEqual((mediaAndDest["copied"] as? [[String: String]])?.count, 0)
+        XCTAssertEqual((mediaAndDest["failed"] as? [[String: String]])?.map { $0["error"] }, [
+            "\(mediaFolderClip) is in the Media folder \(mine): drop the folder with the footage itself",
+            "Not a folder this app copies into.",
+        ])
     }
 }

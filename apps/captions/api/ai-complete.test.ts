@@ -17,7 +17,9 @@ const {
   streamWithFallback,
 } = await import("./ai-complete");
 const { saveMyKey } = await import("./my-keys");
-const { saveSettings } = await import("./lib/providers");
+const { capEffort, providerChecks, routeFor, saveSettings } = await import("./lib/providers");
+const { completeVisionWithFallback } = await import("./ai-vision");
+const { turnOff, turnOn } = await import("./work/on-computer");
 const { MacClaudeError, macUsageSince, relayRoutes } = await import("./lib/mac-claude");
 const { pairDevice } = await import("./lib/devices");
 const { createUser } = await import("./users");
@@ -287,3 +289,197 @@ describe("onApiKey: the Descriptions model on the person's own Anthropic key", (
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
   });
 });
+
+describe("effort ceilings, large-prompt step-down, and single-shot timeout failover", () => {
+  const admin = { username: "alex", role: "admin" as const };
+  const claudeInst = { id: "claude_p", driver: "claude" as const, name: "Claude Primary", enabled: true, device: mac.id };
+  const codexInst = { id: "codex_fb", driver: "codex" as const, name: "Codex Fallback", enabled: true, device: mac.id };
+  const postRelay = (p: string, body: unknown = {}) =>
+    macClaudeApp.request(p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    delete providerChecks()["workspace:claude_p"];
+    delete providerChecks()["workspace:codex_fb"];
+    await saveSettings({
+      instances: [claudeInst, codexInst],
+      default: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: {},
+    });
+  });
+
+  afterEach(() => {
+    turnOff();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("capEffort picks the lower rank and routeFor populates source accurately", async () => {
+    expect(capEffort("xhigh", "high")).toBe("high");
+    expect(capEffort("low", "high")).toBe("low");
+    expect(capEffort("max", "medium")).toBe("medium");
+    expect(capEffort("medium", "medium")).toBe("medium");
+
+    expect(routeFor("alex", true, "editor")?.source).toBe("default");
+    expect(routeFor("alex", true, "editor", { instance: "codex_fb", model: "gpt-6-luna", effort: "high" })?.source).toBe("own");
+
+    await saveSettings({
+      instances: [claudeInst, codexInst],
+      default: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: { editor: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" } },
+    });
+    expect(routeFor("alex", true, "editor")?.source).toBe("job");
+
+    await saveSettings({
+      instances: [{ ...claudeInst, enabled: false }, codexInst],
+      default: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: {},
+    });
+    expect(routeFor("alex", true, "editor")?.source).toBe("fallback");
+  });
+
+  it("caps editor default to high, preserves explicit jobs.editor, honors Tier 3 maxEffort, and applies ceiling to onApiKey & onComputer", async () => {
+    // editor inheriting default xhigh -> capped to high
+    expect(aiFor(admin, "editor", "Editor").mac?.provider?.effort).toBe("high");
+    // non-editor job stays xhigh
+    expect(aiFor(admin, "workshop", "Workshop").mac?.provider?.effort).toBe("xhigh");
+    // explicit jobs.editor xhigh -> preserved
+    await saveSettings({
+      instances: [claudeInst, codexInst],
+      default: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: { editor: { instance: "claude_p", model: "claude-opus-5-5", effort: "xhigh" } },
+    });
+    expect(aiFor(admin, "editor", "Editor").mac?.provider?.effort).toBe("xhigh");
+    // explicit maxEffort: "low" overrides even explicit jobs.editor
+    expect(aiFor(admin, "editor", "Editor", undefined, { maxEffort: "low" }).mac?.provider?.effort).toBe("low");
+
+    // onApiKey obeys ceiling
+    vi.stubEnv("ANTHROPIC_EFFORT", "xhigh");
+    saveMyKey("alex", "ANTHROPIC_API_KEY", "own-key");
+    expect(onApiKey("alex", "editor", "Editor", "high")?.effort).toBe("high");
+    expect(onApiKey("alex", "editor", "Editor", "low")?.effort).toBe("low");
+    saveMyKey("alex", "ANTHROPIC_API_KEY", null);
+
+    // onComputer propagates maxEffort into serverAnswer payload
+    const seenBodies: unknown[] = [];
+    turnOn(
+      { v: 1, job: { id: 1, kind: "script", editId: "e1", variant: "v1", actor: "alex", workspaceId: "w1" }, edit: {}, own: [], rows: {}, files: [], caches: {}, ai: { editor: null, analyzer: null } },
+      {},
+      {
+        ai: async (body) => {
+          seenBodies.push(body);
+          return { text: "ok", provider: "mac", mac: true };
+        },
+        call: async () => null,
+        say: () => {},
+        review: () => {},
+      },
+    );
+    const serverOpts = aiFor(admin, "editor", "Editor", undefined, { maxEffort: "low" });
+    expect(serverOpts).toMatchObject({ only: ["server"], maxEffort: "low" });
+    expect(await completeWithFallback("sys", "user", undefined, (t) => t, serverOpts)).toBe("ok");
+    expect(seenBodies[0]).toMatchObject({ job: "editor", maxEffort: "low" });
+  });
+
+  it("steps down single-shot prompts > 30k chars to medium, leaving session/mcp/fixed calls untouched", async () => {
+    const big = "a".repeat(30_001);
+    const runAndInspect = async (opts: Parameters<typeof completeWithFallback>[4]) => {
+      const wait = postRelay("/wait");
+      const p = completeWithFallback("sys", big, undefined, (t) => t, opts);
+      const req = (await (await wait).json()) as { id: string; effort: string };
+      await postRelay(`/${req.id}/done`, { text: "ok" });
+      await p;
+      return req.effort;
+    };
+
+    const base = aiFor(admin, "workshop", "Workshop");
+    expect(await runAndInspect(base)).toBe("medium");
+    expect(await runAndInspect({ ...base, fixed: true })).toBe("xhigh");
+    expect(await runAndInspect({ ...base, mac: { ...base.mac, session: { key: "s1" } } })).toBe("xhigh");
+    expect(await runAndInspect({ ...base, mac: { ...base.mac, mcp: { url: "http://localhost/mcp", token: "t" } } })).toBe("xhigh");
+  });
+
+  it("recovers from 9m primary timeout via same-provider medium step-down without poisoning primary health", async () => {
+    vi.useFakeTimers();
+    const opts = aiFor(admin, "workshop", "Workshop");
+    const answer = completeWithFallback("sys", "plan", undefined, (t) => t, opts);
+
+    const req1 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+    expect(req1).toMatchObject({ instance: "claude_p", effort: "xhigh" });
+
+    // keep alive with empty heartbeats (no text delta) until 9m timeout
+    for (let i = 0; i < 27; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      if (i < 26) await postRelay(`/${req1.id}/text`, { text: "" });
+    }
+
+    const req2 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+    expect(req2).toMatchObject({ instance: "claude_p", effort: "medium" });
+    await postRelay(`/${req2.id}/done`, { text: "recovered" });
+
+    expect(await answer).toBe("recovered");
+    expect(providerChecks()["workspace:claude_p"]?.ok).not.toBe(false);
+  });
+
+  it("escalates 9m primary -> 6m medium -> 3m fallback (at <= medium), reporting winning provider without poisoning primary", async () => {
+    vi.useFakeTimers();
+    let winner = "";
+    const opts = { ...aiFor(admin, "workshop", "Workshop"), onProvider: (id: string) => (winner = id) };
+    const answer = completeWithFallback("sys", "plan", undefined, (t) => t, opts);
+
+    const waitAndTimeout = async (minutes: number) => {
+      const req = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+      for (let i = 0; i < minutes * 3; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        if (i < minutes * 3 - 1) await postRelay(`/${req.id}/text`, { text: "" });
+      }
+      return req;
+    };
+
+    const req1 = await waitAndTimeout(9);
+    expect(req1).toMatchObject({ instance: "claude_p", effort: "xhigh" });
+
+    const req2 = await waitAndTimeout(6);
+    expect(req2).toMatchObject({ instance: "claude_p", effort: "medium" });
+
+    const req3 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+    expect(req3).toMatchObject({ instance: "codex_fb", effort: "medium" });
+    await postRelay(`/${req3.id}/done`, { text: "from fallback" });
+
+    expect(await answer).toBe("from fallback");
+    expect(winner).toBe("codex_fb");
+    expect(providerChecks()["workspace:claude_p"]).toBeUndefined();
+  });
+
+  it("does not retry timeout once a text delta has streamed, and respects abort before retrying", async () => {
+    // 1) hadDelta prevents retry
+    const opts = aiFor(admin, "workshop", "Workshop");
+    const streamed = streamWithFallback("sys", "plan", undefined, (t) => t, {}, opts).catch((e: unknown) => e);
+    const r1 = (await (await postRelay("/wait")).json()) as { id: string };
+    await postRelay(`/${r1.id}/text`, { text: "partial output" });
+    await postRelay(`/${r1.id}/fail`, { error: "timed out", timeout: true });
+    expect(await streamed).toMatchObject({ kind: "timeout" });
+
+    // 2) abort stops failover cleanly
+    const ac = new AbortController();
+    const aborted = completeWithFallback("sys", "plan", ac.signal, (t) => t, opts).catch((e: unknown) => e);
+    const r2 = (await (await postRelay("/wait")).json()) as { id: string };
+    ac.abort();
+    await postRelay(`/${r2.id}/fail`, { error: "timed out", timeout: true });
+    expect(await aborted).toMatchObject({ kind: "stopped" });
+  });
+
+  it("completeVisionWithFallback returns the winning fallback provider id", async () => {
+    const vision = completeVisionWithFallback("sys", "describe", [{ jpegBase64: "AA==" }], undefined, (t) => t, admin, { job: "editor", maxEffort: "low" });
+    const req1 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+    expect(req1).toMatchObject({ instance: "claude_p", effort: "low" });
+    await postRelay(`/${req1.id}/fail`, { error: "limit reached", limit: true });
+    const req2 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort: string };
+    expect(req2).toMatchObject({ instance: "codex_fb", effort: "low" });
+    await postRelay(`/${req2.id}/done`, { text: "seen" });
+    expect(await vision).toEqual({ value: "seen", provider: "codex_fb" });
+  });
+});
+

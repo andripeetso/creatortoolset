@@ -387,7 +387,7 @@ async function pendingBytes(username: string): Promise<number> {
 
 /** What a saved file gets with its new version: its sound tag, no A-roll or B-roll for a finished file, what it was made from. */
 export function fileSaved(d: DatabaseSync, assetId: string, versionId: string, username: string, o: { footage: boolean; sound?: Sound; sources: string[] }): void {
-  if (o.sound) d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'user')").run(assetId, SOUNDS[o.sound].tag);
+  if (o.sound) d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(assetId, SOUNDS[o.sound].tag);
   if (!o.footage) fileRoll(d, assetId, "none"); // a finished file (an export, a Finals file) is never A-roll or B-roll
   for (const from of new Set(o.sources)) {
     const src = d.prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(from) as { library_id: string } | undefined;

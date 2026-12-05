@@ -217,12 +217,80 @@ describe("the computer worker", () => {
     }
   });
 
-  it("files a throw as the server's loop does", () => {
+  it("files a throw as the server's loop does", async () => {
+    const { MacClaudeError } = await import("../lib/mac-claude");
     const now = 1_000_000;
     expect(classify(new Waiting(20, "Waits for transcripts"), now)).toEqual({ wait: { seconds: 20, line: "Waits for transcripts" } });
     expect(classify(Object.assign(new Error("limit"), { limited: { until: now + 60_000 } }), now)).toMatchObject({ limit: { seconds: 60 } });
     expect(classify(new NeedsKey("Add an AI key"), now)).toEqual({ needsKey: "Add an AI key" });
     expect(classify(new Error("boom"), now)).toEqual({ error: "boom" });
+    expect(classify(new MacClaudeError("Timed out", "timeout"), now)).toEqual({ error: "Timed out", terminal: true });
+    expect(classify(new Error("wrapped", { cause: new MacClaudeError("Timed out", "timeout") }), now)).toEqual({ error: "wrapped", terminal: true });
+    expect(classify(new MacClaudeError("Failed", "failed"), now)).toEqual({ error: "Failed" });
+  });
+
+  it("propagates terminal: true on MacClaudeError timeout from computer worker through applyResult without re-queuing", async () => {
+    const { MacClaudeError } = await import("../lib/mac-claude");
+    const { applyResult } = await import("./result");
+    const { buildPackage } = await import("./package");
+
+    STEPS.draft = async () => {
+      throw new MacClaudeError("Claude on Mac timed out", "timeout");
+    };
+    expect(await runJob(pkg("draft"), o)).toBe("done");
+    const done = calls.find((c) => c.at === "done 11")!.body as WorkResult;
+    expect(done.outcome).toEqual({ error: "Claude on Mac timed out", terminal: true });
+
+    // Server-side applyResult marks the job terminally failed on attempt 1 (no 3x re-queue)
+    const db = libraryDb();
+    db.exec(`
+      INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_term', 'maker', 'T', 'local', 0);
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_term1', 'lib_term', 'video', 'Clip 1', 'maker', 0);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('ver_term1', 'ast_term1', 1, 'k1', 100, 'x1', 'ready', 'maker', 0);
+    `);
+    const editId = "11111111-1111-4111-8111-111111111111";
+    mkdirSync(editDir(editId), { recursive: true });
+    writeFileSync(path.join(editDir(editId), "edit.json"), JSON.stringify({ id: editId, name: "Term", workspaceId: "maker", createdBy: "maker", createdAt: 0, updatedAt: 0, sources: ["ver_term1"] }));
+    const makeHeld = (variant: string) => {
+      const vid = `${editId}:${variant}`;
+      enqueueJob(db, "maker", vid, "draft", "maker", true, "edit_jobs");
+      db.prepare("UPDATE edit_jobs SET state = 'running', attempts = 1, device = 'dev_term', lease_until = ? WHERE version_id = ? AND kind = 'draft'").run(Date.now() + 300_000, vid);
+      return db.prepare("SELECT * FROM edit_jobs WHERE version_id = ? AND kind = 'draft'").get(vid) as unknown as import("../library/jobs").JobRow;
+    };
+
+    const jTerm = makeHeld("v1");
+    await buildPackage(jTerm, { id: "dev_term", owner: "maker" });
+    expect(
+      await applyResult(jTerm.id, "dev_term", {
+        v: 1,
+        outcome: done.outcome,
+        edit: { put: {}, gone: [] },
+        uploads: [],
+        effects: {},
+      }),
+    ).toBe(true);
+    expect(db.prepare("SELECT state, attempts, error FROM edit_jobs WHERE id = ?").get(jTerm.id)).toEqual({
+      state: "failed",
+      attempts: 1,
+      error: "Claude on Mac timed out",
+    });
+
+    const jTransient = makeHeld("v2");
+    await buildPackage(jTransient, { id: "dev_term", owner: "maker" });
+    expect(
+      await applyResult(jTransient.id, "dev_term", {
+        v: 1,
+        outcome: { error: "transient error" },
+        edit: { put: {}, gone: [] },
+        uploads: [],
+        effects: {},
+      }),
+    ).toBe(true);
+    expect(db.prepare("SELECT state, attempts, error FROM edit_jobs WHERE id = ?").get(jTransient.id)).toEqual({
+      state: "queued",
+      attempts: 1,
+      error: "transient error",
+    });
   });
 });
 

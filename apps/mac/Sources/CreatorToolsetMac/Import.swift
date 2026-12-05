@@ -5,10 +5,11 @@ import UniformTypeIdentifiers
 
 // The Media Library's imports on this Mac, for a server here or elsewhere (the page's `import:` asks on the thisMac
 // handler, TitleBar.swift; src/lib/thisMac.ts):
-// - import:copy:{"id","files":[{"from","to"}]} copies dropped or picked files into the library's folder on this Mac and
-//   answers when it is done with { copied:[{from,to}], failed:[{from,error}], stopped? }. `from` must lie under a recent
-//   drop or pick of this window; `to` under ~/Movies/Creator Toolset, a folder chosen in this app's folder picker, or a
-//   listed Media folder's Imports/ of the page's own server (MediaFiles.importsFolders). The folder a destination is in
+// - import:copy:{"id","files":[{"from","to"}],"workspace"?} copies dropped, picked, or workspace-granted media files into
+//   the library's folder on this Mac and answers when it is done with { copied:[{from,to}], failed:[{from,error}], stopped? }.
+//   `from` must lie under a recent drop or pick of this window, or (when `workspace` is given) pass MediaFiles.gate for that
+//   server and workspace as a regular non-hidden media file; `to` under ~/Movies/Creator Toolset, a folder chosen in this app's
+//   folder picker, or a listed Media folder's Imports/ of the page's own server (MediaFiles.importsFolders). The folder a destination is in
 //   must be there: a Media folder whose drive isn't connected is never made on the internal disk, its copy fails and the
 //   page offers Retry. A Media folder this Mac isn't allowed to read yet says so ("Allow … on this Mac"). A `from` inside
 //   any Media folder of any server this Mac is signed in to (any workspace's; real paths) is never copied: it is that
@@ -39,7 +40,7 @@ struct ImportPair: Equatable {
 }
 
 enum ImportAsk: Equatable {
-    case copy(id: String, files: [ImportPair])
+    case copy(id: String, files: [ImportPair], workspace: String?)
     case progress(String)
     case cancel(String)
     case scan(String)
@@ -66,8 +67,15 @@ func importAsk(_ ask: String) -> ImportAsk? {
     switch rest[..<colon] {
     case "copy":
         guard let id = json["id"] as? String, isID(Substring(id)), let list = json["files"] as? [[String: Any]] else { return nil }
+        let workspace: String?
+        if let raw = json["workspace"], !(raw is NSNull) {
+            guard let ws = raw as? String, !ws.isEmpty, ws.count <= 200 else { return nil }
+            workspace = ws
+        } else {
+            workspace = nil
+        }
         let files = list.compactMap { f in (f["from"] as? String).flatMap { from in (f["to"] as? String).map { ImportPair(from: from, to: ($0 as NSString).expandingTildeInPath) } } }
-        return files.count == list.count ? .copy(id: id, files: files) : nil
+        return files.count == list.count ? .copy(id: id, files: files, workspace: workspace) : nil
     case "scan": return (json["path"] as? String).map(ImportAsk.scan)
     case "print": return (json["paths"] as? [String]).map { ImportAsk.print(Array($0.prefix(5000))) }
     case "hash": return (json["paths"] as? [String]).map { ImportAsk.hash(Array($0.prefix(100))) }
@@ -134,17 +142,21 @@ final class Imports: @unchecked Sendable {
 
     /// One ask answered: `sources` are this window's recent drops and picks. A copy, a scan and prints run off the
     /// main thread, and `done` is called on the main thread.
-    func answer(_ ask: String, sources: [String], server: String = "", done: @escaping ([String: Any]) -> Void) {
+    func answer(_ ask: String, sources: [String], server: String = "", workspace: String? = nil, done: @escaping ([String: Any]) -> Void) {
         let main = { (reply: [String: Any]) in DispatchQueue.main.async { done(reply) } }
         switch importAsk(ask) {
-        case .copy(let id, let files)?:
+        case .copy(let id, let files, let askWorkspace)?:
             lock.lock()
             let taken = jobs[id] != nil
             if !taken { jobs[id] = Job() }
             lock.unlock()
             if taken { return done(["error": "That copy is running already."]) }
-            DispatchQueue.global(qos: .userInitiated).async { main(self.copy(id: id, files, sources: sources, destinations: Self.copyDestinations(server: server),
-                                                                                waiting: MediaFiles.importsFolders(server: server, allowed: false), media: MediaFiles.signedInMediaFolders(), grant: { MediaFiles.add($0, server: server) })) }
+            let effectiveWorkspace = (askWorkspace ?? workspace).flatMap { !$0.isEmpty && $0.count <= 200 ? $0 : nil }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let granted = (!server.isEmpty && effectiveWorkspace != nil) ? MediaFiles.granted(server: server, workspace: effectiveWorkspace!) : []
+                main(self.copy(id: id, files, sources: sources, granted: granted, destinations: Self.copyDestinations(server: server),
+                               waiting: MediaFiles.importsFolders(server: server, allowed: false), media: MediaFiles.signedInMediaFolders(), grant: { MediaFiles.add($0, server: server) }))
+            }
         case .progress(let id)?:
             done(with(id) { j in ["bytes": j.bytes, "of": j.of, "file": j.file ?? NSNull()] as [String: Any] } ?? ["bytes": 0, "of": 0])
         case .cancel(let id)?:
@@ -186,26 +198,60 @@ final class Imports: @unchecked Sendable {
         }
     }
 
+    /// Resolves a copy source `from`: either inside this window's ephemeral `sources` (recent drops and picks), or — when
+    /// not in `sources` — a regular non-hidden media file approved by `MediaFiles.gate` for this server+workspace's `granted`
+    /// folders. Returns the path to read and its byte size, or nil when refused.
+    private static func allowedSource(_ from: String, sources: [String], granted: [String], places: Places) -> (path: String, bytes: Int64)? {
+        if inside(from, sources) != nil {
+            guard let bytes = ((try? FileManager.default.attributesOfItem(atPath: from))?[.size] as? NSNumber)?.int64Value else { return nil }
+            return (from, bytes)
+        }
+        guard !granted.isEmpty,
+              !URL(fileURLWithPath: from).lastPathComponent.hasPrefix("."),
+              case .file(let real, _) = MediaFiles.gate(from, granted: granted, places: places) else { return nil }
+        guard !URL(fileURLWithPath: real).lastPathComponent.hasPrefix(".") else { return nil }
+        let bytes: Int64? = places.guarded(real) {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: real, isDirectory: &isDir), !isDir.boolValue,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: real),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attrs[.size] as? NSNumber)?.int64Value else { return nil }
+            return size
+        } ?? nil
+        guard let bytes else { return nil }
+        return (real, bytes)
+    }
+
     /// Copies `files` (see the top of this file), keeping the job's progress; the reply when it ends. Each destination
     /// folder written into is granted (`grant`) for playing and scanning.
-    /// `waiting`: Imports/ of Media folders not allowed on this Mac yet; `media`: every listed Media folder, never copied from.
-    func copy(id: String, _ files: [ImportPair], sources: [String], destinations: [String], waiting: [String] = [], media: [String] = [],
-              grant: (String) -> Void = { _ in }) -> [String: Any] {
+    /// `granted`: this server+workspace's granted folders (never `workspace: nil`); `waiting`: Imports/ of Media folders not
+    /// allowed on this Mac yet; `media`: every listed Media folder, never copied from.
+    func copy(id: String, _ files: [ImportPair], sources: [String], granted: [String] = [], destinations: [String], waiting: [String] = [], media: [String] = [],
+              places: Places = .shared, grant: (String) -> Void = { _ in }) -> [String: Any] {
         defer { lock.lock(); jobs[id] = nil; lock.unlock() }
         let size = { (p: String) in ((try? FileManager.default.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.int64Value }
-        // only what this window was given counts: a page learns nothing of other files from the total
-        _ = with(id) { $0.of = files.filter { Self.inside($0.from, sources) != nil && Self.inside($0.from, media) == nil }.compactMap { size($0.from) }.reduce(0, +) }
+        let resolved: [(pair: ImportPair, source: (path: String, bytes: Int64)?)] = files.map { f in
+            (f, Self.allowedSource(f.from, sources: sources, granted: granted, places: places))
+        }
+        // only what this window was given (or granted to this server+workspace) counts: a page learns nothing of other files from the total
+        _ = with(id) {
+            $0.of = resolved.compactMap { item in
+                guard let src = item.source, Self.inside(src.path, media) == nil else { return nil }
+                return src.bytes
+            }.reduce(0, +)
+        }
         var copied: [[String: String]] = []
         var failed: [[String: String]] = []
         var stopped = false
-        for f in files {
+        for item in resolved {
+            let f = item.pair
             if with(id, { $0.cancelled }) == true { stopped = true; break }
-            // a file this window wasn't given gets the one answer, in a Media folder or not: a page learns nothing of other
-            // paths from it (the page never uploads such a file instead: AddFinalDialog copyIn)
-            guard Self.inside(f.from, sources) != nil, let bytes = size(f.from) else {
+            // a file this window wasn't given (and not a workspace-granted regular media file) gets the one answer, in a
+            // Media folder or not: a page learns nothing of other paths from it (AddFinalDialog copyIn)
+            guard let src = item.source else {
                 failed.append(["from": f.from, "error": "Not a file from a drop or a pick in this window."]); continue
             }
-            if let inMedia = Self.inside(f.from, media) {
+            if let inMedia = Self.inside(src.path, media) {
                 failed.append(["from": f.from, "error": "\(f.from) is in the Media folder \(inMedia): drop the folder with the footage itself"]); continue
             }
             guard let root = Self.destination(f.to, destinations) else {
@@ -213,16 +259,16 @@ final class Imports: @unchecked Sendable {
                 failed.append(["from": f.from, "error": away.map { "Allow \($0) on this Mac in Settings → Folders first." } ?? "Not a folder this app copies into."]); continue
             }
             let holder = (root as NSString).deletingLastPathComponent
-            guard Places.shared.reachable(holder), FileManager.default.fileExists(atPath: holder) else {
+            guard places.reachable(holder), FileManager.default.fileExists(atPath: holder) else {
                 failed.append(["from": f.from, "error": "\((holder as NSString).lastPathComponent) isn't connected."]); continue
             }
             // a name another copy is still writing (its part file there) is taken: this copy gets " 2"
-            let name = Self.freeName(f.to, size: bytes) { size($0) ?? (FileManager.default.fileExists(atPath: Self.partPath($0)) ? -1 : nil) }
+            let name = Self.freeName(f.to, size: src.bytes) { size($0) ?? (FileManager.default.fileExists(atPath: Self.partPath($0)) ? -1 : nil) }
             _ = with(id) { $0.file = f.from }
             if !name.copied {
                 do {
                     try FileManager.default.createDirectory(atPath: (name.path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-                    try copyFile(f.from, to: name.path, id: id)
+                    try copyFile(src.path, to: name.path, id: id)
                 } catch is CancellationError {
                     stopped = true
                     break
@@ -230,7 +276,7 @@ final class Imports: @unchecked Sendable {
                     failed.append(["from": f.from, "error": error.localizedDescription]); continue
                 }
             } else {
-                _ = with(id) { $0.bytes += bytes }
+                _ = with(id) { $0.bytes += src.bytes }
             }
             grant(root)
             copied.append(["from": f.from, "to": name.path])

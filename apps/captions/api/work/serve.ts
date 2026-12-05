@@ -2,7 +2,7 @@
  * Item 4C: the server side of a computer's AI calls and server reads, run as the held job's account. Whatever the
  * computer sends picks no account, provider or edit: those come from the job row, read again here at every call.
  */
-import type { JobId } from "../../contracts/providers";
+import { EFFORTS, type Effort, type JobId } from "../../contracts/providers";
 import type { PackSlot } from "../../contracts/packs";
 import { aiErrorJson, aiFor, aiScope, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../ai-vision";
@@ -48,33 +48,36 @@ const useOf = (job: unknown): JobId => (job === "analyzer" || job === "library" 
 const labelOf = (label: unknown) => (typeof label === "string" && label ? label.slice(0, 80) : "Editor");
 const routeFor = (actor: string, label = "Editor", own?: EditMeta["ai"]) => aiFor(whoFor(actor), "editor", label, own);
 
+const effortOf = (e: unknown): Effort | undefined => (typeof e === "string" && (EFFORTS as readonly string[]).includes(e) ? (e as Effort) : undefined);
+
 /**
- * One AI call of a computer's step: `{ system, user, job?, label?, retries?, images?, background?, preferKey? }`. The
+ * One AI call of a computer's step: `{ system, user, job?, label?, retries?, images?, background?, preferKey?, maxEffort? }`. The
  * text comes back unparsed (`{ text, provider, mac }`, the computer parses), or the error it threw (`{ error }`,
  * ai-complete.ts aiErrorJson), a refusal too (the job's account no longer sees the edit): the route sends it as is.
  */
-export async function serveAi(job: JobRow, body: unknown): Promise<unknown> {
+export async function serveAi(job: JobRow, body: unknown, signal?: AbortSignal): Promise<unknown> {
   try {
     const { edit, actor } = await heldEdit(job);
     const b = (body ?? {}) as Record<string, unknown>;
     if (typeof b.system !== "string" || typeof b.user !== "string") throw new Refused("An AI call needs its text");
     const use = useOf(b.job);
     const label = labelOf(b.label);
+    const maxEffort = effortOf(b.maxEffort);
     if (b.images !== undefined) {
       const images = Array.isArray(b.images) ? b.images.filter((i): i is VisionImage => typeof (i as VisionImage)?.jpegBase64 === "string") : [];
-      const r = await completeVisionWithFallback(b.system, b.user, images, undefined, (t) => t, whoFor(actor), {
+      const r = await completeVisionWithFallback(b.system, b.user, images, signal, (t) => t, whoFor(actor), {
         label,
         job: use,
         ...(edit.ai ? { ai: edit.ai } : {}),
         ...(b.background === true ? { background: true } : {}),
         ...(b.preferKey === true ? { preferKey: true } : {}),
+        ...(maxEffort ? { maxEffort } : {}),
       });
       return { text: r.value, provider: r.provider, mac: r.provider !== "anthropic" };
     }
-    const route = aiFor(whoFor(actor), use, label, edit.ai);
+    const route = aiFor(whoFor(actor), use, label, edit.ai, maxEffort ? { maxEffort } : undefined);
     const retries = typeof b.retries === "number" ? Math.max(0, Math.min(2, Math.floor(b.retries))) : 0;
-    // ponytail: the call runs to its end even when the computer stops the step; pass the route's signal when that costs
-    const text = await completeWithFallback(b.system, b.user, undefined, (t) => t, { ...route, ...(retries ? { retries } : {}) });
+    const text = await completeWithFallback(b.system, b.user, signal, (t) => t, { ...route, ...(retries ? { retries } : {}) });
     const provider = route.only?.[0] ?? "anthropic";
     return { text, provider, mac: provider === "mac" };
   } catch (e) {

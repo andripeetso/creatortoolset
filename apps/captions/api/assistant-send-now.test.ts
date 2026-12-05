@@ -537,7 +537,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
 
   it("use_file with its path on a server elsewhere asks the dock to send that one file; the reply carries on once it lands", async () => {
     const p = await person("rae");
-    await p.send({ text: "Put it in Review", localFiles: ["/Users/tiny/Movies/walkthru-2.mp4"] });
+    await p.send({ text: "Put it in Review", localFiles: ["/Users/tiny/Movies/walkthru-2.mp4"], context: { path: "/", mac: true } });
     const job = await p.claim();
     const asked = JSON.parse((await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/walkthru-2.mp4", to: "review" })).text) as { sending: string; note: string };
     expect(asked.sending).toBe("walkthru-2.mp4");
@@ -567,7 +567,57 @@ describe("a video dropped in the Mac app goes as its path", () => {
     expect(v.messages.at(-1)).toMatchObject({ id: sendReply.id, text: "In Review.", status: "done" });
   });
 
-  it("a Media Library send with sound files the Mac-added clip into Music and tags it, without repeating the dropped-file note", async () => {
+  it("use_file with path rejects remote browsers and scheduled runs instead of stalling conv.held", async () => {
+    const p = await person("rem");
+    // remote browser: no context.mac
+    await p.send({ text: "Put it in Review", context: { path: "/" } });
+    const job = await p.claim();
+    const res = await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/remote.mp4", to: "review" });
+    expect(res.error).toBe(true);
+    expect(res.text).toContain("Mac app");
+    await p.answer(job.id, "Open the Mac app.");
+    expect((await settled(p)).messages.filter((m) => m.send)).toHaveLength(0);
+
+    // scheduled (unattended) turn
+    const conv = await p.view();
+    const run = runInChat("rem", { chat: conv.id, task: { id: "t-send", name: "Nightly" }, prompt: "Send file", preface: "", fresh: true, route: routeOf("rem", false)!, url: "http://localhost/api/mcp" });
+    const sched = await p.claim();
+    const schedRes = await tool(sched.mcp.token, "use_file", { path: "/Users/tiny/Movies/nightly.mp4", to: "review" });
+    expect(schedRes.error).toBe(true);
+    expect(schedRes.text).toContain("scheduled run");
+    await p.answer(sched.id, "Skipped.");
+    await run;
+  });
+
+  it("use_file with path validates version_of and preserves name and version_of across Held into the resume prompt", async () => {
+    const p = await person("ver");
+    // first create a real Review video so version_of resolves
+    const seed = await p.upload("Base.mp4");
+    await seed.part();
+    await seed.complete();
+    await p.send({ text: "Upload v2", context: { path: "/", mac: true } });
+    const job = await p.claim();
+    const first = JSON.parse((await tool(job.mcp.token, "use_file", { file: seed.id, to: "review", name: "Demo" })).text) as { id: string };
+    // invalid combination fails fast before queuing a send
+    const bad = await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/v2.mp4", to: "notes", version_of: first.id });
+    expect(bad.error).toBe(true);
+    expect(bad.text).toContain("version_of goes with to: review");
+
+    const asked = JSON.parse((await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/v2.mp4", to: "review", name: "Demo v2", version_of: first.id })).text) as { sending: string };
+    expect(asked.sending).toBe("v2.mp4");
+    await p.answer(job.id, "Sending v2.");
+    const reply = (await p.view()).messages.at(-1)!;
+    const clip = await p.upload("v2.mp4");
+    expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ id: clip.id }, { cookie: p.cookie }) })).status).toBe(200);
+    const next = p.claim();
+    await clip.part();
+    const carry = await next;
+    expect(carry.user).toContain(`name: "Demo v2"`);
+    expect(carry.user).toContain(`version_of: "${first.id}"`);
+    await p.answer(carry.id, "Uploaded v2.");
+  });
+
+  it("a Media Library send with sound files the Mac-added clip into Music and tags it as source='ai', without repeating the dropped-file note", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
@@ -582,7 +632,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     libraryDb().prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, created_at, created_by) VALUES ('col_sfx', ?, NULL, 'Sound effects', 'manual', ?, 'mel')").run(libId, now);
     libraryDb().prepare("INSERT INTO collection_items (collection_id, asset_id, position, added_by) VALUES ('col_sfx', 'ast_song', 1, 'mel')").run();
     libraryDb().prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('ast_song', 'sound effect', 'ai')").run();
-    await p.send({ text: "Add this song to music", localFiles: ["/Users/tiny/Downloads/cafe bday.wav"] });
+    await p.send({ text: "Add this song to music", localFiles: ["/Users/tiny/Downloads/cafe bday.wav"], context: { path: "/", mac: true } });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Downloads/cafe bday.wav", to: "library", sound: "music" });
     await p.answer(job.id, "Adding to Music.");
@@ -596,13 +646,13 @@ describe("a video dropped in the Mac app goes as its path", () => {
     const folders = libraryDb()
       .prepare("SELECT c.name FROM collection_items ci JOIN collections c ON c.id = ci.collection_id WHERE ci.asset_id = ?")
       .all("ast_song") as { name: string }[];
-    const tags = libraryDb().prepare("SELECT tag FROM asset_tags WHERE asset_id = ?").all("ast_song") as { tag: string }[];
+    const tags = libraryDb().prepare("SELECT tag, source FROM asset_tags WHERE asset_id = ?").all("ast_song") as { tag: string; source: string }[];
     expect(folders.map((f) => f.name)).toEqual(["Music"]);
-    expect(tags.map((t) => t.tag)).toEqual(["music"]);
+    expect(tags).toEqual([{ tag: "music", source: "ai" }]);
     await p.answer(carry.id, "Added to Music.");
   });
 
-  it("a send answered with an error ends the reply cleanly with that reason", async () => {
+  it("a send answered with an error ends the reply cleanly with that reason, including mid-upload after { id }", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
@@ -611,7 +661,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     libraryDb().prepare(`UPDATE libraries SET settings = '{"upload":"proxies","setupAt":"2026-12-01T00:00:00Z"}' WHERE id = ?`).run(libId);
     mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
     writeFileSync(path.join(process.env.DATA_DIR!, "storage", "ned.json"), JSON.stringify({ schemaVersion: 3, folders: [{ id: "f1", role: "footage", name: "Media", origin: { host: "this-computer", path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }] }));
-    await p.send({ text: "Add to library", localFiles: ["/Users/tiny/Downloads/clip.mov"] });
+    await p.send({ text: "Add to library", localFiles: ["/Users/tiny/Downloads/clip.mov"], context: { path: "/", mac: true } });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Downloads/clip.mov", to: "library" });
     await p.answer(job.id, "Adding it.");
@@ -620,11 +670,23 @@ describe("a video dropped in the Mac app goes as its path", () => {
     expect(res.status).toBe(200);
     expect(((await res.json()) as View).messages.at(-1)).toMatchObject({ status: "error", text: "Add a Media folder in Settings → Folders" });
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
+
+    // mid-upload failure after { id } was posted still settles conv.held cleanly
+    await p.send({ text: "Send to review", localFiles: ["/Users/tiny/Downloads/big.mov"], context: { path: "/", mac: true } });
+    const job2 = await p.claim();
+    await tool(job2.mcp.token, "use_file", { path: "/Users/tiny/Downloads/big.mov", to: "review" });
+    await p.answer(job2.id, "Sending.");
+    const reply2 = (await p.view()).messages.at(-1)!;
+    const up = await p.upload("big.mov");
+    expect((await app.request(`/api/assistant/sends/${reply2.id}`, { method: "POST", ...json({ id: up.id }, { cookie: p.cookie }) })).status).toBe(200);
+    const fail = await app.request(`/api/assistant/sends/${reply2.id}`, { method: "POST", ...json({ error: "Disk disconnected" }, { cookie: p.cookie }) });
+    expect(fail.status).toBe(200);
+    expect(((await fail.json()) as View).messages.at(-1)).toMatchObject({ status: "error", text: "Disk disconnected" });
   });
 
   it("a send answered as read where it is takes only a Media Library send of a clip of this account's", async () => {
     const p = await person("ula");
-    await p.send({ text: "Captions please", localFiles: ["/Volumes/Card/flip.mov"] });
+    await p.send({ text: "Captions please", localFiles: ["/Volumes/Card/flip.mov"], context: { path: "/", mac: true } });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Volumes/Card/flip.mov", to: "captions" });
     await p.answer(job.id, "Sending it first.");
@@ -636,7 +698,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
 
   it("a send whose file isn't in the window any more says in one line to drop it again", async () => {
     const p = await person("sid");
-    await p.send({ text: "Captions please", localFiles: ["/Users/tiny/Movies/old.mov"] });
+    await p.send({ text: "Captions please", localFiles: ["/Users/tiny/Movies/old.mov"], context: { path: "/", mac: true } });
     const job = await p.claim();
     await tool(job.mcp.token, "use_file", { path: "/Users/tiny/Movies/old.mov", to: "captions" });
     await p.answer(job.id, "Sending it first.");

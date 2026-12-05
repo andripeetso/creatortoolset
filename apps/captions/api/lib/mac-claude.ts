@@ -104,7 +104,14 @@ export interface MacOpts {
   onAsk?: (ask: MacAsk) => MacAskStatus;
   /** The caller can take this answer up again after a restart of the server: what it needs for that (onAdopt). */
   keep?: Kept;
+  /** Max time the CLI may run after being claimed (defaults to TOTAL_MS = 20 min). */
+  timeoutMs?: number;
+  /** When true, do not record a failing call outcome in provider checks (used on intermediate failover attempts). */
+  skipFailOutcome?: boolean;
 }
+
+/** Human-readable CLI label for a provider driver, defaulting to "Claude". */
+export const driverLabel = (driver?: string): string => DRIVERS.find((d) => d.id === driver)?.label ?? "Claude";
 
 /** What a caller keeps with its request to take the answer up again after a restart; `kind` names the caller. Never a prompt, a file or a token. */
 export type Kept = { kind: string } & Record<string, string | number | boolean>;
@@ -302,6 +309,8 @@ interface Req {
   mcp?: MacOpts["mcp"];
   onAsk?: MacOpts["onAsk"];
   keep?: Kept;
+  timeoutMs?: number;
+  skipFailOutcome?: boolean;
   claimed: boolean;
   /** when the 20-minute clock started; moved on by the time a permission question waits for a person (/:id/ask) */
   claimedAt: number;
@@ -513,7 +522,7 @@ export function streamMacClaude(
   // ponytail: no device = nothing to run it: an unclaimed miss, so an API-key fallback may still answer
   if (!opts.provider?.device) return Promise.reject(new MacClaudeError("No Mac runs this provider: pick one in Settings → Providers", "unclaimed"));
   return wait(
-    { id: randomUUID(), device: opts.provider.device, system, user, web: !!opts.web, background: !!opts.background, label: opts.label ?? "other", files: opts.files, once: opts.once, model: opts.model, provider: opts.provider, workspace: usageWorkspace(), sink: jobTally.getStore(), session: opts.session, mcp: opts.mcp, keep: opts.keep },
+    { id: randomUUID(), device: opts.provider.device, system, user, web: !!opts.web, background: !!opts.background, label: opts.label ?? "other", files: opts.files, once: opts.once, model: opts.model, provider: opts.provider, workspace: usageWorkspace(), sink: jobTally.getStore(), session: opts.session, mcp: opts.mcp, keep: opts.keep, timeoutMs: opts.timeoutMs, skipFailOutcome: opts.skipFailOutcome },
     false,
     cancel,
     onDelta,
@@ -522,13 +531,14 @@ export function streamMacClaude(
   );
 }
 
-type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "keep">;
+type Asked = Pick<Req, "id" | "device" | "system" | "user" | "web" | "background" | "label" | "files" | "once" | "model" | "provider" | "workspace" | "sink" | "session" | "mcp" | "keep" | "timeoutMs" | "skipFailOutcome">;
 type Hooks = Pick<MacOpts, "onStep" | "onAsk" | "onSession">;
 
 /** The promise of one request's answer: a new one waits for its Mac, one taken up after a restart (`claimed`) is already with it. */
 function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, onDelta: (text: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, hooks: Hooks): Promise<string> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
+    const timeoutMs = asked.timeoutMs ?? TOTAL_MS;
     const r: Req = {
       ...asked,
       onStep: hooks.onStep,
@@ -551,8 +561,9 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
           noteOutcome(true);
           resolve(text);
         } else {
-          noteOutcome(false, "Claude returned an empty answer");
-          reject(new MacClaudeError("Claude returned an empty answer", "failed"));
+          const msg = `${driverLabel(r.provider?.driver)} returned an empty answer`;
+          noteOutcome(false, msg);
+          reject(new MacClaudeError(msg, "failed"));
         }
       },
       fail: (e) => {
@@ -566,10 +577,12 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
     };
     // the instance this call went through, if any: its outcome is recorded as that instance's check
     const noteOutcome = (ok: boolean, error?: string, note?: string) => {
+      if (!ok && r.skipFailOutcome) return;
       const p = r.provider;
       if (p?.scope && p.instance) void noteCallOutcome(p.scope, p.instance, ok, error, note).catch(() => {});
     };
     const onAbort = () => r.fail(new MacClaudeError("Stopped", "stopped"));
+    const tickMs = r.timeoutMs !== undefined ? Math.min(5_000, Math.max(50, Math.floor(timeoutMs / 2))) : 5_000;
     const check = setInterval(() => {
       // on its way out: its answers are the next process's now (their posts are turned away here), so nothing is failed for silence
       if (leaving) return;
@@ -579,8 +592,11 @@ function wait(asked: Asked, claimed: boolean, cancel: AbortSignal | undefined, o
       if (!r.claimed && now - started > patienceMs(r.background, on && macFull(r.device), env.isProduction ? started - startedAt : Infinity))
         r.fail(new MacClaudeError(unclaimedMessage(r.device, on), "unclaimed"));
       else if (r.claimed && now - r.seen > SILENT_MS) r.fail(new MacClaudeError("The Mac stopped answering", "failed"));
-      else if (r.claimed && now - r.claimedAt > TOTAL_MS) r.fail(new MacClaudeError("Claude took over 20 minutes", "timeout"));
-    }, 5_000);
+      else if (r.claimed && now - r.claimedAt >= timeoutMs) {
+        const mins = Math.max(1, Math.round(timeoutMs / 60_000));
+        r.fail(new MacClaudeError(`${driverLabel(r.provider?.driver)} took over ${mins} ${mins === 1 ? "minute" : "minutes"}`, "timeout"));
+      }
+    }, tickMs);
     function end() {
       clearInterval(check);
       reqs.delete(r.id);
@@ -750,9 +766,11 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     if (!r) return c.json({ error: "Not found" }, 404);
     const error = String(b.error ?? "failed").slice(0, 300);
     // the relay says what the CLI said; a closed usage window says when it opens again
-    const tool = DRIVERS.find((d) => d.id === r.provider?.driver)?.label ?? "Claude";
+    const tool = driverLabel(r.provider?.driver);
     if (b.limit === true) console.warn(`[ai] ${r.label ?? "a call"}: usage limit (${error})`); // the CLI's own words, for the log only
-    const err = b.limit === true ? new MacClaudeError(limitMessage(error, tool), "limit") : new MacClaudeError(r.provider?.driver && r.provider.driver !== "claude" ? error : `Claude on the Mac: ${error}`, b.gone === true ? "gone" : "failed"); // the other CLIs' errors name themselves ("Codex: …")
+    const kind: MacErrorKind = b.gone === true ? "gone" : b.timeout === true ? "timeout" : "failed";
+    const msg = r.provider?.driver && r.provider.driver !== "claude" ? error : `${tool} on the Mac: ${error}`;
+    const err = b.limit === true ? new MacClaudeError(limitMessage(error, tool), "limit") : new MacClaudeError(msg, kind); // the other CLIs' errors name themselves ("Codex: …")
     err.usage = usage;
     // a plan's window, or a 429 on the way (a gateway's "rate_limit_error … (reset after 37m41s)"): it can go on later
     const raw = String(b.error ?? "");

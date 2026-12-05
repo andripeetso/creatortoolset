@@ -1,6 +1,7 @@
 // One run of a CLI on this Mac (Claude, Gemini, Codex, Grok or Muse Code): the Mac relay answer() and stream(). The folder, the
 // session and the command line come from ClaudeRequest.swift; this file starts the process, follows its output,
 // and says how it ended. Blocking code: it runs on the relay's own threads, never on the main thread.
+import Darwin
 import Foundation
 
 /// A finished answer, as the Mac relay answer() returns it.
@@ -19,6 +20,21 @@ struct ClaudeFailure: Error {
     var gone = false
     /// the site stopped waiting (its text post answered 404): the run was killed
     var stopped = false
+    /// the run timed out (silence watchdog, single-shot no-output cap, or hard prompt ceiling)
+    let timedOut: Bool
+
+    init(message: String, usage: [String: Any]? = nil, gone: Bool = false, stopped: Bool = false, timedOut: Bool = false) {
+        self.message = message
+        self.usage = usage
+        self.gone = gone
+        self.stopped = stopped
+        self.timedOut = timedOut
+    }
+}
+
+/// Pure single-shot call: no MCP, no files, no Workshop session, no web tools.
+func isSingleShotRequest(_ req: RelayRequest) -> Bool {
+    req.mcp == nil && req.files.isEmpty && req.session.isEmpty && !req.web
 }
 
 /// One CLI's stream as a run follows it: the text of the message being written, the usage per message, and each line's updates.
@@ -28,13 +44,21 @@ protocol RunStream {
     mutating func feed(_ line: String) -> [StreamUpdate]
 }
 
-/// The stream's state while it runs; read and written by the output reader and the keep-alive thread.
+/// The stream's state while it runs; read and written by the output reader, keep-alive thread, and watchdog timer.
 private final class RunState<S: RunStream> {
     let lock = NSLock()
     var stream: S
     var lastSend = Date.distantPast
+    var lastActivityAt = Date()
+    var sawText = false
+    var sawTool = false
+    var inFlightTools: Set<String> = []
+    var pendingAsks: Set<String> = []
     var killed = false
     var finished = false
+    var pipesClosed = false
+    var terminating = false
+    var timeoutFailure: ClaudeFailure?
     /// questions Claude Code took back
     var cancelled: Set<String> = []
 
@@ -97,7 +121,8 @@ private final class AcpSpeech {
 /// gives up after 60 s of silence, and an agent can read a file and think for minutes before it writes (measured: Antigravity
 /// on a 3-minute video, 62 s with nothing; longer on 10 minutes).
 func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @escaping (String) -> Bool,
-               step: @escaping (String) -> Void = { _ in }, aliveEvery: TimeInterval = aliveEverySeconds) throws -> ClaudeAnswer {
+               step: @escaping (String) -> Void = { _ in }, aliveEvery: TimeInterval = aliveEverySeconds,
+               watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     guard let launch = opts.acp else { throw RelayError(message: "\(driverLabel(opts.driver)) has no command to start") }
     guard let program = which(launch.command) else {
         throw RelayError(message: "\(launch.command) is not installed on this Mac")
@@ -145,7 +170,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
             }
         )
     } catch let error as AcpError {
-        throw ClaudeFailure(message: error.message)
+        throw ClaudeFailure(message: error.message, timedOut: error.timedOut)
     }
     let started = Date()
     speech.lock.lock()
@@ -183,9 +208,15 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     }
     let answer: AcpAnswer
     do {
-        answer = try run.prompt(prompt)
+        answer = try run.prompt(prompt, isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     } catch let error as AcpError {
-        throw ClaudeFailure(message: error.message)
+        speech.lock.lock()
+        let wasStopped = speech.stopped
+        speech.lock.unlock()
+        if wasStopped {
+            throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow([:]), stopped: true)
+        }
+        throw ClaudeFailure(message: error.message, timedOut: error.timedOut)
     }
     if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
         recordAntigravityModels(answer.availableModels)
@@ -207,7 +238,8 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
 /// With `req.asks` (the assistant), Claude runs in the assistant's own folder with this Mac's tools, and each question it
 /// would ask a person goes to `ask` (no `ask` = every question is a no).
 func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil) throws -> ClaudeAnswer {
+                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void, ask: AskSite? = nil,
+                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
@@ -234,7 +266,8 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     // asks: the chat's text streams as it comes (only a Workshop folder waits for its JSON answer)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: claudeEnv(base: ProcessInfo.processInfo.environment, home: home, baseUrl: opts.baseUrl, extra: opts.env),
                                 prompt: requestText(req.user, folder: folder), folder: folder && !req.asks, send: send, step: step, tmp: tmp,
-                                stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil)
+                                stream: ClaudeStream(cwd: cwd.path), ask: req.asks ? (ask ?? { _ in "denied" }) : nil,
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     let stream = outcome.stream
 
     var state = req.session.isEmpty ? "" : "new"
@@ -270,7 +303,8 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 /// the Mac relay answer() for Gemini: one `gemini` run in plan mode (its read tools only) in a fresh folder, or the
 /// Workshop session's; the last message is the answer. No resume: a Gemini turn keeps no session ("" state).
 func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void) throws -> ClaudeAnswer {
+                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
+                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
@@ -294,7 +328,8 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     let policy = file.path
     let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil), cwd: cwd,
                                 env: env, prompt: prompt, folder: folder,
-                                send: send, step: step, tmp: tmp, stream: GeminiStream(cwd: cwd.path))
+                                send: send, step: step, tmp: tmp, stream: GeminiStream(cwd: cwd.path),
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
     }
@@ -309,7 +344,8 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 /// the Mac relay answer() for Codex: one `codex exec --json` run, read-only, in a fresh folder or the Workshop session's; the
 /// last message is the answer. Codex keeps no session here (state ""), and its home is CODEX_HOME.
 func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-                 send: @escaping (String) -> Bool, step: @escaping (String) -> Void) throws -> ClaudeAnswer {
+                 send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
+                 watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
@@ -335,7 +371,8 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     if let mcp { env[codexTokenEnv] = mcp.token }
     let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "")
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: folder,
-                                send: send, step: step, tmp: tmp, stream: CodexStream())
+                                send: send, step: step, tmp: tmp, stream: CodexStream(),
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
     }
@@ -350,7 +387,8 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
 /// the Mac relay answer() for Grok: one `grok -p` run, its stream read as Claude's (the same JSON lines). Grok keeps no session
 /// (state ""). The prompt goes in a file in the run's temp folder; the system text is an override flag.
 func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-                send: @escaping (String) -> Bool, step: @escaping (String) -> Void) throws -> ClaudeAnswer {
+                send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
+                watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     let fm = FileManager.default
     // a picture or another file: Grok has no folder to be handed one in (grokInline)
     guard let prompt = grokInline(req.user, files: req.files) else { throw ClaudeFailure(message: grokNoFiles) }
@@ -374,7 +412,8 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     let args = grokArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, system: system, web: req.web,
                              promptFile: promptFile.path, mcp: req.mcp != nil)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env,
-                                prompt: "", folder: false, send: send, step: step, tmp: tmp, stream: ClaudeStream(cwd: cwd.path))
+                                prompt: "", folder: false, send: send, step: step, tmp: tmp, stream: ClaudeStream(cwd: cwd.path),
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
     }
@@ -393,7 +432,8 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
 /// session's; then its stdin closes and it exits. Its turns have no system slot, so the instructions go in front of the request
 /// text, as for Gemini. A stop kills it, as for the others. No session is kept (state "").
 func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
-                send: @escaping (String) -> Bool, step: @escaping (String) -> Void) throws -> ClaudeAnswer {
+                send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
+                watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
     let fm = FileManager.default
     let folder = !req.files.isEmpty || !req.session.isEmpty
     let tmp = fm.temporaryDirectory.appendingPathComponent("relay-\(UUID().uuidString)")
@@ -404,7 +444,8 @@ func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let stream = MuseStream(prompt: prompt, model: opts.model, effort: opts.effort, cwd: realPath(cwd.path))
     let outcome = try runStream(cli: cli, args: museArguments(tools: folder || req.web), cwd: cwd, env: driverEnv(base: ProcessInfo.processInfo.environment),
-                                prompt: stream.opening, folder: folder, send: send, step: step, tmp: tmp, stream: stream, held: true)
+                                prompt: stream.opening, folder: folder, send: send, step: step, tmp: tmp, stream: stream, held: true,
+                                isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
     if outcome.killed {
         throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow(outcome.stream.seen), stopped: true)
     }
@@ -444,13 +485,94 @@ func prepareFolder(_ req: RelayRequest, work: URL, tmp: URL, emptyFolder: URL? =
     return (cwd, system)
 }
 
+/// Tracks tool-call lifecycle across raw CLI JSON lines (Claude, Grok, Gemini, Codex, Muse) so active tools do not
+/// trigger the 5-minute silence watchdog and any tool activity exempts the run from the single-shot zero-output cap.
+private func trackRawStreamLine(_ line: String, sawTool: inout Bool, inFlightTools: inout Set<String>) {
+    guard line.hasPrefix("{"),
+          let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return }
+    if let type = obj["type"] as? String {
+        switch type {
+        case "assistant":
+            let content = (obj["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            for block in content where block["type"] as? String == "tool_use" {
+                sawTool = true
+                let id = (block["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
+                inFlightTools.insert(id)
+            }
+        case "stream_event":
+            let event = obj["event"] as? [String: Any] ?? [:]
+            if event["type"] as? String == "content_block_start",
+               let block = event["content_block"] as? [String: Any],
+               block["type"] as? String == "tool_use" {
+                sawTool = true
+                let id = (block["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
+                inFlightTools.insert(id)
+            }
+        case "user":
+            let content = (obj["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            for block in content where block["type"] as? String == "tool_result" {
+                sawTool = true
+                if let id = block["tool_use_id"] as? String, !id.isEmpty {
+                    inFlightTools.remove(id)
+                } else {
+                    inFlightTools.remove("tool")
+                }
+            }
+        case "tool_use":
+            sawTool = true
+            let id = (obj["tool_id"] as? String) ?? (obj["id"] as? String) ?? "gemini-tool"
+            inFlightTools.insert(id)
+        case "tool_result":
+            sawTool = true
+            let id = (obj["tool_id"] as? String) ?? (obj["id"] as? String) ?? "gemini-tool"
+            inFlightTools.remove(id)
+        case "item.started":
+            let item = obj["item"] as? [String: Any] ?? [:]
+            let kind = item["type"] as? String ?? ""
+            if !kind.isEmpty && kind != "agent_message" && kind != "reasoning" {
+                sawTool = true
+                if let id = item["id"] as? String, !id.isEmpty { inFlightTools.insert(id) }
+            }
+        case "item.completed":
+            let item = obj["item"] as? [String: Any] ?? [:]
+            if let id = item["id"] as? String, !id.isEmpty { inFlightTools.remove(id) }
+        case "result", "turn.completed", "turn.failed":
+            inFlightTools.removeAll()
+        default:
+            break
+        }
+        return
+    }
+    if let method = obj["method"] as? String {
+        let params = obj["params"] as? [String: Any] ?? [:]
+        switch method {
+        case "item/started":
+            let item = params["item"] as? [String: Any] ?? [:]
+            let kind = item["kind"] as? String ?? ""
+            if !kind.isEmpty && kind != "agentMessage" && kind != "reasoning" {
+                sawTool = true
+                if let id = item["itemId"] as? String, !id.isEmpty { inFlightTools.insert(id) }
+            }
+        case "item/completed":
+            let item = params["item"] as? [String: Any] ?? [:]
+            if let id = item["itemId"] as? String, !id.isEmpty { inFlightTools.remove(id) }
+        case "turn/completed":
+            inFlightTools.removeAll()
+        default:
+            break
+        }
+    }
+}
+
 /// the Mac relay stream(): one CLI run followed as it streams. Text goes out at most every 0.4 s and at least every 20 s;
 /// with a folder only the JSON answer streams (the CLI may talk between reads). With `ask` the prompt is one stream-json
 /// message and stdin stays open for the answers to Claude Code's questions until its result line. `held`: the prompt is the
 /// first protocol line, and stdin stays open for the stream's own lines (`.write`) until its result (Muse Code).
-private func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String: String], prompt: String, folder: Bool,
-                                     send: @escaping (String) -> Bool, step: @escaping (String) -> Void, tmp: URL,
-                                     stream: S, ask: AskSite? = nil, held: Bool = false) throws -> StreamOutcome<S> {
+func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env: [String: String], prompt: String, folder: Bool,
+                             send: @escaping (String) -> Bool, step: @escaping (String) -> Void, tmp: URL,
+                             stream: S, ask: AskSite? = nil, held: Bool = false,
+                             isSingleShot: Bool = false, watchdog: RunWatchdog = RunWatchdog(),
+                             label: String = "The AI CLI") throws -> StreamOutcome<S> {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: cli)
     process.arguments = args
@@ -469,6 +591,7 @@ private func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env:
     do {
         try process.run()
     } catch {
+        try? errFile.close()
         throw ClaudeFailure(message: "\(URL(fileURLWithPath: cli).lastPathComponent) is not installed on this Mac (\(error.localizedDescription))")
     }
     // stdin: the prompt, then (asks) the answers; one writer at a time, nothing after it's closed
@@ -484,32 +607,106 @@ private func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env:
     }
 
     let state = RunState(stream: stream)
+    let terminateGroup = DispatchGroup()
+
+    let closePipesOnce = {
+        let shouldClose = state.with { s -> Bool in
+            guard !s.pipesClosed else { return false }
+            s.pipesClosed = true
+            return true
+        }
+        if shouldClose {
+            stdin.close()
+            try? output.fileHandleForReading.close()
+            try? errFile.close()
+        }
+    }
+
+    let stopProcess = { (timeoutFailure: ClaudeFailure?, waitForExit: Bool) in
+        let shouldStart = state.with { s -> Bool in
+            if let timeoutFailure {
+                if s.timeoutFailure == nil { s.timeoutFailure = timeoutFailure }
+            } else {
+                s.killed = true
+            }
+            if s.terminating { return false }
+            s.terminating = true
+            return true
+        }
+        closePipesOnce()
+        if shouldStart {
+            terminateGroup.enter()
+            if waitForExit {
+                terminateTree(process, grace: 2)
+                terminateGroup.leave()
+            } else {
+                DispatchQueue.global(qos: .utility).async {
+                    terminateTree(process, grace: 2)
+                    terminateGroup.leave()
+                }
+            }
+        } else if waitForExit {
+            terminateGroup.wait()
+        }
+    }
+
     /// One question: asked of the site every 2 s until it's answered, then the answer goes to Claude Code. Its own
     /// thread, so the output keeps flowing and several questions can wait at once.
     func answer(_ question: PermissionAsk, _ ask: @escaping AskSite) {
+        state.with {
+            $0.pendingAsks.insert(question.id)
+            $0.lastActivityAt = Date()
+        }
         Thread {
+            defer {
+                state.with {
+                    $0.pendingAsks.remove(question.id)
+                    $0.lastActivityAt = Date()
+                }
+            }
             let started = Date()
             var status = "expired"
             while Date().timeIntervalSince(started) < askGiveUpSeconds {
-                if state.with({ $0.finished || $0.killed || $0.cancelled.contains(question.id) }) { return }
+                if state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil || $0.cancelled.contains(question.id) }) { return }
                 if let got = ask(question), got != "waiting" {
                     status = got
                     break
                 }
                 Thread.sleep(forTimeInterval: askEverySeconds)
             }
-            if state.with({ $0.cancelled.contains(question.id) }) { return }
+            if state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil || $0.cancelled.contains(question.id) }) { return }
             stdin.write(askAnswer(question, status: status))
         }.start()
     }
-    let stopRun = {
-        state.with { $0.killed = true }
-        Darwin.kill(process.processIdentifier, SIGKILL)
+
+    // Watchdog: 5-minute silence-of-any-event cap (when no tool or permission ask is in flight) and
+    // 7-minute zero-text + zero-tool cap on pure single-shot requests.
+    let startedAt = Date()
+    let poll = min(watchdog.checkInterval, max(0.01, min(watchdog.silenceTimeout, watchdog.singleShotNoOutputTimeout) / 4))
+    let watchdogTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    watchdogTimer.schedule(deadline: .now() + poll, repeating: poll)
+    watchdogTimer.setEventHandler {
+        let snap = state.with { s -> (done: Bool, lastActivityAt: Date, sawText: Bool, sawTool: Bool, hasTools: Bool, hasAsks: Bool) in
+            (s.finished || s.killed || s.timeoutFailure != nil, s.lastActivityAt, s.sawText, s.sawTool, !s.inFlightTools.isEmpty, !s.pendingAsks.isEmpty)
+        }
+        guard !snap.done else { return }
+        let now = Date()
+        if !snap.hasTools && !snap.hasAsks && now.timeIntervalSince(snap.lastActivityAt) >= watchdog.silenceTimeout {
+            let msg = "\(label) timed out (no response for \(watchdogDurationText(watchdog.silenceTimeout)))"
+            stopProcess(ClaudeFailure(message: msg, timedOut: true), false)
+        } else if isSingleShot && !snap.sawText && !snap.sawTool && now.timeIntervalSince(startedAt) >= watchdog.singleShotNoOutputTimeout {
+            let msg = "\(label) timed out (no output for \(watchdogDurationText(watchdog.singleShotNoOutputTimeout)))"
+            stopProcess(ClaudeFailure(message: msg, timedOut: true), false)
+        }
     }
+    watchdogTimer.resume()
+    defer { watchdogTimer.cancel() }
+
     // Keep-alive: the site gives up after 60 s of silence, so the current text goes out at least every 20 s.
     let alive = Thread {
-        while !state.with({ $0.finished }) {
+        while !state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) {
             Thread.sleep(forTimeInterval: 1)
+            if state.with({ $0.finished || $0.killed || $0.timeoutFailure != nil }) { break }
             let due = state.with { s -> Bool in
                 guard Date().timeIntervalSince(s.lastSend) >= aliveEverySeconds else { return false }
                 s.lastSend = Date()
@@ -517,51 +714,90 @@ private func runStream<S: RunStream>(cli: String, args: [String], cwd: URL, env:
             }
             guard due else { continue }
             let shown = state.with { s in folder && !looksLikeJSON(s.stream.text) ? "" : s.stream.text }
-            if !send(shown) { stopRun() }
+            if !send(shown) { stopProcess(nil, false) }
         }
     }
     alive.start()
 
     let handle = output.fileHandleForReading
+    let outFd = handle.fileDescriptor
+    var readBuf = [UInt8](repeating: 0, count: 65536)
     var buffer = Data()
-    reading: while true {
-        let chunk = handle.availableData
-        if chunk.isEmpty { break }
-        buffer.append(chunk)
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
-            buffer.removeSubrange(buffer.startIndex...newline)
-            let updates = state.with { $0.stream.feed(line) }
-            for update in updates {
-                switch update {
-                case .step(let label):
-                    step(label)
-                case .ask(let question):
-                    if let ask { answer(question, ask) }
-                case .cancelAsk(let id):
-                    state.with { _ = $0.cancelled.insert(id) }
-                case .result:
-                    if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
-                case .write(let line):
-                    stdin.write(line)
-                case .text(let text):
-                    let go = state.with { s -> Bool in
-                        guard !(folder && !looksLikeJSON(text)), Date().timeIntervalSince(s.lastSend) > sendEverySeconds else { return false }
-                        s.lastSend = Date()
-                        return true
+    withExtendedLifetime(handle) {
+        reading: while !state.with({ $0.pipesClosed }) {
+            let n = Darwin.read(outFd, &readBuf, readBuf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            buffer.append(contentsOf: readBuf[0..<n])
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                let updates = state.with { s -> [StreamUpdate] in
+                    s.lastActivityAt = Date()
+                    trackRawStreamLine(line, sawTool: &s.sawTool, inFlightTools: &s.inFlightTools)
+                    let out = s.stream.feed(line)
+                    for u in out {
+                        switch u {
+                        case .text(let t) where !t.isEmpty:
+                            s.sawText = true
+                        case .step:
+                            s.sawTool = true
+                        default:
+                            break
+                        }
                     }
-                    if go, !send(text) {
-                        stopRun()
-                        break reading
+                    return out
+                }
+                for update in updates {
+                    switch update {
+                    case .step(let label):
+                        step(label)
+                    case .ask(let question):
+                        if let ask { answer(question, ask) }
+                    case .cancelAsk(let id):
+                        state.with {
+                            _ = $0.cancelled.insert(id)
+                            $0.pendingAsks.remove(id)
+                        }
+                    case .result:
+                        if ask != nil || held { stdin.close() }   // nothing more to answer: the CLI ends
+                    case .write(let line):
+                        stdin.write(line)
+                    case .text(let text):
+                        let go = state.with { s -> Bool in
+                            guard !(folder && !looksLikeJSON(text)), Date().timeIntervalSince(s.lastSend) > sendEverySeconds else { return false }
+                            s.lastSend = Date()
+                            return true
+                        }
+                        if go, !send(text) {
+                            stopProcess(nil, false)
+                            break reading
+                        }
                     }
                 }
             }
         }
     }
-    process.waitUntilExit()
-    stdin.close()
+
     state.with { $0.finished = true }
-    try? errFile.close()
+    watchdogTimer.cancel()
+    let (wasTerminating, wasStopped, timeoutFailure) = state.with { ($0.terminating, $0.killed, $0.timeoutFailure) }
+    closePipesOnce()
+    if wasTerminating {
+        terminateGroup.wait()
+    } else if wasStopped || timeoutFailure != nil || process.isRunning {
+        terminateTree(process, grace: 2)
+    } else {
+        process.waitUntilExit()
+    }
+
+    if let timeoutFailure {
+        let seen = state.with { $0.stream.seen }
+        throw ClaudeFailure(message: timeoutFailure.message, usage: seen.isEmpty ? nil : stoppedRow(seen), timedOut: true)
+    }
     let err = (try? String(contentsOf: errURL, encoding: .utf8)) ?? ""
     return state.with { s in StreamOutcome(stream: s.stream, killed: s.killed, err: err) }
 }

@@ -316,8 +316,8 @@ searchApp.patch("/:id/assets/:assetId", async (c) => {
   const role = libraryRole(user.username, libraryId);
   const assetId = c.req.param("assetId");
   const a = role
-    ? (db().prepare("SELECT created_by, current_version_id FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL").get(assetId, libraryId) as
-        | { created_by: string; current_version_id: string | null }
+    ? (db().prepare("SELECT created_by, current_version_id, kind FROM assets WHERE id = ? AND library_id = ? AND trashed_at IS NULL AND left_hidden_at IS NULL").get(assetId, libraryId) as
+        | { created_by: string; current_version_id: string | null; kind: string }
         | undefined)
     : undefined;
   if (!a?.current_version_id || !(await mayWrite(user.username, libraryId, assetId, a.current_version_id))) return notFound(c);
@@ -362,8 +362,8 @@ searchApp.patch("/:id/assets/:assetId", async (c) => {
     d.exec("ROLLBACK");
     throw e;
   }
-  // the person's own tags given or taken off: the AI learns those tags again, in the background
-  if (tags) {
+  // the person's own tags given or taken off on a visual clip: the AI learns those tags again, in the background
+  if (tags && (a.kind === "video" || a.kind === "image")) {
     const mine = (t: string) => !aiTags.has(t);
     const changed = [
       ...tags.filter((t) => mine(t) && !was.some((w) => w.tag === t && w.source === "user")),

@@ -8,6 +8,7 @@
 // hint replaces it (its whole process group goes, then a new one starts). Jobs of all servers' workers take one Mac-wide
 // turn (CT_TURN_DIR, api/work/turn.ts), so this Mac runs one at a time.
 import AppKit
+import Darwin
 import Foundation
 
 /// What the worker says it does, from its `[work:status] {…}` lines.
@@ -230,3 +231,95 @@ final class Worker: ObservableObject {
         }
     }
 }
+
+/// Direct child PIDs of `pid` from libproc (`proc_listchildpids` takes byte capacity and returns PID count).
+private func childPids(of pid: pid_t) -> [pid_t] {
+    var capacity = 64
+    while capacity <= 4096 {
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let count = Int(proc_listchildpids(pid, &pids, Int32(capacity * MemoryLayout<pid_t>.size)))
+        if count <= 0 { return [] }
+        if count < capacity {
+            return pids.prefix(count).filter { $0 > 0 }
+        }
+        capacity *= 2
+    }
+    var pids = [pid_t](repeating: 0, count: 4096)
+    let count = Int(proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+    return count > 0 ? pids.prefix(min(count, pids.count)).filter { $0 > 0 } : []
+}
+
+/// Recursively snapshots all descendant PIDs of `root` (children, grandchildren, ...), excluding `root` itself.
+func descendantPids(of root: pid_t) -> [pid_t] {
+    guard root > 0 else { return [] }
+    var seen: Set<pid_t> = [root]
+    var result: [pid_t] = []
+    var queue: [pid_t] = [root]
+    while !queue.isEmpty {
+        let parent = queue.removeFirst()
+        for child in childPids(of: parent) where seen.insert(child).inserted {
+            result.append(child)
+            queue.append(child)
+        }
+    }
+    return result
+}
+
+/// Stops a spawned `Process` and its entire descendant tree: snapshots descendants via `proc_listchildpids`,
+/// sends SIGTERM to its process group (when it leads its own group) and all descendants, waits up to `grace`
+/// seconds, escalates to SIGKILL for any survivors, and reaps the direct child.
+func terminateTree(_ process: Process, grace: TimeInterval = 2) {
+    let pid = process.processIdentifier
+    guard pid > 0, process.isRunning else { return }
+    var descendants = descendantPids(of: pid)
+    let pgid = getpgid(pid)
+    let ownGroup = pgid == pid && pgid != getpgrp()
+
+    if ownGroup {
+        kill(-pgid, SIGTERM)
+    } else {
+        kill(pid, SIGTERM)
+    }
+    for child in descendants {
+        kill(child, SIGTERM)
+    }
+
+    let deadline = Date().addingTimeInterval(max(0, grace))
+    while Date() < deadline {
+        let anyDescendantAlive = descendants.contains { kill($0, 0) == 0 }
+        if !process.isRunning && !anyDescendantAlive { break }
+        usleep(50_000)
+    }
+
+    if process.isRunning {
+        var seen = Set(descendants)
+        for child in descendantPids(of: pid) where seen.insert(child).inserted {
+            descendants.append(child)
+        }
+    }
+    let stillRunning = process.isRunning
+    let survivors = descendants.filter { kill($0, 0) == 0 }
+    if stillRunning || !survivors.isEmpty {
+        if ownGroup {
+            kill(-pgid, SIGKILL)
+        }
+        if stillRunning {
+            kill(pid, SIGKILL)
+        }
+        for child in survivors {
+            kill(child, SIGKILL)
+        }
+    }
+    if !process.isRunning {
+        process.waitUntilExit()
+    } else {
+        let killDeadline = Date().addingTimeInterval(2)
+        while process.isRunning && Date() < killDeadline {
+            usleep(20_000)
+        }
+        if !process.isRunning {
+            process.waitUntilExit()
+        }
+    }
+}
+

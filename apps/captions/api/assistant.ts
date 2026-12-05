@@ -296,6 +296,10 @@ interface Held {
   send?: AssistantFileUse;
   /** When send is "library" for a song or sound effect (use_file sound), file it into Music or Sound effects. */
   sound?: Sound;
+  /** Optional custom title passed to use_file (name), preserved across the send round-trip. */
+  sendName?: string;
+  /** Optional Review asset id passed to use_file (version_of), preserved across the send round-trip. */
+  versionOf?: string;
   /** The send answered by the dock with the file read where it is on the user's computer (a Media Library clip's version):
    *  nothing uploads (POST /sends/:reply { added }). */
   added?: string;
@@ -2213,10 +2217,15 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
   });
   const landed = reply.send?.path;
   const local = (asked.localFiles ?? []).filter((p) => p !== landed);
+  const sendArgs = [
+    h.sound ? `sound: ${h.sound}` : "",
+    h.sendName ? `name: ${JSON.stringify(h.sendName)}` : "",
+    h.versionOf ? `version_of: ${JSON.stringify(h.versionOf)}` : "",
+  ].filter(Boolean);
   const sent = h.added
     ? `"${reply.send?.name ?? "The file"}" is in the Media Library now${h.sound ? ` (in ${SOUNDS[h.sound].folder})` : ""}, read where it is on the user's computer (version_id ${h.added}): don't use_file it again; carry on with the rest of what the user asked.`
     : h.send && files[0]
-      ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}${h.sound ? ` (sound: ${h.sound})` : ""}, then the rest of what the user asked.`
+      ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}${sendArgs.length ? ` (${sendArgs.join(", ")})` : ""}, then the rest of what the user asked.`
       : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
   const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
@@ -2244,27 +2253,48 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
  * dock uploads that one file and names its upload (POST /sends/:reply). Its name; null when no chat has that reply or
  * nobody is at it (a scheduled run): the tool then answers as it would without a chat.
  */
-export async function askSend(user: SessionUser, turn: string, url: string, p: string, to: AssistantFileUse, sound?: Sound): Promise<string | null> {
+export interface AskSendOptions {
+  sound?: Sound;
+  name?: string;
+  versionOf?: string;
+}
+
+export async function askSend(
+  user: SessionUser,
+  turn: string,
+  url: string,
+  p: string,
+  to: AssistantFileUse,
+  opts: Sound | AskSendOptions = {},
+): Promise<string | null> {
+  const { sound, name: customName, versionOf } = typeof opts === "string" ? { sound: opts, name: undefined, versionOf: undefined } : opts;
   const conv = load(user.username);
   const list = everyChat(conv).find((l) => l.some((m) => m.id === turn));
   const i = list?.findIndex((m) => m.id === turn) ?? -1;
   const asked = list?.slice(0, Math.max(i, 0)).reverse().find((m) => m.role === "user");
   if (!list || !asked || unattended(user.username, turn)) return null;
+  if (!fromMac.has(turn)) {
+    throw new Error("This file is on a Mac, but this chat isn't open in the Creator Toolset Mac app. Open Creator Toolset on your Mac (or drop the file into chat) and try again.");
+  }
   const name = path.basename(p);
   // one send per file and tool while it waits
   if (list.some((m) => m.status === "thinking" && m.send?.path === p && m.send.to === USE_NAMES[to])) return name;
   if (everyChat(conv).flat().filter((m) => m.status === "thinking").length > MAX_WAITING) throw new Error("Too many messages are waiting for an answer: try again once they are answered.");
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: Date.now(), status: "thinking", send: { path: p, name, to: USE_NAMES[to] } };
   list.push(reply);
+  const context = pages.get(turn);
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
     files: [],
     pasted: [],
+    ...(context ? { context } : {}),
     url,
     admin: user.role === "admin",
     at: reply.at,
     send: to,
     ...(sound ? { sound } : {}),
+    ...(customName ? { sendName: customName } : {}),
+    ...(versionOf ? { versionOf } : {}),
     ai: chatWith(conv, turn)?.ai,
   };
   save(user.username);
@@ -3162,13 +3192,21 @@ assistantApp.post("/sends/:reply", async (c) => {
   const reply = c.req.param("reply");
   const h = conv.held?.[reply];
   const m = messageOf(u.username, reply);
-  if (!h?.send || !m?.send || m.send.id) return c.json({ error: "No message is waiting for that file" }, 404);
-  if (b?.gone === true) endHeld(u.username, m, "gone");
-  else if (typeof b?.error === "string" && b.error.trim()) endHeld(u.username, m, "failed", [], b.error.trim().slice(0, 500));
+  if (!h?.send || !m?.send) return c.json({ error: "No message is waiting for that file" }, 404);
+  if (typeof b?.error === "string" && b.error.trim()) {
+    for (const id of h.files) void removeFile(u.username, id).catch(() => {});
+    endHeld(u.username, m, "failed", [], b.error.trim().slice(0, 500));
+  } else if (m.send.id) return c.json({ error: "No message is waiting for that file" }, 404);
+  else if (b?.gone === true) endHeld(u.username, m, "gone");
   else if (typeof b?.added === "string") {
     const d = libraryDb();
     const a = d.prepare("SELECT library_id AS l, current_version_id AS v FROM assets WHERE id = ?").get(b.added) as { l: string; v: string | null } | undefined;
     if (h.send !== "library" || !a?.v || !libraryRole(u.username, a.l)) return c.json({ error: "Clip not found" }, 400);
+    let touched = false;
+    if (h.sendName) {
+      d.prepare("UPDATE assets SET title = ? WHERE id = ?").run(h.sendName, b.added);
+      touched = true;
+    }
     if (h.sound) {
       const want = SOUNDS[h.sound];
       const other = h.sound === "music" ? SOUNDS.effect : SOUNDS.music;
@@ -3189,7 +3227,10 @@ assistantApp.post("/sends/:reply", async (c) => {
         `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by)
          SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM collection_items WHERE collection_id = ?`,
       ).run(colId, b.added, u.username, colId);
-      d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'user')").run(b.added, want.tag);
+      d.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(b.added, want.tag);
+      touched = true;
+    }
+    if (touched) {
       indexAsset(d, b.added);
       libraryChanged(a.l);
     }

@@ -37,7 +37,7 @@ const SHOWS = `COALESCE(
 
 /** The person's route for these calls (their own key first, as describing goes), or null when they have no AI. */
 function routeFor(actor: string) {
-  const r = onApiKey(actor, "library", LEARN_LABEL) || aiFor(whoFor(actor), "library", LEARN_LABEL);
+  const r = onApiKey(actor, "library", LEARN_LABEL, "low") || aiFor(whoFor(actor), "library", LEARN_LABEL, undefined, { maxEffort: "low" });
   if (r.off) return null;
   return r.only?.includes("mac") ? { ...r, mac: { ...r.mac, background: true } } : r;
 }
@@ -63,7 +63,7 @@ export async function learnTag(db: DatabaseSync, libraryId: string, tag: string,
   const rows = db
     .prepare(
       `SELECT a.id, a.title, ${SHOWS} AS text FROM asset_tags t JOIN assets a ON a.id = t.asset_id
-       WHERE a.library_id = ? AND lower(t.tag) = lower(?) AND t.source = 'user' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL ORDER BY a.id LIMIT ${LEARN_FROM}`,
+       WHERE a.library_id = ? AND lower(t.tag) = lower(?) AND t.source = 'user' AND a.kind IN ('video', 'image') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL ORDER BY a.id LIMIT ${LEARN_FROM}`,
     )
     .all(libraryId, tag) as Row[];
   if (!rows.length) {
@@ -131,7 +131,7 @@ export async function learnAll(db: DatabaseSync, libraryId: string, actor: strin
   const tags = [
     ...new Set(
       [
-        ...(db.prepare("SELECT DISTINCT t.tag FROM asset_tags t JOIN assets a ON a.id = t.asset_id WHERE a.library_id = ? AND t.source = 'user' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL").all(libraryId) as { tag: string }[]),
+        ...(db.prepare("SELECT DISTINCT t.tag FROM asset_tags t JOIN assets a ON a.id = t.asset_id WHERE a.library_id = ? AND t.source = 'user' AND a.kind IN ('video', 'image') AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL").all(libraryId) as { tag: string }[]),
         ...(db.prepare("SELECT tag FROM tag_notes WHERE library_id = ?").all(libraryId) as { tag: string }[]),
       ].map((r) => r.tag),
     ),

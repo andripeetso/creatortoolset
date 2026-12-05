@@ -121,6 +121,17 @@ export function limitWait(e: unknown, now = Date.now()): { seconds: number; line
   return null;
 }
 
+/**
+ * A timeout from a Mac AI provider (already tried step-down and fallback inside streamMac) is terminal:
+ * re-queuing the outer job 3× would burn another hour on the same stuck prompt.
+ */
+export function isTerminalTimeout(e: unknown): boolean {
+  for (let x: unknown = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
+    if (x instanceof MacClaudeError && x.kind === "timeout") return true;
+  }
+  return false;
+}
+
 /** Runs one queued step, if there is one. Returns false when the queue is empty. */
 export async function tick(now = Date.now()): Promise<boolean> {
   const db = libraryDb();
@@ -193,7 +204,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
       return defer(db, job.id, hold.seconds, at, T), true;
     }
     if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
-    else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T);
+    else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T, undefined, isTerminalTimeout(e));
   } finally {
     clearInterval(beat);
     running.delete(job.id);
@@ -261,7 +272,7 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
         if (hold.line) db.prepare(`UPDATE ${T} SET error = ? WHERE id = ? AND state = 'running' AND device IS NULL`).run(hold.line, job.id);
         defer(db, job.id, hold.seconds, at, T);
       } else if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
-      else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T);
+      else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T, undefined, isTerminalTimeout(e));
       moved(job);
     }
   }
@@ -296,8 +307,8 @@ export function doneForDevice(device: string, id: number): boolean {
   return true;
 }
 
-/** The device could not run its step: retried after a backoff, or failed after MAX_ATTEMPTS (a card script that threw: at once). False when it does not hold the step. */
-export function failForDevice(device: string, id: number, why: string): boolean {
+/** The device could not run its step: retried after a backoff, or failed after MAX_ATTEMPTS (a card script that threw, or a terminal failure: at once). False when it does not hold the step. */
+export function failForDevice(device: string, id: number, why: string, terminal = false): boolean {
   const db = libraryDb();
   const job = heldBy(db, id, device);
   if (!job) return false;
@@ -307,7 +318,7 @@ export function failForDevice(device: string, id: number, why: string): boolean 
   // its Download location's disk is not connected, and the step needed a proxy there: a wait, never a failed try (it
   // comes back in ten minutes with the try given back, where three such answers failed the step for good)
   if (why.includes(NEEDS_DISK)) return defer(db, id, 600, Date.now(), T), moved(job), true;
-  finishJob(db, id, false, why.slice(0, 500), Date.now(), T);
+  finishJob(db, id, false, why.slice(0, 500), Date.now(), T, undefined, terminal);
   moved(job);
   return true;
 }

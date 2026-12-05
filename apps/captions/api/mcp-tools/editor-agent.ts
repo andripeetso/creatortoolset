@@ -46,6 +46,20 @@ function isSfxTimeout(err: unknown): boolean {
   return /ran out of time|timed?\s*out|aborted|\b408\b/i.test(msg);
 }
 
+/** True when an SFX call failed with a non-retryable client/auth/billing/permission error (400/401/402/403) that will fail every remaining ElevenLabs request too. */
+function isSfxNonRetryable(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { status?: unknown; message?: unknown };
+  if (typeof e.status === "number") return e.status === 400 || e.status === 401 || e.status === 402 || e.status === 403;
+  const msg = typeof e.message === "string" ? e.message : String(err);
+  return /ElevenLabs refused the key|missing[_ ]permissions|sound_generation|out of credits|quota_exceeded|Add your .* key in Settings|Media Library is read-only|Needs a Media Library|a sound effect cannot be added to it|\banswered 40[0123]\b|\bunauthorized\b|\bforbidden\b/i.test(
+    msg,
+  );
+}
+
+const sfxActionNote = (msg: string, skippedCount: number): string =>
+  `${msg}${skippedCount > 0 ? ` (stopped before sending ${skippedCount} remaining sound${skippedCount === 1 ? "" : "s"})` : ""}. Use find_sound_effects or media_search to find existing or royalty-free sound effects instead.`;
+
 /** The cut as the chat changes it: its edits made on the version's Review cut (or staged timeline), and what the timeline now says (timelineDiff). */
 async function patch(
   ctx: ToolContext,
@@ -637,8 +651,15 @@ export const editorAgentTools: ToolModule = {
         | { ok: false; timedOut: true }
         | { ok: false; timedOut: false; error: unknown; message: string };
       const deadline = Date.now() + SFX_BUDGET_MS;
-      const made: SfxResult[] = await Promise.all(
-        sounds.map(async (s): Promise<SfxResult> => {
+      const SFX_CONCURRENCY = 2;
+      const made: (SfxResult | undefined)[] = new Array(sounds.length);
+      let nextIdx = 0;
+      const fatalRef: { current: { error: unknown; message: string } | null } = { current: null };
+      const runSfxWorker = async () => {
+        while (!fatalRef.current) {
+          const i = nextIdx++;
+          if (i >= sounds.length) return;
+          const s = sounds[i]!;
           const prompt = String(s.prompt).trim();
           const timeoutMs = Math.max(1, deadline - Date.now());
           try {
@@ -648,16 +669,30 @@ export const editorAgentTools: ToolModule = {
               timeout_ms: timeoutMs,
             });
             // a sound that waits for a computer is saved once it is back: the cut goes on without it
-            if (sfx.waiting) return { ok: true, waiting: prompt };
+            if (sfx.waiting) {
+              made[i] = { ok: true, waiting: prompt };
+              continue;
+            }
             const id = String(sfx.versionId);
             const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
-            return { ok: true, id, clip, title: String(sfx.title ?? prompt) };
+            made[i] = { ok: true, id, clip, title: String(sfx.title ?? prompt) };
           } catch (err) {
-            if (isSfxTimeout(err)) return { ok: false, timedOut: true };
-            return { ok: false, timedOut: false, error: err, message: err instanceof Error ? err.message : String(err) };
+            if (isSfxTimeout(err)) {
+              made[i] = { ok: false, timedOut: true };
+            } else {
+              const message = err instanceof Error ? err.message : String(err);
+              made[i] = { ok: false, timedOut: false, error: err, message };
+              if (isSfxNonRetryable(err)) {
+                fatalRef.current ??= { error: err, message };
+                return;
+              }
+            }
           }
-        }),
-      );
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(SFX_CONCURRENCY, sounds.length) }, () => runSfxWorker()));
+      let shortCircuited = 0;
+      for (let i = 0; i < sounds.length; i++) if (!made[i]) shortCircuited++;
       const sfxTracks = ["A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
       const occupied = new Map<string, [number, number][]>(
         sfxTracks.map((tid) => {
@@ -686,6 +721,7 @@ export const editorAgentTools: ToolModule = {
       const failedList: { at: number; prompt: string; error: string }[] = [];
       let firstError: unknown;
       made.forEach((r, i) => {
+        if (!r) return;
         const s = sounds[i]!;
         if (!r.ok) {
           if (r.timedOut) {
@@ -723,13 +759,27 @@ export const editorAgentTools: ToolModule = {
       });
       const late = skipped.length ? { not_started: skipped, not_started_note: "These sounds ran out of time before they were made: call sfx_add again with them (the ones made are reused)." } : {};
       const failedOut = failedList.length ? { failed: failedList } : {};
+      const fatalNote = fatalRef.current ? sfxActionNote(fatalRef.current.message, shortCircuited) : undefined;
       if (!edits.length) {
+        if (!waiting.length && fatalNote) throw new ToolError(fatalNote);
         if (!waiting.length && firstError) throw firstError;
         if (!waiting.length && !skipped.length && failedList.length) throw new ToolError(failedList.map((f) => f.error).join("; "));
-        return { waiting, ...late, ...failedOut, note: "No sound was added: each one waits for a computer to save it, ran out of time, or failed. Say so to the person." };
+        return {
+          waiting,
+          ...late,
+          ...failedOut,
+          note: fatalNote ?? "No sound was added: each one waits for a computer to save it, ran out of time, or failed. Say so to the person.",
+        };
       }
       const out = await patch(ctx, path, e, draft, edits, sources, { beforeDraft, stagedSource, render: a.render !== false });
-      return { ...out, sounds: titles, ...(waiting.length ? { waiting } : {}), ...late, ...failedOut };
+      return {
+        ...out,
+        sounds: titles,
+        ...(waiting.length ? { waiting } : {}),
+        ...late,
+        ...failedOut,
+        ...(fatalNote ? { sfx_error: fatalNote } : {}),
+      };
     },
 
     editor_render: async (a, ctx) => {

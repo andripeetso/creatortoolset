@@ -5,9 +5,10 @@ import { libraryDb } from "../library/db";
 import { emitEvent } from "../lib/events";
 import { checkWork } from "../lib/work-checks";
 import type { JobRow } from "../library/jobs";
+import { readCards } from "./cards/state";
 import { nextPass, PASS_WORD } from "./passes";
 import { saidOf, saidWords } from "./preview";
-import { plainWhy, readDraft, readEdit, readStep, type EditMeta } from "./store";
+import { animationOf, plainWhy, readDraft, readEdit, readStep, type EditMeta } from "./store";
 
 /**
  * An edit's run has ended, for the chat it was started from. The worker calls runEnded each time a step moves
@@ -51,6 +52,14 @@ export function cutName(edit: EditMeta, variant: string): string {
   return draftName(n, plans.length > 1 && i >= 0 ? String.fromCharCode(65 + i) : undefined);
 }
 
+/** One-line note when an edit with an animation style drew 0 animation cards on this version. */
+function cardsMissNote(edit: EditMeta, variant: string): string | undefined {
+  if (!animationOf(edit)) return undefined;
+  const cards = readCards(edit.id, variant);
+  if (!cards || cards.drawn.length > 0 || !cards.note) return undefined;
+  return `Animation note: ${cutName(edit, variant)} drew 0 animation cards (${cards.note}) — draw them directly with card_make.`;
+}
+
 /** The cuts a line plays (workEnded keeps this many). */
 const MAX_CUTS = 4;
 const cutsOf = (edit: EditMeta, variants: string[]) => variants.slice(0, MAX_CUTS).flatMap((v) => cutMedia(edit, v) ?? []);
@@ -83,12 +92,14 @@ export function runEnded(job: JobRow): void {
     // a draft someone sent to Review: its version's card (cut:<editId>:<variant>) ends when its preview is there, whatever
     // else still runs. The line is said once per user: an older edit:<id>:review card of this version says it only when
     // that same user had no cut card do so.
+    const variantCardsNote = variant ? cardsMissNote(edit, variant) : undefined;
     const filedEnd = {
       status: "done" as const,
       detail: willDirect ? "Director's pass" : "In Review",
-      say: willDirect
-        ? `${cutName(edit, variant)} of “${edit.name}” is in Review — running Director's pass now to polish it against your brief.`
-        : `${cutName(edit, variant)} of “${edit.name}” is in Review.`,
+      say:
+        (willDirect
+          ? `${cutName(edit, variant)} of “${edit.name}” is in Review — running Director's pass now to polish it against your brief.`
+          : `${cutName(edit, variant)} of “${edit.name}” is in Review.`) + (variantCardsNote ? ` ${variantCardsNote}` : ""),
       media: cutsOf(edit, [variant]),
     };
     const filedBy = new Set<string>();
@@ -131,7 +142,7 @@ export function runEnded(job: JobRow): void {
       // what the look before Review left on each, in words (only the chat says it)
       const left = ready.map((v) => {
         const d = readDraft(edit.id, v);
-        const w = d ? saidWords(saidOf(d)) : "";
+        const w = [d ? saidWords(saidOf(d)) : "", cardsMissNote(edit, v) ?? ""].filter(Boolean).join(" ");
         return w && n > 1 ? `${cutName(edit, v)}: ${w}` : w;
       }).filter(Boolean).join(" ");
       const all = planned.length;

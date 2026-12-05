@@ -78,6 +78,7 @@ export function elevenLabsFailure(status: number, body: string, key: string, fea
     return { message: "The ElevenLabs account is out of credits: add credits at elevenlabs.io", status: 402 };
   }
   if (status === 401) return { message: `ElevenLabs refused the key${said ? ` (${said})` : ""}: check it in Settings → API keys${keyNote}`, status: 400 };
+  if (status === 403) return { message: `ElevenLabs refused the key${said ? ` (${said})` : " (missing permissions)"}: check permissions in Settings → API keys${keyNote}`, status: 400 };
   if (status === 429) return { message: "ElevenLabs is busy: try again in a minute", status: 502 };
   return { message: `ElevenLabs could not make the ${made}${said ? `: ${said}` : ""}`, status: 502 };
 }

@@ -4,7 +4,30 @@
 // and tool-call steps the agent writes, forwards HTTP MCP servers when the agent supports them, and answers its
 // permission questions through a callback. Blocking code: it runs on the relay's own threads, never on the main thread.
 // The client handles no terminals and no elicitation; an agent that asks for them gets "method not found".
+import Darwin
 import Foundation
+
+/// Watchdog thresholds for an AI turn: 5-minute silence-of-any-event cap, 7-minute zero-output cap on pure
+/// single-shot turns, and 21-minute hard ceiling for ACP prompts. Overridable for fast unit tests.
+struct RunWatchdog {
+    var silenceTimeout: TimeInterval = 5 * 60
+    var singleShotNoOutputTimeout: TimeInterval = 7 * 60
+    var promptTimeout: TimeInterval = 21 * 60
+    var checkInterval: TimeInterval = 5
+}
+
+/// Formats a watchdog duration in plain words ("5 minutes", or milliseconds for sub-second test thresholds).
+func watchdogDurationText(_ seconds: TimeInterval) -> String {
+    if seconds >= 60 {
+        let mins = Int((seconds / 60).rounded())
+        return mins == 1 ? "1 minute" : "\(mins) minutes"
+    }
+    if seconds >= 1 {
+        let secs = Int(seconds.rounded())
+        return secs == 1 ? "1 second" : "\(secs) seconds"
+    }
+    return "\(max(1, Int((seconds * 1000).rounded())))ms"
+}
 
 /// The agent program to start: an absolute path, its arguments, the folder it runs in, and its environment.
 struct AcpCommand {
@@ -57,12 +80,19 @@ struct AcpAnswer {
 /// A failed ACP step: the message the caller shows.
 struct AcpError: Error {
     let message: String
+    let timedOut: Bool
+
+    init(message: String, timedOut: Bool = false) {
+        self.message = message
+        self.timedOut = timedOut
+    }
 }
 
 /// A request the client sent and is waiting on: signalled when its response arrives or the agent's output ends.
 private final class AcpPending {
     let done = DispatchSemaphore(value: 0)
     var reply: [String: Any]?
+    var error: Error?
 }
 
 /// The agent process and its JSON-RPC connection. Requests block until the agent answers; the reader thread
@@ -78,6 +108,10 @@ private final class AcpConnection {
     private var nextId = 1
     private var waiting: [Int: AcpPending] = [:]
     private var closed = false
+    private var pipesClosed = false
+    private var closeError: Error?
+    private var terminateStarted = false
+    private let terminateGroup = DispatchGroup()
     /// the end of the agent's stderr, shown when it stops
     private var stderrTail = ""
     private let onUpdate: ([String: Any]) -> Void
@@ -107,23 +141,30 @@ private final class AcpConnection {
     /// Sends a request and waits for its response. `timeout` is how long the agent may take to answer.
     func request(_ method: String, _ params: [String: Any], timeout: TimeInterval) throws -> [String: Any] {
         let pending = AcpPending()
-        let id: Int = try stateLock.withLock {
-            if closed { throw AcpError(message: "the agent stopped\(stderrNote())") }
+        let registration: (id: Int?, closedErr: Error?) = stateLock.withLock {
+            if closed { return (nil, closeError) }
             let id = nextId
             nextId += 1
             waiting[id] = pending
-            return id
+            return (id, nil)
+        }
+        guard let id = registration.id else {
+            throw registration.closedErr ?? AcpError(message: "the agent stopped\(stderrNote())")
         }
         do {
             try send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
         } catch {
-            stateLock.withLock { waiting[id] = nil }
-            throw error
+            let reason = stateLock.withLock { () -> Error? in
+                waiting[id] = nil
+                return closeError
+            }
+            throw reason ?? error
         }
         guard pending.done.wait(timeout: .now() + timeout) == .success else {
             stateLock.withLock { waiting[id] = nil }
-            throw AcpError(message: "the agent did not answer \(method) in time")
+            throw AcpError(message: "the agent did not answer \(method) in time", timedOut: true)
         }
+        if let err = pending.error { throw err }
         guard let reply = pending.reply else { throw AcpError(message: "the agent stopped\(stderrNote())") }
         if let error = reply["error"] as? [String: Any] {
             throw AcpError(message: "\(method): \(error["message"] as? String ?? "the agent returned an error")")
@@ -136,16 +177,65 @@ private final class AcpConnection {
         try send(["jsonrpc": "2.0", "method": method, "params": params])
     }
 
-    /// Ends the connection: the agent's input closes, and the process is terminated if it is still running.
-    func close() {
-        try? input.fileHandleForWriting.close()
-        if process.isRunning { process.terminate() }
+    /// Ends the connection: atomically drains all pending waiters, closes stdin/stdout/stderr pipes so no orphaned
+    /// grandchild can hold the reader blocked, and terminates the entire process tree. When `wait` is false (e.g.
+    /// from non-blocking `cancel()`), tree termination runs asynchronously so the caller never blocks.
+    func close(force: Bool = false, reason: Error? = nil, wait: Bool = true) {
+        let state = stateLock.withLock { () -> (pending: [AcpPending], storedReason: Error?, shouldClosePipes: Bool, shouldStartTerminate: Bool) in
+            closed = true
+            if closeError == nil {
+                if let reason {
+                    closeError = reason
+                } else if force {
+                    closeError = AcpError(message: "the agent run was cancelled")
+                }
+            }
+            let all = Array(waiting.values)
+            waiting = [:]
+            let closePipes = !pipesClosed
+            pipesClosed = true
+            let startTerminate = !terminateStarted
+            if startTerminate {
+                terminateStarted = true
+                terminateGroup.enter()
+            }
+            return (all, closeError, closePipes, startTerminate)
+        }
+        let err = state.storedReason ?? AcpError(message: force ? "the agent run was cancelled" : "the agent stopped\(stderrNote())")
+        for p in state.pending {
+            p.error = err
+            p.done.signal()
+        }
+        if state.shouldClosePipes {
+            try? input.fileHandleForWriting.close()
+            try? output.fileHandleForReading.close()
+            try? errors.fileHandleForReading.close()
+        }
+        if state.shouldStartTerminate {
+            let grace: TimeInterval = force ? 1.0 : 2.0
+            let proc = process
+            let group = terminateGroup
+            if wait {
+                terminateTree(proc, grace: grace)
+                group.leave()
+            } else {
+                DispatchQueue.global(qos: .utility).async {
+                    terminateTree(proc, grace: grace)
+                    group.leave()
+                }
+            }
+        } else if wait {
+            terminateGroup.wait()
+        }
     }
 
     private func send(_ message: [String: Any]) throws {
         let data = try JSONSerialization.data(withJSONObject: message) + Data("\n".utf8)
         writeLock.lock()
         defer { writeLock.unlock() }
+        if stateLock.withLock({ closed }) {
+            throw stateLock.withLock({ closeError }) ?? AcpError(message: "the agent stopped reading\(stderrNote())")
+        }
         do {
             try input.fileHandleForWriting.write(contentsOf: data)
         } catch {
@@ -158,39 +248,62 @@ private final class AcpConnection {
         return tail.isEmpty ? "" : ": \(tail)"
     }
 
-    /// Reads the agent's stdout line by line until it ends, then fails every request still waiting.
+    /// Reads the agent's stdout line by line until it ends (or the pipe is closed), then fails every request still waiting.
     private func readOutput() {
         let reader = output.fileHandleForReading
+        let fd = reader.fileDescriptor
+        var buf = [UInt8](repeating: 0, count: 65536)
         var buffer = Data()
-        while true {
-            let chunk = reader.availableData
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                let line = Data(buffer[buffer.startIndex..<newline])
-                buffer.removeSubrange(buffer.startIndex...newline)
-                if let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] {
-                    handle(message)
+        withExtendedLifetime(reader) {
+            while !stateLock.withLock({ pipesClosed }) {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    buffer.append(contentsOf: buf[0..<n])
+                    while let newline = buffer.firstIndex(of: 0x0A) {
+                        let line = Data(buffer[buffer.startIndex..<newline])
+                        buffer.removeSubrange(buffer.startIndex...newline)
+                        if let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] {
+                            handle(message)
+                        }
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
         }
-        let pending = stateLock.withLock { () -> [AcpPending] in
+        let (pending, reason) = stateLock.withLock { () -> ([AcpPending], Error?) in
             closed = true
             let all = Array(waiting.values)
             waiting = [:]
-            return all
+            return (all, closeError)
         }
-        pending.forEach { $0.done.signal() }
+        let err = reason ?? AcpError(message: "the agent stopped\(stderrNote())")
+        for p in pending {
+            p.error = err
+            p.done.signal()
+        }
     }
 
     /// Keeps the last 2000 characters of the agent's stderr. The pipe is read all the time so the agent never blocks on it.
     private func readErrors() {
         let handle = errors.fileHandleForReading
-        while true {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break }
-            stateLock.withLock {
-                stderrTail = String((stderrTail + String(decoding: chunk, as: UTF8.self)).suffix(2000))
+        let fd = handle.fileDescriptor
+        var buf = [UInt8](repeating: 0, count: 8192)
+        withExtendedLifetime(handle) {
+            while !stateLock.withLock({ pipesClosed }) {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    let chunk = String(decoding: buf[0..<n], as: UTF8.self)
+                    stateLock.withLock {
+                        stderrTail = String((stderrTail + chunk).suffix(2000))
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
             }
         }
     }
@@ -249,12 +362,20 @@ final class AcpRun {
     private let mcp: AcpMcpServer?
     private let model: String
     private let effort: String
-    /// the text and seen tool-call ids of the prompt in progress, written by the reader thread
+    /// the text, seen tool-call ids, and watchdog activity of the prompt in progress, written by the reader thread
     private let box: TurnBox
+    /// guards `sessionId`, `cancelled`, `closed`, `promptActive`, and `promptGeneration` across threads
+    private let stateLock = NSLock()
     private var sessionId: String?
+    private var cancelled = false
+    private var closed = false
+    private var promptActive = false
+    private var promptGeneration = 0
     private var initialized = false
     private var activeModel = ""
     private var availableModels: [String] = []
+    /// How long `cancel()` waits after sending `session/cancel` before force-closing an unresponsive agent.
+    var cancelGrace: TimeInterval = 3
 
     /// Starts the agent process. Throws if the program can't be started.
     init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "",
@@ -270,28 +391,46 @@ final class AcpRun {
         connection = try AcpConnection(command: command, onUpdate: { update in
             switch update["sessionUpdate"] as? String {
             case "agent_message_chunk":
+                box.touchActivity()
                 guard let content = update["content"] as? [String: Any], content["type"] as? String == "text",
                       let chunk = content["text"] as? String else { return }
-                box.append(chunk)
+                box.recordText(chunk)
                 onText(chunk)
+            case "agent_thought_chunk":
+                box.touchActivity()
             case "tool_call":
                 let id = update["toolCallId"] as? String ?? ""
+                let status = (update["status"] as? String ?? "").lowercased()
+                box.recordToolCall(id: id, status: status)
                 let label = acpToolStep(update, cwd: cwdPath)
                 if !label.isEmpty && box.markStep(id: id) { onStep(label) }
+            case "tool_call_update":
+                let id = update["toolCallId"] as? String ?? ""
+                let status = (update["status"] as? String ?? "").lowercased()
+                box.recordToolCall(id: id, status: status)
             default:
                 break
             }
-        }, onPermission: onPermission)
+        }, onPermission: { req in
+            box.enterPermission()
+            defer { box.leavePermission() }
+            return onPermission(req)
+        })
     }
 
     /// Sends one prompt and returns when the agent ends its turn. The first call runs initialize, session/new (with HTTP
     /// MCP when advertised), and sets model / thinking level via session/set_config_option when supported. A prompt in
     /// progress keeps streaming through `onText` and `onStep` until it ends.
-    func prompt(_ message: String) throws -> AcpAnswer {
+    func prompt(_ message: String, isSingleShot: Bool = false, watchdog: RunWatchdog = RunWatchdog(),
+                label: String = "The AI agent") throws -> AcpAnswer {
         let session: String
-        if let sessionId {
-            session = sessionId
+        if let existing = stateLock.withLock({ sessionId }) {
+            session = existing
         } else {
+            if stateLock.withLock({ cancelled }) {
+                connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
+                throw AcpError(message: "the agent run was cancelled")
+            }
             let initResult = try connection.request("initialize", ["protocolVersion": 1, "clientCapabilities": [:]], timeout: 60)
             initialized = true
             let mcpHttp = ((initResult["agentCapabilities"] as? [String: Any])?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
@@ -308,12 +447,58 @@ final class AcpRun {
             guard let id = created["sessionId"] as? String else { throw AcpError(message: "the agent gave no session") }
             session = id
             configureSession(session, created: created)
-            sessionId = id
+            stateLock.withLock { sessionId = id }
+        }
+        if stateLock.withLock({ cancelled }) {
+            connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
+            throw AcpError(message: "the agent run was cancelled")
         }
         box.reset()
-        let result = try connection.request("session/prompt",
+        let gen = stateLock.withLock { () -> Int in
+            promptActive = true
+            promptGeneration += 1
+            return promptGeneration
+        }
+        defer {
+            stateLock.withLock {
+                if promptGeneration == gen { promptActive = false }
+            }
+        }
+        let startedAt = Date()
+        let poll = min(watchdog.checkInterval, max(0.01, min(watchdog.silenceTimeout, watchdog.singleShotNoOutputTimeout) / 4))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + poll, repeating: poll)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let active = self.stateLock.withLock { self.promptActive && self.promptGeneration == gen && !self.closed }
+            guard active else { return }
+            let now = Date()
+            let snap = self.box.snapshot()
+            let failure: ClaudeFailure?
+            if snap.inFlightTools.isEmpty && snap.waitingForPermission == 0 && now.timeIntervalSince(snap.lastActivityAt) >= watchdog.silenceTimeout {
+                failure = ClaudeFailure(message: "\(label) timed out (no response for \(watchdogDurationText(watchdog.silenceTimeout)))", timedOut: true)
+            } else if isSingleShot && !snap.sawText && !snap.sawTool && now.timeIntervalSince(startedAt) >= watchdog.singleShotNoOutputTimeout {
+                failure = ClaudeFailure(message: "\(label) timed out (no output for \(watchdogDurationText(watchdog.singleShotNoOutputTimeout)))", timedOut: true)
+            } else {
+                failure = nil
+            }
+            if let failure {
+                self.connection.close(force: true, reason: failure, wait: false)
+            }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+
+        let result: [String: Any]
+        do {
+            result = try connection.request("session/prompt",
                                             ["sessionId": session, "prompt": [["type": "text", "text": message]]],
-                                            timeout: 30 * 60)
+                                            timeout: watchdog.promptTimeout)
+        } catch let error as AcpError where error.timedOut {
+            let failure = ClaudeFailure(message: "\(label) timed out (exceeded \(watchdogDurationText(watchdog.promptTimeout)))", timedOut: true)
+            connection.close(force: true, reason: failure, wait: false)
+            throw failure
+        }
         let usage = (result["usage"] as? [String: Any]).map(acpUsage) ?? [:]
         return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels)
     }
@@ -343,9 +528,9 @@ final class AcpRun {
             }
         }
         if !effort.isEmpty,
-           let thoughtOpt = acpConfigOption(options, category: "thought_level", ids: ["thinking_level", "thought_level"]),
+           let thoughtOpt = acpConfigOption(options, category: "thought_level", ids: acpEffortConfigIds),
            let target = acpMatchEffort(effort, in: thoughtOpt.values),
-           target != thoughtOpt.currentValue {
+           target.lowercased() != thoughtOpt.currentValue.lowercased() {
             _ = try? connection.request("session/set_config_option",
                                         ["sessionId": session, "configId": thoughtOpt.id, "value": target],
                                         timeout: 30)
@@ -373,17 +558,44 @@ final class AcpRun {
         return models
     }
 
-    /// Asks the agent to stop the prompt in progress (session/cancel). The prompt then ends with stopReason "cancelled".
+    /// Non-blocking cancellation (safe to call from `onText` on `readOutput()`'s thread).
+    /// During handshake (`sessionId == nil`), immediately force-closes the connection.
+    /// During an active session, sends `session/cancel` non-blockingly and escalates to `close(force: true)` after `cancelGrace` (3s).
     func cancel() {
-        guard let sessionId else { return }
-        try? connection.notify("session/cancel", ["sessionId": sessionId])
+        let state = stateLock.withLock { () -> (sid: String?, closed: Bool, gen: Int, grace: TimeInterval) in
+            cancelled = true
+            return (sessionId, closed, promptGeneration, cancelGrace)
+        }
+        guard !state.closed else { return }
+        guard let sid = state.sid else {
+            connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            try? self.connection.notify("session/cancel", ["sessionId": sid])
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + state.grace) { [weak self] in
+            guard let self else { return }
+            let stillActive = self.stateLock.withLock { !self.closed && self.promptActive && self.promptGeneration == state.gen }
+            if stillActive {
+                self.connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
+            }
+        }
     }
 
-    /// Ends the run and stops the agent process.
+    /// Ends the run and stops the agent process tree.
     func close() {
-        connection.close()
+        stateLock.withLock {
+            closed = true
+            promptActive = false
+        }
+        connection.close(force: false, wait: true)
     }
 }
+
+/// Config option IDs recognized as thinking/reasoning effort controls across ACP agents.
+let acpEffortConfigIds = ["thinking_level", "thought_level", "reasoning_effort", "effort"]
 
 /// Model ids advertised by an ACP `session/new` response (`configOptions` model select, else legacy `models.availableModels`).
 func acpModelIds(from created: [String: Any]) -> [String] {
@@ -409,9 +621,12 @@ func acpModelIds(from created: [String: Any]) -> [String] {
 
 /// Finds a select config option in `session/new`'s `configOptions`, matching by ACP category first, then known ids.
 /// Flattens grouped options (`{ group, options: [...] }`) as well as flat ones (`{ value, name }`).
-func acpConfigOption(_ list: [[String: Any]], category: String, ids: [String]) -> (id: String, currentValue: String, values: [String])? {
-    let match = list.first { ($0["category"] as? String) == category }
-        ?? list.first { opt in (opt["id"] as? String).map { ids.contains($0) } ?? false }
+func acpConfigOption(_ list: [[String: Any]], category: String, ids: [String] = []) -> (id: String, currentValue: String, values: [String])? {
+    let loweredCategory = category.lowercased()
+    let effectiveIds = loweredCategory == "thought_level" ? ids + acpEffortConfigIds : ids
+    let loweredIds = Set(effectiveIds.map { $0.lowercased() })
+    let match = list.first { ($0["category"] as? String)?.lowercased() == loweredCategory }
+        ?? list.first { opt in (opt["id"] as? String).map { loweredIds.contains($0.lowercased()) } ?? false }
     guard let match, let id = match["id"] as? String else { return nil }
     let current = match["currentValue"] as? String ?? ""
     var values: [String] = []
@@ -436,13 +651,15 @@ func acpMatchModel(_ requested: String, in values: [String]) -> String? {
 }
 
 /// Matches a Creator Toolset effort ("low", "medium", "high", "xhigh", "max") to the closest supported thinking level
-/// advertised by the session: exact first, else the highest advertised level at or below the requested rank, else lowest.
+/// advertised by the session (case-insensitively): exact first, else the highest advertised level at or below the
+/// requested rank, else lowest. Preserves the agent's original advertised value casing.
 func acpMatchEffort(_ requested: String, in values: [String]) -> String? {
-    if values.contains(requested) { return requested }
+    let req = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let exact = values.first(where: { $0.lowercased() == req }) { return exact }
     let order = ["minimal", "low", "medium", "high", "xhigh", "extra_high", "max"]
-    guard let want = order.firstIndex(of: requested) else { return nil }
+    guard let want = order.firstIndex(of: req) else { return nil }
     let ranked = values.compactMap { v -> (String, Int)? in
-        order.firstIndex(of: v).map { (v, $0) }
+        order.firstIndex(of: v.lowercased()).map { (v, $0) }
     }
     if let best = ranked.filter({ $0.1 <= want }).max(by: { $0.1 < $1.1 }) { return best.0 }
     return ranked.min(by: { $0.1 < $1.1 })?.0
@@ -479,25 +696,78 @@ func acpToolStep(_ update: [String: Any], cwd: String) -> String {
     return String(title.prefix(200))
 }
 
-/// The text and reported tool-call ids of the prompt in progress: the reader thread writes, the caller reads when it ends.
+/// The text, reported tool-call ids, and watchdog activity of the prompt in progress: the reader thread writes,
+/// the watchdog and caller read.
 private final class TurnBox {
+    private static let terminalToolStatuses: Set<String> = ["completed", "failed", "cancelled", "error"]
     private let lock = NSLock()
     private var text = ""
     private var seenSteps: Set<String> = []
+    private var lastActivityAt = Date()
+    private var sawText = false
+    private var sawTool = false
+    private var inFlightTools: Set<String> = []
+    private var waitingForPermission = 0
 
     var value: String { lock.withLock { text } }
 
-    func append(_ chunk: String) { lock.withLock { text += chunk } }
+    func touchActivity() {
+        lock.withLock { lastActivityAt = Date() }
+    }
+
+    func recordText(_ chunk: String) {
+        lock.withLock {
+            lastActivityAt = Date()
+            text += chunk
+            if !chunk.isEmpty { sawText = true }
+        }
+    }
+
+    func recordToolCall(id: String, status: String) {
+        lock.withLock {
+            lastActivityAt = Date()
+            sawTool = true
+            guard !id.isEmpty else { return }
+            if Self.terminalToolStatuses.contains(status) {
+                inFlightTools.remove(id)
+            } else {
+                inFlightTools.insert(id)
+            }
+        }
+    }
+
+    func enterPermission() {
+        lock.withLock {
+            lastActivityAt = Date()
+            waitingForPermission += 1
+        }
+    }
+
+    func leavePermission() {
+        lock.withLock {
+            lastActivityAt = Date()
+            waitingForPermission = max(0, waitingForPermission - 1)
+        }
+    }
 
     func markStep(id: String) -> Bool {
         guard !id.isEmpty else { return true }
         return lock.withLock { seenSteps.insert(id).inserted }
     }
 
+    func snapshot() -> (lastActivityAt: Date, sawText: Bool, sawTool: Bool, inFlightTools: Set<String>, waitingForPermission: Int) {
+        lock.withLock { (lastActivityAt, sawText, sawTool, inFlightTools, waitingForPermission) }
+    }
+
     func reset() {
         lock.withLock {
             text = ""
             seenSteps = []
+            lastActivityAt = Date()
+            sawText = false
+            sawTool = false
+            inFlightTools = []
+            waitingForPermission = 0
         }
     }
 }

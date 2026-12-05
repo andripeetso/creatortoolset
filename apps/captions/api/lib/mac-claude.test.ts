@@ -5,7 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "mac-claude-")); // the usage tally lands here
 const { isOnline, pairDevice } = await import("./devices");
-const { backgroundRoom, macUsageLines, macUsageSince, patienceMs, recordUsage, relayRoutes, streamMacClaude: streamOnMac, usageIn, usageOf } = await import("./mac-claude");
+const { backgroundRoom, driverLabel, macUsageLines, macUsageSince, patienceMs, recordUsage, relayRoutes, streamMacClaude: streamOnMac, usageIn, usageOf } = await import("./mac-claude");
+const { providerChecks, saveSettings } = await import("./providers");
 const { workspaceScope } = await import("./workshop/workspace");
 import type { MacOpts, MacUsage } from "./mac-claude";
 
@@ -286,6 +287,66 @@ describe("Claude on the Mac", () => {
     expect(req.user).toBe("alive");
     await post(`/${req.id}/done`, { text: "ok" });
     expect(await answer).toBe("ok");
+  });
+
+  it("uses driverLabel for empty answers and supports timeout: true in /:id/fail", async () => {
+    expect(driverLabel("codex")).toBe("Codex");
+    expect(driverLabel("claude")).toBe("Claude");
+    expect(driverLabel(undefined)).toBe("Claude");
+    expect(driverLabel("unknown-driver")).toBe("Claude");
+
+    const codex: MacOpts["provider"] = { instance: "codex", driver: "codex", model: "gpt-6-luna", effort: "high", device: mac.id, scope: "workspace" };
+    const emptyAns = streamMacClaude("sys", "empty", undefined, () => {}, undefined, { provider: codex }).catch((e: unknown) => e);
+    const reqEmpty = (await (await post("/wait")).json()) as { id: string };
+    await post(`/${reqEmpty.id}/done`, { text: "   " });
+    expect(await emptyAns).toMatchObject({ kind: "failed", message: "Codex returned an empty answer" });
+
+    const claudeTimeout = streamMacClaude("sys", "t1", undefined, () => {}).catch((e: unknown) => e);
+    const reqT1 = (await (await post("/wait")).json()) as { id: string };
+    await post(`/${reqT1.id}/fail`, { error: "CLI timed out", timeout: true });
+    expect(await claudeTimeout).toMatchObject({ kind: "timeout", message: "Claude on the Mac: CLI timed out" });
+
+    const codexTimeout = streamMacClaude("sys", "t2", undefined, () => {}, undefined, { provider: codex }).catch((e: unknown) => e);
+    const reqT2 = (await (await post("/wait")).json()) as { id: string };
+    await post(`/${reqT2.id}/fail`, { error: "Codex: timed out", timeout: true });
+    expect(await codexTimeout).toMatchObject({ kind: "timeout", message: "Codex: timed out" });
+  });
+
+  it("enforces custom timeoutMs with driverLabel and minutes in the error message", async () => {
+    vi.useFakeTimers();
+    try {
+      const codex: MacOpts["provider"] = { instance: "codex", driver: "codex", model: "gpt-6-luna", effort: "high", device: mac.id, scope: "workspace" };
+      const answer = streamMacClaude("sys", "slow", undefined, () => {}, undefined, { provider: codex, timeoutMs: 9 * 60_000 }).catch((e: unknown) => e);
+      const req = (await (await post("/wait")).json()) as { id: string };
+      for (let i = 0; i < 27; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        if (i < 26) await post(`/${req.id}/text`, { text: "" });
+      }
+      expect(await answer).toMatchObject({ kind: "timeout", message: "Codex took over 9 minutes" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skipFailOutcome suppresses recording failed provider health while normal failures still record it", async () => {
+    await saveSettings({
+      instances: [{ id: "skip_inst", driver: "claude", name: "Claude Skip", enabled: true, device: mac.id }],
+      default: { instance: "skip_inst", model: "claude-opus-5-5", effort: "xhigh" },
+      jobs: {},
+    });
+    const prov: MacOpts["provider"] = { instance: "skip_inst", driver: "claude", model: "claude-opus-5-5", effort: "xhigh", device: mac.id, scope: "workspace" };
+    const skipped = streamMacClaude("sys", "x", undefined, () => {}, undefined, { provider: prov, skipFailOutcome: true }).catch((e: unknown) => e);
+    const r1 = (await (await post("/wait")).json()) as { id: string };
+    await post(`/${r1.id}/fail`, { error: "timed out", timeout: true });
+    expect(await skipped).toMatchObject({ kind: "timeout" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(providerChecks()["workspace:skip_inst"]).toBeUndefined();
+
+    const recorded = streamMacClaude("sys", "y", undefined, () => {}, undefined, { provider: prov }).catch((e: unknown) => e);
+    const r2 = (await (await post("/wait")).json()) as { id: string };
+    await post(`/${r2.id}/fail`, { error: "timed out", timeout: true });
+    expect(await recorded).toMatchObject({ kind: "timeout" });
+    await vi.waitFor(() => expect(providerChecks()["workspace:skip_inst"]).toMatchObject({ ok: false }));
   });
 });
 

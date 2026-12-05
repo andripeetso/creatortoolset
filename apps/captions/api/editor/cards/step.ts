@@ -8,6 +8,7 @@ import type { AnimationStyle } from "../../../contracts/editor-styles";
 import { aiFor, completeWithFallback } from "../../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../../ai-vision";
 import { isOnline, listDevices } from "../../lib/devices";
+import { MacClaudeError } from "../../lib/mac-claude";
 import { packInstructions } from "../../lib/packs";
 import { notesPrompt, workspaceSetup } from "../plan";
 import { libraryDb } from "../../library/db";
@@ -106,7 +107,18 @@ export function macStatus(actor: string, needsAlpha = false): "ok" | "needs_upda
 /** A Mac of the account that draws cards (it said so when it last asked for work) and is on. */
 export const macOn = (actor: string, needsAlpha = false) => macStatus(actor, needsAlpha) === "ok";
 
-const reason = (e: unknown) => plainWhy(e instanceof Error ? e.message : String(e))?.replace(/\s+/g, " ").trim().slice(0, 200) ?? "the cards could not be made";
+const isTimeoutError = (e: unknown): boolean => {
+  for (let x: unknown = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
+    if (x instanceof MacClaudeError && x.kind === "timeout") return true;
+    if (x instanceof Error && (x.name === "TimeoutError" || /timed?\s*out|\bETIMEDOUT\b|took over \d+ minute/i.test(x.message))) return true;
+  }
+  return false;
+};
+
+const reason = (e: unknown) =>
+  isTimeoutError(e)
+    ? "timed out making animation cards"
+    : plainWhy(e instanceof Error ? e.message : String(e))?.replace(/\s+/g, " ").trim().slice(0, 200) ?? "the cards could not be made";
 /** Why a draw ended without `done`, in words for the person: the Mac's own sentence, or what the queue recorded. */
 const drawFailure = (error: string | null | undefined) =>
   !error ? "the draw failed" : error === "Stopped" ? "the draw was stopped" : /^(device went quiet|lease expired)$/.test(error) ? "the Mac went offline while drawing" : error;

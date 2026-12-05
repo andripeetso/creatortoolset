@@ -5,10 +5,11 @@ import {
   isOutOfCredits,
   outOfCreditsMessage,
 } from "./credits";
-import { DRIVERS, type JobId, type Selection } from "../contracts/providers";
+import { DRIVERS, EFFORTS, type JobId, type ProviderInstance, type Selection } from "../contracts/providers";
+import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
-import { instanceIn, limitFallbacks, ownSettings, routeFor, runFields } from "./lib/providers";
+import { capEffort, instanceIn, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields } from "./lib/providers";
 import { completeLocal } from "./lib/local-claude";
 import { hasTeam } from "./lib/env";
 import { addSpend, budgetLeft } from "./lib/workspaces";
@@ -71,10 +72,14 @@ export type ProviderOpts = {
   /** Exactly these, in this order (the configured ones). */
   only?: ProviderId[];
   /** The Mac's provider call: what it is for (its usage tally), the provider, and its measured usage. The API path uses the label too. */
-  mac?: Pick<MacOpts, "label" | "background" | "files" | "once" | "web" | "onStep" | "session" | "onSession" | "provider" | "model">;
+  mac?: Pick<MacOpts, "label" | "background" | "files" | "once" | "web" | "onStep" | "session" | "onSession" | "mcp" | "provider" | "model" | "timeoutMs" | "skipFailOutcome">;
   onUsage?: (usage: MacUsage) => void;
   /** Anthropic API only: its output_config.effort and model (the providers page's API settings). */
   effort?: Effort;
+  /** Upper bound on thinking effort for this call (enforced on primary, fallbacks, API key, and server delegation). */
+  maxEffort?: Effort;
+  /** Called with the winning Mac provider instance id when a Mac call succeeds (primary or fallback). */
+  onProvider?: (instance: string) => void;
   model?: string;
   /** The Anthropic API key this call runs on (keyFor's: the caller's own, or the server's where it serves them). */
   apiKey?: string;
@@ -104,22 +109,28 @@ export const macLabelOf = (opts: ProviderOpts): string => `${DRIVERS.find((d) =>
  * own Macs, else, for an admin, the workspace's providers on the admin's own Macs. A member with neither gets its own
  * Anthropic key or no AI. Nobody named: no AI.
  */
-export function aiFor(who: Who, job: JobId, label: string, own?: Selection): ProviderOpts {
+export function aiFor(who: Who, job: JobId, label: string, own?: Selection, opts?: { maxEffort?: Effort }): ProviderOpts {
   // on a computer: the server answers as the job's account (work/serve.ts); the package says whether it has AI for this
   if (onComputer.on) {
     const off = (job === "analyzer" || job === "library" ? onComputer.pkg!.ai.analyzer : onComputer.pkg!.ai.editor) ?? undefined;
-    return { only: ["server"], ...(off ? { off } : {}), job, mac: { label } };
+    return { only: ["server"], ...(off ? { off } : {}), job, ...(opts?.maxEffort ? { maxEffort: opts.maxEffort } : {}), mac: { label } };
   }
   const name = typeof who === "string" ? who : who?.username;
   const role = typeof who === "string" ? findUser(who)?.role : who?.role;
   // nobody named: never the server's providers (background work names whose work it is)
   if (!name || role === "visitor") return { only: [], off: "This AI call names no account" };
   const r = routeFor(name, role === "admin", job, own ?? aiScope.getStore());
-  if (!r) return onLocalModel(name, job, label) || onApiKey(name, job, label) || onBudget(name, job, label) || { only: [], off: "No AI for your account: add one in Settings → Providers, or your Anthropic key in Settings → API keys" };
+  if (!r) {
+    const apiCeiling = opts?.maxEffort ?? (job === "editor" ? "high" : undefined);
+    return onLocalModel(name, job, label) || onApiKey(name, job, label, apiCeiling) || onBudget(name, job, label, apiCeiling) || { only: [], off: "No AI for your account: add one in Settings → Providers, or your Anthropic key in Settings → API keys" };
+  }
+  const ceiling = opts?.maxEffort ?? (job === "editor" && r.source !== "job" ? "high" : undefined);
   const { selection, instance } = r;
+  const effort = ceiling ? capEffort(selection.effort, ceiling) : selection.effort;
   return {
     only: ["mac"],
-    mac: { label, provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort: selection.effort, device: r.device, scope: r.scope, ...runFields(instance) } },
+    ...(ceiling ? { maxEffort: ceiling } : {}),
+    mac: { label, provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort, device: r.device, scope: r.scope, ...runFields(instance) } },
   };
 }
 
@@ -129,7 +140,7 @@ export function aiFor(who: Who, job: JobId, label: string, own?: Selection): Pro
  * and effort. Never the Workshop: a Workshop turn is Claude Code reading the session's folder, which a plain API call
  * can't (it needs their own AI).
  */
-export function onApiKey(name: string, job: JobId, label: string): ProviderOpts | null {
+export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null {
   const k = keyFor(name, "ANTHROPIC_API_KEY");
   if (!k.key) return null;
   if (job === "workshop") return { only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" };
@@ -137,7 +148,19 @@ export function onApiKey(name: string, job: JobId, label: string): ProviderOpts 
   const own = job === "library" ? ownSettings(name) : null;
   const pick = own?.jobs.library;
   const claude = pick && own?.instances.find((i) => i.id === pick.instance)?.driver === "claude";
-  return { only: ["anthropic"], retries: 1, apiKey: k.key, mac: { label }, ...(pick && claude ? { model: pick.model, effort: pick.effort } : {}) };
+  const baseEffort = pick && claude ? pick.effort : undefined;
+  const envEffort = (process.env.ANTHROPIC_EFFORT || "low") as Effort;
+  const effort = baseEffort
+    ? (maxEffort ? capEffort(baseEffort, maxEffort) : baseEffort)
+    : (maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined);
+  return {
+    only: ["anthropic"],
+    retries: 1,
+    apiKey: k.key,
+    mac: { label },
+    ...(pick && claude ? { model: pick.model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 /**
@@ -157,13 +180,15 @@ function onLocalModel(name: string, job: JobId, label: string): ProviderOpts | n
  * Anthropic key, billed to them, when the admin's Team use switch is on (teamAiKey). Never the Workshop: a Workshop turn
  * reads the session's folder, which a plain API call can't (it needs their own AI).
  */
-function onBudget(name: string, job: JobId, label: string): ProviderOpts | null {
+function onBudget(name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null {
   if (!hasTeam()) return null;
   if (budgetLeft(name) === null) return null;
   if (job === "workshop") return { only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" };
   const route = teamAiKey(name, job);
   if (route.missing) return { only: [], off: route.missing };
-  return { only: ["anthropic"], retries: 1, apiKey: route.key, bill: name, mac: { label } };
+  const envEffort = (process.env.ANTHROPIC_EFFORT || "low") as Effort;
+  const effort = maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined;
+  return { only: ["anthropic"], retries: 1, apiKey: route.key, bill: name, mac: { label }, ...(effort ? { effort } : {}) };
 }
 
 /** Order the configured providers: exactly `only`, in its order. */
@@ -240,12 +265,26 @@ export function anthropicParams(effort?: Effort, model?: string) {
   };
 }
 
-function providers(): Provider[] {
+const SINGLE_SHOT_BUDGET_MS = 18 * 60_000;
+const PRIMARY_TIMEOUT_MS = 9 * 60_000;
+const STEPDOWN_TIMEOUT_MS = 6 * 60_000;
+const MIN_RETRY_MS = 3 * 60_000;
+const LARGE_PROMPT_CHARS = 30_000;
+
+function effectiveApiEffort(opts: ProviderOpts, user: string): Effort | undefined {
+  const singleShot = !opts.fixed && !opts.mac?.session && !opts.mac?.mcp;
+  let effort = opts.effort;
+  if (opts.maxEffort) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "low") as Effort), opts.maxEffort);
+  if (singleShot && user.length > LARGE_PROMPT_CHARS) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "low") as Effort), "medium");
+  return effort;
+}
+
+function providers(opts?: ProviderOpts): Provider[] {
   const all: Provider[] = [
     // the route (aiFor) picked the key: a call without one is not sent
     { id: "anthropic", label: "Anthropic API", configured: true, complete: completeAnthropic },
     { id: "localModel", label: "Local model", configured: true, complete: completeLocalModel },
-    { id: "mac", label: "Claude (Mac)", configured: true, complete: (system, user, cancel, opts) => streamMac(system, user, cancel, () => {}, opts?.onUsage, opts ?? {}) },
+    { id: "mac", label: opts ? macLabelOf(opts) : "Claude (Mac)", configured: true, complete: (system, user, cancel, o) => streamMac(system, user, cancel, () => {}, o?.onUsage, o ?? {}) },
     // Claude Code on this machine: only scripts name it in `only`; aiFor never routes a site request here
     { id: "local", label: "Claude Code (this machine)", configured: true, complete: async (system, user, cancel) => {
       const r = await completeLocal(system, user, cancel);
@@ -257,33 +296,164 @@ function providers(): Provider[] {
 }
 
 /**
- * A provider on the Mac. A usage limit moves the call to the next provider that is on (only an exhausted
- * usage window falls back, never a stop or a failure); its label says which one answered.
+ * A provider on the Mac. Usage limits move the call to the next runnable provider of the same owner.
+ * Pure single-shot calls also step down effort on large prompts (>30k chars) and recover from silent timeouts
+ * within an 18-minute combined budget (9m primary -> 6m medium step-down -> 1 fallback at <= medium).
  */
 async function streamMac(system: string, user: string, cancel: AbortSignal | undefined, onDelta: (t: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, opts: ProviderOpts): Promise<string> {
   const mac = opts.mac ?? {};
-  try {
-    return await streamMacClaude(system, user, cancel, onDelta, onUsage, mac);
-  } catch (e) {
-    const p = mac.provider;
-    if (!(e instanceof MacClaudeError) || e.kind !== "limit" || !p || opts.fixed) throw e;
-    const scope = p.scope ?? "workspace";
-    const inst = instanceIn(scope, p.instance);
-    for (const next of inst ? limitFallbacks(scope, inst, p.model) : []) {
+  const p = mac.provider;
+  if (!p) return streamMacClaude(system, user, cancel, onDelta, onUsage, mac);
+
+  const singleShot = !opts.fixed && !mac.session && !mac.mcp;
+  let primaryEffort: Effort = p.effort;
+  if (opts.maxEffort) primaryEffort = capEffort(primaryEffort, opts.maxEffort);
+  if (singleShot && user.length > LARGE_PROMPT_CHARS) primaryEffort = capEffort(primaryEffort, "medium");
+
+  const scope = p.scope ?? "workspace";
+  const inst = instanceIn(scope, p.instance);
+  const fallbacks = inst ? limitFallbacks(scope, inst, p.model) : [];
+  const fallbackEffortFor = (nextInst: ProviderInstance): Effort => {
+    let e: Effort = nextInst.effort ?? primaryEffort;
+    if (opts.maxEffort) e = capEffort(e, opts.maxEffort);
+    if (singleShot && user.length > LARGE_PROMPT_CHARS) e = capEffort(e, "medium");
+    return capEffort(e, primaryEffort);
+  };
+
+  const deadline = Date.now() + SINGLE_SHOT_BUDGET_MS;
+  const remaining = () => deadline - Date.now();
+  const canStepDown = singleShot && EFFORTS.indexOf(primaryEffort) > EFFORTS.indexOf("medium");
+  const timeoutFallback = singleShot ? fallbacks.slice(0, 1)[0] : undefined;
+  const hasTimeoutRecovery = canStepDown || Boolean(timeoutFallback);
+
+  let hadDelta = false;
+  const trackDelta = (t: string) => {
+    if (t.length > 0) hadDelta = true;
+    return onDelta(t);
+  };
+
+  let primaryFailRecorded = false;
+  const recordPrimaryFail = (err: MacClaudeError) => {
+    if (primaryFailRecorded || mac.skipFailOutcome) return;
+    if (p.scope && p.instance && (err.kind === "failed" || err.kind === "timeout")) {
+      primaryFailRecorded = true;
+      void noteCallOutcome(p.scope, p.instance, false, err.message).catch(() => {});
+    }
+  };
+
+  const runLimitFallbacks = async (limitErr: MacClaudeError): Promise<string> => {
+    if (opts.fixed) throw limitErr;
+    for (const next of fallbacks) {
+      if (cancel?.aborted) throw new MacClaudeError("Stopped", "stopped");
+      const fbEffort = fallbackEffortFor(next.instance);
       console.warn(`[ai] ${p.instance} hit its usage limit: ${mac.label ?? "a call"} goes to ${next.instance.id}`);
       try {
-        return await streamMacClaude(system, user, cancel, onDelta, onUsage, {
+        const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
           ...mac,
           session: undefined, // another CLI can't resume this one's session
           onSession: undefined, // nor is its new session kept: the next turn starts over on the picked provider
-          provider: { instance: next.instance.id, driver: next.instance.driver, home: next.instance.home, model: next.model, effort: p.effort, device: next.device, scope, ...runFields(next.instance) },
+          ...(singleShot ? { timeoutMs: mac.timeoutMs ?? Math.max(1, remaining()) } : {}),
+          provider: { instance: next.instance.id, driver: next.instance.driver, home: next.instance.home, model: next.model, effort: fbEffort, device: next.device, scope, ...runFields(next.instance) },
         });
+        opts.onProvider?.(next.instance.id);
+        return text;
       } catch (e2) {
         if (!(e2 instanceof MacClaudeError) || e2.kind !== "limit") throw e2;
       }
     }
-    throw e;
+    throw limitErr;
+  };
+
+  // Attempt 1 (Primary)
+  const skipPrimaryFail = singleShot && hasTimeoutRecovery ? true : Boolean(mac.skipFailOutcome);
+  let lastTimeout: MacClaudeError | null = null;
+  try {
+    const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
+      ...mac,
+      ...(singleShot ? { timeoutMs: mac.timeoutMs ?? Math.min(remaining(), PRIMARY_TIMEOUT_MS) } : {}),
+      ...(skipPrimaryFail ? { skipFailOutcome: true } : {}),
+      provider: { ...p, effort: primaryEffort },
+    });
+    opts.onProvider?.(p.instance);
+    return text;
+  } catch (e) {
+    if (!(e instanceof MacClaudeError)) throw e;
+    if (!skipPrimaryFail && (e.kind === "failed" || e.kind === "timeout")) primaryFailRecorded = true;
+    if (e.kind === "limit") return runLimitFallbacks(e);
+    if (e.kind !== "timeout" || !singleShot || hadDelta) {
+      recordPrimaryFail(e);
+      throw e;
+    }
+    lastTimeout = e;
   }
+
+  // Attempt 2 (Same-provider step-down to "medium")
+  if (canStepDown && !hadDelta) {
+    if (cancel?.aborted) throw new MacClaudeError("Stopped", "stopped");
+    const rem = remaining();
+    if (rem >= MIN_RETRY_MS) {
+      const skipStepDownFail = Boolean(timeoutFallback) || Boolean(mac.skipFailOutcome);
+      const stepDownBudget = timeoutFallback
+        ? Math.min(STEPDOWN_TIMEOUT_MS, Math.max(MIN_RETRY_MS, rem - MIN_RETRY_MS))
+        : Math.min(rem, STEPDOWN_TIMEOUT_MS);
+      console.warn(`[ai] ${p.instance} timed out at ${primaryEffort}: retrying ${mac.label ?? "a call"} at medium`);
+      try {
+        const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
+          ...mac,
+          timeoutMs: stepDownBudget,
+          ...(skipStepDownFail ? { skipFailOutcome: true } : {}),
+          provider: { ...p, effort: "medium" },
+        });
+        opts.onProvider?.(p.instance);
+        return text;
+      } catch (e2) {
+        if (!(e2 instanceof MacClaudeError)) throw e2;
+        if (!skipStepDownFail && (e2.kind === "failed" || e2.kind === "timeout")) primaryFailRecorded = true;
+        if (e2.kind === "limit") return runLimitFallbacks(e2);
+        if (e2.kind !== "timeout" || hadDelta) {
+          recordPrimaryFail(e2);
+          throw e2;
+        }
+        lastTimeout = e2;
+      }
+    }
+  }
+
+  // Attempt 3 (At most 1 fallback provider at <= "medium")
+  if (timeoutFallback && !hadDelta) {
+    if (cancel?.aborted) throw new MacClaudeError("Stopped", "stopped");
+    const rem = remaining();
+    if (rem >= MIN_RETRY_MS) {
+      const fbEffort = capEffort(fallbackEffortFor(timeoutFallback.instance), "medium");
+      console.warn(`[ai] ${p.instance} timed out: ${mac.label ?? "a call"} goes to ${timeoutFallback.instance.id} at ${fbEffort}`);
+      try {
+        const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
+          ...mac,
+          session: undefined,
+          onSession: undefined,
+          timeoutMs: rem,
+          provider: {
+            instance: timeoutFallback.instance.id,
+            driver: timeoutFallback.instance.driver,
+            home: timeoutFallback.instance.home,
+            model: timeoutFallback.model,
+            effort: fbEffort,
+            device: timeoutFallback.device,
+            scope,
+            ...runFields(timeoutFallback.instance),
+          },
+        });
+        opts.onProvider?.(timeoutFallback.instance.id);
+        return text;
+      } catch (e3) {
+        if (e3 instanceof MacClaudeError && e3.kind !== "stopped") recordPrimaryFail(lastTimeout);
+        throw e3;
+      }
+    }
+  }
+
+  recordPrimaryFail(lastTimeout);
+  throw lastTimeout;
 }
 
 /** `key`: the Anthropic API key the call ran on; out of credit, its owner is told (credits.ts creditOut), and an answer that worked clears it. */
@@ -353,7 +523,7 @@ async function completeAnthropic(
     /\/$/,
     ""
   );
-  const params = anthropicParams(opts.effort, opts.model);
+  const params = anthropicParams(effectiveApiEffort(opts, user), opts.model);
   let resp: Response;
   try {
     resp = await fetch(`${base}/v1/messages`, {
@@ -543,7 +713,7 @@ export async function completeWithFallback<T>(
 ): Promise<T> {
   if (onComputer.on) return onServer(system, user, cancelSignal, parse, opts);
   opts = routed(opts);
-  const available = providers();
+  const available = providers(opts);
   const chain = providerChain(
     available.map((p) => p.id),
     opts,
@@ -555,6 +725,7 @@ export async function completeWithFallback<T>(
   const failures: AiProviderError[] = [];
   const attempts = tries(opts);
   for (const provider of chain) {
+    const label = provider.id === "mac" ? macLabelOf(opts) : provider.label;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (cancelSignal?.aborted) {
         throw new AiProviderError(
@@ -578,7 +749,7 @@ export async function completeWithFallback<T>(
                 true,
                 e
               );
-        console.warn(`[ai] ${provider.label} failed (${err.code}): ${err.message}`);
+        console.warn(`[ai] ${label} failed (${err.code}): ${err.message}`);
         if (attempt + 1 < attempts) continue;
         failures.push(err);
       }
@@ -634,7 +805,7 @@ export function aiErrorFrom(j: AiErrorJson): Error {
  * The server's answer to a computer's AI call (work/serve.ts serveAi), the route's body as is: its text, or the error
  * it threw, rebuilt (a route's own refusal is a plain line).
  */
-export async function serverAnswer(body: Record<string, unknown>): Promise<{ text: string; provider: string; mac: boolean }> {
+export async function serverAnswer(body: WorkAiReq): Promise<{ text: string; provider: string; mac: boolean }> {
   const r = (await onComputer.server!.ai(body)) as { text: string; provider: string; mac: boolean } | { error: AiErrorJson | string };
   if ("error" in r) throw typeof r.error === "string" ? new Error(r.error) : aiErrorFrom(r.error);
   return r;
@@ -649,7 +820,14 @@ async function onServer<T>(system: string, user: string, cancelSignal: AbortSign
   let last: AiProviderError | undefined;
   for (let attempt = 0; attempt < tries(opts); attempt++) {
     if (cancelSignal?.aborted) throw new AiProviderError("Cadence matching was stopped", "ABORTED", false);
-    const answer = serverAnswer({ system, user, job: opts.job, label: opts.mac?.label, ...(opts.retries ? { retries: opts.retries } : {}) });
+    const answer = serverAnswer({
+      system,
+      user,
+      job: opts.job,
+      label: opts.mac?.label,
+      ...(opts.retries ? { retries: opts.retries } : {}),
+      ...(opts.maxEffort ? { maxEffort: opts.maxEffort } : {}),
+    });
     // a Stop ends the wait at once; the server's late answer is dropped (and its failure not left unhandled)
     void answer.catch(() => {});
     const { text, mac } = await (cancelSignal
@@ -738,7 +916,7 @@ function streamSignal(cancelSignal: AbortSignal | undefined, ctrl: AbortControll
  */
 async function streamAnthropic(system: string, user: string, cancelSignal: AbortSignal | undefined, onDelta: (t: string) => Promise<void> | void, onUsage?: (u: MacUsage) => void, opts: ProviderOpts = {}): Promise<string> {
   const base = (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "");
-  const params = anthropicParams(opts.effort, opts.model);
+  const params = anthropicParams(effectiveApiEffort(opts, user), opts.model);
   const content = opts.images?.length
     ? [...opts.images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.type, data: im.data } })), { type: "text", text: user }]
     : user;
@@ -828,7 +1006,7 @@ export async function streamWithFallback<T>(
   opts: ProviderOpts = {},
 ): Promise<{ result: T; provider: string }> {
   opts = routed(opts);
-  const available = providers();
+  const available = providers(opts);
   const chain = providerChain(
     available.map((p) => p.id),
     opts,
@@ -837,10 +1015,10 @@ export async function streamWithFallback<T>(
   const failures: AiProviderError[] = [];
   const attempts = tries(opts);
   for (const provider of chain) {
+    const label = provider.id === "mac" ? macLabelOf(opts) : provider.label;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (cancelSignal?.aborted) throw new AiProviderError("Stopped", "ABORTED", false);
       try {
-        const label = provider.id === "mac" ? macLabelOf(opts) : provider.label;
         await hooks.onStart?.({ id: provider.id, label });
         const text = await STREAMERS[provider.id](system, user, cancelSignal, async (t) => {
           await hooks.onDelta?.(t);
@@ -850,7 +1028,7 @@ export async function streamWithFallback<T>(
         if (e instanceof MacClaudeError && !MAC_MISS.has(e.kind)) throw e; // Claude on the Mac had it: a Stop, timeout or failure never reaches the API key
         if (e instanceof AiProviderError && !e.retryable) throw e;
         const err = e instanceof AiProviderError ? e : new AiProviderError(e instanceof Error ? e.message : "AI failed", "FAILED", true, e);
-        console.warn(`[ai] ${provider.label} stream failed (${err.code}): ${err.message}`);
+        console.warn(`[ai] ${label} stream failed (${err.code}): ${err.message}`);
         if (attempt + 1 < attempts) continue;
         failures.push(err);
       }

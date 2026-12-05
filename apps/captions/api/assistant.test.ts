@@ -655,7 +655,7 @@ describe("a video dropped in the chat", () => {
     const d = libraryDb();
     const v = song.files[0]!.version_id;
     const asset = (d.prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(v) as { asset_id: string }).asset_id;
-    expect(d.prepare("SELECT tag, source FROM asset_tags WHERE asset_id = ?").all(asset)).toEqual([{ tag: "music", source: "user" }]);
+    expect(d.prepare("SELECT tag, source FROM asset_tags WHERE asset_id = ?").all(asset)).toEqual([{ tag: "music", source: "ai" }]);
     const inFolder = d.prepare("SELECT c.id, c.name FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = ?");
     const folder = inFolder.get(asset) as { id: string; name: string };
     expect(folder.name).toBe("Music");

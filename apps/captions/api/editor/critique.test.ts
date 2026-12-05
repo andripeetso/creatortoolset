@@ -318,13 +318,25 @@ describe("the look at a planned cut before Review", () => {
     const d = readDraft(e.id, "v1")!;
     expect([d.due, d.critique, d.unchecked]).toEqual([undefined, undefined, line]);
   }, 120_000);
+  it("a timeout during the look is terminal (D7): files in Review immediately without retries", async () => {
+    const e = await planned();
+    answers = [new MacClaudeError("Claude took over 5 minutes", "timeout")];
+    expect(await run(e, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    expect(looks).toHaveLength(1);
+    const line = "Not checked before Review: Claude took over 5 minutes";
+    const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(v).toHaveLength(1);
+    expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [{ n: 0, why: line }] });
+    const d = readDraft(e.id, "v1")!;
+    expect([d.due, d.critique, d.unchecked]).toEqual([undefined, undefined, line]);
+  }, 120_000);
 });
 
 describe("the look at a cut around speech before Review", () => {
-  it("is looked at shot by shot with what is said, and the render's own problems are named on it", async () => {
+  it("is looked at shot by shot with what is said, skips audio-only V1 as speaker, and names render problems on it", async () => {
     const e = (await createEdit("mem-a", { name: "Tiny Acrobatics talk", sources: ["ver_a"] }))!;
     const src = { versionId: "ver_a", name: "Tiny Acrobatics arena", fps: 30, tc: 0, dur: 300, w: 320, h: 180 };
-    // the last shot is a take with no picture (as a recorder's is): the render ends on black
+    // the last shot is a take with no picture (as a recorder's is): the render ends on black, and audio-only V1 is not reported as a speaker shot
     const t: Timeline = { name: "Talk v1", fps: 30, width: 320, height: 180, sources: { ver_a: src, ver_b: { ...src, versionId: "ver_b", name: "Recorder", w: 0, h: 0 } }, tracks: emptyTracks(), markers: [] };
     const shots = [["ver_a", 0], ["ver_a", 100], ["ver_b", 0]] as const;
     t.tracks.V1.items = shots.map(([s, i], k) => ({ src: s, in: i, len: 30, rec: 30 * k, link: `c${k + 1}` }));
@@ -334,14 +346,14 @@ describe("the look at a cut around speech before Review", () => {
     expect(looks).toHaveLength(1);
     expect(looks[0]!.user).toContain('1. 0.00–1.00 s · speaker · "Tiny Acrobatics arena" at 0:00');
     expect(looks[0]!.user).toContain('2. 1.00–2.00 s · speaker · "Tiny Acrobatics arena" at 0:03');
-    expect(looks[0]!.user).toContain('3. 2.00–3.00 s · speaker · "Recorder" at 0:00');
-    const black = { n: 3, why: "the video ends on black", at: 2, dur: 1 };
+    expect(looks[0]!.user).not.toContain('speaker · "Recorder"');
+    const black = { n: 2, why: "the video ends on black", at: 1, dur: 1 };
     const v = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
     expect(v[0]!.draft).toEqual({ edit: e.id, name: "v1", by: "mem-a", fails: [black] });
     expect(readDraft(e.id, "v1")).toMatchObject({ critique: { ok: false, fails: [black] } });
   }, 120_000);
 
-  it("reads the shots its picture shows: a cutaway over the speaker plays where it lies", async () => {
+  it("reads the shots its picture shows: a cutaway over the speaker plays where it lies, and audio-only V1 is never reported as speaker", async () => {
     const { pictureShots } = await import("./critique");
     const t: Timeline = { name: "t", fps: 30, width: 320, height: 180, sources: { a: { versionId: "a", name: "A", fps: 60, tc: 0, dur: 9000, w: 320, h: 180 } }, tracks: emptyTracks(), markers: [] };
     t.tracks.V1.items = [{ src: "a", in: 0, len: 15, rec: 0 }, { src: "a", in: 30, len: 75, rec: 15 }];
@@ -353,6 +365,23 @@ describe("the look at a cut around speech before Review", () => {
       { at: 0.333, dur: 1, src: "b", inS: 1, cutaway: true },
       { at: 1.333, dur: 1.667, src: "a", inS: 1.333, cutaway: false },
     ]);
+
+    // audio-only V1 (w=0, h=0 or mediaKind="audio"): uncovered segments are omitted while B-roll cutaways still appear
+    const audioOnly: Timeline = {
+      name: "audio",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        vo: { versionId: "vo", name: "Voiceover", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" },
+        broll: { versionId: "broll", name: "B-roll", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    audioOnly.tracks.V1.items = [{ src: "vo", in: 0, len: 90, rec: 0 }];
+    audioOnly.tracks.V2.items = [{ src: "broll", in: 0, len: 30, rec: 30 }];
+    expect(pictureShots(audioOnly)).toEqual([{ at: 1, dur: 1, src: "broll", inS: 0, cutaway: true }]);
   });
 
   it("round 1 failure on a talking-head cutaway self-fixes before Review and files ONE clean v1 on round 2", async () => {

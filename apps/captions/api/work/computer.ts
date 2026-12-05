@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { WORK_V, type ComputerProxy, type WorkClaim, type WorkOffline, type WorkOutcome, type WorkPackage, type WorkResult, type WorkTable } from "../../contracts/work";
 import { Waiting } from "../editor/analyze";
 import { editDir, readEdit } from "../editor/store";
-import { limitWait, markRead, STEPS } from "../editor/worker";
+import { isTerminalTimeout, limitWait, markRead, STEPS } from "../editor/worker";
 import { env } from "../lib/env";
 import { pluginEditorSteps } from "../lib/plugin";
 import { libraryDb } from "../library/db";
@@ -127,7 +127,7 @@ export function classify(e: unknown, now = Date.now()): WorkOutcome {
   const hold = limitWait(e, now);
   if (hold) return { limit: hold };
   if (e instanceof NeedsKey) return { needsKey: e.message };
-  return { error: e instanceof Error ? e.message : String(e) };
+  return { error: e instanceof Error ? e.message : String(e), ...(isTerminalTimeout(e) ? { terminal: true as const } : {}) };
 }
 
 /** A held.json left by a run that never finished (a crash, a quit mid-step): that step is reported failed. */

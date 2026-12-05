@@ -308,4 +308,204 @@ final class AcpRunTests: XCTestCase {
             ["gemini-4-neon", "gemini-4-carbon"]
         )
     }
+
+    func testEffortCaseInsensitivityAndConfigOptionIds() {
+        XCTAssertEqual(acpMatchEffort("HIGH", in: ["low", "medium", "high"]), "high")
+        XCTAssertEqual(acpMatchEffort("high", in: ["LOW", "MEDIUM", "HIGH"]), "HIGH")
+        XCTAssertEqual(acpMatchEffort("XHIGH", in: ["High", "Medium", "Low"]), "High")
+        XCTAssertEqual(acpMatchEffort("MAX", in: ["Low", "High"]), "High")
+        XCTAssertEqual(acpMatchEffort("low", in: ["MEDIUM", "HIGH"]), "MEDIUM")
+
+        let reasoningOpts: [[String: Any]] = [
+            ["id": "reasoning_effort", "currentValue": "Medium", "options": [["value": "Low"], ["value": "Medium"], ["value": "High"]]],
+        ]
+        let matchedReasoning = acpConfigOption(reasoningOpts, category: "thought_level", ids: acpEffortConfigIds)
+        XCTAssertEqual(matchedReasoning?.id, "reasoning_effort")
+        XCTAssertEqual(matchedReasoning?.values, ["Low", "Medium", "High"])
+
+        let effortOpts: [[String: Any]] = [
+            ["id": "effort", "currentValue": "low", "options": [["value": "low"], ["value": "high"]]],
+        ]
+        let matchedEffort = acpConfigOption(effortOpts, category: "thought_level", ids: acpEffortConfigIds)
+        XCTAssertEqual(matchedEffort?.id, "effort")
+        XCTAssertEqual(matchedEffort?.values, ["low", "high"])
+    }
+
+    func testCancelDuringHandshakeUnblocksWaiterWithoutDeadlock() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-cancel-hs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("hung_handshake.py")
+        // Never responds to initialize, simulating a 60-180s hung handshake.
+        try "import sys, time\nfor _ in sys.stdin:\n    time.sleep(30)\n".write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir))
+        defer { run.close() }
+
+        let done = expectation(description: "prompt unblocked")
+        var caught: Error?
+        DispatchQueue.global().async {
+            do {
+                _ = try run.prompt("hello")
+            } catch {
+                caught = error
+            }
+            done.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        let cancelStart = Date()
+        run.cancel()
+        XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 0.5, "cancel() must be non-blocking")
+        wait(for: [done], timeout: 3.0)
+        XCTAssertNotNil(caught)
+    }
+
+    func testCancelFromOnTextDoesNotDeadlockReadOutput() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-cancel-text-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("ignore_cancel.py")
+        let code = """
+        import json, sys, time
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"}})
+            elif m == "session/prompt":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial"}}}})
+                time.sleep(30)
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        var runRef: AcpRun?
+        var cancelElapsed: TimeInterval = 999
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir), onText: { _ in
+            let t0 = Date()
+            runRef?.cancel()
+            cancelElapsed = Date().timeIntervalSince(t0)
+        })
+        run.cancelGrace = 0.15
+        runRef = run
+        defer { run.close() }
+
+        XCTAssertThrowsError(try run.prompt("hello"))
+        XCTAssertLessThan(cancelElapsed, 0.5, "cancel() called from onText must return immediately")
+    }
+
+    func testSilenceWatchdogTriggersTimedOutFailure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-wd-silence-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("silent_prompt.py")
+        let code = """
+        import json, sys, time
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"}})
+            elif m == "session/prompt":
+                time.sleep(10)
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir))
+        defer { run.close() }
+
+        let wd = RunWatchdog(silenceTimeout: 0.15, singleShotNoOutputTimeout: 10, promptTimeout: 10, checkInterval: 0.03)
+        XCTAssertThrowsError(try run.prompt("hello", isSingleShot: false, watchdog: wd, label: "Antigravity")) { error in
+            let failure = error as? ClaudeFailure
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(failure?.timedOut, true)
+            XCTAssertTrue(failure?.message.contains("no response") ?? false)
+        }
+    }
+
+    func testThoughtChunksResetSilenceWatchdogAndSingleShotNoOutputCapFires() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-wd-thought-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("thinking_loop.py")
+        let code = """
+        import json, sys, time
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"}})
+            elif m == "session/prompt":
+                for _ in range(200):
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                          "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}}}})
+                    time.sleep(0.03)
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir))
+        defer { run.close() }
+
+        // silenceTimeout (0.15s) is shorter than singleShotNoOutputTimeout (0.28s): thought chunks keep silence watchdog
+        // reset so only the single-shot zero-text+zero-tool cap fires.
+        let wd = RunWatchdog(silenceTimeout: 0.15, singleShotNoOutputTimeout: 0.28, promptTimeout: 10, checkInterval: 0.03)
+        XCTAssertThrowsError(try run.prompt("hello", isSingleShot: true, watchdog: wd, label: "Antigravity")) { error in
+            let failure = error as? ClaudeFailure
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(failure?.timedOut, true)
+            XCTAssertTrue(failure?.message.contains("no output") ?? false)
+        }
+    }
+
+    func testInFlightToolExemptsFromSilenceWatchdog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-wd-tool-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("slow_tool.py")
+        let code = """
+        import json, sys, time
+        def send(o):
+            sys.stdout.write(json.dumps(o) + "\\n")
+            sys.stdout.flush()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            m = msg.get("method")
+            if m == "initialize":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+            elif m == "session/new":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"}})
+            elif m == "session/prompt":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Read file", "status": "in_progress"}}})
+                time.sleep(0.25)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"}}})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+                      "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}})
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+        """
+        try code.write(to: script, atomically: true, encoding: .utf8)
+
+        let run = try AcpRun(command: AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir))
+        defer { run.close() }
+
+        let wd = RunWatchdog(silenceTimeout: 0.12, singleShotNoOutputTimeout: 10, promptTimeout: 10, checkInterval: 0.02)
+        let answer = try run.prompt("hello", isSingleShot: false, watchdog: wd)
+        XCTAssertEqual(answer.text, "done")
+    }
 }

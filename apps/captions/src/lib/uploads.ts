@@ -160,18 +160,95 @@ const remember = (key: string, id: string | null) => {
   }
 };
 
+/** Maximum bytes per ctlocal://media/ Range fetch (matches ProjectScheme.swift openRangeCap: 8 MiB). */
+export const MAC_RANGE_CHUNK = 8 * 1024 * 1024;
+
+/** Byte source for chunkedUpload: File naturally satisfies this, as does an on-demand Range reader (macRangeSource). */
+export type ChunkSource = {
+  size: number;
+  name: string;
+  type: string;
+  slice(start: number, end: number): Promise<Blob> | Blob;
+};
+
+/** Actionable error message for a non-OK ctlocal://media/ response (ProjectScheme.swift: 403, 404, 409 disk_away, 416). */
+export async function macReadError(res: Response): Promise<string> {
+  if (res.status === 409) {
+    const body = (await res.json().catch(() => null)) as { state?: string; disk?: string } | null;
+    if (body?.disk) return `The disk "${body.disk}" isn't connected. Connect it and try again.`;
+    return "That file's disk isn't connected. Connect it and try again.";
+  }
+  if (res.status === 416) return "That file is empty and cannot be sent.";
+  if (res.status === 404) return "That file was not found on this Mac (it may have been moved or deleted, or grant access to its folder in Settings → Folders).";
+  return "This Mac cannot read that file (grant access to its folder in Settings → Folders, or drop it into chat).";
+}
+
+/**
+ * Streams byte ranges from a Mac app `ctlocal://media/` URL on demand without buffering the whole file in JS memory.
+ * Splits any slice larger than `MAC_RANGE_CHUNK` (8 MiB) into sequential ≤ 8 MiB Range fetches and preserves `meta.type`.
+ */
+export function macRangeSource(
+  url: string,
+  meta: { size: number; name: string; type: string },
+  signal?: AbortSignal,
+): ChunkSource {
+  return {
+    size: meta.size,
+    name: meta.name,
+    type: meta.type,
+    async slice(start: number, end: number): Promise<Blob> {
+      const from = Math.max(0, Math.min(start, meta.size));
+      const to = Math.max(from, Math.min(end, meta.size));
+      if (from >= to) return new Blob([], { type: meta.type });
+      const pieces: Blob[] = [];
+      for (let pos = from; pos < to; ) {
+        signal?.throwIfAborted();
+        const stop = Math.min(pos + MAC_RANGE_CHUNK, to);
+        const res = await fetch(url, {
+          headers: { Range: `bytes=${pos}-${stop - 1}` },
+          signal,
+        });
+        if (!res.ok || (res.status !== 206 && res.status !== 200)) {
+          throw new Error(await macReadError(res));
+        }
+        const blob = await res.blob();
+        const need = stop - pos;
+        if (res.status === 200) {
+          if (pos === 0 && blob.size === need) {
+            pieces.push(blob);
+            pos = stop;
+          } else if (blob.size >= stop) {
+            pieces.push(blob.slice(pos, stop));
+            pos = stop;
+          } else {
+            throw new Error(`Incomplete local read (${blob.size} bytes)`);
+          }
+        } else {
+          if (blob.size === 0) throw new Error("Empty range response from Mac app");
+          const piece = blob.size > need ? blob.slice(0, need) : blob;
+          pieces.push(piece);
+          pos += piece.size;
+        }
+      }
+      return new Blob(pieces, { type: meta.type });
+    },
+  };
+}
+
 /** Parallel, retried 16 MB parts: POST init, <base>/<id>/parts/<n>, <base>/<id>/complete.
  *  Uploading the same file again after a failure or a closed tab resumes it. */
 export async function chunkedUpload<T>(
   base: string,
   initUrl: string,
-  file: Blob,
+  file: Blob | ChunkSource,
   fields: Record<string, string>,
   onProgress: (pct: number) => void,
   /** The upload's id, as soon as the server has made it (before any part): a message can name the file then. */
   onStart?: (id: string) => void,
   /** Abort: no further part is sent (one already on its way finishes); the upload rejects. */
   signal?: AbortSignal,
+  /** Parallel part workers (default 6; lower when streaming chunks over the Mac bridge). */
+  concurrency = PARALLEL_WORKERS,
 ): Promise<T> {
   const key = `upload:${initUrl}:${file.size}:${file instanceof File ? file.lastModified : ""}:${JSON.stringify(fields)}`;
   const resumed = await resumable(base, key);
@@ -201,7 +278,7 @@ export async function chunkedUpload<T>(
       signal?.throwIfAborted();
       const partNumber = pending[cursor++];
       const start = (partNumber - 1) * partSize;
-      const chunk = file.slice(start, Math.min(start + partSize, file.size));
+      const chunk = await file.slice(start, Math.min(start + partSize, file.size));
       let lastError: unknown;
       // ~2.5 min of backoff: a Wi-Fi drop or a sleeping laptop shouldn't end the upload
       for (let attempt = 0; attempt < RETRIES; attempt++) {
@@ -223,6 +300,7 @@ export async function chunkedUpload<T>(
           lastError = null;
           break;
         } catch (error) {
+          if (signal?.aborted) throw error;
           lastError = error;
           progress.delete(partNumber);
           updateProgress();
@@ -233,7 +311,7 @@ export async function chunkedUpload<T>(
     }
   };
   await Promise.all(
-    Array.from({ length: Math.min(PARALLEL_WORKERS, pending.length) }, worker),
+    Array.from({ length: Math.min(Math.max(1, concurrency), pending.length) }, worker),
   );
   onProgress(99);
   const done = await fetch(`${base}/${init.id}/complete`, {

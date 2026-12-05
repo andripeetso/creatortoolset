@@ -16,7 +16,7 @@ import {
   serverAnswer,
   wrapFetchError,
 } from "./ai-complete";
-import type { JobId, Selection } from "../contracts/providers";
+import type { Effort, JobId, Selection } from "../contracts/providers";
 import { recordService } from "./lib/service-usage";
 import { recordUsage } from "./lib/mac-claude";
 import { addSpend } from "./lib/workspaces";
@@ -51,34 +51,47 @@ export async function completeVisionWithFallback<T>(
    * `job`: whose provider answers (the Analyzer's unless said: the AI Editor's cards run as "editor").
    * `ai`: an explicit model selection (e.g. from a chat or edit), overriding preferKey and default job routing.
    */
-  opts: { label?: string; background?: boolean; preferKey?: boolean; job?: JobId; ai?: Selection } = {},
+  opts: { label?: string; background?: boolean; preferKey?: boolean; job?: JobId; ai?: Selection; maxEffort?: Effort } = {},
 ): Promise<{ value: T; provider: string }> {
   if (!images.length) throw new AiProviderError("No image to analyze", "FAILED", false);
   // on a computer: the server reads the pictures on the job's own route (work/serve.ts); the answer is parsed here
   if (onComputer.on) {
-    const r = await serverAnswer({ system, user: userText, images, job: opts.job ?? "analyzer", label: opts.label, ...(opts.background ? { background: true } : {}), ...(opts.preferKey ? { preferKey: true } : {}) });
+    const r = await serverAnswer({
+      system,
+      user: userText,
+      images,
+      job: opts.job ?? "analyzer",
+      label: opts.label,
+      ...(opts.background ? { background: true } : {}),
+      ...(opts.preferKey ? { preferKey: true } : {}),
+      ...(opts.maxEffort ? { maxEffort: opts.maxEffort } : {}),
+    });
     return { value: parseAnswer(r.mac ? "mac" : "anthropic", r.text, parse), provider: r.provider };
   }
   const label = opts.label ?? "Image reading";
   const name = typeof who === "string" ? who : who?.username;
   const job = opts.job ?? "analyzer";
   const own = opts.ai ?? aiScope.getStore();
-  const picked = (!own && opts.preferKey && name && onApiKey(name, job, label)) || aiFor(who, job, label, own);
+  const apiCeiling = opts.maxEffort ?? (job === "editor" ? "high" : undefined);
+  const picked =
+    (!own && opts.preferKey && name && onApiKey(name, job, label, apiCeiling)) ||
+    aiFor(who, job, label, own, opts.maxEffort ? { maxEffort: opts.maxEffort } : undefined);
   // a local model answers text only: pictures go to the account's own Anthropic key when it has one, never to the local address
   const route = picked.localModel
-    ? (name && onApiKey(name, job, label)) || { only: [], off: "A local model answers text only. To read pictures, connect your AI in Settings → Providers or add your Anthropic key in Settings → API keys" }
+    ? (name && onApiKey(name, job, label, apiCeiling)) || { only: [], off: "A local model answers text only. To read pictures, connect your AI in Settings → Providers or add your Anthropic key in Settings → API keys" }
     : picked;
   if (route.off) throw new AiProviderError(route.off, "FAILED", false);
   if (route.only?.includes("mac")) {
     const files = Object.fromEntries(images.map((im, i) => [`attached/${i + 1}.jpg`, `base64:${im.jpegBase64}`]));
+    let winner = route.mac?.provider?.instance ?? "mac";
     const value = await completeWithFallback(
       system,
       `${userText}\n\nThe pictures, in order: ${Object.keys(files).join(", ")}. Read each one before you answer.`,
       cancelSignal,
       parse,
-      { ...route, mac: { ...route.mac, files, ...(opts.background ? { background: true } : {}) } },
+      { ...route, onProvider: (id) => (winner = id), mac: { ...route.mac, files, ...(opts.background ? { background: true } : {}) } },
     );
-    return { value, provider: route.mac?.provider?.instance ?? "mac" };
+    return { value, provider: winner };
   }
   return { value: parse(await completeAnthropic(system, userText, images, cancelSignal, route.apiKey ?? "", route.model, route.effort, route.bill, label)), provider: "anthropic" };
 }

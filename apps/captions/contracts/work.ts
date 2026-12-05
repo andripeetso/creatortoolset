@@ -1,4 +1,5 @@
 import type { ProxyQuality } from "./library";
+import type { Effort, JobId } from "./providers";
 /**
  * The work package: a core AI Editor step run on one of the asker's own computers instead of on the server. The server
  * keeps the queue, runs each step's gate and every step that reads no video or sound; a computer runs a video step's
@@ -6,7 +7,7 @@ import type { ProxyQuality } from "./library";
  * then sends the result back. Routes (api/work/routes.ts, under /api/devices/relay/, Authorization: Bearer ctd_…):
  *   POST work/claim            WorkClaimBody → WorkClaim       take one step (long poll, up to 25 s)
  *   POST work/:id/beat         WorkBeat      → { ok: boolean } renew the lease, report progress; ok false = stop
- *   POST work/:id/ai           AI call as the job's account (the computer never picks an account or provider)
+ *   POST work/:id/ai           WorkAiReq     AI call as the job's account (the computer never picks an account or provider)
  *   POST work/:id/call         { fn, args }  a server read (workspace context, styles, packs, skills, grade)
  *   GET  work/:id/own?path=    an edit-folder file the package names
  *   PUT  work/:id/file?path=   a result file, before done (allow-listed paths only)
@@ -16,6 +17,19 @@ import type { ProxyQuality } from "./library";
  * Changes are additive: a field a reader lacks is absent, unknown fields are ignored. A change that can't be additive
  * raises WORK_MIN in the same commit. Design: where-work-runs package design, sections 2.2–2.3.
  */
+
+/** Request body for POST work/:id/ai (api/work/serve.ts serveAi). */
+export interface WorkAiReq {
+  system: string;
+  user: string;
+  job?: JobId;
+  label?: string;
+  retries?: number;
+  images?: { jpegBase64: string }[];
+  background?: boolean;
+  preferKey?: boolean;
+  maxEffort?: Effort;
+}
 
 /** This code's package format. */
 export const WORK_V = 1;
@@ -267,7 +281,7 @@ export type WorkOutcome =
   | { wait: { seconds: number; line?: string } }
   | { needsKey: string }
   | { limit: { seconds: number; line: string } }
-  | { error: string };
+  | { error: string; terminal?: true };
 
 export interface WorkResult {
   v: number;

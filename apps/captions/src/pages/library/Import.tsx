@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { useAuth, type ServerKind } from "@/lib/auth";
 import { checkUpload, getWatch, listLibraries, reportPlaces, versionPlaces } from "@/lib/library";
 import { allGranted, folderGrant, foldersChanged, listMediaFolders, macReadFolders, readWhereTheyAre, unchooseCopyFolder } from "@/lib/local-files";
-import { addFromMac, indexOnMac, quickPrint } from "@/lib/onMac";
+import { addFromMac, indexOnMac, quickPrint, type MacFile } from "@/lib/onMac";
 import { thisMacDevice, useProviders } from "@/lib/providers";
 import { chooseCopyFolderOnMac, importCopy, importPrint, importScan, macImports, macMediaUrl, NOT_A_COPY_FOLDER, pairThisMac, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 import { WORDS } from "@/lib/wording";
@@ -47,7 +47,7 @@ export const addFrom = (serverHere: boolean | undefined): AddFrom => (!thisMacBr
 export const copyAvailable = (from: AddFrom, serverCopies = false) => (from === "here" && serverCopies) || (from !== "browser" && macImports());
 
 /** Where a copy of a dropped file goes: under `dir` (importTarget), with its folder's name (webkitRelativePath) or its own. */
-export const copyInto = (dir: string, file: File): string => `${dir.replace(/\/+$/, "")}/${file.webkitRelativePath || file.name}`;
+export const copyInto = (dir: string, file: { name: string; webkitRelativePath?: string }): string => `${dir.replace(/\/+$/, "")}/${file.webkitRelativePath || file.name}`;
 
 /** The Source media folders on this computer: the workspace's own first, then one every workspace uses (as a save on a
  *  computer picks, api/library/routes.ts saveOnComputer), each in the order the folder list has them. */
@@ -105,7 +105,7 @@ export type ChatAddResult = { assetId: string } | { fallback: true } | { error: 
  * Returns { assetId } on success, { fallback: true } when Mac-side indexing isn't applicable (older Mac app, team
  * member's read-only library), or { error } when Mac-side copy/add failed (never silently raw-uploading from chat).
  */
-export async function chatAddInPlace(file: File, at: string, workspace?: string): Promise<ChatAddResult> {
+export async function chatAddInPlace(file: File | MacFile, at: string, workspace?: string): Promise<ChatAddResult> {
   if (!macImports()) return { fallback: true };
   const lib = (await listLibraries(workspace).catch(() => []))[0];
   const sent = lib && uploadSent(lib.settings);
@@ -117,9 +117,11 @@ export async function chatAddInPlace(file: File, at: string, workspace?: string)
   } catch (e) {
     return { error: e instanceof ImportCancelledError ? "Cancelled" : e instanceof Error ? e.message : "Could not copy the file" };
   }
+  const target = where ?? at;
+  const item = !(file instanceof File) && where && where !== at ? { ...file, url: macMediaUrl(where, workspace) } : file;
   // a file dropped in a chat is kept as filmed (api/assistant-files.ts useFile); the server decides who may
   try {
-    const r = await addFromMac(lib.id, file, where ?? at, undefined, sent, !!lib.settings.blurFaces, true, workspace);
+    const r = await addFromMac(lib.id, item, target, undefined, sent, !!lib.settings.blurFaces, true, workspace);
     const assetId = r?.assetId ?? r?.duplicateOf;
     return assetId ? { assetId } : { error: "Could not add the file to the Media Library" };
   } catch (e) {
@@ -224,16 +226,17 @@ const NO_MEDIA_FOLDER = "Add a Media folder in Settings → Folders";
  * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws ImportCancelledError
  * when the folder panel is cancelled, or an Error when there is no Media folder to go to or the copy fails.
  */
-export async function importPlace(libraryId: string, file: File, name?: string, knownAt?: string, workspace?: string): Promise<string | undefined> {
-  const at = knownAt ?? (macImports() ? await pathOnMac(file) : undefined);
+export async function importPlace(libraryId: string, file: File | MacFile, name?: string, knownAt?: string, workspace?: string): Promise<string | undefined> {
+  const at = knownAt ?? (file instanceof File && macImports() ? await pathOnMac(file) : undefined);
   if (!at) return undefined;
   const { rows, inPlace } = await readFoldersHere(workspace);
   if (inPlace.some((r) => underFolder(at, r))) return at;
-  if ((await checkUpload(libraryId, file.size, `mac:${await quickPrint(file)}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
+  const quick = file instanceof File ? await quickPrint(file) : file.quick;
+  if ((await checkUpload(libraryId, file.size, `mac:${quick}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
   const dir = await copyTarget(rows, name, workspace, [at]);
   if (dir === null) throw new ImportCancelledError();
   if (!dir) throw new Error(NO_MEDIA_FOLDER);
-  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }]);
+  const r = await importCopy(`copy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, [{ from: at, to: copyInto(dir, file) }], workspace);
   // shortcut: a Mac app that doesn't copy into Imports/ yet uses the file where it is, as an older app does; gone once every Mac has the release
   if (!r.copied[0] && r.failed[0]?.error === NOT_A_COPY_FOLDER) return at;
   if (!r.copied[0]) throw new Error(r.failed[0]?.error ?? "Could not copy the file");

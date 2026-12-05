@@ -246,5 +246,98 @@ it("collapsed bubble hides the green unread dot while a work card is still runni
   expect(document.querySelector("button[data-assistant-dock] .bg-emerald-400")).not.toBeNull();
 });
 
+it("shows inline Mac guidance and a Cancel button for a pending m.send outside the Mac app", async () => {
+  useChatMode.setState({ on: true });
+  const answers: Array<{ url: string; body: unknown }> = [];
+  const pendingView = {
+    id: "c3",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    chats: true,
+    messages: [
+      { id: "u1", role: "user", text: "Send it", at: 1 },
+      { id: "r1", role: "assistant", text: "", at: 2, status: "thinking", send: { path: "/Users/tiny/Movies/clip.mov", name: "clip.mov", to: "Review" }, wait: { for: "videos", videos: 1, text: 'Sending "clip.mov" to Review' } },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  const cancelledView = { ...pendingView, messages: [pendingView.messages[0], { id: "r1", role: "assistant", text: "Cancelled by user", at: 2, status: "error" }] };
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (String(url) === "/api/assistant") return Response.json(pendingView);
+    if (String(url) === "/api/assistant/chats") return Response.json({ chats: [] });
+    if (String(url) === "/api/assistant/sends/r1" && init?.method === "POST") {
+      answers.push({ url: String(url), body: JSON.parse(String(init.body)) });
+      return Response.json(cancelledView);
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 15))));
+
+  expect(document.body.textContent).toContain("Open Creator Toolset on your Mac to send clip.mov, or drop it here.");
+  const cancelBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
+  expect(cancelBtn).toBeDefined();
+  await act(async () => {
+    cancelBtn!.click();
+    await new Promise((r) => setTimeout(r, 15));
+  });
+  expect(answers).toEqual([{ url: "/api/assistant/sends/r1", body: { error: "Cancelled by user" } }]);
+});
+
+it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports honest errors instead of faking { gone: true }", async () => {
+  useChatMode.setState({ on: true });
+  (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: vi.fn(async () => ({})) } } };
+  const answers: Array<{ url: string; body: unknown }> = [];
+  const probed: Array<{ url: string; range: string | null }> = [];
+  const pendingView = {
+    id: "c4",
+    workspace: "ws_demo",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    chats: true,
+    messages: [
+      { id: "u1", role: "user", text: "Send it", at: 1 },
+      { id: "r2", role: "assistant", text: "", at: 2, status: "thinking", send: { path: "/Volumes/Drive/clip.mov", name: "clip.mov", to: "Review" }, wait: { for: "videos", videos: 1, text: 'Sending "clip.mov" to Review' } },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  };
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const s = String(url);
+    if (s === "/api/assistant") return Response.json(pendingView);
+    if (s === "/api/assistant/chats") return Response.json({ chats: [] });
+    if (s.startsWith("ctlocal://media/")) {
+      const headers = new Headers(init?.headers);
+      probed.push({ url: s, range: headers.get("Range") });
+      return new Response(JSON.stringify({ state: "disk_away", disk: "LaCie" }), { status: 409, headers: { "content-type": "application/json" } });
+    }
+    if (s === "/api/assistant/sends/r2" && init?.method === "POST") {
+      answers.push({ url: s, body: JSON.parse(String(init.body)) });
+      return Response.json({ ...pendingView, messages: [pendingView.messages[0], { id: "r2", role: "assistant", text: "error", at: 2, status: "error" }] });
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  try {
+    await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 25))));
+  } finally {
+    delete (window as { webkit?: unknown }).webkit;
+  }
+
+  expect(probed).toHaveLength(1);
+  expect(probed[0]!.url).toContain("?ws=ws_demo");
+  expect(probed[0]!.range).toBe("bytes=0-0");
+  expect(answers).toHaveLength(1);
+  expect(answers[0]!.body).toEqual({ error: 'The disk "LaCie" isn\'t connected. Connect it and try again.' });
+});
+
 
 

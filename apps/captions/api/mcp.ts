@@ -657,6 +657,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
 
   /** use_file in the workspace this call works in (the handler below picks it). */
   const useFileHere = async (a: Args) => {
+    if (a.version_of && a.to !== "review") throw new ToolError("version_of goes with to: review.");
+    if (a.sound && a.to !== "library") throw new ToolError("A song or a sound effect goes to the Media Library.");
     if (a.to === "library") {
       const gate = await libraryGate(user, jobTurn(auth.get("authorization") ?? undefined));
       if (gate) return { [ACTION_NEEDED]: gate };
@@ -672,16 +674,20 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         needs: missing.map((n) => ({ what: n.what, ...(n.form === "keys" ? { ask_secret: n.anyOf } : { open: page[n.form] }) })),
       };
     }
-    // a file dropped in the Mac app, from the dock, on a server that isn't on that computer: the dock sends that one file
+    // a fix for a video already in Review: found by its link or id as the caller; the use route takes only the owner's own
+    const versionOf = a.version_of ? String(((await json(reviewPath(String(a.version_of), origin))).asset as Args).id) : undefined;
+    const of = versionOf ? { version_of: versionOf } : {};
+    const customName = typeof a.name === "string" && a.name.trim() ? a.name.trim().slice(0, 120) : undefined;
+    // a file on the user's Mac, from the dock, on a server that isn't on that computer: the dock sends that one file
     const turn = jobTurn(auth.get("authorization") ?? undefined);
     const sound = a.sound && Object.hasOwn(SOUNDS, String(a.sound)) ? (a.sound as Sound) : undefined;
-    const name = a.path && turn && serverKind() !== "mac" ? await askSend(user, turn, `${origin}/api/mcp`, String(a.path), a.to as AssistantFileUse, sound) : null;
-    if (name) return { sending: name, note: "It has to be on this server first, and the chat is sending it now: say so in one line and end your reply. The chat carries on with it once it is here." };
+    if (a.path && turn && serverKind() !== "mac") {
+      someoneThere();
+      const name = await askSend(user, turn, `${origin}/api/mcp`, String(a.path), a.to as AssistantFileUse, { sound, name: customName, versionOf });
+      if (name) return { sending: name, note: "It has to be on this server first, and the chat is sending it now: say so in one line and end your reply. The chat carries on with it once it is here." };
+    }
     if (a.to === "library") return toLibrary(a);
     if (!a.file && !a.path) throw new ToolError("Give the dropped file's id, or a path on this computer.");
-    // a fix for a video already in Review: found by its link or id as the caller; the use route takes only the owner's own
-    if (a.version_of && a.to !== "review") throw new ToolError("version_of goes with to: review.");
-    const of = a.version_of ? { version_of: ((await json(reviewPath(String(a.version_of), origin))).asset as Args).id } : {};
     const file = a.path ? (await json(`/api/assistant/files/path`, "POST", { path: a.path })).id : a.file;
     return json(`/api/assistant/files/${encodeURIComponent(String(file))}/use`, "POST", { ...pick(a, ["to", "name"]), ...of });
   };

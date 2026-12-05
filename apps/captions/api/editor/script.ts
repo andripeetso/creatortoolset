@@ -32,14 +32,14 @@ export const USABLE = 0.5;
 
 const SYSTEM = `You plan the edit of a video from its raw footage. The footage is transcribed into numbered sentences, in recording order, across one or more source files. The speaker often says the same thing more than once: each attempt is a take.
 
-Group the sentences into lines: a line is one thing the finished video says. A line's text is the words its best take speaks, not a summary: the cut keeps the words of each take that match it. For each line, list every take of it in the footage. A take is a run of consecutive sentences, first..last, from one source file, with a score from 0 to 1 for how usable it is. Sentences the video does not need belong to no line.
+Group the sentences into lines: a line is one thing the finished video says. A line's text is the words its best take speaks, not a summary: the cut keeps the words of each take that match it. Omit \`text\` when the top take's sentence(s) are already clean end-to-end (the server fills it in automatically). Include \`text\` ONLY when trimming a false start, stumble, filler, or keeping only part of a sentence. For each line, list every take of it in the footage. A take is a run of consecutive sentences, first..last, from one source file, with a score from 0 to 1 for how usable it is. Sentences the video does not need belong to no line.
 
 When scoring takes for a line, strongly prefer clean, confident, stumble-free on-camera takes with direct eye contact over takes read off a phone or notes (marked [looking away]) or visually flawed takes, even if the on-camera take paraphrases slightly. Among equally clean on-camera takes of the same line, prefer a later confident reading over an early warmup or false start. Only score an off-camera / [looking away] take highest when no clean on-camera take covers that line (list it as a lower-scored fallback otherwise, since B-roll only covers occasional look-aways). When a script is given, cover every line of it that has a take in the footage in script order unless the brief asks to cut it; among equally clean on-camera takes, prefer the one closest to the script's wording.
 
 Then plan the versions asked for: each version is an order of line ids that makes a whole video. Versions may use different lines and orders. Follow the user's brief.
 
-Answer with JSON only, in this shape:
-{"lines":[{"id":"L1","text":"the line's words as its best take says them","takes":[{"first":3,"last":4,"score":0.9}]}],"versions":[{"name":"a short name","lines":["L1","L2"]}]}`;
+Answer with JSON only, in this shape ("text" is optional — omit it when the top take's sentence(s) need no trimming):
+{"lines":[{"id":"L1","takes":[{"first":3,"last":4,"score":0.9}]},{"id":"L2","text":"only when trimming a false start or partial sentence","takes":[{"first":5,"last":5,"score":0.9}]}],"versions":[{"name":"a short name","lines":["L1","L2"]}]}`;
 
 export interface ScriptInput {
   sentences: Sentence[];
@@ -65,7 +65,7 @@ export interface ScriptInput {
 
 /** A revise's ask, as the shot-list revise says it (plan.ts revisePrompt): what the notes don't speak to stays. */
 const REVISE_ASK =
-  "Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don't speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line's takes), and a new line, with a new id, takes the place of each one that changes (its words or its take). A note's times (0:26) are times in that version's cut, as each line's at says. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening, or to follow or restore the script), write all of its lines new.";
+  'Make the next version from the last one and change what the notes speak to, nothing else: a line the notes don\'t speak to stays as it is (its id, its words, its place in the order, and the take it has, scored highest of that line\'s takes), and a new line, with a new id, takes the place of each one that changes (its words or its take). Unchanged kept lines may also omit "text" (the server carries forward their prior words). A note\'s times (0:26) are times in that version\'s cut, as each line\'s at says. Versions are in the same order as the versions above. When a note asks for a different whole (shorter, another order, another opening, or to follow or restore the script), write all of its lines new.';
 
 const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
@@ -92,7 +92,7 @@ export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
 }
 
 export interface RawScript {
-  lines: { id: string; text: string; takes: Take[] }[];
+  lines: { id: string; text: string; textOmitted: boolean; takes: Take[] }[];
   versions: { name: string; lines: string[] }[];
 }
 
@@ -104,11 +104,15 @@ export function parseScript(text: string): RawScript {
   const o = parseJsonObject(text);
   if (!Array.isArray(o.lines) || !o.lines.length) throw new Error("The AI's answer has no lines");
   return {
-    lines: o.lines.filter(obj).map((l) => ({
-      id: str(l.id, 40),
-      text: str(l.text, 2000),
-      takes: (Array.isArray(l.takes) ? l.takes : []).filter(obj).map((t) => ({ first: Number(t.first), last: Number(t.last), score: Number(t.score) })),
-    })),
+    lines: o.lines.filter(obj).map((l) => {
+      const textOmitted = typeof l.text !== "string" || l.text.trim() === "";
+      return {
+        id: str(l.id, 40),
+        text: textOmitted ? "" : str(l.text, 2000),
+        textOmitted,
+        takes: (Array.isArray(l.takes) ? l.takes : []).filter(obj).map((t) => ({ first: Number(t.first), last: Number(t.last), score: Number(t.score) })),
+      };
+    }),
     versions: (Array.isArray(o.versions) ? o.versions : []).filter(obj).map((v) => ({
       name: str(v.name, 80),
       lines: (Array.isArray(v.lines) ? v.lines : []).map((x) => str(x, 40)),
@@ -122,11 +126,25 @@ export interface Mapped {
   notes: string[];
 }
 
+const same = (a: Take, b: Take) => a.first === b.first && a.last === b.last;
+
+/** A revise's last versions (lastOf): each line with the take it had. */
+export type LastTakes = { name: string; title: string; lines: { id: string; text: string; take: Take }[] }[];
+
 /** The AI's lines and versions checked against the sentences: takes outside the footage or across two files are dropped with a note. */
-export function takeMap(raw: RawScript, sentences: Sentence[], count: number): Mapped {
+export function takeMap(raw: RawScript, sentences: Sentence[], count: number, last: LastTakes = []): Mapped {
   const notes: string[] = [];
   const byN = new Map(sentences.map((s) => [s.n, s]));
   const max = sentences.length;
+  const textOf = (take: Take) => {
+    const topSrc = byN.get(take.first)!.src;
+    return sentences
+      .filter((s) => s.n >= take.first && s.n <= take.last && s.src === topSrc)
+      .sort((a, b) => a.n - b.n)
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+      .join(" ");
+  };
   const lines: Line[] = [];
   for (const l of raw.lines) {
     if (!l.id || lines.some((x) => x.id === l.id)) {
@@ -146,7 +164,15 @@ export function takeMap(raw: RawScript, sentences: Sentence[], count: number): M
       notes.push(`Line ${l.id} has no take in the footage: left out`);
       continue;
     }
-    lines.push({ id: l.id, text: l.text, takes: takes.sort((x, y) => y.score - x.score) });
+    takes.sort((x, y) => y.score - x.score);
+    let text = l.text;
+    if (l.textOmitted || !text.trim()) {
+      const prev = last
+        .flatMap((v) => v.lines)
+        .find((pl) => pl.id === l.id && pl.text.trim() !== "" && takes.some((t) => same(t, pl.take)));
+      text = prev ? prev.text.trim() : takes.map(textOf).find(Boolean) ?? l.id;
+    }
+    lines.push({ id: l.id, text, takes });
   }
   const known = new Set(lines.map((l) => l.id));
   const versions: Mapped["versions"] = [];
@@ -160,11 +186,6 @@ export function takeMap(raw: RawScript, sentences: Sentence[], count: number): M
   if (versions.length < count) notes.push(`The AI planned ${versions.length} of the ${count} versions asked for`);
   return { lines, versions, notes };
 }
-
-const same = (a: Take, b: Take) => a.first === b.first && a.last === b.last;
-
-/** A revise's last versions (lastOf): each line with the take it had. */
-export type LastTakes = { name: string; title: string; lines: { id: string; text: string; take: Take }[] }[];
 
 /**
  * Hands out takes: each version in order gets, per line, the best take no earlier version used (scored USABLE or more
@@ -392,7 +413,7 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
     if (away) throw new NeedsKey(away.message);
     throw e;
   }
-  const mapped = takeMap(raw, analysis.sentences, edit.versions);
+  const mapped = takeMap(raw, analysis.sentences, edit.versions, last?.kept ?? []);
   // nothing in what is said makes a video: the edit is planned from the brief instead, never refused
   if (!mapped.lines.length) return planStep({ edit, job, variant: "", signal }, analysis.sentences);
   const { plans, notes } = allocate(mapped.lines, mapped.versions, last?.kept ?? []);

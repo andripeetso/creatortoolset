@@ -652,13 +652,15 @@ final class RelayRunner {
             ], tries: 4)
             publish { $0.running -= 1; $0.lastDone = doneLine(opts, answer); $0.lastError = nil }
         } catch {
-            let message = (error as? ClaudeFailure)?.message ?? (error as? RelayError)?.message ?? error.localizedDescription
+            let failure = error as? ClaudeFailure
+            let message = failure?.message ?? (error as? RelayError)?.message ?? error.localizedDescription
             var body: [String: Any] = [
                 "error": String(message.prefix(2000)),
                 "limit": limitFlag(req.driver, message),
-                "gone": (error as? ClaudeFailure)?.gone ?? false,
+                "gone": failure?.gone ?? false,
             ]
-            if let usage = (error as? ClaudeFailure)?.usage { body["usage"] = usage }
+            if failure?.timedOut == true { body["timeout"] = true }
+            if let usage = failure?.usage { body["usage"] = usage }
             _ = try? api.call("POST", "\(base)/fail", body, tries: 4)
             publish { $0.running -= 1; $0.lastError = message }
         }

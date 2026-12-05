@@ -344,7 +344,7 @@ type CheckOpts = { signal?: AbortSignal; provider?: ProviderOpts; hedgeAfterMs?:
  * model, which would only double its work (Opus takes about as long per piece as the hedge waits).
  */
 export function scriptCheckOpts(user: Parameters<typeof aiFor>[0], opts: CheckOpts): CheckOpts {
-  const provider = aiFor(user, "captions", "Script check");
+  const provider = aiFor(user, "captions", "Script check", undefined, { maxEffort: "low" });
   return { ...opts, provider, ...(provider.only?.some((id) => id === "mac" || id === "localModel") ? { hedgeAfterMs: 15 * 60_000 } : {}) };
 }
 

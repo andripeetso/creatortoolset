@@ -2023,7 +2023,7 @@ function mergeLibraryIntoCatalog(catalog: CatalogItem[], posts: PostMeta[]): Cat
 }
 
 async function tagPost(meta: PostMeta, user: SessionUser, signal: AbortSignal): Promise<void> {
-  const ai = aiFor(user, "analyzer", "Analyzer tags");
+  const ai = aiFor(user, "analyzer", "Analyzer tags", undefined, { maxEffort: "low" });
   const packText = await packInstructions(user.username, "analyzer.ideas", meta.projectId ?? null, { ai });
   const tags = await completeWithFallback(packText ? `${TAGS_SYSTEM}\n\n${packText}` : TAGS_SYSTEM, await postReadText(meta), signal, parseTagsPayload, ai);
   meta.tags = mergeTags(meta.tags, tags);
@@ -2198,7 +2198,7 @@ async function ideaPost(meta: PostMeta, user: SessionUser, signal: AbortSignal):
   const text = await postReadText(meta);
   const folders = await libraryIdeaFolders(user, meta.id);
   const titles = folders.map((f) => f.title);
-  const ai = aiFor(user, "analyzer", "Analyzer filing");
+  const ai = aiFor(user, "analyzer", "Analyzer filing", undefined, { maxEffort: "low" });
   const packText = await packInstructions(user.username, "analyzer.ideas", meta.projectId ?? null, { ai });
   const idea = await completeWithFallback(
     packText ? `${IDEA_SYSTEM}\n\n${packText}` : IDEA_SYSTEM,
@@ -2944,7 +2944,7 @@ async function processAccountWith(id: string, meta: NonNullable<ReturnType<typeo
           .map((c) => c.captionPreview)
           .filter(Boolean)
           .join("\n");
-        const ai = aiFor(user, "analyzer", "Analyzer tags");
+        const ai = aiFor(user, "analyzer", "Analyzer tags", undefined, { maxEffort: "low" });
         const packText = await packInstructions(user.username, "analyzer.ideas", meta.projectId ?? null, { ai });
         const tags = await completeWithFallback(
           packText ? `${TAGS_SYSTEM}\n\n${packText}` : TAGS_SYSTEM,

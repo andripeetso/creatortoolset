@@ -83,7 +83,7 @@ const turn = async (text: string) => {
 const newChat = async () => expect((await site("/api/assistant", "DELETE")).status).toBe(200);
 
 const NOT_TYPED =
-  "Not saved: the notes are not the user's own words in this chat. Send a whole phrase they typed themselves, or a passage of a long text they pasted with this message, word for word, or leave notes out: they write them on the style's sheet (Editor, Editing styles).";
+  "Not saved: the notes are not the user's own words in this chat. Send a whole phrase they typed themselves, or a passage of a long text they pasted with this message, word for word, or leave notes out: they write them on the style's sheet (Editor, Editing styles). Use playbook for AI-written editing guidance.";
 const SHEET = "http://localhost/editor?tab=styles";
 
 describe.skipIf(rootReplaced)("who is offered the style tools", () => {
@@ -374,5 +374,80 @@ describe.skipIf(rootReplaced)("a style that learns, from the chat", () => {
     await tool(ok.token, "review_set_approval", { link: added!.meta.id, status: "approved", words: "ship it" });
     expect((await learned()).map((l) => l.editId)).toEqual([edit]);
     await ok.end();
+  });
+});
+
+describe("F3: elevenLabsFailure 403 -> 400 and sfx_add short-circuit", () => {
+  it("maps ElevenLabs 403 to non-retryable status 400 with permissions guidance (not 502)", async () => {
+    const { elevenLabsFailure } = await import("../editor/voice");
+    const withBody = elevenLabsFailure(
+      403,
+      JSON.stringify({ detail: { status: "missing_permissions", message: "The API key is missing sound_generation" } }),
+      "k",
+      "Sound effects in the Editor",
+      "sound effect",
+    );
+    expect(withBody).toEqual({
+      status: 400,
+      message: "ElevenLabs refused the key (The API key is missing sound_generation): check permissions in Settings → API keys",
+    });
+    const emptyBody = elevenLabsFailure(403, "", "k", "Sound effects in the Editor", "sound effect");
+    expect(emptyBody).toEqual({
+      status: 400,
+      message: "ElevenLabs refused the key (missing permissions): check permissions in Settings → API keys",
+    });
+  });
+
+  it("short-circuits remaining sfx_add calls on first 400/403 error and points to find_sound_effects / media_search", async () => {
+    const { editorAgentTools } = await import("./editor-agent");
+    const editId = "22222222-2222-4222-8222-222222222222";
+    const tl = {
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      tracks: { V1: { items: [{ key: "V1:0", track: "V1", src: "v", in: 0, rec: 0, len: 600, label: "S" }] }, A1: { items: [] }, V2: { items: [] }, A2: { items: [] }, A3: { items: [] } },
+      sources: { v: { name: "S", fps: 30, dur: 600 } },
+    };
+    const tlView = {
+      name: "Cut",
+      fps: 30,
+      duration: 600,
+      width: 1080,
+      height: 1920,
+      tracks: [{ id: "V1", items: [{ key: "V1:0", track: "V1", rec: 0, len: 600, label: "S" }] }],
+      words: [],
+    };
+    let sfxCalls = 0;
+    const ctx = {
+      user: { username: "ana" },
+      origin: "http://test",
+      api: async () => new Response(null),
+      json: async (p: string) => {
+        if (p === `/api/editor/${editId}`) return { id: editId, name: "Cut", drafts: ["v1"], previews: { v1: { assetId: "ast", n: 1 } } };
+        if (p === `/api/editor/${editId}/drafts/v1`) return { timeline: tl };
+        if (p === "/api/review/assets/ast/v/1/timeline") return tlView;
+        if (p === `/api/editor/${editId}/sfx`) {
+          sfxCalls++;
+          await new Promise((r) => setTimeout(r, 2));
+          throw Object.assign(new Error("ElevenLabs refused the key (missing permissions): check permissions in Settings → API keys"), { status: 400 });
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+      sure: async () => {},
+      notTheirs: async () => false,
+    };
+    const sounds = Array.from({ length: 10 }, (_, k) => ({ at: k + 0.5, prompt: `whoosh ${k}` }));
+    let caught: Error | null = null;
+    try {
+      await editorAgentTools.handlers.sfx_add!({ edit: editId, version: "v1", sounds }, ctx as never);
+    } catch (e) {
+      caught = e as Error;
+    }
+    expect(caught).not.toBeNull();
+    expect(sfxCalls).toBeLessThanOrEqual(2);
+    expect(caught!.message).toContain("ElevenLabs refused the key");
+    expect(caught!.message).toContain("find_sound_effects");
+    expect(caught!.message).toContain("media_search");
+    expect(caught!.message).not.toMatch(/ffmpeg|bash|wav/i);
   });
 });

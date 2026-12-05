@@ -24,6 +24,7 @@ vi.mock("../review", () => ({
 }));
 let serialChain = Promise.resolve();
 vi.mock("./store", () => ({
+  animationOf: () => null,
   readStep: () => ({ v1: { assetId: "rev-1", n: 2 } }),
   readFiled: () => ({ variant: "v1", timeline: w.timeline }),
   readDraft: vi.fn(() => ({ timeline: w.timeline, notes: ["Drafted"] })),

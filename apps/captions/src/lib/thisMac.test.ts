@@ -166,3 +166,21 @@ it("chooseCopyFolderOnMac asks folder:copy, returns null on cancel, falls back t
   vi.stubGlobal("window", {});
   expect(await chooseCopyFolderOnMac()).toBeUndefined();
 });
+
+it("macMediaUrl appends ?ws= only when a non-empty workspace is given, and importCopy forwards workspace", async () => {
+  const { importCopy, macMediaUrl } = await import("./thisMac");
+  const base = macMediaUrl("/Users/tiny/Movies/a.mp4");
+  expect(base).toMatch(/^ctlocal:\/\/media\/[A-Za-z0-9_-]+$/);
+  expect(macMediaUrl("/Users/tiny/Movies/a.mp4", "")).toBe(base);
+  expect(macMediaUrl("/Users/tiny/Movies/a.mp4", "ws 1/a")).toBe(`${base}?ws=ws%201%2Fa`);
+
+  const asked: string[] = [];
+  bridgeWith(async (m) => (asked.push(m), { copied: [{ from: "/a.mp4", to: "/b.mp4" }], failed: [] }));
+  vi.stubGlobal("document", { documentElement: { dataset: { macImport: "1" } } });
+  await importCopy("c1", [{ from: "/a.mp4", to: "/b.mp4" }]);
+  await importCopy("c2", [{ from: "/a.mp4", to: "/b.mp4" }], "ws_tiny");
+  expect(asked).toEqual([
+    `import:copy:${JSON.stringify({ id: "c1", files: [{ from: "/a.mp4", to: "/b.mp4" }] })}`,
+    `import:copy:${JSON.stringify({ id: "c2", files: [{ from: "/a.mp4", to: "/b.mp4" }], workspace: "ws_tiny" })}`,
+  ]);
+});

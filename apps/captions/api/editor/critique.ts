@@ -8,6 +8,7 @@ import { isLimitLine } from "../../contracts/plans";
 import { aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
+import { MacClaudeError } from "../lib/mac-claude";
 import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
 import { enqueueJob, MAX_ATTEMPTS } from "../library/jobs";
@@ -182,7 +183,7 @@ export interface PictureShot {
 export function pictureShots(tl: Timeline): PictureShot[] {
   const hasPicture = (srcId: string) => {
     const src = tl.sources[srcId];
-    return !src || (src.w > 0 && src.h > 0);
+    return !src || (src.mediaKind !== "audio" && src.w > 0 && src.h > 0);
   };
   const overlayTracks = trackIdsOf(tl.tracks, "V", true).reverse();
   const overlays = overlayTracks.flatMap((t) => {
@@ -191,7 +192,7 @@ export function pictureShots(tl: Timeline): PictureShot[] {
     return tr.items.filter((i) => i.enabled !== false && hasPicture(i.src));
   });
   const overlaySet = new Set(overlays);
-  const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false);
+  const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false && hasPicture(i.src));
   const top = [...overlays, ...v1];
   const edges = [...new Set(top.flatMap((i) => [i.rec, i.rec + i.len]))].sort((a, b) => a - b);
   const out: (PictureShot & { item: object })[] = [];
@@ -444,12 +445,25 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   // never waits on its check: the plan's limit (days, on a weekly one), an AI that isn't connected and footage still
   // being read say so at once, any other failure after its last try. The worker is read when it's needed, as it
   // registers this step
+  const macTimeout = (e: unknown): MacClaudeError | null => {
+    for (let x: unknown = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
+      if (x instanceof MacClaudeError && x.kind === "timeout") return x;
+    }
+    return null;
+  };
   const cant = async (e: unknown): Promise<string | null> => {
     if (signal.aborted) return null;
     const limit = (await import("./worker")).limitWait(e);
-    if (!limit && !(e instanceof NeedsKey) && !(e instanceof Waiting) && job.attempts < MAX_ATTEMPTS) return null;
+    const timeout = macTimeout(e);
+    if (!limit && !timeout && !(e instanceof NeedsKey) && !(e instanceof Waiting) && job.attempts < MAX_ATTEMPTS) return null;
     // any other failure: its own line when it wrote one for a person, never what a program printed (ffmpeg's lines, a path)
-    const why = limit ? (isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached") : e instanceof Waiting ? (e.line ?? "The footage is still being read") : plainWhy(e instanceof Error ? e.message : String(e));
+    const why = limit
+      ? isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached"
+      : timeout
+        ? plainWhy(timeout.message) ?? "The AI timed out"
+        : e instanceof Waiting
+          ? (e.line ?? "The footage is still being read")
+          : plainWhy(e instanceof Error ? e.message : String(e));
     return `Not checked before Review${why ? `: ${why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX)}` : ""}`;
   };
   if (!due && !critiqueOnly) return finish(d.critique);

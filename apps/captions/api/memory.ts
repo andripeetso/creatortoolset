@@ -83,7 +83,7 @@ memoryApp.post("/:id/rewrite", async (c) => {
   const u = c.get("user");
   const f = factOf(u.username, c.req.param("id"));
   if (!f) return c.json({ error: "Not found" }, 404);
-  const ai = aiFor(u, "workshop", "Memory");
+  const ai = aiFor(u, "workshop", "Memory", undefined, { maxEffort: "low" });
   if (ai.off) return c.json({ error: ai.off }, 503);
   const prompt = f.said ? `What they said: ${f.said}\nThe instruction so far: ${f.text}` : `What they said: ${f.text}`;
   try {

@@ -135,6 +135,98 @@ describe("AI Editor script: takes", () => {
   it("refuses an answer with no lines", () => {
     expect(() => parseScript('{"versions": []}')).toThrow(/no lines/);
   });
+
+  it("reconstructs omitted text from score-sorted top take across gapped/multi-source sentences and preserves explicit trims", () => {
+    const gapped: Sentence[] = [
+      { n: 10, src: "ver_a", text: "Warmup false start.", s: 0, e: 1, w0: 0, w1: 3 },
+      { n: 12, src: "ver_a", text: "Clean opening.", s: 2, e: 3, w0: 3, w1: 5 },
+      { n: 13, src: "ver_b", text: "Other source bleed.", s: 0, e: 1, w0: 0, w1: 3 },
+      { n: 15, src: "ver_a", text: "Clean finish.", s: 4, e: 5, w0: 5, w1: 7 },
+      { n: 20, src: "ver_b", text: "Second clip take.", s: 2, e: 3, w0: 3, w1: 6 },
+      { n: 25, src: "ver_b", text: "   ", s: 4, e: 5, w0: 6, w1: 6 },
+    ];
+    const parsed = parseScript(
+      JSON.stringify({
+        lines: [
+          // text omitted; takes deliberately unsorted so top take (12..15) is second in input
+          { id: "L1", takes: [{ first: 10, last: 10, score: 0.4 }, { first: 12, last: 15, score: 0.95 }] },
+          // whitespace-only text treated as omitted
+          { id: "L2", text: "   ", takes: [{ first: 20, last: 20, score: 0.8 }] },
+          // explicit trimmed text preserved intact for sub-sentence trimming in cut.ts
+          { id: "L3", text: "Clean finish.", takes: [{ first: 12, last: 15, score: 0.9 }] },
+          // non-string text treated as omitted; empty sentence text still never produces ""
+          { id: "L4", text: null, takes: [{ first: 25, last: 25, score: 0.7 }] },
+        ],
+        versions: [{ name: "Main", lines: ["L1", "L2", "L3", "L4"] }],
+      }),
+    );
+    expect(parsed.lines.map((l) => [l.id, l.textOmitted])).toEqual([
+      ["L1", true],
+      ["L2", true],
+      ["L3", false],
+      ["L4", true],
+    ]);
+
+    const m = takeMap(parsed, gapped, 1);
+    expect(m.lines.map((l) => [l.id, l.text, l.takes.map((t) => `${t.first}-${t.last}`)])).toEqual([
+      ["L1", "Clean opening. Clean finish.", ["12-15", "10-10"]],
+      ["L2", "Second clip take.", ["20-20"]],
+      ["L3", "Clean finish.", ["12-15"]],
+      ["L4", "L4", ["25-25"]],
+    ]);
+    expect(m.lines.every((l) => l.text.trim().length > 0)).toBe(true);
+  });
+
+  it("revise with omitted text carries forward prior trimmed text and pins takes even when prevTake is not takes[0]", () => {
+    const raw = parseScript(
+      JSON.stringify({
+        lines: [
+          // L1 omits text: takes[0] is 1-1 (0.95), takes[1] is 4-4 (0.7) — v1 previously won on 4-4!
+          { id: "L1", takes: [{ first: 4, last: 4, score: 0.7 }, { first: 1, last: 1, score: 0.95 }] },
+          // L2 omits text: only v2's previous take (5-6) is present, and it is takes[1] (not takes[0])
+          { id: "L2", takes: [{ first: 2, last: 3, score: 0.95 }, { first: 5, last: 6, score: 0.6 }] },
+          // L3 omits text, but previous take (2-2) is NOT among the new takes -> reconstructs from top take instead of stale text
+          { id: "L3", takes: [{ first: 6, last: 6, score: 0.9 }] },
+        ],
+        versions: [
+          { name: "Short", lines: ["L1", "L2", "L3"] },
+          { name: "Reversed", lines: ["L2", "L1"] },
+        ],
+      }),
+    );
+    const last = [
+      {
+        name: "v1",
+        title: "Short",
+        lines: [
+          { id: "L1", text: "Trimmed rolls", take: { first: 4, last: 4, score: 0.5 } },
+          { id: "L3", text: "Stale trimmed words", take: { first: 2, last: 2, score: 0.5 } },
+        ],
+      },
+      {
+        name: "v2",
+        title: "Reversed",
+        lines: [
+          { id: "L2", text: "Trimmed class", take: { first: 5, last: 6, score: 0.5 } },
+          { id: "L1", text: "Trimmed rolls", take: { first: 1, last: 1, score: 0.5 } },
+        ],
+      },
+    ];
+
+    const m = takeMap(raw, sentences, 2, last);
+    expect(m.lines.map((l) => [l.id, l.text])).toEqual([
+      ["L1", "Trimmed rolls"],
+      ["L2", "Trimmed class"],
+      ["L3", "sentence 6"],
+    ]);
+
+    const { plans } = allocate(m.lines, m.versions, last);
+    const takes = (i: number) => plans[i]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`);
+    // v1 keeps L1 pinned on 4-4 (its prior take, despite 1-1 scoring higher), picks fresh 2-3 for L2, and 6-6 for L3
+    expect(takes(0)).toEqual(["L1:4-4", "L2:2-3", "L3:6-6"]);
+    // v2 keeps L2 pinned on 5-6 (matching takes[1]) and L1 pinned on 1-1
+    expect(takes(1)).toEqual(["L2:5-6", "L1:1-1"]);
+  });
 });
 
 describe("AI Editor script: the prompt", () => {
@@ -222,6 +314,55 @@ describe("AI Editor script: the step", () => {
     const first = await ask([]);
     expect(first).not.toContain("The last version");
     expect(first.endsWith("sentence 6")).toBe(true);
+  });
+
+  it("revise step carries forward prior trimmed text and pinned takes when the AI omits text", async () => {
+    // Seed a prior multi-version plan where L1 has trimmed text ("We teach rolls") and v1 won on take 4-4 while v2 won on take 1-1
+    await saveStep(editId, "plan", {
+      lines: [
+        { id: "L1", text: "We teach rolls", takes: [{ first: 4, last: 4, score: 0.9 }, { first: 1, last: 1, score: 0.8 }] },
+        { id: "L2", text: "Join the class", takes: [{ first: 2, last: 3, score: 0.9 }, { first: 5, last: 6, score: 0.8 }] },
+      ],
+      plans: [
+        { name: "v1", title: "Short", lines: [{ line: "L1", take: { first: 4, last: 4, score: 0.9 } }, { line: "L2", take: { first: 2, last: 3, score: 0.9 } }] },
+        { name: "v2", title: "Reversed", lines: [{ line: "L2", take: { first: 5, last: 6, score: 0.8 } }, { line: "L1", take: { first: 1, last: 1, score: 0.8 } }] },
+      ],
+      notes: [],
+      heard: heardOf(sentences),
+    });
+    await saveEdit({ ...readEdit(editId)!, feedback: [{ at: 1, from: "chat", variant: "v1", text: "Keep L1, tighten L2", by: "mem-a" }] });
+    let capturedSystem = "";
+    let capturedUser = "";
+    vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "AI Editor script" } });
+    vi.mocked(completeWithFallback).mockImplementationOnce(async (s, u, _c, parse) => {
+      capturedSystem = s;
+      capturedUser = u;
+      return parse(
+        JSON.stringify({
+          lines: [
+            // Omitted text, and 1-1 now scores higher than v1's prior take 4-4
+            { id: "L1", takes: [{ first: 1, last: 1, score: 0.95 }, { first: 4, last: 4, score: 0.7 }] },
+            // New line with omitted text -> reconstructed from top take sentences
+            { id: "L2b", takes: [{ first: 2, last: 3, score: 0.9 }, { first: 5, last: 6, score: 0.8 }] },
+          ],
+          versions: [
+            { name: "Short", lines: ["L1", "L2b"] },
+            { name: "Reversed", lines: ["L2b", "L1"] },
+          ],
+        }),
+      );
+    });
+    expect(await runScript()).toEqual({ state: "done", error: null });
+    expect(capturedSystem).toContain("Omit `text` when the top take's sentence(s) are already clean end-to-end");
+    expect(capturedUser).toContain('Unchanged kept lines may also omit "text"');
+    const view = viewOf(readEdit(editId)!);
+    expect(view.lines.map((l) => [l.id, l.text])).toEqual([
+      ["L1", "We teach rolls"],
+      ["L2b", "sentence 2 sentence 3"],
+    ]);
+    expect(view.plans[0]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`)).toEqual(["L1:4-4", "L2b:2-3"]);
+    expect(view.plans[1]!.lines.map((l) => `${l.line}:${l.take.first}-${l.take.last}`)).toEqual(["L2b:5-6", "L1:1-1"]);
+    await saveEdit({ ...readEdit(editId)!, feedback: [] });
   });
 
   it("with no AI route parks as needs_key with aiFor's own message", async () => {

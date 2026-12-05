@@ -410,12 +410,22 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
 
 /* ---- routing ---- */
 
+/** Returns the lower-ranked thinking level of `effort` and `max` in EFFORTS order. */
+export function capEffort(effort: Effort, max: Effort): Effort {
+  const a = EFFORTS.indexOf(effort);
+  const b = EFFORTS.indexOf(max);
+  if (a < 0) return max;
+  if (b < 0) return effort;
+  return a <= b ? effort : max;
+}
+
 /** The instance a job runs on, in one scope: what the caller picked, then the job's, then the default; else the first one that can run. */
 export interface Route {
   scope: Scope;
   selection: Selection;
   instance: ProviderInstance;
   device: string;
+  source: "own" | "job" | "default" | "fallback";
 }
 
 /**
@@ -428,9 +438,15 @@ const usable = (scope: Scope, i: ProviderInstance, owner?: string): boolean =>
 function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, owner?: string): Route | null {
   const runnable = s.instances.filter((i) => usable(scope, i, owner));
   if (!runnable.length) return null;
-  for (const sel of [own, s.jobs[job], job === "library" ? s.jobs.analyzer : undefined, s.default]) {
+  const candidates: Array<readonly [Selection | undefined, Route["source"]]> = [
+    [own, "own"],
+    [s.jobs[job], "job"],
+    [job === "library" ? s.jobs.analyzer : undefined, "job"],
+    [s.default, "default"],
+  ];
+  for (const [sel, source] of candidates) {
     const instance = sel && runnable.find((i) => i.id === sel.instance);
-    if (sel && instance) return { scope, selection: sel, instance, device: deviceIdOf(instance) };
+    if (sel && instance) return { scope, selection: sel, instance, device: deviceIdOf(instance), source };
   }
   // nothing picked for it: the AI's own model and thinking level (the Default's when it is the Default)
   const instance = runnable[0]!;
@@ -438,7 +454,7 @@ function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, ow
   const isDefault = s.default.instance === instance.id;
   const model = isDefault ? s.default.model : (instance.model ?? modelsFor(instance)[0] ?? "");
   const effort = isDefault ? s.default.effort : (instance.effort ?? s.default.effort);
-  return { scope, selection: { instance: instance.id, model, effort }, instance, device };
+  return { scope, selection: { instance: instance.id, model, effort }, instance, device, source: "fallback" };
 }
 
 /**

@@ -312,6 +312,24 @@ describe("videos dropped in the chat", () => {
     expect(await chatAddInPlace(f, "/Volumes/Card/b.mov")).toEqual({ error: "Drive disconnected" });
     m.macReadFolders.mockReset();
   });
+
+  it("chatAddInPlace accepts a MacFile, uses its quick fingerprint, forwards workspace to importCopy, and hands off to addFromMac", async () => {
+    m.macReadFolders.mockResolvedValue({ folders: [], reads: [], readGiven: true });
+    storage([{ path: "/Volumes/Tiny/Footage" }]);
+    m.checkUpload.mockResolvedValue({});
+    m.importCopy.mockImplementation(async (_id: string, pairs: { from: string; to: string }[]) => ({ copied: pairs, failed: [] }));
+    m.addFromMac.mockResolvedValue({ assetId: "ast_mac" });
+    const macFile = { url: "ctlocal://media/abc?ws=ws_9", name: "take.mov", size: 42_000, quick: "abc123" };
+    expect(await chatAddInPlace(macFile, "/Users/tiny/Desktop/take.mov", "ws_9")).toEqual({ assetId: "ast_mac" });
+    expect(m.checkUpload).toHaveBeenCalledWith("lib", 42_000, "mac:abc123", undefined, "ws_9");
+    expect(m.importCopy.mock.calls.at(-1)![2]).toBe("ws_9");
+    const copiedTo = m.importCopy.mock.calls.at(-1)![1][0].to as string;
+    expect(m.addFromMac.mock.calls.at(-1)![2]).toBe(copiedTo);
+    expect((m.addFromMac.mock.calls.at(-1)![1] as { url: string; quick: string }).quick).toBe("abc123");
+    expect((m.addFromMac.mock.calls.at(-1)![1] as { url: string }).url).toContain("?ws=ws_9");
+    expect(m.addFromMac.mock.calls.at(-1)![7]).toBe("ws_9");
+    m.macReadFolders.mockReset();
+  });
 });
 
 describe("the import rule, with no question", () => {

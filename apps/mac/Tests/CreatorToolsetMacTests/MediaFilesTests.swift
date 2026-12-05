@@ -1,6 +1,40 @@
 import Foundation
+import WebKit
 import XCTest
 @testable import CreatorToolsetMac
+
+private final class SchemeProbeTask: NSObject, WKURLSchemeTask {
+    let request: URLRequest
+    let done: XCTestExpectation
+    private(set) var response: HTTPURLResponse?
+    private(set) var data = Data()
+    private(set) var calls: [String] = []
+
+    init(_ url: URL, _ done: XCTestExpectation, method: String = "GET", range: String? = nil) {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(range, forHTTPHeaderField: "Range")
+        self.request = request
+        self.done = done
+    }
+
+    func didReceive(_ response: URLResponse) {
+        calls.append("response")
+        self.response = response as? HTTPURLResponse
+    }
+    func didReceive(_ data: Data) {
+        calls.append("data")
+        self.data.append(data)
+    }
+    func didFinish() {
+        calls.append("finish")
+        done.fulfill()
+    }
+    func didFailWithError(_ error: Error) {
+        calls.append("fail")
+        done.fulfill()
+    }
+}
 
 final class MediaFilesTests: XCTestCase {
     private var root: URL!
@@ -178,5 +212,74 @@ final class MediaFilesTests: XCTestCase {
         // last server drops it: copy destination goes too
         MediaFiles.remove(folder, server: "s2")
         XCTAssertFalse(Imports.destinations.contains(folder))
+    }
+
+    @MainActor
+    func testProjectSchemeOptionsPreflightAndRangeCorsHeaders() throws {
+        let clip = try write("Footage/Day 1/A001.mp4")
+        let mediaURL = MediaFiles.url(path: clip)
+        let folder = root!
+        let allowed = [granted.path]
+        let scheme = ProjectScheme(root: { folder }, granted: { _, _ in allowed })
+        let web = WKWebView(frame: .zero)
+
+        // OPTIONS preflight: 204 No Content with CORS headers allowing Range
+        let preflight = SchemeProbeTask(mediaURL, expectation(description: "options"), method: "OPTIONS")
+        scheme.webView(web, start: preflight)
+        wait(for: [preflight.done], timeout: 5)
+        XCTAssertEqual(preflight.response?.statusCode, 204)
+        XCTAssertEqual(preflight.calls, ["response", "finish"])
+        XCTAssertTrue(preflight.data.isEmpty)
+        XCTAssertEqual(preflight.response?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), "*")
+        XCTAssertEqual(preflight.response?.value(forHTTPHeaderField: "Access-Control-Allow-Methods"), "GET, HEAD, OPTIONS")
+        XCTAssertEqual(preflight.response?.value(forHTTPHeaderField: "Access-Control-Allow-Headers"), "Range")
+        let exposed = preflight.response?.value(forHTTPHeaderField: "Access-Control-Expose-Headers") ?? ""
+        for header in ["Content-Range", "Content-Length", "Content-Type", "Accept-Ranges"] {
+            XCTAssertTrue(exposed.contains(header), "expected \(header) in \(exposed)")
+        }
+
+        // GET Range: 206 Partial Content exposing Content-Range and Content-Type for JS fetch()
+        let ranged = SchemeProbeTask(mediaURL, expectation(description: "range"), method: "GET", range: "bytes=0-0")
+        scheme.webView(web, start: ranged)
+        wait(for: [ranged.done], timeout: 5)
+        XCTAssertEqual(ranged.response?.statusCode, 206)
+        XCTAssertEqual(ranged.data.count, 1)
+        XCTAssertEqual(ranged.response?.value(forHTTPHeaderField: "Content-Type"), "video/mp4")
+        XCTAssertEqual(ranged.response?.value(forHTTPHeaderField: "Content-Range"), "bytes 0-0/1")
+        XCTAssertEqual(ranged.response?.value(forHTTPHeaderField: "Content-Length"), "1")
+        XCTAssertEqual(ranged.response?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), "*")
+        let rangedExposed = ranged.response?.value(forHTTPHeaderField: "Access-Control-Expose-Headers") ?? ""
+        XCTAssertTrue(rangedExposed.contains("Content-Range"))
+        XCTAssertTrue(rangedExposed.contains("Content-Type"))
+
+        // HEAD: 200 OK with headers and no body
+        let head = SchemeProbeTask(mediaURL, expectation(description: "head"), method: "HEAD")
+        scheme.webView(web, start: head)
+        wait(for: [head.done], timeout: 5)
+        XCTAssertEqual(head.response?.statusCode, 200)
+        XCTAssertEqual(head.calls, ["response", "finish"])
+        XCTAssertTrue(head.data.isEmpty)
+        XCTAssertEqual(head.response?.value(forHTTPHeaderField: "Content-Type"), "video/mp4")
+        XCTAssertEqual(head.response?.value(forHTTPHeaderField: "Content-Length"), "1")
+
+        // Unsupported method: 405 with updated Allow header
+        let post = SchemeProbeTask(mediaURL, expectation(description: "post"), method: "POST")
+        scheme.webView(web, start: post)
+        wait(for: [post.done], timeout: 5)
+        XCTAssertEqual(post.response?.statusCode, 405)
+        XCTAssertEqual(post.response?.value(forHTTPHeaderField: "Allow"), "GET, HEAD, OPTIONS")
+    }
+
+    func testGateStrictlyBlocksTmpAndAssistantPaths() throws {
+        let tmpFile = "/tmp/ct-gate-test-\(UUID().uuidString).mp4"
+        try Data("x".utf8).write(to: URL(fileURLWithPath: tmpFile))
+        defer { try? FileManager.default.removeItem(atPath: tmpFile) }
+        let assistantFile = root.appendingPathComponent("assistant/studio.example/render.mp4")
+        try FileManager.default.createDirectory(at: assistantFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: assistantFile)
+
+        let folders = [granted.path]
+        XCTAssertEqual(MediaFiles.gate(tmpFile, granted: folders), .status(403))
+        XCTAssertEqual(MediaFiles.gate(assistantFile.path, granted: folders), .status(403))
     }
 }

@@ -496,8 +496,8 @@ export const FILE_REFUSED = / is in the Media folder .*: drop the folder with th
 
 export type ImportCopied = { copied: { from: string; to: string }[]; failed: { from: string; error: string }[]; stopped?: boolean };
 /** Copies each `from` to `to` ("~/" is this Mac's home folder), never over another file; answers when all are done. */
-export const importCopy = (id: string, files: { from: string; to: string }[]) =>
-  importAsk<ImportCopied>(`import:copy:${JSON.stringify({ id, files })}`).then((r) => ({ copied: r.copied ?? [], failed: r.failed ?? [], stopped: r.stopped }));
+export const importCopy = (id: string, files: { from: string; to: string }[], workspace?: string) =>
+  importAsk<ImportCopied>(`import:copy:${JSON.stringify({ id, files, ...(workspace ? { workspace } : {}) })}`).then((r) => ({ copied: r.copied ?? [], failed: r.failed ?? [], stopped: r.stopped }));
 export const importProgress = (id: string) => importAsk<{ bytes: number; of: number; file?: string }>(`import:progress:${id}`);
 /**
  * Makes the named folders inside `folder` on this Mac where they are missing (setup's Library folder, on Done): `folder` is
@@ -586,9 +586,9 @@ export const importLocate = (files: { id: string; path: string; bytes: number }[
     files: r.files ?? [],
   }));
 
-/** The address the page reads a file on this Mac by (the Mac app's media scheme): the path, base64url. */
-export const macMediaUrl = (path: string) =>
-  `ctlocal://media/${btoa(String.fromCharCode(...new TextEncoder().encode(path))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
+/** The address the page reads a file on this Mac by (the Mac app's media scheme): the path, base64url, with optional workspace scope. */
+export const macMediaUrl = (path: string, ws?: string) =>
+  `ctlocal://media/${btoa(String.fromCharCode(...new TextEncoder().encode(path))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}${ws ? `?ws=${encodeURIComponent(ws)}` : ""}`;
 
 /**
  * Here or away (contracts/places.ts): the Mac app checks where a clip's original is on this computer and connects a

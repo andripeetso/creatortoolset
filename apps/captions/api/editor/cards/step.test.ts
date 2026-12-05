@@ -2133,4 +2133,30 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(afterRestore.cards?.[0]?.mode).toBeUndefined();
     expect(afterRestore.cards?.[0]?.track).toBeUndefined();
   });
+
+  it("preserves specific timeout reason in cards note and surfaces 0-drawn animation note in Director's pass prompt (F1)", async () => {
+    const { MacClaudeError } = await import("../../lib/mac-claude");
+    const { cardsMissNote, directorPrompt } = await import("../chat");
+    const e = await newEdit();
+    answers = [
+      PLAN,
+      async () => {
+        throw new MacClaudeError("Claude took over 5 minutes", "timeout");
+      },
+    ];
+    await toCards(e);
+    expect(jobOf(e, "cards")).toMatchObject({ state: "done" });
+    const st = readCards(e, "v1")!;
+    expect(st).toMatchObject({ calls: 2, draws: 0, drawn: [], done: true, note: "timed out making animation cards" });
+    const edit = readEdit(e)!;
+    const miss = cardsMissNote(edit, "v1");
+    expect(miss).toBe("Animation note: Draft 1 drew 0 animation cards (timed out making animation cards) — draw them directly with card_make.");
+    expect(directorPrompt(edit.name, "v1", undefined, miss)).toContain(miss!);
+    // No note once a card is drawn or when no animation style is attached
+    await saveCards(e, "v1", { ...st, drawn: ["c1"] });
+    expect(cardsMissNote(edit, "v1")).toBeUndefined();
+    await saveCards(e, "v1", st);
+    expect(cardsMissNote({ ...edit, animation: null, style: undefined }, "v1")).toBeUndefined();
+    await call("maker", "POST", `/api/editor/${e}/stop`);
+  });
 });

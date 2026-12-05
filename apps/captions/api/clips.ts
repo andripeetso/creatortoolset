@@ -1279,7 +1279,7 @@ async function rewriteTranscriptWords(
       cleanupUserPrompt(slice, start, previous),
       undefined,
       parseCleanupPayload,
-      aiFor(owner, "notes", "Transcript cleanup"),
+      aiFor(owner, "notes", "Transcript cleanup", undefined, { maxEffort: "low" }),
     );
     drop.push(...payload.drop);
     fixes.push(...payload.fixes);

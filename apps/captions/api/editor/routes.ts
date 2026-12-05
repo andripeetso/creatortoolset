@@ -351,7 +351,7 @@ editorApp.put("/defaults/:slot", async (c) => {
 // listed for the workspace a request works in (a phone or an API key with none: every style); the default is the app's current workspace's
 editorApp.get("/styles", async (c) => c.json(stylesView(await settingsOf(c), await listWorkspaceId(c.get("user")), c.get("user").username, (await currentWorkspaceId(c.get("user"))) ?? "")));
 
-const NOT_TYPED = "Not saved: the notes are not the user's own words in this chat. Send a whole phrase they typed themselves, or a passage of a long text they pasted with this message, word for word, or leave notes out: they write them on the style's sheet (Editor, Editing styles).";
+const NOT_TYPED = "Not saved: the notes are not the user's own words in this chat. Send a whole phrase they typed themselves, or a passage of a long text they pasted with this message, word for word, or leave notes out: they write them on the style's sheet (Editor, Editing styles). Use playbook for AI-written editing guidance.";
 
 /** An editing style's notes are the person's own words, also when the assistant saves them (own-words.ts). True when the save is refused. */
 const notesNotTyped = (c: C, b: Record<string, unknown>): boolean => notTyped(c, b, ["notes", "addNotes"]);

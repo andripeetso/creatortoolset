@@ -44,7 +44,9 @@ import { CLIP_CARDS, LIBRARY_REFS, readClips, readRefs, refKey, withClips, withR
 import { refIcon } from "./mention-data";
 import { EMPTY_DRAFT, MAX_FILES, MAX_FOLDERS, MAX_PASTED, MAX_PASTES, MAX_PICTURES, addVideo, cancelUpload, draftEmpty, droppedByPath, droppedFiles, folderName, isLongPaste, isMediaFile, isPdf, isPicture, readContextFile, removeUpload, startUploads, toPicture, uploadVideo, type Draft, type Upload } from "./draft";
 import { hasDraftContent, useChatDrafts, type NewChatDraft } from "./chat-drafts";
-import { chooseFolderOnMac, droppedOnMac, thisMacBridge } from "@/lib/thisMac";
+import { chooseFolderOnMac, droppedOnMac, importPrint, macImports, macMediaUrl, thisMacBridge } from "@/lib/thisMac";
+import type { MacFile } from "@/lib/onMac";
+import { chunkedUpload, macRangeSource, macReadError } from "@/lib/uploads";
 import { useThrow } from "./useThrow";
 import { WorkCards, WorkingFor, servedWork } from "./WorkCards";
 import { chatTitle, useChats, type NewChatOpts } from "./ChatList";
@@ -737,53 +739,125 @@ export function AssistantDock() {
     // send is a fresh function each render; the queue, the reply and the hold decide when to go
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queue, held, connectedNow]);
-  // a reply that needs a file dropped here on the server (a tool's send, api/assistant.ts askSend): this window uploads
-  // that one file and names its upload; a file this window no longer has (it was reloaded) is told, and the reply says so
+  // a reply that needs a file on this Mac on the server (a tool's send, api/assistant.ts askSend): dropped files upload
+  // or index directly, and granted-folder files (or post-reload files) probe ctlocal://media/ with Range requests so
+  // multi-GB files never buffer in JS memory and failures always settle conv.held instead of stalling
   useEffect(() => {
-    // only the Mac app has dropped files by their path: a browser window open beside it leaves its sends alone
+    // only the Mac app can read local files by their path: a browser window shows inline guidance + Cancel instead
     if (!thisMacBridge()) return;
     for (const m of view?.messages ?? []) {
-      if (m.status !== "thinking" || !m.send || sends.current.has(m.id)) continue;
+      if (m.status !== "thinking" || !m.send || m.send.id || sends.current.has(m.id)) continue;
       const reply = m.id;
-      const file = droppedByPath.get(m.send.path);
-      if (!file) {
-        sends.current.set(reply, null);
-        void sendAnswer(reply, { gone: true }).then((r) => r.ok && setView(r.data));
-        continue;
-      }
+      const path = m.send.path;
+      const sendTo = m.send.to;
+      const sendName = m.send.name || folderName(path);
+      const ws = view?.workspace ?? useWorkspace.getState().currentProjectId ?? undefined;
       const at = (p: { pct: number; error?: string }) => setSendState((s) => ({ ...s, [reply]: p }));
-      at({ pct: 0 });
-      const upload = () =>
+      const fail = (error: string) => {
+        at({ pct: 0, error });
+        void sendAnswer(reply, { error }).then((r) => r.ok && setView(r.data));
+      };
+      const uploadFile = (file: File) =>
         uploadVideo(file, {
           pct: (pct) => at({ pct }),
           id: (id) => void sendAnswer(reply, { id }).then((r) => r.ok && setView(r.data)),
           done: () => at({ pct: 100 }),
-          error: (error) => at({ pct: 0, error }),
+          error: (error) => fail(error),
         });
-      if (m.send.to !== "Media Library") {
-        sends.current.set(reply, upload());
-        continue;
-      }
-      // a file this Mac reads goes into the Media Library from here (in place or copied into Imports/), never raw-uploaded
-      sends.current.set(reply, null);
-      const path = m.send.path;
-      const ws = view?.workspace;
-      void chatAddInPlace(file, path, ws).then((res) => {
-        if ("fallback" in res) return void sends.current.set(reply, upload());
-        if ("error" in res) {
-          at({ pct: 0, error: res.error });
-          void sendAnswer(reply, { error: res.error }).then((r) => r.ok && setView(r.data));
+      const uploadMacSource = (url: string, meta: { size: number; name: string; type: string }): Upload => {
+        const u: Upload = { ctl: new AbortController() };
+        const source = macRangeSource(url, meta, u.ctl.signal);
+        chunkedUpload<{ id: string }>(
+          "/api/assistant/files",
+          "/api/assistant/files",
+          source,
+          { name: source.name || "Recording", mime: source.type },
+          (pct) => at({ pct }),
+          (id) => {
+            u.id = id;
+            if (u.ctl.signal.aborted) cancelUpload(u);
+            else void sendAnswer(reply, { id }).then((r) => r.ok && setView(r.data));
+          },
+          u.ctl.signal,
+          2,
+        )
+          .then(() => at({ pct: 100 }))
+          .catch((e) => {
+            if (!u.ctl.signal.aborted) fail(e instanceof Error ? e.message : String(e));
+          });
+        return u;
+      };
+      const addInPlace = async (item: File | MacFile, fallbackUpload: () => Upload) => {
+        const res = await chatAddInPlace(item, path, ws);
+        if ("fallback" in res) {
+          sends.current.set(reply, fallbackUpload());
           return;
         }
-        void sendAnswer(reply, { added: res.assetId }).then((r) => {
-          if (!r.ok) {
-            at({ pct: 0, error: r.error });
+        if ("error" in res) {
+          fail(res.error);
+          return;
+        }
+        const r = await sendAnswer(reply, { added: res.assetId });
+        if (!r.ok) {
+          fail(r.error);
+          return;
+        }
+        at({ pct: 100 });
+        setView(r.data);
+      };
+
+      at({ pct: 0 });
+      const dropped = droppedByPath.get(path);
+      if (dropped) {
+        if (sendTo !== "Media Library") {
+          sends.current.set(reply, uploadFile(dropped));
+        } else {
+          // a file this Mac reads goes into the Media Library from here (in place or copied into Imports/), never raw-uploaded
+          sends.current.set(reply, null);
+          void addInPlace(dropped, () => uploadFile(dropped)).catch((e) => fail(e instanceof Error ? e.message : String(e)));
+        }
+        continue;
+      }
+
+      const probeCtl = new AbortController();
+      sends.current.set(reply, { ctl: probeCtl });
+      void (async () => {
+        try {
+          const url = macMediaUrl(path, ws);
+          const res = await fetch(url, { headers: { Range: "bytes=0-0" }, signal: probeCtl.signal });
+          if (!res.ok) {
+            const msg = await macReadError(res);
+            if (!probeCtl.signal.aborted) fail(msg);
             return;
           }
-          at({ pct: 100 });
-          setView(r.data);
-        });
-      });
+          const rangeHeader = res.headers.get("Content-Range") ?? "";
+          const rangeMatch = /\/(\d+)$/.exec(rangeHeader);
+          const size = rangeMatch ? Number(rangeMatch[1]) : Number(res.headers.get("Content-Length") ?? "");
+          const mime = (res.headers.get("Content-Type") ?? "").split(";")[0]!.trim();
+          void res.body?.cancel?.().catch(() => {});
+          if (probeCtl.signal.aborted) return;
+          if (!Number.isSafeInteger(size) || size <= 0) {
+            fail(size === 0 ? "That file is empty and cannot be sent." : "Could not determine file size on this Mac.");
+            return;
+          }
+          const meta = { size, name: sendName, type: mime };
+          if (sendTo === "Media Library" && macImports()) {
+            const prints = await importPrint([path]);
+            if (probeCtl.signal.aborted) return;
+            const quick = prints[path];
+            if (!quick) {
+              fail("This Mac cannot read that file (grant access to its folder in Settings → Folders, or drop it into chat).");
+              return;
+            }
+            const macFile: MacFile = { url, name: sendName, size, quick };
+            await addInPlace(macFile, () => uploadMacSource(url, meta));
+          } else {
+            sends.current.set(reply, uploadMacSource(url, meta));
+          }
+        } catch (e) {
+          if (!probeCtl.signal.aborted) fail(e instanceof Error ? e.message : String(e));
+        }
+      })();
     }
   }, [view?.messages, view?.workspace]);
   /** A message (and the highlighted text it asks about) back in the box, after what's there. */
@@ -1821,17 +1895,18 @@ export function Message({
   const working = m.status === "thinking";
   // a reply waiting for its videos or its turn hasn't started: its line is under the message it answers
   if (working && !m.text && m.wait && !steps.length && !m.send) return null;
+  const needsMacSend = !!m.send && !thisMacBridge();
   if (working && !m.text)
     return (
       <div className="space-y-1">
         {/* a reply waiting for its videos or its turn, or sending a file, isn't working yet: its own line says so */}
-        {!m.wait && !(m.send && sending) && (
+        {!m.wait && !(m.send && (sending || needsMacSend)) && (
           // before the first step this line is all there is: the light runs through it
           <p className={cn("w-fit text-xs text-muted-foreground tabular-nums", !steps.length && "ct-shimmer")}>
             Working for <WorkingFor since={m.started ?? m.at} />
           </p>
         )}
-        <Steps steps={steps.map((label) => ({ label }))} working={!m.wait && !(m.send && sending)} />
+        <Steps steps={steps.map((label) => ({ label }))} working={!m.wait && !(m.send && (sending || needsMacSend))} />
         <WorkCards work={m.work} hidden={served} />
         <VideoCards media={m.media} />
         <ApprovalCards approvals={answered(m.approvals)} />
@@ -1846,6 +1921,19 @@ export function Message({
               <X className="size-3" />
             </button>
           </p>
+        ) : m.send && needsMacSend ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span title={m.send.path}>
+              Open Creator Toolset on your Mac to send {m.send.name || "this file"}, or drop it here.
+            </span>
+            <button
+              type="button"
+              onClick={() => void sendAnswer(m.id, { error: "Cancelled by user" }).then((r) => r.ok && onView(r.data))}
+              className="shrink-0 rounded-md border px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-muted"
+            >
+              Cancel
+            </button>
+          </div>
         ) : (
           m.wait && <p className="ct-shimmer w-fit text-xs text-muted-foreground">{m.wait.text}</p>
         )}
