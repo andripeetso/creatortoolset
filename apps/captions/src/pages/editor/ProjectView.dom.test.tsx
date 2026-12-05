@@ -27,7 +27,9 @@ vi.mock("@/lib/editor", async (orig) => ({
   retryJob: async (id: string, jobId: number) => {
     fake.retried.push([id, jobId]);
     const e = fake.edits[id] as Edit;
-    return { ...e, jobs: e.jobs.map((j) => (j.id === jobId ? { ...j, state: "queued" as const, error: null } : j)) };
+    const next = { ...e, jobs: e.jobs.map((j) => (j.id === jobId ? { ...j, state: "queued" as const, error: null } : j)) };
+    fake.edits[id] = next;
+    return next;
   },
 }));
 vi.mock("@/lib/auth", async (orig) => ({ ...(await orig<typeof import("@/lib/auth")>()), useMe: () => ({ username: "tiny" }), canChange: () => fake.editable }));
@@ -35,7 +37,10 @@ vi.mock("@/lib/thisMac", async (orig) => ({ ...(await orig<typeof import("@/lib/
 vi.mock("@/lib/setup", () => ({ confirmHeavy: async () => true, openToolSetup: () => {}, useWorkPrefs: Object.assign(() => null, { getState: () => ({ load: async () => {} }) }) }));
 vi.mock("@/components/AppBar", () => ({ AppBar: ({ trail, children }: { trail: string; children: unknown }) => <header>{trail}{children as never}</header> }));
 vi.mock("../EditorPage", async (orig) => ({ ...(await orig<typeof import("../EditorPage")>()), useProjectEdits: () => fake.project }));
-const { EditProjectPage, ProjectPage, shortEditName } = await import("./ProjectView");
+const { useAuth } = await import("@/lib/auth");
+const { clearLocalCache } = await import("@/lib/local-cache");
+const { EditProjectPage, ProjectPage, editPipeline, shortEditName } = await import("./ProjectView");
+useAuth.setState({ me: { username: "tiny", role: "admin", cloud: false, off: [] } });
 
 const items = (n: number) => Array.from({ length: n }, (_, i) => ({ src: "ver_a", in: 0, len: 75, rec: i * 75 }) as never);
 const tracks = (clips: number, voice = 0): Timeline["tracks"] => ({
@@ -48,14 +53,16 @@ const edit = (more: Partial<Edit>): Edit => ({
 } as unknown as Edit);
 
 let root: Root | undefined;
-afterEach(() => {
+afterEach(async () => {
   act(() => root?.unmount());
   document.body.innerHTML = "";
   fake.editable = true;
   fake.retried = [];
+  await clearLocalCache();
 });
 
 async function mount(node: React.ReactElement, url: string, clips: number, voice = 0) {
+  await clearLocalCache();
   fake.draft = { timeline: { name: "v1", fps: 25, width: 1080, height: 1920, sources: {}, tracks: tracks(clips, voice), markers: [] }, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null } as unknown as Draft;
   vi.stubGlobal("fetch", async (u: string) => (String(u).endsWith("/drafts/v1") ? new Response(JSON.stringify(fake.draft)) : new Response(null, { status: 404 })));
   const host = document.body.appendChild(document.createElement("div"));
@@ -81,13 +88,182 @@ describe("the edit's page", () => {
     expect([...host.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual(["Script", "Media", "Brief", "Activity"]);
   });
 
-  it("while a run works, a panel above the tabs names the step, counts this run's steps and has the one Stop", async () => {
-    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed") => ({ id, kind, variant: "", state, attempts: 1, error: null });
-    const { host, named } = await open(edit({ plans: [{ name: "v1", title: "Short", lines: [] }] as never,
-      jobs: [j(1, "analyze", "failed"), j(2, "analyze", "done"), j(3, "script", "done"), j(4, "cards", "running"), j(5, "sound", "queued")] }), 1);
-    expect(host.textContent).toContain("2 of 4");
-    expect([...host.querySelectorAll("ol li")].map((li) => li.textContent).slice(-4)).toEqual(["Analyze", "Script", "Cards", "Sound"]);
+  it("while a run works, the pipeline card projects real stages, collapses duplicate draft/cards-draw jobs, and keeps one Stop", async () => {
+    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed", variant = "", extra: Partial<Edit["jobs"][number]> = {}) => ({
+      id, kind, variant, state, attempts: 1, error: null, ...extra,
+    });
+    const { host, named } = await open(
+      edit({
+        animation: "vox-paper",
+        plans: [{ name: "v1", title: "Paper explainer", lines: [] }] as never,
+        jobs: [
+          j(1, "analyze", "done"),
+          j(2, "script", "done"),
+          j(3, "draft", "done"),
+          j(4, "draft", "done", "v1"),
+          j(5, "broll", "done", "v1"),
+          j(6, "cards", "queued", "v1"),
+          j(7, "cards-draw", "running", "v1", { progress: { device: "Mac Studio" } }),
+        ],
+      }),
+      1,
+    );
+    expect(host.textContent).toContain("Rendering animations");
+    expect(host.textContent).toContain("Step 5 of 7");
+    expect(host.textContent).toContain("Mac Studio");
+    expect([...host.querySelectorAll('[aria-label="Pipeline stages"] li')].map((li) => li.textContent)).toEqual([
+      "Analyze", "Script", "Cut", "B-roll", "Animate", "Sound", "Preview",
+    ]);
     expect(named("Stop")).toHaveLength(1);
+  });
+
+  it("handles in-place SQLite reruns, post-revision updates, pass-mode projections, and animation: null", async () => {
+    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed", variant = "", extra: Partial<Edit["jobs"][number]> = {}) => ({
+      id, kind, variant, state, attempts: 1, error: null, ...extra,
+    });
+
+    // Full rerun: analyze updates in place to running while downstream rows remain done from run 1 -> downstream stages are upcoming, not done
+    const rerun = edit({
+      jobs: [
+        j(1, "analyze", "running"),
+        j(2, "script", "done"),
+        j(3, "draft", "done", "v1"),
+        j(4, "broll", "done", "v1"),
+        j(5, "post", "done", "v1"),
+        j(6, "preview", "done", "v1"),
+        j(7, "file", "done", "v1"),
+      ],
+    });
+    expect(editPipeline(rerun).map((s) => [s.label, s.state])).toEqual([
+      ["Analyze", "active"],
+      ["Script", "upcoming"],
+      ["Cut", "upcoming"],
+      ["B-roll", "upcoming"],
+      ["Sound", "upcoming"],
+      ["Preview", "upcoming"],
+    ]);
+
+    // Targeted revision: while revise runs, shows Revise -> Sound -> Preview; once revise finishes and post updates in-place BEFORE file:done, panel stays up with Stop
+    const revising = edit({
+      jobs: [j(1, "analyze", "done"), j(2, "script", "done"), j(3, "draft", "done", "v1"), j(4, "post", "done", "v1"), j(5, "file", "done", "v1"), j(6, "revise", "running", "v1")],
+    });
+    expect(editPipeline(revising).map((s) => [s.label, s.state])).toEqual([
+      ["Revise", "active"],
+      ["Sound", "upcoming"],
+      ["Preview", "upcoming"],
+    ]);
+    const postRevise = await open(
+      edit({
+        id: "e-post-revise",
+        jobs: [j(1, "analyze", "done"), j(2, "script", "done"), j(3, "draft", "done", "v1"), j(4, "post", "running", "v1"), j(5, "file", "done", "v1"), j(6, "revise", "done", "v1")],
+      }),
+      1,
+    );
+    expect(postRevise.host.textContent).toContain("Post-processing");
+    expect(postRevise.named("Stop")).toHaveLength(1);
+    expect(editPipeline(fake.edits["e-post-revise"] as Edit).find((s) => s.label === "Preview")?.state).toBe("upcoming");
+
+    // Pass mode: Pass 1 does not project unreached B-roll, animation: null suppresses style animation, and a failed preview beats passes.waiting
+    const pass1 = edit({
+      animation: null,
+      style: { name: "Passy", passes: true, animation: "vox" } as never,
+      passes: { waiting: false, next: "broll" },
+      jobs: [j(1, "analyze", "done"), j(2, "script", "done"), j(3, "draft", "done", "v1"), j(4, "post", "running", "v1")],
+    });
+    expect(editPipeline(pass1).map((s) => s.label)).toEqual(["Analyze", "Script", "Cut", "Sound", "Preview"]);
+
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const passFailed = await open(
+      edit({
+        id: "e-pass-fail",
+        style: { name: "Passy", passes: true } as never,
+        passes: { waiting: true, next: "broll" },
+        jobs: [j(1, "analyze", "done"), j(2, "script", "done"), j(3, "draft", "done", "v1"), j(4, "preview", "failed", "v1", { error: "Render crashed" })],
+      }),
+      1,
+    );
+    expect(passFailed.host.textContent).toContain("Preview failed");
+    expect(passFailed.host.textContent).toContain("Render crashed");
+    expect(passFailed.host.textContent).not.toContain("Next pass");
+    expect(passFailed.named("Retry")).toHaveLength(1);
+  });
+
+  it("handles waiting look sheets, stopped runs with Resume, multi-version runs, and multi-edit de-duplication", async () => {
+    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed", variant = "", extra: Partial<Edit["jobs"][number]> = {}) => ({
+      id, kind, variant, state, attempts: 1, error: null, ...extra,
+    });
+
+    // Look sheet waiting: never pretends to be "queued"
+    const sheet = await open(
+      edit({
+        animation: "vox",
+        jobs: [j(1, "analyze", "done"), j(2, "cards", "queued", "v1", { sheet: { at: 42 } })],
+      }),
+      1,
+    );
+    expect(sheet.host.textContent).toContain("Review look sheet");
+    expect(sheet.host.textContent).not.toContain("Queued");
+
+    // Stopped run: stays visible with Resume, queuing cards-draw BEFORE cards and retrying all stopped versions
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const stopped = await open(
+      edit({
+        id: "e-stop",
+        sources: ["ver_a"],
+        animation: "vox",
+        jobs: [
+          j(1, "analyze", "done"),
+          j(2, "script", "done"),
+          j(3, "cards", "failed", "v1", { error: "Stopped" }),
+          j(4, "cards-draw", "failed", "v1", { error: "Stopped" }),
+          j(5, "broll", "failed", "v2", { error: "Stopped" }),
+        ],
+      }),
+      1,
+    );
+    expect(stopped.host.textContent).toContain("Stopped at");
+    expect(stopped.named("Resume")).toHaveLength(1);
+    await act(async () => stopped.named("Resume")[0]!.click());
+    await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
+    expect(fake.retried).toEqual([["e-stop", 4], ["e-stop", 3], ["e-stop", 5]]);
+
+    // Multi-version concurrent run shows per-version rows instead of duplicate pills
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const multi = await open(
+      edit({
+        id: "e-multi",
+        drafts: ["v1", "v2"],
+        plans: [
+          { name: "v1", title: "Short hook", lines: [] },
+          { name: "v2", title: "Full story", lines: [] },
+        ] as never,
+        jobs: [
+          j(1, "analyze", "done"),
+          j(2, "script", "done"),
+          j(3, "draft", "done"),
+          j(4, "broll", "running", "v1"),
+          j(5, "broll", "queued", "v2"),
+        ],
+      }),
+      1,
+    );
+    expect(multi.host.textContent).toContain("Making 2 versions");
+    expect(multi.host.textContent).toContain("Short hook");
+    expect(multi.host.textContent).toContain("Full story");
+
+    // Multi-edit project: shown edit does not duplicate Stop in ProjectEditBanners
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    fake.edits = {
+      a: edit({ id: "a", name: "Folder – Cut A", drafts: [], jobs: [j(1, "analyze", "running")] }),
+      b: edit({ id: "b", name: "Folder – Cut B", drafts: [], jobs: [j(2, "analyze", "done")] }),
+    };
+    fake.project = { name: "Folder", ids: ["a", "b"] };
+    const proj = await mount(<ProjectPage folder="f1" />, "/editor/p/f1", 1);
+    expect(proj.named("Stop")).toHaveLength(1);
   });
 
   it("a timeline cut by hand with nothing on it: no tabs, nothing to send to Review, and the picture's place opens the timeline", async () => {
