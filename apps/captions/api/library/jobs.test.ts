@@ -73,6 +73,16 @@ describe("job queue", () => {
     enqueueJob(db, "lib_1", "ver_c", "proxy", "u1");
     expect(state("proxy")).toEqual({ state: "queued", attempts: 0, error: null });
   });
+
+  it("a terminal failure marks the job failed immediately on attempt 1 without re-queuing", () => {
+    enqueueJob(db, "lib_1", "ver_term", "describe", "u1");
+    const t = 50_000;
+    const job = claimJob(db, 300, t, "jobs", ["describe"])!;
+    expect(job.attempts).toBe(1);
+    finishJob(db, job.id, false, "Timed out", t, "jobs", job.claim_id, true);
+    expect(state("describe")).toEqual({ state: "failed", attempts: 1, error: "Timed out" });
+    expect(claimJob(db, 300, t + 10 * 60_000, "jobs", ["describe"])).toBeNull();
+  });
 });
 
 describe("long jobs and the editor's table", () => {
@@ -204,6 +214,20 @@ describe("a claim", () => {
     expect((db.prepare("SELECT lease_until FROM jobs WHERE id = ?").get(id) as { lease_until: number }).lease_until).toBe(lease);
     finishJob(db, id, true, undefined, 403_000, "jobs", second.claim_id);
     expect(state("claimtest").state).toBe("done");
+  });
+
+  it("clears stale edit_jobs.device on lease expiry and server re-claim", () => {
+    enqueueJob(db, "ws_dev", "ed_dev:", "cut", "u1", false, "edit_jobs");
+    const row = db.prepare("SELECT id FROM edit_jobs WHERE edit_id = 'ed_dev'").get() as { id: number };
+    db.prepare("UPDATE edit_jobs SET state = 'running', device = 'mac-dead', lease_until = 5000 WHERE id = ?").run(row.id);
+    expect(requeueExpired(db, 6000, "edit_jobs")).toBe(1);
+    const afterExpire = db.prepare("SELECT state, device FROM edit_jobs WHERE id = ?").get(row.id) as { state: string; device: string | null };
+    expect(afterExpire).toEqual({ state: "queued", device: null });
+    db.prepare("UPDATE edit_jobs SET device = 'mac-stale' WHERE id = ?").run(row.id);
+    const claimed = claimJob(db, 300, 7000, "edit_jobs", undefined, row.id);
+    expect(claimed?.id).toBe(row.id);
+    const afterClaim = db.prepare("SELECT state, device FROM edit_jobs WHERE id = ?").get(row.id) as { state: string; device: string | null };
+    expect(afterClaim).toEqual({ state: "running", device: null });
   });
 });
 

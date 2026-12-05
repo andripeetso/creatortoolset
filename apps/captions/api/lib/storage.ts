@@ -181,11 +181,12 @@ const norm = (p: string) => p.replace(/(.)\/+$/, "$1");
 export function inside(p: string, dir: string): string | null {
   const win = isWindowsPath(dir);
   const fold = (x: string) => (win ? x.replace(/\\/g, "/").toLowerCase() : x);
-  const d = fold(win ? dir.replace(/[\\/]+$/, "") : norm(dir));
-  const a = fold(p);
+  const d = fold(win ? path.win32.normalize(dir).replace(/[\\/]+$/, "") : norm(path.posix.normalize(dir)));
+  const rawP = win ? path.win32.normalize(p) : norm(path.posix.normalize(p));
+  const a = fold(rawP);
   if (a === d) return "";
   const pre = d.endsWith("/") ? d : `${d}/`;
-  return a.startsWith(pre) ? (win ? p.replace(/\\/g, "/") : p).slice(pre.length) : null;
+  return a.startsWith(pre) ? (win ? rawP.replace(/\\/g, "/") : rawP).slice(pre.length) : null;
 }
 
 
@@ -330,5 +331,5 @@ export function uploadRelayView(
 export const isInside = (file: string, dirs: string[]) =>
   dirs.some((d) => {
     const r = path.relative(d, file);
-    return r !== "" && !r.startsWith("..") && !path.isAbsolute(r);
+    return r !== "" && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
   });

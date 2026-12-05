@@ -148,7 +148,7 @@ export async function deleteVersions(versions: string[]): Promise<void> {
   if (!versions.length) return;
   const d = libraryDb();
   const keys = collectVersionKeys(d, versions);
-  d.exec("BEGIN");
+  d.exec("BEGIN IMMEDIATE");
   try {
     deleteVersionDependents(d, versions);
     for (let i = 0; i < versions.length; i += BATCH) {
@@ -172,7 +172,7 @@ export async function deleteAssets(assets: string[]): Promise<void> {
     const A = inList(chunk.length);
     const versions = (d.prepare(`SELECT id FROM asset_versions WHERE asset_id IN (${A})`).all(...chunk) as { id: string }[]).map((v) => v.id);
     const keys = versions.length ? collectVersionKeys(d, versions) : [];
-    d.exec("BEGIN");
+    d.exec("BEGIN IMMEDIATE");
     try {
       if (versions.length) deleteVersionDependents(d, versions);
       for (const t of ["collection_items", "asset_tags", "asset_sources", "tag_rejections", "search_assets"]) {
@@ -202,7 +202,7 @@ export async function deleteLibrary(id: string): Promise<void> {
   // Delete remote cover blobs before removing the library row (remote storage backends resolve credentials/config from libraries)
   for (const k of covers) await blobs.delete(k).catch((e) => console.error("[library] library delete:", k, e));
   const folders = "SELECT id FROM collections WHERE library_id = ?";
-  d.exec("BEGIN");
+  d.exec("BEGIN IMMEDIATE");
   try {
     d.prepare("DELETE FROM pieces WHERE library_id = ?").run(id); // their items and postings cascade
     for (const t of ["folder_out", "collection_items", "library_grants"]) d.prepare(`DELETE FROM ${t} WHERE collection_id IN (${folders})`).run(id);

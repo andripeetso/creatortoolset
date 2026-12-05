@@ -9,7 +9,7 @@ import { offOf } from "../lib/balance";
 import { embedPictureQuery, embedPictures, PICTURE_MODEL, PICTURE_PX, pictureText, pictureTextKept, readsAsEnglish } from "../lib/device-picture";
 import { isOnline, listDevices } from "../lib/devices";
 import { mayRunHere } from "../work/may-run";
-import { libraryWorkspace, serverWorks } from "../work/server-work";
+import { libraryWorkspace, serverWeight, serverWorks } from "../work/server-work";
 import { serverKind } from "../lib/env";
 import { wakeEditorPolls } from "../lib/mac-claude";
 import { blobs, libraryDb, librarySetting, SINCE } from "./db";
@@ -43,7 +43,7 @@ export function picturesHere(libraryId: string, account: string | null): boolean
   return (
     mayRunHere({
       reads: true,
-      open: () => serverWorks(libraryWorkspace(libraryId), account),
+      open: () => serverWorks(libraryWorkspace(libraryId), account) && serverWeight(account) > 0,
       computer: () => !!account && listDevices((d) => d.owner === account && isOnline(d.id) && !!d.work?.pictures && d.work.v >= WORK_MIN && !offOf(account).has(d.id)).length > 0,
     }) === "server"
   );
@@ -107,7 +107,7 @@ export function picturesOf(jpeg: Buffer, crops: string[]): Promise<Uint8Array[]>
 
 /** Replaces `versionId`'s vectors of these segs; null: no picture could be read (an empty row, so it is not tried again). */
 export function storePictures(db: DatabaseSync, versionId: string, rows: { seg: number; start: number; vec: Float32Array | null }[], dropShots: boolean): void {
-  db.exec("BEGIN");
+  db.exec("BEGIN IMMEDIATE");
   try {
     if (dropShots) db.prepare("DELETE FROM pictures WHERE version_id = ? AND seg >= 0").run(versionId);
     const put = db.prepare("INSERT OR REPLACE INTO pictures (version_id, seg, start_s, model, vec) VALUES (?, ?, ?, ?, ?)");
@@ -299,7 +299,7 @@ const RETRY_MS = 10 * 60_000;
 
 /** The person's own AI, asked for typed `q` in English: the words to match pictures with. Null when it has no answer. */
 async function toEnglish(q: string, username: string): Promise<string | null> {
-  const route = aiFor(whoFor(username), "analyzer", ENGLISH_LABEL);
+  const route = aiFor(whoFor(username), "analyzer", ENGLISH_LABEL, undefined, { maxEffort: "low" });
   if (route.off) return null;
   const parse = (t: string) => {
     const line = (t.trim().split("\n")[0] ?? "").replace(/^["'“]+|["'”.]+$/g, "").trim().slice(0, 200);

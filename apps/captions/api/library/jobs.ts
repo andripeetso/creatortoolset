@@ -117,7 +117,7 @@ export function claimJob(db: DatabaseSync, leaseSeconds = 300, now = Date.now(),
   return (
     (db
       .prepare(
-        `UPDATE ${table} SET state = 'running', lease_until = ?, attempts = attempts + 1, started_at = ?${jobs ? ", held_by = NULL, claim_id = ?" : ""}
+        `UPDATE ${table} SET state = 'running', lease_until = ?, attempts = attempts + 1, started_at = ?${jobs ? ", held_by = NULL, claim_id = ?" : ", device = NULL"}
          WHERE id = ${pick}
          RETURNING *`,
       )
@@ -168,11 +168,12 @@ export function prepareFirst(versionId: string, now = Date.now()): void {
 export const firstClips = (now = Date.now()): string[] => [...waitedOn].filter(([, at]) => now - at <= WAITED_MS).map(([v]) => v);
 
 /**
- * Records the outcome of a claimed job: done, back in the queue after a backoff, or failed after MAX_ATTEMPTS.
+ * Records the outcome of a claimed job: done, back in the queue after a backoff, or failed after MAX_ATTEMPTS (or at
+ * once when `terminal` is true, e.g. an AI timeout that already exhausted inner step-down and fallback).
  * A try that did not work, a park and a defer change only a job that is still running: one stopped, removed or taken
  * back while its step was out stays as it is (a late answer never puts a stopped job back in the queue).
  */
-export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: string, now = Date.now(), table: JobTable = "jobs", claim?: string | null): void {
+export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: string, now = Date.now(), table: JobTable = "jobs", claim?: string | null, terminal = false): void {
   const own = ownClaim(table, claim);
   if (ok) {
     const done = db.prepare(`UPDATE ${table} SET state = 'done', lease_until = NULL, error = NULL, done_at = ? WHERE id = ? AND state = 'running'${own.sql}`).run(now, id, ...own.args).changes;
@@ -186,7 +187,7 @@ export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: str
     | Pick<JobRow, "attempts" | "run_after">
     | undefined;
   if (!row) return;
-  const to = move(JOB_MOVES, "running", row.attempts >= MAX_ATTEMPTS ? "failed" : "queued", `${table} job ${id}`);
+  const to = move(JOB_MOVES, "running", terminal || row.attempts >= MAX_ATTEMPTS ? "failed" : "queued", `${table} job ${id}`);
   db.prepare(`UPDATE ${table} SET state = ?, lease_until = NULL, error = ?, run_after = ? WHERE id = ? AND state = 'running'${own.sql}`).run(
     to,
     error ?? "failed",
@@ -198,10 +199,11 @@ export function finishJob(db: DatabaseSync, id: number, ok: boolean, error?: str
 
 /** Puts running jobs whose lease ran out back in the queue (or fails them after MAX_ATTEMPTS). Returns how many. */
 export function requeueExpired(db: DatabaseSync, now = Date.now(), table: JobTable = "jobs", onFailed?: (row: JobRow) => void): number {
+  const extra = table === "edit_jobs" ? ", device = NULL" : "";
   const rows = db
     .prepare(
       `UPDATE ${table} SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'queued' END,
-         error = CASE WHEN attempts >= ? THEN 'lease expired' ELSE error END, lease_until = NULL
+         error = CASE WHEN attempts >= ? THEN 'lease expired' ELSE error END, lease_until = NULL${extra}
        WHERE state = 'running' AND lease_until < ?
        RETURNING *`,
     )

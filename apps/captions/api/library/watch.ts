@@ -125,8 +125,20 @@ export async function footageIn(libraryId: string): Promise<WatchFolder[]> {
 
 const inside = (child: string, parent: string) => {
   const r = path.relative(parent, child);
-  return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+  return r === "" || (r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r));
 };
+
+async function resolvedCandidate(target: string): Promise<string> {
+  const abs = path.resolve(target);
+  let probe = abs;
+  while (!(await stat(probe).catch(() => null))) {
+    const up = path.dirname(probe);
+    if (up === probe) break;
+    probe = up;
+  }
+  const probeReal = await realpath(probe).catch(() => probe);
+  return path.join(probeReal, path.relative(probe, abs));
+}
 
 /** A folder as stored, or the reason it is refused: an existing directory on this disk, outside the app's own data. */
 async function checkFolder(libraryId: string, raw: unknown, by: string): Promise<WatchFolder | string> {
@@ -164,6 +176,10 @@ async function checkFolder(libraryId: string, raw: unknown, by: string): Promise
 export async function copyTarget(source: string, to: string, data: string): Promise<string | { error: string }> {
   const given = expandHome(to.trim());
   if (!path.isAbsolute(given)) return { error: `Not a full path: ${to}` };
+  const pre = await resolvedCandidate(given);
+  if (inside(pre, source)) return { error: "The copy can't go inside the folder it copies" };
+  if (inside(source, pre)) return { error: "Those files are in that folder already: keep them where they are" };
+  if (inside(pre, data) || inside(data, pre)) return { error: `That folder holds the app's own data: ${to}` };
   const made = await mkdir(given, { recursive: true }).then(
     () => null,
     (e: unknown) => ({ error: `Could not create the folder ${to}: ${e instanceof Error ? e.message : String(e)}` }),
@@ -690,15 +706,21 @@ export function finalsProjectOf(libraryId: string, file: string): string | null 
 export async function watchFinals(username: string, libraryId: string, root: string, dir: string, session: string, collectionId: string): Promise<string | null> {
   const refused = (why: string) => (console.warn(`[library] finals folder ${root}: ${why}`), null);
   if (!watchAllowed(username)) return null;
+  if (!dir || dir === "." || dir === ".." || dir.includes("/") || dir.includes("\\") || dir.includes("\0")) return refused("invalid subfolder name");
+  const expanded = expandHome(root);
+  if (!path.isAbsolute(expanded)) return refused(`Not a full path: ${root || "(empty)"}`);
   // the account's own library, or its team owner's on Read & write: a Finals folder adds to it
   const as = await addRole(username, libraryId);
   if (as !== "owner" && as !== "member") return refused("this account may not add to that library");
+  const data = await realpath(env.dataDir).catch(() => path.resolve(env.dataDir));
+  const pre = await resolvedCandidate(expanded);
+  if (inside(pre, data) || inside(data, pre)) return refused(`That folder holds the app's own data: ${root}`);
   try {
-    await mkdir(path.join(expandHome(root), dir), { recursive: true });
+    await mkdir(path.join(expanded, dir), { recursive: true });
   } catch (e) {
     return refused(e instanceof Error ? e.message : String(e));
   }
-  const real = await realpath(expandHome(root));
+  const real = await realpath(expanded);
   const current = foldersOf(libraryId);
   const had = current.find((g) => g.path === real);
   if (had && !had.projects) return refused("it is a footage folder of this library");
@@ -832,7 +854,7 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
     if (f.mode === "reference") await symlink(file, staged);
     await blobs.put(sourceKey, staged); // a rename: same disk as the blobs
     const d = db();
-    d.exec("BEGIN");
+    d.exec("BEGIN IMMEDIATE");
     try {
       recordVersion(d, {
         libraryId,

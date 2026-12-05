@@ -146,6 +146,7 @@ export function mayReceive(
     return refuse(off ? (origin === "computer" ? REFUSED_COMPUTER_OFF : REFUSED_NONE) : REFUSED_NO_PROXY);
   }
   const p = opts.proof ?? {};
+  if (origin === "computer" && provesProxies(opts.sender) && (!p.sha256 || !HEX.test(p.sha256))) return refuse(REFUSED_PROOF);
   if (p.sha256 !== undefined && !HEX.test(p.sha256)) return refuse(REFUSED_PROOF);
   if (p.got !== undefined && p.sha256 !== undefined && p.got !== p.sha256) return refuse(REFUSED_PROOF);
   if (p.bytes !== undefined && !p.allowLarger && proxyTooBig(p.bytes, p.original)) return refuse(REFUSED_PROOF);

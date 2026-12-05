@@ -18,7 +18,7 @@ import { accountOf } from "./access";
 import { libraryDb } from "./db";
 import { indexAsset } from "./query";
 import { ffmpegTo, NO_DECODER } from "./media/run";
-import { libraryWorkspace, serverWorks } from "../work/server-work";
+import { libraryWorkspace, serverWeight, serverWorks } from "../work/server-work";
 
 /**
  * The library's `transcribe` job (tasks/media-library-plan.md, sections 5, 6 and 11). It runs as the job's actor, on the
@@ -84,7 +84,7 @@ export function wordsToSegments(words: { text: string; start: number; end: numbe
  * search rows (FTS5 has no upsert), in one transaction.
  */
 export function saveTranscript(db: DatabaseSync, versionId: string, provider: string, language: string | null, segments: Segment[], words?: TimedWord[], model?: string): void {
-  db.exec("BEGIN");
+  db.exec("BEGIN IMMEDIATE");
   try {
     const text = segments.map((s) => s.text).join(" ");
     db.prepare("INSERT OR REPLACE INTO transcripts (version_id, provider, language, text, segments, created_at, words, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
@@ -282,7 +282,7 @@ export function ownSound(versionId: string, actor: string | null): Own | undefin
   return {
     seconds,
     proxy: r.proxy,
-    ...(serverWorks(libraryWorkspace(r.library_id), actor) ? {} : { cut: () => Promise.reject(new Error(NO_CUT)) }),
+    ...(serverWorks(libraryWorkspace(r.library_id), actor) && serverWeight(actor) > 0 ? {} : { cut: () => Promise.reject(new Error(NO_CUT)) }),
     options: (device) => {
       const at = reach?.fileFor(row, device, reach.foldersOf(actor), isThisMachine);
       return {

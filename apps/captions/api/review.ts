@@ -807,7 +807,7 @@ async function mirror(id: string): Promise<void> {
   // under Blur faces Review only takes cuts already blurred or kept as filmed (takesCut); leaving blur NULL makes BLUR_SQL
   // treat them as unblurred raw footage, blocking /light and /original with 404. Pre-blur cuts with neither mark stay NULL
   const blur = liveShown.length > 0 && liveShown.every((x) => x.blurred || x.asFilmed) ? "no" : null;
-  d.exec("BEGIN");
+  d.exec("BEGIN IMMEDIATE");
   try {
     d.prepare(
       // a Review video is finished work (query.ts FINISHED): not footage, so the library's own pages leave it out

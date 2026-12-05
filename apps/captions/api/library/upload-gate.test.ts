@@ -468,6 +468,9 @@ describe("P2: proxies and the proxy proof", () => {
       probe: { duration: 5, width: 1280, height: 720, fps: 30, rotation: 0, format: "mov,mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac", keyGap: 1 },
     });
     expect(await run("v_mp4", "proxy")).toMatchObject({ ok: false, status: 409, body: { message: REFUSED_PROOF } });
+    // proving computer calling mayReceive directly without sha256 must also be refused
+    expect(mayReceive("proxy", { id: "lib_p" }, "computer", { sender: proving })).toMatchObject({ ok: false, status: 409, body: { message: REFUSED_PROOF } });
+    expect(mayReceive("proxy", { id: "lib_p" }, "computer", { sender: proving, proof: { sha256: bigHash } })).toEqual({ ok: true });
   });
 
   it("R-A2 replaced: the team-proxy queue is gone, so a library under none never gets a proxy job from a computer's report", async () => {

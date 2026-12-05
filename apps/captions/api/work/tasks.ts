@@ -715,16 +715,17 @@ export function localInput(
   if (typeof size === "number" && st.size !== size) return undefined;
   const dataMediaRoots = DATA_MEDIA_DIRS.map((sub) => path.join(env.dataDir, sub));
   const diskRoots = machineDisks().map((d) => d.path);
+  const safeOut = noSymlinkEscape(resolved, real) ? here : real;
   if (localRoots !== undefined || localAllowed !== undefined) {
     const exact = localAllowed?.[name];
     const exactOk = typeof exact === "string" && path.isAbsolute(exact) && resolved === path.resolve(exact) && noSymlinkEscape(resolved, real);
     const rootOk = insideAnyRoot(resolved, real, [...(localRoots ?? []), ...dataMediaRoots, ...diskRoots]);
-    return exactOk || rootOk ? here : undefined;
+    return exactOk || rootOk ? safeOut : undefined;
   }
   const allowed = actor
     ? authorizedLocalPath(here, actor, { requireExists: true }) !== undefined || insideAnyRoot(resolved, real, [...dataMediaRoots, ...diskRoots])
     : insideAnyRoot(resolved, real, [tmpdir(), ...dataMediaRoots, ...diskRoots]);
-  return allowed ? here : undefined;
+  return allowed ? safeOut : undefined;
 }
 
 /** Runs a claimed task on this computer: inputs read where they are or downloaded, made files sent, then done. */
@@ -808,7 +809,8 @@ export async function runTaskJob(p: TaskPackage, c: Client, o: Pick<WorkerOption
 export async function sweepTasks(): Promise<void> {
   const root = path.join(env.dataDir, "tasks");
   for (const n of await readdir(root).catch(() => [] as string[])) {
-    const id = Number(n);
+    const m = /^c?(\d+)(?:-.*)?$/.exec(n);
+    const id = m ? Number(m[1]) : NaN;
     if (!Number.isSafeInteger(id) || taskOf(id)?.state !== "running") await rm(path.join(root, n), { recursive: true, force: true });
   }
 }

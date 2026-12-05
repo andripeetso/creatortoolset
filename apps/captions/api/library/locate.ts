@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, stat, symlink } from "node:fs/promises";
+import { mkdir, realpath, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
+import { isInside } from "../lib/storage";
 import { Hono } from "hono";
 import type { AuthVars } from "../auth";
 import { quickPrint } from "../work/files";
@@ -12,6 +13,7 @@ import { confirmPlaces } from "./places";
 import { readerOf } from "./reader";
 import { assetRef, canSee } from "./sources";
 import { isId } from "../lib/ids";
+import { watchAllowed } from "./watch";
 
 /**
  * Each version's quick fingerprint (asset_versions.quick: size + first and last MiB, work/files.ts quickPrint), and
@@ -121,16 +123,22 @@ export async function reconnect(libraryId: string, by: string, o: { asked: strin
   for (const f of o.files) byPrint.set(`${f.size}:${f.quick}`, [...(byPrint.get(`${f.size}:${f.quick}`) ?? []), f.path]);
   const took = new Set<string>();
   const onComputer: { versionId: string; path: string; quick: string }[] = [];
+  const canReadDisk = watchAllowed(by);
+  const internalLibDir = await realpath(path.join(env.dataDir, "library")).catch(() => path.resolve(env.dataDir, "library"));
   for (const r of rows) {
     const all = byPrint.get(`${r.bytes}:${r.quick}`);
     if (!all) continue;
     if (!r.mac_path && r.source_path) {
-      if (r.created_by !== by) continue;
+      if (r.created_by !== by || !canReadDisk) continue;
       // the first candidate this server reads with the same size and fingerprint
       for (const at of pickOf(all, r.source_path)) {
-        if ((await stat(at).catch(() => null))?.size !== r.bytes || (await quickPrint(at)) !== r.quick) continue;
+        const real = await realpath(at).catch(() => null);
+        if (!real || real === internalLibDir || isInside(real, [internalLibDir])) continue;
+        const st = await stat(real).catch(() => null);
+        if (!st?.isFile() || st.size !== r.bytes || (await quickPrint(real)) !== r.quick) continue;
         // back in place: watch.ts refreshMissing finds it there on its next scan and brings the clip back
-        await pointSource(r.id, r.source_key, at);
+        const target = real === at || (process.platform === "darwin" && real === `/private${at}`) ? at : real;
+        await pointSource(r.id, r.source_key, target);
         took.add(r.id);
         break;
       }

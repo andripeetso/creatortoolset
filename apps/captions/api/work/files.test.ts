@@ -101,4 +101,15 @@ describe("resolveFiles", () => {
     await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.toThrow("DJI_0236 is not on this computer");
     await expect(resolveFiles({ files: [missing] }, { folders: [], get, signal: new AbortController().signal })).rejects.not.toThrow(/server.*proxy/i);
   });
+
+  it("keepIn strips path traversal segments and rejects dot names", async () => {
+    const { keepIn } = await import("./files");
+    const src = put(path.join(dir, "keep-src", "clip.mp4"), payload(8));
+    const dest = path.join(dir, "keep-dest");
+    const kept = await keepIn(dest, "../../escape.mp4", src);
+    expect(path.dirname(kept)).toBe(path.resolve(dest));
+    expect(path.basename(kept)).toBe("escape.mp4");
+    await expect(keepIn(dest, "..", src)).rejects.toThrow("Invalid filename");
+    await expect(keepIn(dest, ".", src)).rejects.toThrow("Invalid filename");
+  });
 });

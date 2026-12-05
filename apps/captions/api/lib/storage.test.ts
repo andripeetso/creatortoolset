@@ -136,8 +136,11 @@ describe("where the files are: the library and its files", () => {
   it("a file is inside a music folder only below it, never beside or at it", () => {
     expect(isInside("/m/Music/a.mp3", ["/m/Music"])).toBe(true);
     expect(isInside("/m/Music/album/a.mp3", ["/x", "/m/Music"])).toBe(true);
+    expect(isInside("/m/Music/..track.mp3", ["/m/Music"])).toBe(true);
+    expect(isInside("/m/Music/../Music2/a.mp3", ["/m/Music"])).toBe(false);
     expect(isInside("/m/Music2/a.mp3", ["/m/Music"])).toBe(false);
     expect(isInside("/m/Music", ["/m/Music"])).toBe(false);
+    expect(folderFor("/Volumes/TEAM/../Other/x.mp4", [team()])).toBeNull();
   });
 
   it("each account's list is its own file under storage/", () => {

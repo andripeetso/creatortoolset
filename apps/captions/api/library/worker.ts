@@ -36,7 +36,7 @@ import { draining } from "../server-update";
 import { backfillRoots } from "./places";
 import { backfillSoundKinds, listen, settleSoundKind } from "./sound-kind";
 import { copiesWake } from "./copies";
-import { libraryWorkspace, readServerWork, serverWorks } from "../work/server-work";
+import { libraryWorkspace, readServerWork, serverWeight, serverWorks } from "../work/server-work";
 import { isOnline, listDevices } from "../lib/devices";
 
 /**
@@ -124,6 +124,13 @@ export const LIMIT_LIKE = "%limit is reached%";
 const isLimit = (e: unknown) => {
   const under = e instanceof AiProviderError && e.cause ? e.cause : e;
   return under instanceof MacClaudeError && under.kind === "limit";
+};
+
+const isTimeout = (e: unknown): boolean => {
+  for (let x: unknown = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
+    if (x instanceof MacClaudeError && x.kind === "timeout") return true;
+  }
+  return false;
 };
 
 /**
@@ -259,7 +266,7 @@ export function leftHere(j: JobRow & { source_key?: string | null }): "computer"
     j.source_key !== undefined
       ? j.source_key
       : ((libraryDb().prepare("SELECT source_key FROM asset_versions WHERE id = ?").get(j.version_id ?? "") as { source_key: string | null } | undefined)?.source_key ?? null);
-  if (DECODES.includes(j.kind) && (sourceKey?.startsWith("mac:") ? j.kind === "proxy" : !serverWorks(libraryWorkspace(j.library_id), j.actor)) && !readsNoPicture(j)) {
+  if (DECODES.includes(j.kind) && (sourceKey?.startsWith("mac:") ? j.kind === "proxy" : !(serverWorks(libraryWorkspace(j.library_id), j.actor) && serverWeight(j.actor) > 0)) && !readsNoPicture(j)) {
     return "wait";
   }
   return false;
@@ -393,7 +400,7 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
       if (e instanceof ModelNotReady || e instanceof ComputerOff) db.prepare("UPDATE jobs SET error = ? WHERE id = ?").run(e instanceof ComputerOff ? e.message : MODEL_WAITS, job.id);
       return true;
     }
-    finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Math.max(now, Date.now()), "jobs", job.claim_id);
+    finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Math.max(now, Date.now()), "jobs", job.claim_id, isTimeout(e));
     const after = db.prepare("SELECT state FROM jobs WHERE id = ?").get(job.id) as { state: string } | undefined; // gone when the clip was removed meanwhile
     if (after?.state === "failed" && !EXTRA.has(job.kind)) db.prepare("UPDATE asset_versions SET state = 'failed' WHERE id = ?").run(job.version_id);
     if (job.kind === "look" && after?.state !== "queued") askedWatch.delete(job.version_id ?? ""); // tried again: the ask waits for that try
@@ -463,7 +470,7 @@ function firstForServer<T extends { library_id: string; created_by: string | nul
   return rows.find((r) => {
     const key = `${r.library_id}\0${r.created_by ?? ""}`;
     let ok = seen.get(key);
-    if (ok === undefined) seen.set(key, (ok = serverWorks(libraryWorkspace(r.library_id), r.created_by)));
+    if (ok === undefined) seen.set(key, (ok = serverWorks(libraryWorkspace(r.library_id), r.created_by) && serverWeight(r.created_by) > 0));
     return ok;
   });
 }
@@ -626,7 +633,7 @@ export async function afterProbe(
   // one added as a song or a sound effect (its tag, routes.ts SOUNDS) is music: a thumbnail and a waveform, no
   // transcript, no description, no search by meaning (each would spend their AI or keys on a song nobody asked about)
   let music =
-    !!db.prepare(`SELECT 1 FROM asset_tags t JOIN asset_versions av ON av.asset_id = t.asset_id WHERE av.id = ? AND t.source = 'user' AND t.tag IN (${Object.values(SOUNDS).map((s) => `'${s.tag}'`).join(", ")})`).get(v.id);
+    !!db.prepare(`SELECT 1 FROM asset_tags t JOIN asset_versions av ON av.asset_id = t.asset_id WHERE av.id = ? AND t.tag IN (${Object.values(SOUNDS).map((s) => `'${s.tag}'`).join(", ")})`).get(v.id);
   // a song nobody said was one (dropped, downloaded): known by its tags or its name, tagged music by the app
   const song = !music && v.kind !== "image" && looksLikeSong(v.title, p);
   if (song) db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) SELECT asset_id, ?, 'ai' FROM asset_versions WHERE id = ?").run(SOUNDS.music.tag, v.id);
@@ -713,7 +720,7 @@ async function run(job: JobRow): Promise<void> {
   // a server that does no video work (hosted, or its owner's choice: work/server-work.ts) decodes nothing for a file it
   // holds either: its look is read on a Mac of theirs that has the file, as for one kept there (leftToComputers lets only
   // those through), and a description written before is written again from its words, which reads no picture
-  if (!serverWorks(libraryWorkspace(v.library_id), job.actor)) {
+  if (!(serverWorks(libraryWorkspace(v.library_id), job.actor) && serverWeight(job.actor) > 0)) {
     if (job.kind === "look") return lookOnMac(db, v, job);
     if (job.kind === "describe" && described(v.id)) {
       if (!(await describeFromLines(db, v.id, job.actor))) throw new Error("This clip has no words to describe it from: turn on video work on this server or one of your computers");

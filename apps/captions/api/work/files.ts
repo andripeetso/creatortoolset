@@ -37,11 +37,15 @@ export async function quickPrint(file: string): Promise<string | null> {
 /** Copies `file` into `folder` as `filename` (a computer's Exports or Source media folder), never over a file: "name-2.ext"
  *  and on when the name is taken. Answers where it went. */
 export async function keepIn(folder: string, filename: string, file: string): Promise<string> {
-  const ext = path.extname(filename);
-  const stem = filename.slice(0, filename.length - ext.length);
-  await mkdir(folder, { recursive: true });
+  const safe = path.basename(filename).replace(/[\0/\\]/g, "");
+  if (!safe || safe === "." || safe === "..") throw new Error(`Invalid filename: ${filename}`);
+  const ext = path.extname(safe);
+  const stem = safe.slice(0, safe.length - ext.length);
+  const root = path.resolve(folder);
+  await mkdir(root, { recursive: true });
   for (let k = 1; k < 100; k++) {
-    const to = path.join(folder, k === 1 ? filename : `${stem}-${k}${ext}`);
+    const to = path.resolve(root, k === 1 ? safe : `${stem}-${k}${ext}`);
+    if (path.dirname(to) !== root) throw new Error(`Invalid filename: ${filename}`);
     try {
       await copyFile(file, to, constants.COPYFILE_EXCL);
       return to;
@@ -49,7 +53,7 @@ export async function keepIn(folder: string, filename: string, file: string): Pr
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
   }
-  throw new Error(`No free name for ${filename} in ${folder}`);
+  throw new Error(`No free name for ${safe} in ${folder}`);
 }
 
 /** Where each file was last found by fingerprint: version id → path. */
