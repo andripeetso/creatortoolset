@@ -4,7 +4,7 @@ import type { AnimationStyle, AnimationStylesView, EditingStyle, EditingStyleInp
 import type { ItemEdit } from "@contracts/edit-timeline";
 import type { NleRun } from "./nle/commands";
 import type { NleTimeline } from "./nle/model";
-import type { CleanupReason, CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Sentence, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
+import type { CleanupReason, CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
 import { bodyOf } from "@/lib/body";
 
 /** The Editor's calls to api/editor/routes.ts. */
@@ -138,7 +138,6 @@ export const listFinished = (styleId: string) => send<FinishedEdit[]>(`/api/edit
 export const removeFinished = (styleId: string, editId: string) => send<{ ok: true }>(`/api/editor/styles/${styleId}/finished/${editId}`, "DELETE");
 export const removeLearned = (styleId: string, editId: string) => send<{ ok: true }>(`/api/editor/styles/${styleId}/learned/${editId}`, "DELETE");
 export const setEyeline = (id: string, versionId: string, y: number) => send<Edit>(`${base(id)}/eyeline/${versionId}`, "PUT", { y });
-export const getSentences = (id: string) => send<Sentence[]>(`${base(id)}/sentences`);
 export const putLines = (id: string, body: PlansPatch) => send<Edit>(`${base(id)}/lines`, "PUT", body);
 export const reviewDraft = (id: string, name: string) => send<Edit>(`${base(id)}/drafts/${name}/review`, "POST");
 /** Review's timeline edits on version `n` of the draft's Review video, cut into the draft: its next version is made from them. */
@@ -186,13 +185,6 @@ export function swapTake(plan: VersionPlan, index: number, take: Pick<Take, "fir
       },
     ],
   };
-}
-
-/** Where a take plays: its source and the seconds from its first sentence's start to its last one's end. */
-export function takeSpan(take: Pick<Take, "first" | "last">, sentences: Sentence[]): { src: string; s: number; e: number } | null {
-  const a = sentences.find((x) => x.n === take.first);
-  const b = sentences.find((x) => x.n === take.last);
-  return a && b ? { src: a.src, s: a.s, e: b.e } : null;
 }
 
 /** Keeps a preview's voice mix for its edit: the next draft is cut again with it (a voice job). */

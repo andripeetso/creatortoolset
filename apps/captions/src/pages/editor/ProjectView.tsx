@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, Play, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
-import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice, type Sentence } from "@contracts/editor";
+import { CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, RotateCcw, Rows3, Send, Square, ThumbsUp, Trash2, Upload } from "lucide-react";
+import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
 import { AppBar } from "@/components/AppBar";
@@ -19,8 +19,8 @@ import { openAssistant } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
 import {
-  cardStillUrl, carryOn, createStyle, deleteEdit, duplicateVersion, exportUrl, getEdit, getSentences, goJob, likeCard, sheetUrl, makeCardsAgain, markVersion, reviseDraft, sendBack,
-  listStyles, patchEdit, putLines, restoreCut, restoreEdit, retryJob, reviewDraft, runEdit, setEyeline, stopEdit, swapTake, takeSpan,
+  cardStillUrl, carryOn, createStyle, deleteEdit, duplicateVersion, exportUrl, getEdit, goJob, likeCard, sheetUrl, makeCardsAgain, markVersion, reviseDraft, sendBack,
+  listStyles, patchEdit, putLines, restoreCut, restoreEdit, retryJob, reviewDraft, runEdit, setEyeline, stopEdit, swapTake,
 } from "@/lib/editor";
 import { useCachedLoad } from "@/lib/local-cache";
 import { confirmHeavy } from "@/lib/setup";
@@ -704,16 +704,11 @@ function EditChip({ id, projectName, on, onPick }: { id: string; projectName?: s
   );
 }
 
-/** Each version's script: the versions to click through, the picked one's lines and the take each uses (play it, swap it). */
+/** Each version's script: the versions to click through, the picked one's lines and the take each uses (swap it). */
 function ScriptTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   const editable = canChange(useMe(), "editor");
-  const [sentences, setSentences] = useState<Sentence[]>([]);
   const [picked, setPicked] = useState<string | null>(null);
-  const [playing, setPlaying] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (e.sentences) getSentences(e.id).then(setSentences, () => {});
-  }, [e.id, e.sentences]);
   const plans = e.plans.filter((p) => !e.marks?.[p.name]?.trashedAt);
   const plan = plans.find((p) => p.name === picked) ?? plans[0];
   const busy = e.jobs.some(busyJob);
@@ -729,21 +724,13 @@ function ScriptTab({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
         ))}
       </div>
       {error && <p className="text-sm text-red-400">{error}</p>}
-      {playing && <video key={playing} src={playing} controls autoPlay className="max-h-64 w-fit rounded-lg bg-black" onEnded={() => setPlaying(null)} />}
       <ol className="grid gap-0">
         {plan.lines.map((l, at) => {
           const line = e.lines.find((x) => x.id === l.line);
-          const span = takeSpan(l.take, sentences);
           return (
             <li key={`${l.line}-${at}`} className="flex items-start gap-3 border-t border-zinc-500/15 py-2 text-sm first:border-t-0">
               <span className="w-6 shrink-0 pt-0.5 text-xs text-zinc-500">{at + 1}</span>
               <span className="min-w-0 flex-1">{line?.text ?? l.line}</span>
-              {span && (
-                <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" aria-label={`Play take ${l.take.first}-${l.take.last}`}
-                  onClick={() => setPlaying(`/api/library/media/${span.src}/play#t=${span.s.toFixed(2)},${span.e.toFixed(2)}`)}>
-                  <Play className="h-3.5 w-3.5" />
-                </Button>
-              )}
               {editable && line && (
                 <select aria-label={`Take for ${l.line} in ${versionTitle(e, plan.name)}`} disabled={busy || line.takes.length < 2}
                   value={`${l.take.first}-${l.take.last}`}

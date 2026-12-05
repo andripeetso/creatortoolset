@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { VersionPlan } from "@contracts/editor";
-import { swapTake, takeSpan } from "./editor";
+import { swapTake } from "./editor";
 
 const plan: VersionPlan = {
   name: "v2",
@@ -26,9 +26,4 @@ describe("AI Editor script table", () => {
     });
   });
 
-  it("a take plays from its first sentence's start to its last one's end", () => {
-    const s = (n: number, at: number) => ({ n, src: "ver_a", text: "x", s: at, e: at + 1, w0: 0, w1: 0 });
-    expect(takeSpan({ first: 1, last: 2 }, [s(1, 3), s(2, 5)])).toEqual({ src: "ver_a", s: 3, e: 6 });
-    expect(takeSpan({ first: 1, last: 9 }, [s(1, 3)])).toBeNull();
-  });
 });
