@@ -282,10 +282,10 @@ export const editorTools: ToolModule = {
       if (a.steps != null) {
         body.steps = parseStepList(a.steps, "steps").map(({ id, values }) => ({ id, values }));
       } else if (hasStepDelta) {
-        let next = currentSteps.map((s) => ({ id: s.id, values: { ...s.values } }));
         if (a.remove_steps != null) {
           if (!Array.isArray(a.remove_steps)) throw new ToolError("remove_steps is a list of step ids.");
-          const removeIds = new Set<string>();
+          const removeIds: string[] = [];
+          const seen = new Set<string>();
           const unknown: string[] = [];
           for (const raw of a.remove_steps as unknown[]) {
             if (typeof raw !== "string" || !raw.trim()) throw new ToolError("Each entry in remove_steps must be a step id string.");
@@ -297,23 +297,18 @@ export const editorTools: ToolModule = {
               unknown.push(trimmed);
               continue;
             }
-            removeIds.add(id);
+            if (!seen.has(id)) {
+              seen.add(id);
+              removeIds.push(id);
+            }
           }
           if (unknown.length) throw unknownStepError(unknown);
-          next = next.filter((s) => !removeIds.has(s.id));
+          body.removeSteps = removeIds;
         }
         if (a.add_steps != null) {
           const additions = parseStepList(a.add_steps, "add_steps");
-          for (const add of additions) {
-            const idx = next.findIndex((s) => s.id === add.id);
-            if (idx >= 0) {
-              if (add.hasValues) next[idx] = { id: add.id, values: { ...next[idx]!.values, ...add.values } };
-            } else {
-              next.push({ id: add.id, values: add.values });
-            }
-          }
+          body.addSteps = additions.map(({ id, values, hasValues }) => (hasValues ? { id, values } : { id }));
         }
-        body.steps = next;
         if (!sent.includes("steps")) sent.push("steps");
       }
       const staged = a.render === false;

@@ -796,23 +796,21 @@ export const editorAgentTools: ToolModule = {
       const matchedSetting = (settingsView.steps ?? []).find((s) => s.id.toLowerCase() === q || (s.title ?? "").toLowerCase() === q);
       const matchedDef = (before?.stepDefs ?? []).find((s) => s.id.toLowerCase() === q || s.title.toLowerCase() === q);
       const stepId = matchedSetting?.id ?? matchedDef?.id ?? rawStep;
-      const updatedSettings = await ctx.json<{ steps?: Array<{ id: string; values?: Record<string, string> }> }>(`/api/edit-steps/${encodeURIComponent(stepId)}`, "PUT", { use: a.use });
-      const savedValues = { ...(updatedSettings.steps?.find((s) => s.id === stepId)?.values ?? matchedSetting?.values ?? {}) };
       if (editPath && before) {
-        const current = (before.steps ?? []).map((s) => ({ id: s.id, values: { ...(s.values ?? {}) } }));
-        const existingId = current.find((s) => s.id.toLowerCase() === stepId.toLowerCase())?.id ?? stepId;
-        const next = a.use
-          ? current.some((s) => s.id === existingId)
-            ? current
-            : [...current, { id: stepId, values: savedValues }]
-          : current.filter((s) => s.id !== existingId);
+        if (!matchedSetting) {
+          const avail = (settingsView.steps ?? []).map((s) => `${s.id}${s.title && s.title !== s.id ? ` (${s.title})` : ""}`).join(", ");
+          throw new ToolError(avail ? `Unknown step: ${rawStep}. Available steps: ${avail}.` : "No such step in this app.");
+        }
+        const savedValues = { ...(matchedSetting.values ?? {}) };
         const staged = a.render === false;
+        // Patch the edit atomically before mutating global Settings so unauthorized/missing edit writes never leak into Settings.
         const updated = await ctx.json<Edit>(editPath, "PATCH", {
-          steps: next,
+          ...(a.use ? { addSteps: [{ id: stepId, values: savedValues }] } : { removeSteps: [stepId] }),
           ...(staged ? { render: false } : {}),
         });
+        await ctx.json<{ steps?: Array<{ id: string; values?: Record<string, string> }> }>(`/api/edit-steps/${encodeURIComponent(stepId)}`, "PUT", { use: a.use });
         const hasDrafts = (updated.drafts?.length ?? 0) > 0;
-        const queued = !staged && (updated.jobs ?? []).some((j) => (j.state === "queued" || j.state === "running") && (j.kind === "post" || j.kind === "render"));
+        const queued = !staged && (updated.jobs ?? []).some((j) => (j.state === "queued" || j.state === "running") && (j.kind === "post" || j.kind === "cards"));
         const actionNote = a.use
           ? staged
             ? `Turned ${stepId} on in Settings and staged it on edit "${updated.name}" without rendering yet; call editor_render when ready.`
@@ -830,6 +828,7 @@ export const editorAgentTools: ToolModule = {
           step: stepId,
           use: a.use,
           edit: updated.id,
+          name: updated.name,
           applied: true,
           ...(staged ? { staged: true } : {}),
           ...(queued ? { queued: true } : {}),
@@ -837,6 +836,7 @@ export const editorAgentTools: ToolModule = {
           note: actionNote,
         };
       }
+      await ctx.json<{ steps?: Array<{ id: string; values?: Record<string, string> }> }>(`/api/edit-steps/${encodeURIComponent(stepId)}`, "PUT", { use: a.use });
       return {
         step: stepId,
         use: a.use,
@@ -864,7 +864,7 @@ export const editorAgentTools: ToolModule = {
   },
   // a change that started work: its card opens the edit, and the chat resumes when the work ends (assistant.ts workEnded)
   work: (name, _a, r): WorkCard | null => {
-    const id = r.id ? String(r.id) : "";
+    const id = r.id ? String(r.id) : r.edit ? String(r.edit) : "";
     if (!id) return null;
     const card = (suffix: string, detail: string): WorkCard["card"] => ({
       id: `edit:${id}:${suffix}`,
@@ -905,6 +905,7 @@ export const editorAgentTools: ToolModule = {
         resume: `The look at ${String(r.draft)} is done. Read its verdict with editor_critique, fix what it finds with editor_patch (two fix rounds at most), then report every line of the note's checklist as Done or Not done, and why.`,
       };
     }
+    if (name === "editor_step_use" && r.queued === true) return { card: card("post", "Running post-processing on the cut") };
     if (name === "editor_rebuild" && r.queued === true) return { card: card("rebuild", "Making the edit again") };
     return null;
   },

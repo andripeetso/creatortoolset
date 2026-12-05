@@ -3,7 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
-import { timelineTrackIds, type EditFeedback, type Timeline } from "../../contracts/editor";
+import { isStillSource, timelineTrackIds, trackIdsOf, type EditFeedback, type Timeline } from "../../contracts/editor";
 import { isLimitLine } from "../../contracts/plans";
 import { aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
@@ -183,7 +183,7 @@ export function pictureShots(tl: Timeline): PictureShot[] {
     const src = tl.sources[srcId];
     return !src || (src.w > 0 && src.h > 0);
   };
-  const overlayTracks = timelineTrackIds(tl.tracks).filter((t) => t.startsWith("V") && t !== "V1").reverse();
+  const overlayTracks = trackIdsOf(tl.tracks, "V", true).reverse();
   const overlays = overlayTracks.flatMap((t) => {
     const tr = tl.tracks[t];
     if (!tr || tr.hidden) return [];
@@ -203,8 +203,20 @@ export function pictureShots(tl: Timeline): PictureShot[] {
       prev.dur = b / tl.fps - prev.at;
       continue;
     }
-    const sfps = tl.sources[item.src]?.fps || tl.fps;
-    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS: item.in / sfps + (a - item.rec) / tl.fps, cutaway: overlaySet.has(item) });
+    const src = tl.sources[item.src];
+    const sfps = src?.fps || tl.fps;
+    let inS: number;
+    if (isStillSource(src)) {
+      inS = 0;
+    } else {
+      const spd = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+      const elapsed = item.freeze ? 0 : ((a - item.rec) / tl.fps) * spd;
+      inS = Math.max(0, item.in / sfps + elapsed);
+      if (src && typeof src.dur === "number" && src.dur > 0) {
+        inS = Math.min(inS, Math.max(0, (src.dur - 1) / sfps));
+      }
+    }
+    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS, cutaway: overlaySet.has(item) });
   }
   return out.map(({ item: _, ...s }) => s);
 }

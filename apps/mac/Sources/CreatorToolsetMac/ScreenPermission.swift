@@ -86,15 +86,30 @@ enum ScreenPermission {
         }
     }
 
+    private static var relaunchOnExit = false
+
     /// Quits, then opens this app again once the old process has gone (a new process gets the new grant).
+    /// Defers spawning the relaunch helper to `applicationWillTerminate` so a cancelled quit never spawns a second instance.
     private static func relaunch() {
+        relaunchOnExit = true
+        // RunLoop.main, not DispatchQueue.main: NSApp.terminate(.terminateLater) runs a nested modal run loop.
+        RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+
+    /// Clears a pending relaunch if termination was cancelled (e.g. unsaved editor changes alert).
+    static func cancelRelaunch() {
+        relaunchOnExit = false
+    }
+
+    /// Spawns the relaunch helper right as the process exits, only when `relaunch()` initiated termination.
+    static func spawnRelaunchIfRequested() {
+        guard relaunchOnExit else { return }
+        relaunchOnExit = false
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$2\"",
                              "sh", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path]
         try? process.run()
-        // RunLoop.main, not DispatchQueue.main: NSApp.terminate(.terminateLater) runs a nested modal run loop.
-        RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { NSApp.terminate(nil) } }
     }
 
     private static func alert(_ title: String, _ text: String) -> NSAlert {

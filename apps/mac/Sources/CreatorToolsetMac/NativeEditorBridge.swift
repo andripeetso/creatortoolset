@@ -402,6 +402,9 @@ final class NativeEditorBridge {
     private(set) var isDirty: Bool = false
     private(set) var localCount: Int = 0
 
+    /// Shared deadline budget (seconds) for media resolution + `ct.nle.run` RPC; configurable in tests.
+    var nleRunDeadlineSeconds: TimeInterval = 23
+
     /// The editor has been made (in tests: a mock control server is attached).
     var isRunning: Bool { controlPort != nil && controlToken != nil }
 
@@ -491,6 +494,14 @@ final class NativeEditorBridge {
             "thumb_path", "thumbPath",
         ] {
             clean.removeValue(forKey: key)
+        }
+        if let rawPath = clean["path"] as? String {
+            let base = (rawPath as NSString).lastPathComponent
+            if base.isEmpty || base == "/" || base == "." || base == ".." {
+                clean.removeValue(forKey: "path")
+            } else {
+                clean["path"] = base
+            }
         }
         return clean
     }
@@ -909,8 +920,10 @@ final class NativeEditorBridge {
             return ["ok": false, "error": "Native editor is not running."]
         }
         let gen = sessionGeneration
-        // Single shared deadline (23s) across media resolution + RPC so we stay under the server's 25s wait and never fire ghost mutations.
-        let deadline = Date().addingTimeInterval(23)
+        // Single shared deadline across media resolution + RPC so we stay under the server's 25s wait and never fire ghost mutations.
+        let budget = max(0.1, nleRunDeadlineSeconds)
+        let rpcReserve = min(0.5, budget * 0.25)
+        let deadline = Date().addingTimeInterval(budget)
         var params: [String: Any] = ["commands": commands]
         if let audioContext {
             params["audioContext"] = audioContext
@@ -932,19 +945,52 @@ final class NativeEditorBridge {
                 guard sessionGeneration == gen else {
                     return ["ok": false, "error": "Editor session changed."]
                 }
-                resolvedMedia = await resolveMediaSources(
-                    cleanSources,
-                    site: site,
-                    workspace: activeWorkspaceId,
-                    libraryIds: activeLibraryIds,
-                    editId: activeEditId,
-                    generation: gen
-                )
+                let resolveBudget = deadline.timeIntervalSinceNow - rpcReserve
+                guard resolveBudget > 0 else {
+                    return ["ok": false, "error": "Timed out while downloading media for clip placement."]
+                }
+                let sourcesToResolve = cleanSources
+                let workspaceId = activeWorkspaceId
+                let libraryIds = activeLibraryIds
+                let editId = activeEditId
+                let resolvedMediaOpt: [String: NativeEditorMedia.ResolvedMedia]? = await withCheckedContinuation { continuation in
+                    var resumed = false
+                    var timeoutTask: Task<Void, Never>?
+                    let resolveTask = Task { @MainActor [weak self] in
+                        let media: [String: NativeEditorMedia.ResolvedMedia]
+                        if let self {
+                            media = await self.resolveMediaSources(
+                                sourcesToResolve,
+                                site: site,
+                                workspace: workspaceId,
+                                libraryIds: libraryIds,
+                                editId: editId,
+                                generation: gen
+                            )
+                        } else {
+                            media = [:]
+                        }
+                        if !resumed {
+                            resumed = true
+                            timeoutTask?.cancel()
+                            continuation.resume(returning: media)
+                        }
+                    }
+                    timeoutTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(resolveBudget * 1_000_000_000))
+                        if !resumed {
+                            resumed = true
+                            resolveTask.cancel()
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+                guard let resolvedMediaOpt else {
+                    return ["ok": false, "error": "Timed out while downloading media for clip placement."]
+                }
+                resolvedMedia = resolvedMediaOpt
                 guard sessionGeneration == gen else {
                     return ["ok": false, "error": "Editor session changed."]
-                }
-                if deadline.timeIntervalSinceNow < 1.0 {
-                    return ["ok": false, "error": "Timed out while downloading media for clip placement."]
                 }
             }
             var sourceBindings: [String: [String: Any]] = [:]
@@ -964,7 +1010,7 @@ final class NativeEditorBridge {
             return ["ok": false, "error": "Editor session changed."]
         }
         let remaining = deadline.timeIntervalSinceNow
-        guard remaining >= 0.5 else {
+        guard remaining >= rpcReserve else {
             return ["ok": false, "error": "Native editor request timed out before running commands."]
         }
         do {
@@ -992,6 +1038,9 @@ final class NativeEditorBridge {
         }
         let gen = sessionGeneration
         guard let site = await siteForSession() else {
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
             let err = "Active server changed; reopen the draft before saving."
             emitEvent(["type": "save_error", "editId": editId, "draftName": draftName, "error": err])
             return ["ok": false, "error": err]
@@ -1057,6 +1106,9 @@ final class NativeEditorBridge {
             if let editObj { reply["edit"] = editObj }
             return reply
         } catch {
+            guard sessionGeneration == gen else {
+                return ["ok": false, "error": "Editor session changed."]
+            }
             let message = error.localizedDescription
             emitEvent(["type": "save_error", "editId": editId, "draftName": draftName, "error": message])
             return ["ok": false, "error": message]

@@ -1,4 +1,4 @@
-import type { ExportEditor, ExportGaps, Item, Timeline } from "../../contracts/editor";
+import { trackIdsOf, type ExportEditor, type ExportGaps, type Item, type Timeline } from "../../contracts/editor";
 import { panKeys } from "./framing";
 import { sourceSpan } from "./plan";
 
@@ -148,10 +148,9 @@ export function exportGaps(tl: Timeline, graded = false): ExportGaps {
     fs.forEach((f) => on(f));
   }
   if (tl.plan?.texts?.length) on("texts", 0);
-  const trackIds = Object.keys(tl.tracks) as Array<keyof Timeline["tracks"]>;
-  if (trackIds.some((t) => t.startsWith("V") && t !== "V1" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("broll", 0);
+  if (trackIdsOf(tl.tracks, "V", true).some((t) => (tl.tracks[t]?.items.length ?? 0) > 0)) on("broll", 0);
   if (tl.tracks.A2.items.length) on("music", 0);
-  if (trackIds.some((t) => t.startsWith("A") && t !== "A1" && t !== "A2" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("sfx", 0);
+  if (trackIdsOf(tl.tracks, "A").some((t) => t !== "A1" && t !== "A2" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("sfx", 0);
   if (graded) on("grade", 0);
   const out: ExportGaps = {};
   for (const ed of Object.keys(CARRIES) as ExportEditor[]) {
@@ -165,14 +164,21 @@ const HANDOVER: [string, ExportEditor | null][] = [
   ["{name}.otio: DaVinci Resolve (File > Import > Timeline). Cuts, every track, markers with their notes, framing and moves, B-roll, music and sound effects.", "resolve"],
   ["{name}.fcpxml: Final Cut Pro (File > Import > XML). The speaker's cuts with their sound, framing, moves, speed and freezes.", "final-cut"],
   ["{name}.xml: Premiere Pro (File > Import) or free Resolve (File > Import > Timeline). The speaker's cuts with their sound and framing.", "premiere"],
-  ["{name}.edl (and {name}.V2.edl for the B-roll): any editor that reads CMX3600. Cuts and timecodes only, with the speaker's voice; no framing, effects, markers or music.", null],
+  ["{name}.edl (and {edlOverlays}): any editor that reads CMX3600. Cuts and timecodes only, with the speaker's voice; no framing, effects, markers or music.", null],
 ];
 
 /** The zip's README: which file each editor imports, what it carries, and what of the preview it leaves out (exportGaps). */
 export function handoverReadme(name: string, tl: Timeline, gaps: ExportGaps): string {
+  const extraV = trackIdsOf(tl.tracks, "V", true).filter((t) => {
+    const tr = tl.tracks[t];
+    return tr && !tr.hidden && !tr.mute && tr.items.some((i) => i.enabled !== false);
+  });
+  const edlOverlays = extraV.some((t) => t !== "V2")
+    ? `${extraV.map((t) => `${name}.${t}.edl`).join(", ")} for the B-roll/overlay tracks`
+    : `${name}.V2.edl for the B-roll`;
   const lines = [`${name}: an AI Editor draft, ${tl.width}x${tl.height} at ${tl.fps} fps, handed over for edits by hand.`, ""];
   for (const [text, ed] of HANDOVER) {
-    lines.push(text.replaceAll("{name}", name));
+    lines.push(text.replaceAll("{name}", name).replaceAll("{edlOverlays}", edlOverlays));
     const left = ed && gaps[ed];
     if (left?.length) lines.push(`  Not carried from the preview: ${left.join(", ")}.`);
     lines.push("");

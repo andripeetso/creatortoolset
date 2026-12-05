@@ -69,11 +69,12 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
   for (const a of tl.tracks.A1.items) {
     if (off("A1", a)) continue;
     const sfps = tl.sources[a.src]?.fps || tl.fps;
+    const spd = typeof a.speed === "number" && Number.isFinite(a.speed) && a.speed > 0 ? a.speed : 1;
     const s0 = a.in / sfps;
-    const mine = (words[a.src] ?? []).filter((w) => w.e > s0 && w.s < s0 + a.len / tl.fps);
+    const mine = (words[a.src] ?? []).filter((w) => w.e > s0 && w.s < s0 + (a.len / tl.fps) * spd);
     for (const w of mine) {
-      const rs = Math.max(a.rec, a.rec + Math.round((w.s - s0) * tl.fps));
-      const re = Math.min(end(a), a.rec + Math.round((w.e - s0) * tl.fps));
+      const rs = Math.max(a.rec, a.rec + Math.round(((w.s - s0) / spd) * tl.fps));
+      const re = Math.min(end(a), a.rec + Math.round(((w.e - s0) / spd) * tl.fps));
       if (re > rs) said.push({ t: w.w, rs, re });
     }
     if (mine.length) line.set(a.rec, mine.slice(0, 7).map((w) => w.w).join(" "));

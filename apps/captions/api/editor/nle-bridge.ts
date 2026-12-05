@@ -9,8 +9,8 @@ import { mayChange } from "../users";
 // The chat's editor commands (mcp-tools/nle.ts) run on the page, never here: the timeline being edited is the one open in
 // the window the chat's message came from, with its unsaved edits, and Save stays the person's. A tool call queues a
 // request for that window (its client id, sent with the message's page context) and tells it on topic nle:<client>; the
-// page takes it (GET /pending), runs it through its own history and answers (POST /reply). No answer in 5 s: the editor
-// is not open there. An answer to a request that is no longer waited for is dropped.
+// page takes it (GET /pending), runs it through its own history and answers (POST /reply). No answer within
+// NLE_WAIT_MS_BY_KIND (8–25 s): the editor is not open there. An answer to a request that is no longer waited for is dropped.
 // shortcut: the queue is this process's memory, so a request in flight when the server restarts is lost (the tool says
 // the editor is not open); keep it elsewhere if the tools ever run on more than one process.
 
@@ -28,7 +28,6 @@ export function timelineOf(path: string | undefined): { edit: string; draft: str
   return null;
 }
 
-export const NLE_WAIT_MS = 8_000;
 export const NLE_WAIT_MS_BY_KIND = { state: 8_000, look: 20_000, run: 25_000 } as const;
 const NOT_THERE = "Editor commands work on the timeline the user has open, and this message was not sent from one. navigate to the draft (/editor/<edit id>/<draft>) and end your reply: their next message from there has them.";
 const NOT_OPEN = "The editor did not answer: the timeline is not open in the user's window any more. navigate to the draft (/editor/<edit id>/<draft>) and end your reply.";

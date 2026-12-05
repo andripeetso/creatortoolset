@@ -1,4 +1,4 @@
-import { timelineTrackIds, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
+import { trackIdsOf, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 
 /**
  * A draft as CMX3600 EDLs, the timeline every editing app reads: one file per picture track (V1, the speaker, carries its
@@ -33,7 +33,7 @@ const on = (tl: Timeline, t: AnyTrackId) => {
 };
 
 /** The picture tracks with anything on them: V1..V9 whenever they have enabled items. */
-export const edlTracks = (tl: Timeline): AnyTrackId[] => timelineTrackIds(tl.tracks).filter((t) => t.startsWith("V") && on(tl, t).length);
+export const edlTracks = (tl: Timeline): AnyTrackId[] => trackIdsOf(tl.tracks, "V").filter((t) => on(tl, t).length);
 
 /** One picture track (`track`, V1 by default) as an EDL; `files` maps each source key to its media path. */
 export function toEdl(tl: Timeline, files: Record<string, string>, track: AnyTrackId = "V1"): string {

@@ -1,5 +1,5 @@
 import type { Critique } from "../../contracts/edit-plan";
-import type { Timeline } from "../../contracts/editor";
+import { trackIdsOf, type Timeline } from "../../contracts/editor";
 
 /**
  * Checks on a rendered cut and on the words it plays, the pure half (critique.ts reads the render for them). They never
@@ -33,9 +33,9 @@ export const blackAtEnd = (report: string, duration: number): boolean => {
 const CLIP_S = 0.06;
 const FILLERS = new Set(["uh", "um", "uhm", "mm", "mhm", "hmm", "ah", "er", "erm"]);
 
-/** The frames where the picture cuts: every edge of a shot on V1 or V2, but not the first or last two frames. */
+/** The frames where the picture cuts: every edge of a shot on V1..V9, but not the first or last two frames. */
 export function cutsOf(tl: Timeline): number[] {
-  const items = [...tl.tracks.V1.items, ...tl.tracks.V2.items];
+  const items = trackIdsOf(tl.tracks, "V").flatMap((t) => tl.tracks[t]?.items ?? []);
   const end = Math.max(0, ...items.map((i) => i.rec + i.len));
   return [...new Set(items.flatMap((i) => [i.rec, i.rec + i.len]))].filter((c) => c > 2 && c < end - 2).sort((a, b) => a - b);
 }
@@ -70,12 +70,14 @@ export function wordSlips(tl: Timeline, words: Record<string, { w: string; s: nu
   pieces.forEach((p, k) => {
     const src = tl.sources[p.src];
     if (!src) return;
+    const spd = typeof p.speed === "number" && Number.isFinite(p.speed) && p.speed > 0 ? p.speed : 1;
     const a = p.in / src.fps;
-    const b = a + p.len / tl.fps;
-    const at = (s: number) => p.rec + Math.round((s - a) * tl.fps);
+    const b = a + (p.len / tl.fps) * spd;
+    const at = (s: number) => p.rec + Math.round(((s - a) / spd) * tl.fps);
     const prev = pieces[k - 1];
+    const prevSpd = prev && typeof prev.speed === "number" && Number.isFinite(prev.speed) && prev.speed > 0 ? prev.speed : 1;
     // the piece goes on from where the one before it stopped in the same take: no cut in the voice there
-    const joined = !!prev && prev.src === p.src && Math.abs(prev.in / src.fps + prev.len / tl.fps - a) < 1 / tl.fps;
+    const joined = !!prev && prev.src === p.src && Math.abs(prev.in / src.fps + (prev.len / tl.fps) * prevSpd - a) < Math.max(spd, prevSpd) / tl.fps;
     const mine = (words[p.src] ?? []).filter((w) => (w.s + w.e) / 2 >= a && (w.s + w.e) / 2 < b && !FILLERS.has(token(w.w)) && token(w.w));
     const first = mine[0];
     if (first && !joined && before === token(first.w)) found.push({ rec: p.rec, why: `said twice across a cut: “${first.w} | ${first.w}”` });
@@ -84,7 +86,7 @@ export function wordSlips(tl: Timeline, words: Record<string, { w: string; s: nu
       if (head) found.push({ rec: p.rec, why: `a cut runs through “${head.w}”` });
     }
     const next = pieces[k + 1];
-    const goesOn = !!next && next.src === p.src && Math.abs(next.in / src.fps - b) < 1 / tl.fps;
+    const goesOn = !!next && next.src === p.src && Math.abs(next.in / src.fps - b) < spd / tl.fps;
     if (!goesOn) {
       const tail = (words[p.src] ?? []).find((w) => w.s < b - CLIP_S && w.e > b + CLIP_S);
       if (tail) found.push({ rec: at(b) - 1, why: `a cut runs through “${tail.w}”` });

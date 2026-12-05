@@ -1,4 +1,4 @@
-import { timelineTrackIds, type Item, type QaReport, type Timeline, type TrackId } from "../../contracts/editor";
+import { trackIdsOf, type Item, type QaReport, type Timeline, type TrackId } from "../../contracts/editor";
 import { READING, readS, wordCount } from "../../contracts/reading";
 import { fitted, tiltLimit } from "./framing";
 
@@ -86,9 +86,11 @@ export function qaOf(tl: Timeline, others: Record<string, Timeline> = {}): QaRep
   const notes = [...breaks(tl, "V1"), ...(tl.plan ? [] : breaks(tl, "A1"))];
   for (const i of tl.plan ? [] : tl.tracks.V1.items) if (i.len < QA.minSpeakerFrames) notes.push(`V1: a ${i.len}-frame speaker shot at ${i.rec} (under ${QA.minSpeakerFrames})`);
   const minB = brollMinFrames(tl.fps);
-  const vTracks = timelineTrackIds(tl.tracks).filter((t) => t.startsWith("V"));
-  const aTracks = timelineTrackIds(tl.tracks).filter((t) => t.startsWith("A"));
-  for (const i of tl.tracks.V2.items) if (i.len < minB) notes.push(`V2: a ${i.len}-frame B-roll shot at ${i.rec} (under ${minB} frames, ${QA.minBrollS} s)`);
+  const vTracks = trackIdsOf(tl.tracks, "V");
+  const aTracks = trackIdsOf(tl.tracks, "A");
+  for (const t of trackIdsOf(tl.tracks, "V", true)) {
+    for (const i of tl.tracks[t]?.items ?? []) if (i.len < minB) notes.push(`${t}: a ${i.len}-frame B-roll shot at ${i.rec} (under ${minB} frames, ${QA.minBrollS} s)`);
+  }
   for (const t of vTracks) {
     for (const i of tl.tracks[t]?.items ?? []) {
       const src = tl.sources[i.src];

@@ -403,7 +403,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = "Quitting discards them."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Quit Anyway")
-            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                ScreenPermission.cancelRelaunch()
+                return .terminateCancel
+            }
         }
         AppDelegate.quitting = true
         Self.shell?.nativeEditor.terminateSynchronously()
@@ -417,6 +420,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             CFRunLoopWakeUp(main)
         }) else { return .terminateNow }
         return .terminateLater
+    }
+
+    @MainActor func applicationWillTerminate(_ notification: Notification) {
+        ScreenPermission.spawnRelaunchIfRequested()
     }
 
     @MainActor func applicationDidFinishLaunching(_ notification: Notification) {

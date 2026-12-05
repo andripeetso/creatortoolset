@@ -397,7 +397,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       },
     };
     // the music (A2) and sound effects (A3..A9) mix under the shots' sound (sfxMix)
-    const audioOverlays = timelineTrackIds(a2Tl.tracks).filter((t) => t.startsWith("A") && t !== "A1");
+    const audioOverlays = trackIdsOf(a2Tl.tracks, "A", true);
     const sfx = sfxMix(a2Tl, files, 1, "[0:a]", audioOverlays, (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
     // nothing heard at all (every shot's sound off, no song, no sfx): silence stays silence, as levelling it divides by zero
     const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";

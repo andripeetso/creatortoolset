@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource, isStillSource, timelineTrackIds, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isLocalSource, isStillSource, trackIdsOf, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { Device } from "../../contracts/providers";
 import { offOf } from "../lib/balance";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
@@ -58,7 +58,7 @@ const isAudioOnly = (s: TimelineSource | undefined): boolean => !!s && (s.mediaK
 function visibleItemAt(tl: Timeline, t: number): { key: string; src: string; inS: number; item: Item } | undefined {
   // the frame the time is in; the epsilon keeps a frame's own time (f / fps) from floating just under f
   const f = Math.floor(t * tl.fps + 1e-6);
-  const videoTracks = timelineTrackIds(tl.tracks).filter((id) => id.startsWith("V")).reverse();
+  const videoTracks = trackIdsOf(tl.tracks, "V").reverse();
   for (const track of videoTracks) {
     const tr = tl.tracks[track];
     if (!tr || tr.hidden) continue;
@@ -132,8 +132,7 @@ export function spreadTimes(xs: number[], n: number): number[] {
 /** The times a look checks by default: two frames of each shot the viewer sees (shotFrames), spread to at most `max`. */
 export function lookTimes(tl: Timeline, max = LOOK_MAX): number[] {
   const filteredTracks = { ...tl.tracks };
-  for (const tid of timelineTrackIds(tl.tracks)) {
-    if (!tid.startsWith("V")) continue;
+  for (const tid of trackIdsOf(tl.tracks, "V")) {
     const tr = tl.tracks[tid];
     if (!tr) continue;
     filteredTracks[tid] = {

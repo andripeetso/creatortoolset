@@ -19,6 +19,7 @@ import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
 import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
+import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
@@ -599,13 +600,60 @@ editorApp.patch("/:id", async (c) => {
   const add = Array.isArray(b.addSources) ? [...new Set(b.addSources.filter((s): s is string => typeof s === "string"))].filter((s) => !r.e.sources.includes(s)) : [];
   if (add.length && r.e.sources.length + (r.e.uploads?.length ?? 0) + add.length > MAX_SOURCES) return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
   if (add.length && (await editSources(r.user, add)) !== r.e.workspaceId) return c.json({ error: "A clip isn't in this edit's workspace's Media Library", code: "invalid" }, 400);
+  const removeSteps = new Set(
+    Array.isArray(b.removeSteps)
+      ? b.removeSteps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim().toLowerCase())
+      : [],
+  );
+  const addSteps: Array<{ id: string; values: Record<string, string>; hasValues: boolean }> = [];
+  if (Array.isArray(b.addSteps)) {
+    for (const raw of b.addSteps as unknown[]) {
+      const id =
+        typeof raw === "string"
+          ? raw.trim()
+          : raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as { id?: unknown }).id === "string"
+            ? String((raw as { id: string }).id).trim()
+            : "";
+      if (!id) continue;
+      const rawVals = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { values?: unknown }).values : undefined;
+      const hasValues = !!rawVals && typeof rawVals === "object" && !Array.isArray(rawVals);
+      const values = hasValues
+        ? (Object.fromEntries(Object.entries(rawVals as Record<string, unknown>).filter(([, v]) => typeof v === "string")) as Record<string, string>)
+        : {};
+      addSteps.push({ id, values, hasValues });
+    }
+  }
+  const hasStepDelta = patch.steps === undefined && (addSteps.length > 0 || removeSteps.size > 0);
   delete patch.framing; // set per source in a later step
   // written on the uploads' chain from the edit as it is then: an upload finishing meanwhile keeps its clip (uploadFinished)
   const e = await serial(async () => {
     const now = readEdit(r.e.id);
     if (!now) return null;
+    let nextSteps = patch.steps;
+    if (hasStepDelta) {
+      const merged = (now.steps ?? [])
+        .filter((s) => !removeSteps.has(s.id.toLowerCase()))
+        .map((s) => ({ id: s.id, values: { ...s.values } }));
+      for (const add of addSteps) {
+        const idx = merged.findIndex((s) => s.id.toLowerCase() === add.id.toLowerCase());
+        if (idx >= 0) {
+          if (add.hasValues) merged[idx] = { id: merged[idx]!.id, values: { ...merged[idx]!.values, ...add.values } };
+        } else {
+          merged.push({ id: add.id, values: add.values });
+        }
+      }
+      const cleaned = cleanSteps(merged);
+      if (typeof cleaned !== "string") nextSteps = cleaned;
+    }
     // a flag the patch leaves out keeps its state
-    const e = { ...now, ...styled, ...patch, flags: { ...now.flags, ...patch.flags }, sources: [...new Set([...now.sources, ...add])] };
+    const e = {
+      ...now,
+      ...styled,
+      ...patch,
+      ...(nextSteps !== undefined ? { steps: nextSteps } : {}),
+      flags: { ...now.flags, ...patch.flags },
+      sources: [...new Set([...now.sources, ...add])],
+    };
     if (b.style === null) {
       delete e.style;
       delete e.size; // an edit with no style is cut at the footage's size, as before
@@ -634,7 +682,7 @@ editorApp.patch("/:id", async (c) => {
       reanalyzed ||
       add.length > 0 ||
       (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
-    const stepsChanged = patch.steps !== undefined && JSON.stringify(patch.steps) !== JSON.stringify(now.steps ?? []);
+    const stepsChanged = (patch.steps !== undefined || hasStepDelta) && JSON.stringify(e.steps ?? []) !== JSON.stringify(now.steps ?? []);
     const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
     const animChanged = (patch.animation !== undefined || b.style !== undefined) && animationOf(e) !== animationOf(now);
     // another animation style on an edit with drafts: queue cards first (which chains post, sound, preview and Review)
@@ -1523,7 +1571,9 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       if (missing.size) {
         const sources = Object.fromEntries(Object.entries(restored.timeline.sources).filter(([id]) => !missing.has(id)));
         const tracks = Object.fromEntries(
-          Object.entries(restored.timeline.tracks).map(([k, tr]) => [k, { ...tr, items: tr.items.filter((it) => !missing.has(it.src)) }]),
+          Object.entries(restored.timeline.tracks)
+            .filter(([, tr]) => !!tr)
+            .map(([k, tr]) => [k, { ...tr!, items: tr!.items.filter((it) => !missing.has(it.src)) }]),
         ) as Timeline["tracks"];
         const scrubbed = { ...restored, timeline: { ...restored.timeline, sources, tracks } };
         await markDraft(r.e.id, name, scrubbed);

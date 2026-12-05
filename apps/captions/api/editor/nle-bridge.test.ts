@@ -299,6 +299,36 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     expect(lpOut.content.some((c) => c.type === "image" && c.data === "STRIPPEDOK")).toBe(true);
     expect(JSON.parse(lpOut.text).warning).toContain("could not be captured");
 
+    // nle_state with from_s > length never returns an inverted window (from_s > to_s)
+    const past = call(editor, "nle_state", { from_s: 12, include: ["words"] });
+    const [pastAsk] = await pending();
+    await reply({
+      id: pastAsk.id,
+      result: { fps: 30, length: 5, playhead: 0, tracks: {}, counts: { clips: 0, markers: 0 }, speech_clips: [] },
+    });
+    const pastRes = JSON.parse((await past).text);
+    expect(pastRes.result.words_window.from_s).toBe(12);
+    expect(pastRes.result.words_window.to_s).toBe(12);
+
+    // nle_look preserves non-JPEG MIME types and warns when images array is empty
+    const lookPng = call(editor, "nle_look", { times: [0.5] });
+    const [pngAsk] = await pending();
+    await reply({
+      id: pngAsk.id,
+      result: {
+        fps: 30,
+        playhead: 0,
+        images: [{ t: 0.5, frame: 15, width: 320, height: 568, clips: ["V1:1"], jpeg: "data:image/png;base64,PNGDATA" }],
+      },
+    });
+    const pngOut = await lookPng;
+    expect(pngOut.content.some((c) => c.type === "image" && c.mimeType === "image/png" && c.data === "PNGDATA")).toBe(true);
+
+    const lookEmpty = call(editor, "nle_look", { times: [0.5] });
+    const [emptyAsk] = await pending();
+    await reply({ id: emptyAsk.id, result: { fps: 30, playhead: 0, images: [] } });
+    expect(JSON.parse((await lookEmpty).text).warning).toContain("No frames were returned");
+
     // nle_run rejects invalid commands BEFORE running placeSfx side effects
     const badCombo = await call(editor, "nle_run", {
       commands: [

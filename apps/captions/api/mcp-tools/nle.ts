@@ -216,7 +216,7 @@ export const nleTools: ToolModule = {
         const playhead = typeof result.playhead === "number" && Number.isFinite(result.playhead) ? result.playhead : 0;
         const explicitWindow = fromS !== undefined || toS !== undefined;
         let winFrom = fromS ?? 0;
-        let winTo = toS ?? length;
+        let winTo = toS ?? Math.max(winFrom, length);
         let windowed = projected;
         if (explicitWindow) {
           windowed = winFrom === winTo
@@ -280,9 +280,12 @@ export const nleTools: ToolModule = {
             clips: Array.isArray(img.clips) ? img.clips : [],
           }));
       let emptyCount = 0;
-      const _images: Array<{ text: string; jpeg: string }> = [];
+      const _images: Array<{ text: string; jpeg: string; mimeType?: string }> = [];
       for (const img of rawImages) {
-        const rawJpeg = typeof img.jpeg === "string" ? img.jpeg.replace(/^data:image\/[^;]+;base64,/i, "").trim() : "";
+        const rawStr = typeof img.jpeg === "string" ? img.jpeg.trim() : "";
+        const mimeMatch = /^data:(image\/[^;]+);base64,/i.exec(rawStr);
+        const mimeType = mimeMatch ? mimeMatch[1]!.toLowerCase() : "image/jpeg";
+        const rawJpeg = rawStr.replace(/^data:image\/[^;]+;base64,/i, "").trim();
         if (!rawJpeg) {
           emptyCount++;
           continue;
@@ -293,15 +296,22 @@ export const nleTools: ToolModule = {
         _images.push({
           text: `Program @ ${t}s (frame ${frame})${clips}`,
           jpeg: rawJpeg,
+          ...(mimeType !== "image/jpeg" ? { mimeType } : {}),
         });
       }
 
+      const warning =
+        rawImages.length === 0
+          ? "No frames were returned from the Program monitor."
+          : emptyCount > 0
+            ? `${emptyCount} of ${rawImages.length} frame(s) could not be captured from the Program monitor.`
+            : undefined;
       return {
         status: "done",
         fps: r.fps,
         playhead: r.playhead,
         frames,
-        ...(emptyCount > 0 ? { warning: `${emptyCount} of ${rawImages.length} frame(s) could not be captured from the Program monitor.` } : {}),
+        ...(warning ? { warning } : {}),
         _images,
       };
     },
@@ -447,17 +457,19 @@ export const nleTools: ToolModule = {
         if (needsNormalize) {
           const allIds = [...new Set([...existingSourceKeys, ...Object.keys(resolvedSources)])].filter((id) => !id.startsWith("local_"));
           if (allIds.length) {
-            try {
-              const sound = await ctx.json<Record<string, { blocks?: string }>>("/api/editor/sound", "POST", { sources: allIds });
-              const measuredBlocks: Record<string, string> = {};
-              for (const [id, info] of Object.entries(sound)) {
-                if (typeof info?.blocks === "string" && info.blocks.length > 0) measuredBlocks[id] = info.blocks;
+            const measuredBlocks: Record<string, string> = {};
+            for (let i = 0; i < allIds.length; i += 50) {
+              try {
+                const sound = await ctx.json<Record<string, { blocks?: string }>>("/api/editor/sound", "POST", { sources: allIds.slice(i, i + 50) });
+                for (const [id, info] of Object.entries(sound)) {
+                  if (typeof info?.blocks === "string" && info.blocks.length > 0) measuredBlocks[id] = info.blocks;
+                }
+              } catch {
+                // Native Mac can still measure loudness locally from disk; Web NLE will report if loudness is missing.
               }
-              if (Object.keys(measuredBlocks).length) {
-                audioContext = { ...(audioContext ?? {}), measuredBlocks };
-              }
-            } catch {
-              // Native Mac can still measure loudness locally from disk; Web NLE will report if loudness is missing.
+            }
+            if (Object.keys(measuredBlocks).length) {
+              audioContext = { ...(audioContext ?? {}), measuredBlocks };
             }
           }
         }

@@ -182,13 +182,32 @@ describe("AI Editor preview", () => {
     expect(sfxMix(t, files, 1, "[0:a]")).toBeNull();
   });
 
-  it("splits a shot where a cutaway lies over it, and trims a cutaway to the shot", () => {
+  it("splits a shot where a cutaway lies over it, and trims a cutaway to the shot", async () => {
+    const { overlaySpans, pathExpr } = await import("./preview");
     const shot = { src: "A", in: 0, len: 30, rec: 0 };
     expect(piecesOf(shot, [])).toEqual([{ at: 0, frames: 30 }]);
     const cut = { src: "B", in: 0, len: 10, rec: 10 };
     expect(piecesOf(shot, [cut])).toEqual([{ at: 0, frames: 10 }, { at: 10, frames: 10, cut }, { at: 20, frames: 10 }]);
     const late = { src: "B", in: 0, len: 50, rec: 25 };
     expect(piecesOf(shot, [late])).toEqual([{ at: 0, frames: 25 }, { at: 25, frames: 5, cut: late }]);
+
+    // overlaySpans preserves opaque cutaway base beneath a higher-track PiP, stacks multiple PiPs bottom-to-top, and skips audio-only/missing files
+    const t = timeline();
+    t.sources.ver_b = { versionId: "ver_b", name: "Cutaway", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    t.sources.ver_c = { versionId: "ver_c", name: "PiP", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    t.sources.ver_aud = { versionId: "ver_aud", name: "AudioOnly", fps: 30, tc: 0, dur: 90, w: 0, h: 0 };
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 20, rec: 5 }];
+    t.tracks.V3 = { name: "Video 3", items: [{ src: "ver_c", in: 0, len: 10, rec: 10, zoom: 0.4 }] };
+    t.tracks.V4 = { name: "Video 4", items: [{ src: "ver_aud", in: 0, len: 30, rec: 0 }, { src: "ver_missing", in: 0, len: 30, rec: 0 }] };
+    const spans = overlaySpans(t, { ver_a: fixture, ver_b: blue, ver_c: blue, ver_aud: fixture });
+    expect(spans).toEqual([
+      { rec: 5, len: 5, base: t.tracks.V2.items[0], overs: [] },
+      { rec: 10, len: 10, base: t.tracks.V2.items[0], overs: [t.tracks.V3.items[0]] },
+      { rec: 20, len: 5, base: t.tracks.V2.items[0], overs: [] },
+    ]);
+
+    // pathExpr scales filter time by clip speed
+    expect(pathExpr([{ t: 0, x: 0.2 }, { t: 2, x: 0.8 }], 0.5, 2)).toContain("(t*2+0.5)");
   });
 
   it("draws a cutaway from its own clip over his shot, and his voice runs under it", async () => {

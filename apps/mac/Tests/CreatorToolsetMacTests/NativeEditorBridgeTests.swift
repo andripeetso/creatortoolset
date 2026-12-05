@@ -1376,5 +1376,162 @@ final class NativeEditorBridgeTests: XCTestCase {
 
         bridge.terminateSynchronously()
     }
+
+    func testStripLocalMediaKeysStripsDiskKeysAndSanitizesPath() {
+        let dirty: [String: Any] = [
+            "versionId": "ver_1",
+            "name": "Clip.mp4",
+            "file_path": "/Users/alice/Movies/Clip.mp4",
+            "proxy_path": "/Users/alice/Caches/Clip_proxy.mp4",
+            "filePath": "/Users/alice/Movies/Clip.mp4",
+            "proxyPath": "/Users/alice/Caches/Clip_proxy.mp4",
+            "local": true,
+            "localPath": "/Users/alice/Movies/Clip.mp4",
+            "localProxyPath": "/Users/alice/Caches/Clip_proxy.mp4",
+            "local_path": "/Users/alice/Movies/Clip.mp4",
+            "local_proxy_path": "/Users/alice/Caches/Clip_proxy.mp4",
+            "thumb_path": "/Users/alice/Caches/Clip.jpg",
+            "thumbPath": "/Users/alice/Caches/Clip.jpg",
+            "path": "/Users/alice/Private/Footage/Clip.mp4",
+        ]
+        let clean = NativeEditorBridge.stripLocalMediaKeys(from: dirty)
+        XCTAssertEqual(clean["versionId"] as? String, "ver_1")
+        XCTAssertEqual(clean["name"] as? String, "Clip.mp4")
+        XCTAssertEqual(clean["path"] as? String, "Clip.mp4")
+        for forbidden in [
+            "file_path", "proxy_path", "filePath", "proxyPath",
+            "local", "localPath", "localProxyPath", "local_path", "local_proxy_path",
+            "thumb_path", "thumbPath",
+        ] {
+            XCTAssertNil(clean[forbidden], "Expected \(forbidden) to be stripped")
+        }
+
+        let degenerate = NativeEditorBridge.stripLocalMediaKeys(from: ["path": "/"])
+        XCTAssertNil(degenerate["path"], "Degenerate root path must be removed")
+    }
+
+    @MainActor
+    func testNleRunFailsClosedWithoutMatchingSiteAndEnforcesDownloadDeadline() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-nle-guards-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = FakeSite()
+        fake.answer = { req in
+            if req.method == "GET", req.path == "/api/library/media/ver_slow/play" {
+                Thread.sleep(forTimeInterval: 1.0)
+                return (200, "slow-video-bytes")
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        let control = MockControlServer(token: token) { _ in
+            return ["ok": true, "result": ["applied": 1]]
+        }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let site = Site(base: fake.url, cookies: [])
+        let wrongSite = Site(base: URL(string: "http://127.0.0.1:1")!, cookies: [])
+        var currentSite = wrongSite
+        bridge.getSite = { currentSite }
+        bridge.attachForTesting(port: control.port, token: token, editId: "ed_1", draftName: "v1", libraryId: "lib_1", serverBase: fake.url)
+
+        // 1. Mismatched server -> siteForSession() is nil -> fail closed without calling ct.nle.run
+        let mismatchReply = await bridge.handleAsk(
+            #"native-editor:nle-run:{"commands":[{"id":"placeClip","params":{"src":"ver_slow"}}],"resolvedSources":{"ver_slow":{"name":"slow.mp4","versionId":"ver_slow"}}}"#
+        )
+        XCTAssertEqual(mismatchReply["ok"] as? Bool, false)
+        XCTAssertTrue(control.calls.filter { $0.method == "ct.nle.run" }.isEmpty, "ct.nle.run must not fire when siteForSession() is nil")
+
+        // 2. Slow download exceeds nleRunDeadlineSeconds -> races & aborts promptly without calling ct.nle.run
+        currentSite = site
+        bridge.nleRunDeadlineSeconds = 0.25
+        let t0 = Date()
+        let timeoutReply = await bridge.handleAsk(
+            #"native-editor:nle-run:{"commands":[{"id":"placeClip","params":{"src":"ver_slow"}}],"resolvedSources":{"ver_slow":{"name":"slow.mp4","versionId":"ver_slow"}}}"#
+        )
+        let elapsed = Date().timeIntervalSince(t0)
+        XCTAssertEqual(timeoutReply["ok"] as? Bool, false)
+        XCTAssertTrue((timeoutReply["error"] as? String)?.localizedCaseInsensitiveContains("timed out") == true)
+        XCTAssertLessThan(elapsed, 0.75, "nleRun should abort near the deadline rather than waiting for the slow download")
+        XCTAssertTrue(control.calls.filter { $0.method == "ct.nle.run" }.isEmpty, "ct.nle.run must not run after download timeout")
+
+        bridge.terminateSynchronously()
+    }
+
+    @MainActor
+    func testSessionGenerationChangeSuppressesStaleSaveErrorsAndNleRun() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-gen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = FakeSite()
+        fake.answer = { req in
+            if req.method == "PUT", req.path == "/api/editor/ed_1/drafts/v1/timeline" {
+                Thread.sleep(forTimeInterval: 0.25)
+                return (500, #"{"error":"stale save boom"}"#)
+            }
+            if req.method == "GET", req.path == "/api/library/media/ver_delay/play" {
+                Thread.sleep(forTimeInterval: 0.25)
+                return (200, "video-bytes")
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        let control = MockControlServer(token: token) { call in
+            switch call.method {
+            case "ct.session.export_edj":
+                return ["ok": true, "result": ["edj": ["version": 1, "sources": [:], "tracks": []]]]
+            case "ct.session.close":
+                return ["ok": true, "result": [:]]
+            default:
+                return ["ok": true, "result": ["applied": 1]]
+            }
+        }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        var dispatchedEvents: [[String: Any]] = []
+        bridge.dispatchEvent = { dispatchedEvents.append($0) }
+        bridge.attachForTesting(port: control.port, token: token, editId: "ed_1", draftName: "v1", libraryId: "lib_1", serverBase: fake.url)
+
+        // Start a save that will fail after 250ms, and close the session mid-flight to bump sessionGeneration.
+        let saveTask = Task { @MainActor in
+            await bridge.saveSession()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        _ = await bridge.handleAsk("native-editor:close")
+        let saveReply = await saveTask.value
+
+        XCTAssertEqual(saveReply["ok"] as? Bool, false)
+        XCTAssertEqual(saveReply["error"] as? String, "Editor session changed.")
+        XCTAssertFalse(
+            dispatchedEvents.contains { ($0["type"] as? String) == "save_error" },
+            "Stale save failure from closed session must not emit save_error to the next session"
+        )
+
+        // Re-attach and confirm nleRun aborts without calling ct.nle.run if sessionGeneration changes mid-download.
+        bridge.attachForTesting(port: control.port, token: token, editId: "ed_2", draftName: "v1", libraryId: "lib_1", serverBase: fake.url)
+        let runTask = Task { @MainActor in
+            await bridge.handleAsk(
+                #"native-editor:nle-run:{"commands":[{"id":"placeClip","params":{"src":"ver_delay"}}],"resolvedSources":{"ver_delay":{"name":"clip.mp4","versionId":"ver_delay"}}}"#
+            )
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        _ = await bridge.handleAsk("native-editor:close")
+        let runReply = await runTask.value
+
+        XCTAssertEqual(runReply["ok"] as? Bool, false)
+        XCTAssertEqual(runReply["error"] as? String, "Editor session changed.")
+        XCTAssertTrue(control.calls.filter { $0.method == "ct.nle.run" }.isEmpty, "ct.nle.run must not fire after session changed mid-download")
+
+        bridge.terminateSynchronously()
+    }
 }
+
 

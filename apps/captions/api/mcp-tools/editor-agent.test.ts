@@ -634,7 +634,19 @@ describe("the sound effects, the cut's card, the new clips", () => {
         };
       }
       if (path === `/api/editor/${EDIT}` && method === "PATCH") {
-        return { id: EDIT, name: "Tiny", drafts: ["v1"], steps: (body as Args).steps };
+        const b = body as Args;
+        const steps = (b.steps as Args[] | undefined) ?? [
+          { id: "face", values: {} },
+          { id: "captions", values: {} },
+          ...((b.addSteps as Args[] | undefined) ?? []),
+        ].filter((s) => !((b.removeSteps as string[] | undefined) ?? []).includes(String(s.id)));
+        return {
+          id: EDIT,
+          name: "Tiny",
+          drafts: ["v1"],
+          steps,
+          jobs: b.render === false ? [] : [{ id: 1, kind: "cards", state: "queued" }],
+        };
       }
       if (path === "/api/edit-steps" && method === "GET") {
         return {
@@ -650,22 +662,40 @@ describe("the sound effects, the cut's card, the new clips", () => {
       throw new Error(`unexpected ${method} ${path}`);
     });
 
-    // editor_step_use with edit: resolves by title case-insensitively, preserves Settings values, updates edit directly
+    // editor_step_use with edit: resolves by title case-insensitively, patches edit atomically before Settings PUT, preserves Settings values
     const stepOnEdit = (await handler("editor_step_use")({ step: "B-Roll", use: true, edit: EDIT, render: false }, ctx)) as Record<string, unknown>;
-    expect(calls.some((c) => c.path === "/api/edit-steps/broll" && c.method === "PUT")).toBe(true);
-    expect(calls.at(-1)).toMatchObject({
+    const patchIdx = calls.findIndex((c) => c.path === `/api/editor/${EDIT}` && c.method === "PATCH");
+    const putIdx = calls.findIndex((c) => c.path === "/api/edit-steps/broll" && c.method === "PUT");
+    expect(patchIdx).toBeGreaterThan(-1);
+    expect(putIdx).toBeGreaterThan(patchIdx);
+    expect(calls[patchIdx]).toMatchObject({
       path: `/api/editor/${EDIT}`,
       method: "PATCH",
       body: {
-        steps: [
-          { id: "face", values: {} },
-          { id: "captions", values: {} },
-          { id: "broll", values: { mode: "smart" } },
-        ],
+        addSteps: [{ id: "broll", values: { mode: "smart" } }],
         render: false,
       },
     });
-    expect(stepOnEdit).toMatchObject({ step: "broll", use: true, staged: true });
+    expect(stepOnEdit).toMatchObject({ step: "broll", use: true, edit: EDIT, name: "Tiny", staged: true });
+
+    // Queued cards job is reported as queued: true and emits a work card
+    const stepQueued = (await handler("editor_step_use")({ step: "B-Roll", use: true, edit: EDIT }, ctx)) as Record<string, unknown>;
+    expect(stepQueued).toMatchObject({ queued: true });
+    expect(editorAgentTools.work?.("editor_step_use", {}, stepQueued)).toMatchObject({
+      card: { id: `edit:${EDIT}:post`, kind: "edit", title: "Tiny", status: "running" },
+    });
+
+    // Forbidden PATCH on edit must NOT mutate global Settings
+    const { ctx: noWriteCtx, calls: noWriteCalls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") return { id: EDIT, name: "Tiny", drafts: ["v1"], steps: [] };
+      if (path === "/api/edit-steps" && method === "GET") return { steps: [{ id: "broll", title: "B-roll", values: {} }] };
+      if (path === `/api/editor/${EDIT}` && method === "PATCH") throw new Error("Forbidden");
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    await expect(
+      handler("editor_step_use")({ step: "broll", use: true, edit: EDIT }, noWriteCtx),
+    ).rejects.toThrow("Forbidden");
+    expect(noWriteCalls.some((c) => c.method === "PUT")).toBe(false);
 
     // Edit validation runs before global Settings PUT: missing/inaccessible edit must not mutate Settings
     const { ctx: badEditCtx, calls: badCalls } = fakeCtx((path, method) => {
@@ -677,7 +707,7 @@ describe("the sound effects, the cut's card, the new clips", () => {
     ).rejects.toThrow("Not found");
     expect(badCalls.some((c) => c.method === "PUT")).toBe(false);
 
-    // editor_update add_steps / remove_steps preserves unrelated steps and matches case-insensitively
+    // editor_update add_steps / remove_steps sends atomic deltas matching case-insensitively
     const patched = (await handler("editor_update")(
       { edit: EDIT, add_steps: [{ id: "Music" }], remove_steps: ["FACE"], render: false },
       ctx,
@@ -686,10 +716,8 @@ describe("the sound effects, the cut's card, the new clips", () => {
       path: `/api/editor/${EDIT}`,
       method: "PATCH",
       body: {
-        steps: [
-          { id: "captions" },
-          { id: "music" },
-        ],
+        addSteps: [{ id: "music" }],
+        removeSteps: ["face"],
         render: false,
       },
     });

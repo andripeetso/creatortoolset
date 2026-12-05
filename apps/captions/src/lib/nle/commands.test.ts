@@ -490,7 +490,7 @@ describe("Step 1 NLE parity: stateView window/include, surgical commands, resolv
     });
     const spedEdge = runAll(stateOf(tlEdge), [{ id: "setSpeed", ref: "V1:1", params: { speed: 1.3336 } }]).tl;
     expect(spedEdge.tracks.V1.items[0].speed).toBe(1.334);
-    expect(handCheck(spedEdge, { tracks: { V1: ["speed"] } })).toEqual([]);
+    expect(handCheck(spedEdge, { edj_version: 1, tracks: { V1: ["speed"] } })).toEqual([]);
 
     // 8. normalize decodes base64 measuredBlocks from host audioContext
     const blocks = new Float32Array(100).fill(0.01); // 10s @ 100ms blocks; -0.691 + 10*log10(0.01) = -20.691 LUFS

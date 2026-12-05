@@ -125,6 +125,13 @@ describe("a planned shot's filter graph, per effect", () => {
     expect(atempo(1)).toEqual([]);
     expect(atempo(0.3)).toEqual(["atempo=0.5", "atempo=0.6"]);
     expect(atempo(3)).toEqual(["atempo=3"]);
+    expect(atempo(200)).toEqual(["atempo=100", "atempo=2"]);
+    expect(atempo(1.00001)).toEqual([]);
+    // Near-1 speed must not emit an empty filter clause (`,,`) in sfxMix
+    const nearOne = tl([{ src: "game", in: 0, len: 30, rec: 0 }]);
+    nearOne.tracks.A3.items = [{ src: "song", in: 0, len: 30, rec: 0, speed: 1.00001 }];
+    const mix = sfxMix(nearOne, { song: "/tmp/song.wav" }, 1, "[0:a]", ["A3"])!;
+    expect(mix.filter).not.toContain(",,");
   });
 });
 
