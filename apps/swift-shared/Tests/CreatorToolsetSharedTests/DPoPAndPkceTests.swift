@@ -46,6 +46,9 @@ final class DPoPAndPkceTests: XCTestCase {
         let sig = try P256.Signing.ECDSASignature(rawRepresentation: XCTUnwrap(DPoP.unb64(parts[2])))
         XCTAssertTrue(key.publicKey.isValidSignature(sig, for: Data((parts[0] + "." + parts[1]).utf8)))
         XCTAssertEqual(key.thumbprint.count, 43)
+        XCTAssertEqual(DPoP.htu(URL(string: "https://EXAMPLE.com:443/v1/computers?a=1#b")!), "https://example.com/v1/computers")
+        XCTAssertEqual(DPoP.htu(URL(string: "http://example.com:80")!), "http://example.com/")
+        XCTAssertEqual(DPoP.htu(URL(string: "https://example.com:8443/v1/computers")!), "https://example.com:8443/v1/computers")
     }
 
     func testTransientKeychainErrorNeverOverwritesOrPinsDPoPKey() throws {

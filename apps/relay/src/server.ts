@@ -52,7 +52,7 @@ const empty = (status: number) => new Response(null, { status });
 // `self` (this broker's origin, the base of the proof's htu) is given: listing, linking and unlinking computers. It never
 // approves a device or an AI app (403): those take the site's own tokens, which name no key, so a copy of an app's
 // relay token can't mint a token for any key there.
-function accountOf(d: Deps, req: Request, self?: string): string {
+function accountOf(d: Deps, req: Request, self?: string, allowStats = false): string {
   const h = req.headers.get('authorization') ?? '';
   if (!h.startsWith('Bearer ')) throw new HttpError(401, 'unauthorized');
   let t: { account: string; jkt?: string };
@@ -62,6 +62,7 @@ function accountOf(d: Deps, req: Request, self?: string): string {
     if (e instanceof TokenError) throw new HttpError(401, 'unauthorized');
     throw e;
   }
+  if (!allowStats && t.account === STATS_ACCOUNT) throw new HttpError(403, 'forbidden');
   if (!t.jkt) return t.account;
   if (!self) throw new HttpError(403, 'forbidden');
   const url = new URL(new URL(req.url).pathname, self).href;
@@ -166,7 +167,7 @@ export async function handle(d: Deps, req: Request): Promise<Response> {
       return json(200, { computers });
     }
     if (req.method === 'GET' && path === '/v1/stats') {
-      if (accountOf(d, req) !== STATS_ACCOUNT) throw new HttpError(403, 'forbidden');
+      if (accountOf(d, req, undefined, true) !== STATS_ACCOUNT) throw new HttpError(403, 'forbidden');
       // the AI app counts only where that part is on
       return json(200, { ...connectStats(d.db, d.now()), ...(gw ? { ai: aiStats(d.db, d.now()) } : {}) });
     }
@@ -224,17 +225,27 @@ export async function handle(d: Deps, req: Request): Promise<Response> {
 export function startServer(d: Deps, port: number, host = '127.0.0.1'): Promise<Server> {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      // Over the cap, the rest is read and dropped (not buffered), then refused: the client gets a clean 413.
       const cap = (req.url ?? '').split('?')[0] === '/mcp' ? MCP_BODY : MAX_BODY;
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > cap) {
+        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+        res.end('{"error":"too_large"}', () => req.socket?.destroy());
+        return;
+      }
       const chunks: Buffer[] = [];
       let size = 0;
+      let tooLarge = false;
       for await (const c of req) {
         size += (c as Buffer).length;
-        if (size <= cap) chunks.push(c as Buffer);
+        if (size > cap) {
+          tooLarge = true;
+          break;
+        }
+        chunks.push(c as Buffer);
       }
-      if (size > cap) {
+      if (tooLarge) {
         res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
-        res.end('{"error":"too_large"}');
+        res.end('{"error":"too_large"}', () => req.socket?.destroy());
         return;
       }
       const method = req.method ?? 'GET';

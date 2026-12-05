@@ -505,3 +505,35 @@ test('tunnel status: asked of Cloudflare once a minute per tunnel, however often
   await cf.tunnelStatus('a');
   assert.deepEqual(asked, ['a', 'bad', 'a']);
 });
+
+test('stats token is rejected on non-stats endpoints', async () => {
+  const statsToken = acct(':stats');
+  assert.equal((await api('GET', '/v1/computers', { token: statsToken })).status, 403);
+  assert.equal((await api('POST', '/v1/computers', { token: statsToken })).status, 403);
+  const d = await startDevice();
+  assert.equal((await api('POST', '/oauth/device/approve', { token: statsToken, body: { user_code: d.user_code, approve: true } })).status, 403);
+});
+
+test('reap does not delete an unfinished row that gained a tunnel concurrently', async () => {
+  deps.db
+    .prepare(`INSERT INTO computers (id, account_id, name, origin, hostname, tunnel_id, dns_id, idle_since, created_at, recovers)
+              VALUES ('c1', 'acct-1', 'Mac1', 'http://127.0.0.1:43128', 'c1.tunnels.test.example', 't1', 'd1', NULL, ?, 1)`)
+    .run(clock - 10_000);
+  deps.db
+    .prepare(`INSERT INTO computers (id, account_id, name, origin, hostname, tunnel_id, dns_id, idle_since, created_at)
+              VALUES ('c2', 'acct-1', 'Mac2', 'http://127.0.0.1:43128', 'c2.tunnels.test.example', '', '', NULL, ?)`)
+    .run(clock - 10_000);
+  const cf = {
+    ...deps.cf,
+    tunnelStatus: async () => {
+      // Simulate linkComputer finishing c2 while reap is awaiting c1's tunnelStatus
+      deps.db.prepare("UPDATE computers SET tunnel_id = 't2', dns_id = 'd2' WHERE id = 'c2'").run();
+      return 'healthy';
+    },
+  } as unknown as Cloudflare;
+  const out = await reap({ db: deps.db, cf, now: deps.now }, { afterSeconds: 1800, dryRun: false });
+  assert.equal(out.find((o) => o.id === 'c2')?.action, 'kept');
+  const row = deps.db.prepare("SELECT tunnel_id FROM computers WHERE id = 'c2'").get() as { tunnel_id: string } | undefined;
+  assert.equal(row?.tunnel_id, 't2');
+});
+

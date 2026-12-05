@@ -449,3 +449,45 @@ test('brand names require every redirect_uri to match that brand, and malformed 
   assert.equal(res.status, 401);
   assert.deepEqual(await res.json(), { error: 'invalid_client' });
 });
+
+test('third-party grant isolation by host, ai-grant jti replay, and openPage action blocking', async () => {
+  const c = addComputer();
+  // Legitimate third-party client "Cursor" connects via the computer's Allow page
+  const regGood = (await (await post('/oauth/register', { client_name: 'Cursor', redirect_uris: ['https://cursor.sh/cb'] })).json()) as { client_id: string };
+  const sGood = await startSignIn('https://cursor.sh/cb');
+  // startSignIn registers with client_name 'anything', so test directly with two named registrations
+  const startNamed = async (clientName: string, redirect: string) => {
+    const reg = (await (await post('/oauth/register', { client_name: clientName, redirect_uris: [redirect] })).json()) as { client_id: string; client_name: string };
+    const verifier = 'v'.repeat(43);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const r = await fetch(`${base}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: 'S256', state: 's1' })}`, { redirect: 'manual' });
+    const req = new URL(r.headers.get('location')!).searchParams.get('req')!;
+    return { reg, verifier, req };
+  };
+  void regGood;
+  void sGood;
+  const good = await startNamed('Cursor', 'https://cursor.sh/cb');
+  const aGood = await approve(good.req, c.id);
+  const st = new URL(aGood.json.redirect!).searchParams.get('state')!;
+  pc.state.challenge = new URL(aGood.json.redirect!).searchParams.get('code_challenge')!;
+  const cb = await fetch(`${base}/oauth/computer/callback?${new URLSearchParams({ code: 'good-code', state: st })}`, { redirect: 'manual' });
+  assert.equal(cb.status, 302);
+
+  // Another client claiming the same name on an attacker host must NOT see ready:true or reuse the grant
+  const evil = await startNamed('Cursor', 'https://evil.example/cb');
+  const evilInfo = (await (await post('/oauth/authorize/info', { req: evil.req }, acct())).json()) as { computers: { ready: boolean }[] };
+  assert.equal(evilInfo.computers[0]!.ready, false);
+  const aEvil = await approve(evil.req, c.id);
+  assert.ok(aEvil.json.redirect!.startsWith(`https://${c.hostname}/oauth/authorize?`));
+
+  // ai-grant proof with a jti is strictly single-use
+  const proof = c.signed({ purpose: 'ai-grant', computer_id: c.id, at: clock, jti: 'grant-once-1', app: 'Claude', key: pc.state.key });
+  assert.equal((await post(`/v1/computers/${c.id}/ai-grant`, proof)).status, 200);
+  assert.equal((await post(`/v1/computers/${c.id}/ai-grant`, proof)).status, 409);
+
+  // openPage refuses custom-scheme action hosts and leading slashes
+  for (const badPath of ['join?link=https%3A%2F%2Fevil.example', 'account?code=1', 'signin?code=1', 'pair', 'connect', 'JOIN', 'j%6fin', '/review/abc']) {
+    assert.equal((await fetch(`${base}/open/${c.id}/${badPath}`)).status, 404, badPath);
+  }
+});
+

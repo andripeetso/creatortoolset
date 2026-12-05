@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Cloudflare } from './cloudflare.ts';
-import { releaseTunnel, removeComputer } from './link.ts';
+import { dropGrantsOf } from './gateway.ts';
+import { releaseTunnel } from './link.ts';
 
 export interface ReapOptions {
   dryRun: boolean; // log what would go, delete nothing
@@ -49,8 +50,14 @@ export async function reap(
         continue;
       }
       try {
-        await removeComputer(d, row);
-        out.push({ id: row.id, action: 'removed' });
+        // Re-check atomically so a link that finished concurrently is never deleted.
+        const gone = d.db.prepare("DELETE FROM computers WHERE id = ? AND tunnel_id = '' AND dns_id = ''").run(row.id);
+        if (gone.changes === 1) {
+          dropGrantsOf(d.db, row.id);
+          out.push({ id: row.id, action: 'removed' });
+        } else {
+          out.push({ id: row.id, action: 'kept' });
+        }
       } catch (e) {
         console.error('reap: remove failed', row.id, (e as Error).message);
         out.push({ id: row.id, action: 'failed' });

@@ -193,11 +193,18 @@ export function startAuthorize(gw: GatewayDeps, url: URL): Response {
   return go(`${gw.publicUrl}/connect/ai?req=${seal(gw.secret, 'ask', ask)}`);
 }
 
-function askOf(gw: GatewayDeps, req: unknown): { ask: Ask; app: string } {
+function grantAppOf(client: Client, redirect: string): string {
+  const hosts = client.r.map((u) => new URL(u).hostname);
+  const brand = KNOWN[hosts[0] ?? ''];
+  if (brand && client.n === brand && hosts.every((h) => KNOWN[h] === brand)) return brand;
+  return `${client.n}@${new URL(redirect).host}`;
+}
+
+function askOf(gw: GatewayDeps, req: unknown): { ask: Ask; app: string; grantApp: string } {
   const ask = unseal<Ask>(gw.secret, 'ask', req);
   const client = ask ? clientOf(gw, ask.c) : null;
   if (!ask || !client || !(ask.e > gw.now())) throw new HttpError(400, 'expired_request');
-  return { ask, app: client.n };
+  return { ask, app: client.n, grantApp: grantAppOf(client, ask.r) };
 }
 
 type ComputerRow = { id: string; name: string; hostname: string; tunnel_id: string; released_at: number | null };
@@ -212,11 +219,11 @@ const grantOf = (db: DatabaseSync, account: string, computer: string, app: strin
  * button), so Allow needs no second page.
  */
 export function authorizeInfo(gw: GatewayDeps, account: string, b: Record<string, unknown>) {
-  const { ask, app } = askOf(gw, b.req);
+  const { ask, app, grantApp } = askOf(gw, b.req);
   return {
     app,
     host: new URL(ask.r).host,
-    computers: computersOf(gw.db, account).map((c) => ({ id: c.id, name: c.name, up: c.released_at === null && !!c.tunnel_id, ready: !!grantOf(gw.db, account, c.id, app) })),
+    computers: computersOf(gw.db, account).map((c) => ({ id: c.id, name: c.name, up: c.released_at === null && !!c.tunnel_id, ready: !!grantOf(gw.db, account, c.id, grantApp) })),
   };
 }
 
@@ -272,11 +279,11 @@ export function dropGrantsOf(db: DatabaseSync, computer: string) {
  * stand-in, so the page names the app); the answer comes back to /oauth/computer/callback.
  */
 export async function approveAuthorize(gw: GatewayDeps, account: string, b: Record<string, unknown>): Promise<{ redirect: string }> {
-  const { ask, app } = askOf(gw, b.req);
+  const { ask, app, grantApp } = askOf(gw, b.req);
   if (b.approve === false) return { redirect: back(ask.r, { error: 'access_denied', state: ask.s }) };
   const row = computersOf(gw.db, account).find((c) => c.id === b.computer_id);
   if (!row) throw new HttpError(404, 'not_found');
-  const ready = grantOf(gw.db, account, row.id, app);
+  const ready = grantOf(gw.db, account, row.id, grantApp);
   if (ready) return { redirect: done(gw, ready, ask) };
   let cid = '';
   try {
@@ -295,7 +302,7 @@ export async function approveAuthorize(gw: GatewayDeps, account: string, b: Reco
   sweep(now);
   const state = randomBytes(24).toString('base64url');
   const verifier = randomBytes(32).toString('base64url');
-  legs.set(state, { account, computer: row.id, app, cid, verifier, ask, exp: now + REQ_TTL });
+  legs.set(state, { account, computer: row.id, app: grantApp, cid, verifier, ask, exp: now + REQ_TTL });
   const q = new URLSearchParams({ response_type: 'code', client_id: cid, redirect_uri: callback(gw), code_challenge: s256(verifier), code_challenge_method: 'S256', state });
   return { redirect: `https://${row.hostname}/oauth/authorize?${q}` };
 }
@@ -365,8 +372,15 @@ export function exchangeCode(gw: GatewayDeps, p: Record<string, string>, authori
  */
 export function grantFromComputer(gw: GatewayDeps, computerId: string, body: Record<string, unknown>) {
   const { key, p } = signedBody(body);
+  const now = gw.now();
   if (keyId(key) !== computerId || p.purpose !== 'ai-grant' || p.computer_id !== computerId) throw new HttpError(401, 'bad_signature');
-  if (typeof p.at !== 'number' || Math.abs(gw.now() - p.at) > PROOF_WINDOW) throw new HttpError(401, 'stale_proof');
+  if (typeof p.at !== 'number' || Math.abs(now - p.at) > PROOF_WINDOW) throw new HttpError(401, 'stale_proof');
+  if (p.jti !== undefined) {
+    if (typeof p.jti !== 'string' || !p.jti || p.jti.length > 128) throw new HttpError(401, 'bad_signature');
+    gw.db.prepare('DELETE FROM activity_jti WHERE expires_at <= ?').run(now);
+    const fresh = gw.db.prepare('INSERT OR IGNORE INTO activity_jti (computer_id, jti, expires_at) VALUES (?, ?, ?)').run(computerId, `aigrant:${p.jti}`, p.at + PROOF_WINDOW + 1);
+    if (fresh.changes !== 1) throw new HttpError(409, 'proof_replayed');
+  }
   const row = gw.db.prepare('SELECT account_id FROM computers WHERE id = ?').get(computerId) as { account_id: string } | undefined;
   if (!row) throw new HttpError(404, 'unknown_computer');
   const app = typeof p.app === 'string' ? p.app.trim().slice(0, 60) : '';
@@ -565,6 +579,7 @@ export async function relayMedia(gw: GatewayDeps, computer: string, token: strin
 
 const OPEN_PATH = /^[A-Za-z0-9._~%/-]{0,500}$/;
 const OPEN_QUERY = /^(\?[A-Za-z0-9._~%=&-]{0,500})?$/;
+const RESERVED_OPEN = new Set(['join', 'account', 'signin', 'pair', 'connect']);
 
 /**
  * GET /open/<computer>/<path>: where a link in an AI app's answer lands. The thing lives on the person's computer, so
@@ -573,7 +588,16 @@ const OPEN_QUERY = /^(\?[A-Za-z0-9._~%=&-]{0,500})?$/;
  */
 export function openPage(gw: GatewayDeps, computer: string, rest: string, query: string): Response {
   const row = gw.db.prepare('SELECT hostname FROM computers WHERE id = ?').get(computer) as { hostname: string } | undefined;
-  if (!row || !OPEN_PATH.test(rest) || !OPEN_QUERY.test(query)) return page(404, "That link doesn't lead anywhere any more.", 'Not found');
+  const first = rest.split('/')[0] ?? '';
+  let decodedFirst = first;
+  try {
+    decodedFirst = decodeURIComponent(first);
+  } catch {
+    return page(404, "That link doesn't lead anywhere any more.", 'Not found');
+  }
+  if (!row || !OPEN_PATH.test(rest) || !OPEN_QUERY.test(query) || rest.startsWith('/') || RESERVED_OPEN.has(decodedFirst.toLowerCase())) {
+    return page(404, "That link doesn't lead anywhere any more.", 'Not found');
+  }
   const inApp = `creatortoolset://${rest}${query}`;
   const inBrowser = `https://${row.hostname}/${rest}${query}`;
   const button = 'display:inline-block;padding:10px 18px;border-radius:9px;text-decoration:none;font-weight:600';

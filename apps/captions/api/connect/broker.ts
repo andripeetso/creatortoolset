@@ -126,7 +126,7 @@ export function accountOfToken(token: string): string {
  */
 export async function sendAiGrant(s: ConnectState, app: string, key: string | null): Promise<void> {
   const k = computerKey();
-  const payload = JSON.stringify({ purpose: "ai-grant", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), app, key });
+  const payload = JSON.stringify({ purpose: "ai-grant", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), jti: randomUUID(), app, key });
   await call(s.brokerUrl, `/v1/computers/${s.computerId}/ai-grant`, {
     body: {
       public_key: k.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
