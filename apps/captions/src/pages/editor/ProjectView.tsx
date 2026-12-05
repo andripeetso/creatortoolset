@@ -173,7 +173,7 @@ function primaryFailedJob(e: Pick<Edit, "jobs">): EditJob | undefined {
 }
 
 /** Status tone for an edit chip in a multi-edit project switcher. */
-function editStatusTone(e: Edit | undefined): "running" | "waiting" | "failed" | null {
+function editStatusTone(e: Edit | null | undefined): "running" | "waiting" | "failed" | null {
   if (!e) return null;
   if (e.jobs.some((j) => !!j.sheet)) return "waiting";
   if (e.jobs.some(busyJob)) return "running";

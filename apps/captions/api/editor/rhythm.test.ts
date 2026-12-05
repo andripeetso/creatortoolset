@@ -184,7 +184,7 @@ describe("speech-synced rhythm engine (rhythm.ts)", () => {
     tl.sources.base = src("base", "Base", 1080, 1920, 300, 30);
     tl.sources.badge = { ...src("badge", "Paper Badge", 1080, 1920, 90, 30), alpha: true } as TimelineSource;
     tl.tracks.V2.items = [{ src: "base", in: 0, len: 180, rec: 0 }];
-    tl.tracks.V3 = { items: [{ src: "badge", in: 0, len: 60, rec: 60 }] };
+    tl.tracks.V3 = { name: "Overlays", items: [{ src: "badge", in: 0, len: 60, rec: 60 }] };
     const shots = visualShots(tl);
     expect(shots).toHaveLength(1);
     expect(shots[0]!.src).toBe("base");
