@@ -1,22 +1,21 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLocalSource, isStillSource, trackIdsOf, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { Device } from "../../contracts/providers";
-import { ffmpegCommand } from "../ffmpeg-runtime";
 import { offOf } from "../lib/balance";
+import type { FrameInput } from "../work/tasks/review";
 import { isOnline, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { homeOf } from "../library/access";
 import { libraryDb, playOf } from "../library/db";
 import { clock } from "../library/look";
-import { ffmpegSlot } from "../library/media/run";
-import { isStillFile, type FrameInput } from "../work/tasks/review";
 import { shotFrames } from "./critique";
-import { alphaDecoderArgs, localFiles } from "./preview";
+import { extractOverlayPng, localFiles } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
 import { ownerOf, readDraft, readEdit, type EditMeta } from "./store";
+
+export { extractOverlayPng };
 
 /**
  * What the viewer sees at chosen times of a draft's current timeline, as labelled contact sheets, without a full render:
@@ -39,7 +38,6 @@ const TILE = 256;
 const BAR = 20;
 /** Waiting for frames stops here, under an MCP tool call's ~55 s limit; what is made by then is returned */
 export const LOOK_BUDGET_MS = 45_000;
-const OVERLAY_FRAME_TIMEOUT_MS = 15_000;
 
 export interface LookTile {
   t: number;
@@ -209,92 +207,6 @@ export function tileLabel(tl: Timeline, t: number, v: ReturnType<typeof visibleA
   const s = tl.sources[v.src];
   const over = v.overlays?.length ? ` + overlay ${v.overlays.join(", ")}` : "";
   return `${head} · ${v.key} · ${s?.name ?? v.src} at ${clock(v.inS)}${s?.file ? " · card" : ""}${over}`;
-}
-
-/** Extracts one RGBA PNG frame from a local alpha overlay file (WebM VP9+alpha or RGBA image) scaled inside TILE × TILE. */
-export function extractOverlayPng(
-  file: string,
-  inS: number,
-  still: boolean,
-  signal?: AbortSignal,
-  deadline = Date.now() + OVERLAY_FRAME_TIMEOUT_MS,
-): Promise<Buffer> {
-  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  if (deadline - Date.now() <= 0) return Promise.reject(new Error("Timed out"));
-  const isStill = isStillFile(file, still);
-  const args = [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    ...alphaDecoderArgs({ alpha: true }, file),
-    ...(isStill ? [] : ["-ss", String(Math.max(0, inS))]),
-    "-i",
-    file,
-    "-frames:v",
-    "1",
-    "-vf",
-    `scale=${TILE}:${TILE}:force_original_aspect_ratio=decrease`,
-    "-f",
-    "image2pipe",
-    "-vcodec",
-    "png",
-    "-pix_fmt",
-    "rgba",
-    "pipe:1",
-  ];
-  return ffmpegSlot(
-    () =>
-      new Promise<Buffer>((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("Aborted"));
-          return;
-        }
-        const remain = Math.min(OVERLAY_FRAME_TIMEOUT_MS, deadline - Date.now());
-        if (remain <= 0) {
-          reject(new Error("Timed out"));
-          return;
-        }
-        const p = spawn(ffmpegCommand(), args);
-        const out: Buffer[] = [];
-        let err = "";
-        let settled = false;
-        const finish = (fn: () => void) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-          fn();
-        };
-        const kill = () => {
-          try {
-            p.kill("SIGKILL");
-          } catch {
-            /* already exited */
-          }
-        };
-        const onAbort = () => {
-          kill();
-          finish(() => reject(new Error("Aborted")));
-        };
-        const timer = setTimeout(() => {
-          kill();
-          finish(() => reject(new Error(`ffmpeg overlay extract timed out after ${remain}ms`)));
-        }, remain);
-        timer.unref?.();
-        signal?.addEventListener("abort", onAbort, { once: true });
-        p.stdout.on("data", (d: Buffer) => out.push(d));
-        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-        p.on("error", (e) => finish(() => reject(e)));
-        p.on("close", (code) =>
-          finish(() => {
-            const buf = Buffer.concat(out);
-            if (code === 0 && buf.length > 0) resolve(buf);
-            else reject(new Error(err || `ffmpeg ${code}`));
-          }),
-        );
-      }),
-    true,
-  );
 }
 
 /** Draws labelled tiles in sheets of up to 24, as base64 JPEG; a tile without a picture is grey, a gap black. Any RGBA overlay PNGs are composited bottom-to-top onto the tile picture, preserving aspect ratio inside the timeline frame box when provided. */

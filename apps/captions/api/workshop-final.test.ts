@@ -92,6 +92,7 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
   it("a multi-type project (Ad copy + Carousel) lists all pieces, routes uploads to separate Finals pieces by docId, and accepts static ad images of any size", async () => {
     const s = (await (await call("maker", "POST", "/api/workshop/sessions", { title: "ChristmasGiftDiscount" })).json()) as { id: string };
     const adDoc = (await (await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "ad", title: "Ad copy", text: "20% off" })).json()) as { id: string };
+    await new Promise((r) => setTimeout(r, 5));
     const carDoc = (await (await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "carousel", title: "Carousel", text: "Slide 1" })).json()) as { id: string };
     const url = `/api/workshop/sessions/${s.id}/finals`;
 

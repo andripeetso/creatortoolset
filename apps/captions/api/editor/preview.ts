@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
@@ -12,7 +12,7 @@ import { draftView } from "./edits";
 import { blobs, fileBlur, isBlurred, libraryDb, playOf, SOUND_ONLY_SQL } from "../library/db";
 import { readable, safeEditFile } from "./media";
 import { libraryRole } from "../library/access";
-import { ffmpeg, ffmpegTo } from "../library/media/run";
+import { ffmpeg, ffmpegSlot, ffmpegTo } from "../library/media/run";
 import { probe } from "../library/media/probe";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
@@ -248,6 +248,96 @@ export function overlaySpans(tl: Timeline, files: Record<string, string>): Overl
 /** Decoder args needed before `-i` to preserve alpha (FFmpeg's default native vp9 decoder drops alpha from WebM). */
 export function alphaDecoderArgs(src: { alpha?: boolean } | undefined, file: string): string[] {
   return src?.alpha && file.toLowerCase().endsWith(".webm") ? ["-c:v", "libvpx-vp9"] : [];
+}
+
+const OVERLAY_FRAME_TIMEOUT_MS = 15_000;
+const STILL_EXT = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)$/i;
+
+/** Extracts one RGBA PNG frame from a local alpha overlay file (WebM VP9+alpha or RGBA image) scaled inside tile × tile. */
+export function extractOverlayPng(
+  file: string,
+  inS: number,
+  still: boolean,
+  signal?: AbortSignal,
+  deadline = Date.now() + OVERLAY_FRAME_TIMEOUT_MS,
+  tile = 256,
+): Promise<Buffer> {
+  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
+  if (deadline - Date.now() <= 0) return Promise.reject(new Error("Timed out"));
+  const isStill = still || STILL_EXT.test(file);
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    ...alphaDecoderArgs({ alpha: true }, file),
+    ...(isStill ? [] : ["-ss", String(Math.max(0, inS))]),
+    "-i",
+    file,
+    "-frames:v",
+    "1",
+    "-vf",
+    `scale=${tile}:${tile}:force_original_aspect_ratio=decrease`,
+    "-f",
+    "image2pipe",
+    "-vcodec",
+    "png",
+    "-pix_fmt",
+    "rgba",
+    "pipe:1",
+  ];
+  return ffmpegSlot(
+    () =>
+      new Promise<Buffer>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Aborted"));
+          return;
+        }
+        const remain = Math.min(OVERLAY_FRAME_TIMEOUT_MS, deadline - Date.now());
+        if (remain <= 0) {
+          reject(new Error("Timed out"));
+          return;
+        }
+        const p = spawn(ffmpegCommand(), args);
+        const out: Buffer[] = [];
+        let err = "";
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          fn();
+        };
+        const kill = () => {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+        };
+        const onAbort = () => {
+          kill();
+          finish(() => reject(new Error("Aborted")));
+        };
+        const timer = setTimeout(() => {
+          kill();
+          finish(() => reject(new Error(`ffmpeg overlay extract timed out after ${remain}ms`)));
+        }, remain);
+        timer.unref?.();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        p.stdout.on("data", (d: Buffer) => out.push(d));
+        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+        p.on("error", (e) => finish(() => reject(e)));
+        p.on("close", (code) =>
+          finish(() => {
+            const buf = Buffer.concat(out);
+            if (code === 0 && buf.length > 0) resolve(buf);
+            else reject(new Error(err || `ffmpeg ${code}`));
+          }),
+        );
+      }),
+    true,
+  );
 }
 
 function shotPieces(shot: Item, spans: OverlaySpan[]): { at: number; frames: number; base?: Item; overs: Item[] }[] {
