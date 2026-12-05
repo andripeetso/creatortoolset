@@ -1158,10 +1158,10 @@ fn ripple_tracks(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<Stri
             let later_min = tr.items.iter().filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec >= at).map(|i| i.rec).min();
             if let Some(lm) = later_min {
                 let anchor = if head { lm } else { at };
-                d = d.max(before_max - anchor);
-                d = d.max(-at.min(lm));
+                d = d.max((before_max - anchor).min(0));
+                d = d.max((-at.min(lm)).min(0));
             } else {
-                d = d.max(-at);
+                d = d.max((-at).min(0));
             }
         }
     }

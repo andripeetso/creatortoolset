@@ -350,3 +350,37 @@ fn try_keep_drop_state_and_ripple_tail_trim() {
     assert_eq!(trimmed_minus.tracks["V1"].items[1].rec, 99);
     assert_eq!(trimmed_minus.markers[1].frame, 99);
 }
+
+#[test]
+fn negative_ripple_never_flips_positive_and_swap_shrink_never_overlaps_overlays() {
+    // 1. Negative ripple with a spanning clip on V2 (before_max > at) and a later clip on V2
+    //    must clamp to 0 (never flip positive or extend past source duration).
+    let mut tl = sample_takes_timeline();
+    tl.sources.get_mut("cam_a").unwrap().dur = Some(200); // V1[0] is at in=100, len=100 -> 0 tail room
+    tl.tracks.get_mut("V2").unwrap().items = vec![
+        EdjItem::new("broll", 0, 120, 0.0),   // spans at=100 -> before_max=120
+        EdjItem::new("broll", 150, 30, 0.0),  // later_min=150
+    ];
+    tl.ensure_keys();
+    let v1_key = tl.tracks["V1"].items[0].handle.clone().unwrap();
+    let after = ripple_tail_trim(&tl, &v1_key, -10).expect("ripple trim");
+    assert!(after.tracks["V1"].items[0].len <= 100, "negative trim must never grow clip");
+    assert!(after.tracks["V2"].items[1].rec <= 150, "negative ripple must never push later clips right");
+
+    // 2. Shrinking swap_take must not cause two adjacent V2 overlay clips to overlap.
+    let mut tl2 = sample_takes_timeline();
+    tl2.tracks.get_mut("V2").unwrap().items = vec![
+        EdjItem::new("broll", 0, 50, 0.0),
+        EdjItem::new("broll", 50, 50, 50.0),
+        EdjItem::new("broll", 100, 40, 100.0),
+    ];
+    tl2.ensure_keys();
+    let lines = vec!["L01".to_string(), "L02".to_string()];
+    let shorter = make_cut(30, 40, 0.9, "cam_a", 4.0, 6.0); // 50f (d = -50, c = 50)
+    let swapped = swap_take(&tl2, "L01", &lines, &shorter, None).expect("swap shrink");
+    let v2 = &swapped.tracks["V2"].items;
+    for w in v2.windows(2) {
+        assert!(w[0].end() <= w[1].rec, "overlay clips overlapped: {:?} and {:?}", w[0], w[1]);
+    }
+}
+

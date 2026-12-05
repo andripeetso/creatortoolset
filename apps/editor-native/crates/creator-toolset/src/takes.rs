@@ -496,12 +496,41 @@ pub fn swap_take(
             tracks.insert(tid.clone(), tr.clone());
             continue;
         }
-        let mut items: Vec<EdjItem> = tr
-            .items
-            .iter()
-            .filter(|i| !is_mine(tid, i))
-            .map(|i| ripple_clip_around_swap(tl, i, a, b, c, d))
-            .collect();
+        let mut sorted: Vec<&EdjItem> = tr.items.iter().filter(|i| !is_mine(tid, i)).collect();
+        sorted.sort_by_key(|i| i.rec);
+        let mut items: Vec<EdjItem> = Vec::with_capacity(sorted.len());
+        let mut prev_end: i64 = 0;
+        for i in sorted {
+            let mut out = ripple_clip_around_swap(tl, i, a, b, c, d);
+            if d < 0 && i.rec >= c && i.rec < b {
+                let shifted_rec = out.rec;
+                let new_rec = shifted_rec.max(prev_end);
+                if i.end() <= b {
+                    if new_rec >= c {
+                        continue;
+                    }
+                    let trim = new_rec - shifted_rec;
+                    let max_len = c - new_rec;
+                    let new_len = (out.len - trim).min(max_len);
+                    if new_len <= 0 {
+                        continue;
+                    }
+                    out.in_frame += trim as f64 * tl.rate_of(i);
+                    out.rec = new_rec;
+                    out.len = new_len;
+                } else {
+                    let trim = new_rec - shifted_rec;
+                    if trim >= out.len {
+                        continue;
+                    }
+                    out.in_frame += trim as f64 * tl.rate_of(i);
+                    out.rec = new_rec;
+                    out.len -= trim;
+                }
+            }
+            prev_end = prev_end.max(out.end());
+            items.push(out);
+        }
         if let Some(added) = made.remove(tid) {
             items.extend(added);
         }
@@ -608,10 +637,10 @@ fn apply_ripple(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<Strin
                 .map(|i| i.rec)
                 .min();
             if let Some(lm) = later_min {
-                d = d.max(before_max - at);
-                d = d.max(-at.min(lm));
+                d = d.max((before_max - at).min(0));
+                d = d.max((-at.min(lm)).min(0));
             } else {
-                d = d.max(-at);
+                d = d.max((-at).min(0));
             }
         }
     }
