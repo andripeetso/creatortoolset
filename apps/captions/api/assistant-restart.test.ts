@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -225,5 +226,29 @@ describe("a restart of the server while the Mac writes a reply", () => {
     const after = await boot();
     for (const id of ids) expect((await after.app.request(`/api/devices/relay/${id}/text`, json({ text: "x" }, device))).status).toBe(404);
     expect(readdirSync(path.join(DATA, "mac-claude-open"))).toEqual([]);
+  });
+
+  it("persists the assistant's 60-minute timeoutMs across restarts and refreshes its job token on active steps", async () => {
+    const before = await boot();
+    const kai = await person(before, "kai");
+    await kai(before).send("Long edit");
+    const job = await kai(before).claim();
+    await tick(50);
+
+    const saved = JSON.parse(readFileSync(path.join(DATA, "mac-claude-open", `${job.id}.json`), "utf-8")) as { timeoutMs?: number };
+    expect(saved.timeoutMs).toBe(60 * 60_000);
+
+    const tokenKey = createHash("sha256").update(job.mcp.token).digest("hex");
+    const tokenPath = path.join(DATA, "job-tokens", `${tokenKey}.json`);
+    const initialExpires = (JSON.parse(readFileSync(tokenPath, "utf-8")) as { expires: number }).expires;
+
+    await tick(20);
+    expect((await kai(before).relay(job.id, "step", { label: "Reading the cut" })).status).toBe(200);
+    const refreshedExpires = (JSON.parse(readFileSync(tokenPath, "utf-8")) as { expires: number }).expires;
+    expect(refreshedExpires).toBeGreaterThan(initialExpires);
+
+    expect((await kai(before).relay(job.id, "done", { text: "All set." })).status).toBe(200);
+    await tick();
+    expect(await kai(before).reply()).toMatchObject({ status: "done", text: "All set." });
   });
 });
