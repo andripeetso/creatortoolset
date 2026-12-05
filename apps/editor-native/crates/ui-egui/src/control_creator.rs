@@ -6,17 +6,18 @@
 use std::collections::BTreeMap;
 
 use filmcraft_creator_toolset::{
-    CreatorSessionMeta, DraftTimeline, EdjItem, EdjLink, EdjSource, EdjTimeline, LibraryClipMeta, LineTakes, MediaBinding, NleAudioContext, NleRunCommand,
-    Renders, TakeLineMeta, TakeTryState, VersionInfo, VersionPlan, clip_for, draft_to_edj, line_of, line_span, local_sources_summary, relink_timeline_source,
-    remove_unused_sources, run_commands_with_context, state_view,
+    CreatorSessionMeta, DraftTimeline, EdjSource, EdjTimeline, LibraryClipMeta, LineTakes, META_SRC_KEY, MediaBinding, NleAudioContext, NleRunCommand,
+    PlaceClipSpec, PlaceMode, Renders, StateViewOptions, TakeLineMeta, TakeTryState, VersionInfo, VersionPlan, active_video_clip_refs_at, clip_for,
+    draft_to_edj, frame_to_tick, line_of, line_span, local_sources_summary, place_clip_on_timeline, relink_timeline_source, remove_unused_sources, round3,
+    run_commands_with_context, sequence_id, state_view_with_options,
 };
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::control::{ControlRequest, Outcome};
 use crate::creator::{
-    CommitOptions, FiledReview, bind_source_binding, cached_local_source_count, commit_edj_undo_step, current_marks_frames, current_playhead_frame,
-    drop_try_preview, export_edj_from_session, install_try_preview, keep_try_preview, load_edj_into_session, selected_edj_keys,
+    CachedLoudness, CommitOptions, FiledReview, bind_source_binding, cached_local_source_count, commit_edj_undo_step, current_marks_frames,
+    current_playhead_frame, drop_try_preview, export_edj_from_session, install_try_preview, keep_try_preview, load_edj_into_session, selected_edj_keys,
 };
 use crate::state::Mode;
 
@@ -44,7 +45,8 @@ pub fn handle(app: &mut FilmcraftApp, _ctx: &egui::Context, req: &ControlRequest
         "ct.takes.try" => handle_takes_try(app, p),
         "ct.takes.keep" => handle_takes_keep(app),
         "ct.takes.drop" => handle_takes_drop(app),
-        "ct.nle.state" => handle_nle_state(app),
+        "ct.nle.state" => handle_nle_state(app, p),
+        "ct.nle.look" => handle_nle_look(app, req),
         "ct.nle.run" => handle_nle_run(app, p),
         "ct.library.set" => handle_library_set(app, p),
         "ct.library.insert" => handle_library_insert(app, p),
@@ -135,6 +137,7 @@ fn handle_session_open(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     app.creator.takes_cache.clear();
     app.creator.takes_loading.clear();
     app.creator.takes_errors.clear();
+    app.creator.loudness_cache.clear();
 
     if let Some(ws) = crate::dock::find(&app.workspaces, "Creator Toolset") {
         app.set_workspace(&ws);
@@ -160,6 +163,7 @@ fn handle_session_close(app: &mut FilmcraftApp) -> Outcome {
     app.creator.session = None;
     app.creator.base_edj = None;
     app.creator.cached_edj = None;
+    app.creator.loudness_cache.clear();
     app.creator.media_map.clear();
     app.creator.takes_index.clear();
     app.creator.takes_cache.clear();
@@ -383,10 +387,10 @@ fn handle_takes_drop(app: &mut FilmcraftApp) -> Outcome {
 }
 
 // -------------------------------------------------------------------------------------------------
-// AI Chat NLE bridge: ct.nle.state / ct.nle.run
+// AI Chat NLE bridge: ct.nle.state / ct.nle.look / ct.nle.run
 // -------------------------------------------------------------------------------------------------
 
-fn handle_nle_state(app: &mut FilmcraftApp) -> Outcome {
+fn handle_nle_state(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     let mut edj = match export_edj_from_session(&app.session, &app.creator) {
         Ok(e) => e,
         Err(e) => return err(e),
@@ -396,7 +400,197 @@ fn handle_nle_state(app: &mut FilmcraftApp) -> Outcome {
     let playhead = current_playhead_frame(&app.session, fps);
     let (in_frame, out_frame) = current_marks_frames(&app.session, fps);
     let selected = selected_edj_keys(&app.session, &edj);
-    ok(state_view(&edj, playhead, in_frame, out_frame, &selected))
+    let opts = StateViewOptions::from_json_params(p);
+    ok(state_view_with_options(&edj, playhead, in_frame, out_frame, &selected, &opts))
+}
+
+const MAX_LOOK_FRAMES: usize = 6;
+const MAX_LOOK_TOTAL_B64_BYTES: usize = 1_800_000;
+const TARGET_LOOK_FRAME_BYTES: usize = 250_000;
+
+fn handle_nle_look(app: &mut FilmcraftApp, req: &ControlRequest) -> Outcome {
+    let p = &req.params;
+    let mut edj = match export_edj_from_session(&app.session, &app.creator) {
+        Ok(e) => e,
+        Err(e) => return err(e),
+    };
+    edj.ensure_keys();
+    let fps = edj.fps();
+    let length_frames = edj.length_frames().max(0);
+    let length_s = length_frames as f64 / fps;
+    let playhead = current_playhead_frame(&app.session, fps).max(0);
+    let playhead_s = round3(playhead as f64 / fps);
+
+    let seq_id = match app.session.state.active_sequence.or_else(|| sequence_id(&app.session.project)) {
+        Some(id) => id,
+        None => return err("no active sequence"),
+    };
+    let (seq_w, seq_h) = match app.session.project.sequence(seq_id) {
+        Some(q) => (q.settings.width.max(1), q.settings.height.max(1)),
+        None => (edj.timeline.width.unwrap_or(1920).max(1), edj.timeline.height.unwrap_or(1080).max(1)),
+    };
+
+    let raw_times: Vec<f64> = match p.get("times") {
+        None | Some(Value::Null) => vec![playhead as f64 / fps],
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                vec![playhead as f64 / fps]
+            } else if arr.len() > MAX_LOOK_FRAMES {
+                return err(format!("nle_look accepts at most {MAX_LOOK_FRAMES} timestamps"));
+            } else {
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(t) = v.as_f64().filter(|n| n.is_finite()) else {
+                        return err("times must be finite numbers in seconds");
+                    };
+                    out.push(t.clamp(0.0, length_s));
+                }
+                out
+            }
+        }
+        Some(_) => return err("times must be an array of numbers in seconds"),
+    };
+
+    let max_width: u32 = match p.get("max_width").and_then(Value::as_u64) {
+        Some(v) => (v as u32).clamp(320, 1280),
+        None => 768,
+    };
+    let long_edge = seq_w.max(seq_h).max(1);
+    let scale = (max_width as f32 / long_edge as f32).min(1.0);
+
+    let targets: Vec<(f64, i64, Vec<String>)> = raw_times
+        .into_iter()
+        .map(|t_s| {
+            let frame = (t_s * fps).round().max(0.0) as i64;
+            let clips = active_video_clip_refs_at(&edj, frame);
+            (round3(t_s), frame, clips)
+        })
+        .collect();
+
+    let project = app.session.project.clone();
+    let services = app.session.services.clone();
+    let pool = app.frames.pool.clone();
+    let reply = req.reply.clone();
+
+    let render_all = move || -> Value {
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut frames_meta = Vec::with_capacity(targets.len());
+        let mut images = Vec::with_capacity(targets.len());
+        let mut total_b64 = 0usize;
+
+        for (t_s, frame, clips) in targets {
+            if web_time::Instant::now() > deadline && !images.is_empty() {
+                break;
+            }
+            let tick = frame_to_tick(frame, fps);
+            let provider = pool.provider(project.clone(), services.clone());
+            let opts = filmcraft_render::RenderOptions { scale, captions: true, ..Default::default() };
+            let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&project, seq_id, tick, opts, &provider);
+            let jpeg_bytes = match encode_rgba_jpeg(w as u32, h as u32, &rgba) {
+                Ok(b) => b,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let b64 = base64_encode(&jpeg_bytes);
+            if total_b64 + b64.len() > MAX_LOOK_TOTAL_B64_BYTES && !images.is_empty() {
+                break;
+            }
+            total_b64 += b64.len();
+            frames_meta.push(json!({
+                "t": t_s,
+                "frame": frame,
+                "width": w,
+                "height": h,
+                "clips": clips,
+            }));
+            images.push(json!({
+                "t": t_s,
+                "frame": frame,
+                "width": w,
+                "height": h,
+                "clips": clips,
+                "jpeg": b64,
+            }));
+        }
+
+        json!({
+            "ok": true,
+            "result": {
+                "fps": fps,
+                "playhead": playhead_s,
+                "frames": frames_meta,
+                "images": images,
+            }
+        })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match std::thread::Builder::new().name("filmcraft-nle-look".into()).spawn(move || {
+            let res = render_all();
+            let _ = reply.send(res);
+        }) {
+            Ok(_) => Outcome::Pending,
+            Err(e) => err(format!("failed to start frame capture worker: {e}")),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = reply;
+        Outcome::Done(render_all())
+    }
+}
+
+fn encode_rgba_jpeg(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let mut rgb = Vec::with_capacity(pixel_count.saturating_mul(3));
+    for chunk in rgba.as_chunks::<4>().0.iter().take(pixel_count) {
+        rgb.push(chunk[0]);
+        rgb.push(chunk[1]);
+        rgb.push(chunk[2]);
+    }
+    while rgb.len() < pixel_count.saturating_mul(3) {
+        rgb.push(0);
+    }
+
+    let encode_q = |q: u8| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q);
+        enc.encode(&rgb, width.max(1), height.max(1), image::ExtendedColorType::Rgb8).map_err(|e| format!("jpeg encode failed: {e}"))?;
+        Ok(out)
+    };
+
+    let bytes = encode_q(82)?;
+    if bytes.len() > TARGET_LOOK_FRAME_BYTES {
+        let smaller = encode_q(62)?;
+        if smaller.len() < bytes.len() {
+            return Ok(smaller);
+        }
+    }
+    Ok(bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn handle_nle_run(app: &mut FilmcraftApp, p: &Value) -> Outcome {
@@ -419,15 +613,54 @@ fn handle_nle_run(app: &mut FilmcraftApp, p: &Value) -> Outcome {
         Err(e) => return err(e),
     };
     edj.ensure_keys();
+
+    // Register any pre-resolved external sources (for placeClip / swapTake) before running commands.
+    let mut pending_bindings: Vec<(String, MediaBinding, EdjSource)> = Vec::new();
+    if let Some(sb_obj) = p.get("sourceBindings").and_then(Value::as_object) {
+        for (src_key, entry) in sb_obj {
+            let mut source: EdjSource = match entry.get("source") {
+                Some(sv) => match serde_json::from_value(sv.clone()) {
+                    Ok(s) => s,
+                    Err(e) => return err(format!("invalid sourceBinding `{src_key}`: {e}")),
+                },
+                None => EdjSource::default(),
+            };
+            if source.version_id.is_none() {
+                source.version_id = Some(src_key.clone());
+            }
+            let binding = extract_source_binding(entry, &source);
+            if let Some(has_audio) = entry.get("hasAudio").and_then(Value::as_bool) {
+                source.extra.insert("sound".to_string(), Value::Bool(has_audio));
+            }
+            source.strip_local_disk_paths();
+            edj.sources.insert(src_key.clone(), source.clone());
+            if let Some(b) = binding {
+                pending_bindings.push((src_key.clone(), b, source));
+            }
+        }
+    }
+
     let fps = edj.fps();
     let playhead = current_playhead_frame(&app.session, fps);
     let (in_frame, out_frame) = current_marks_frames(&app.session, fps);
     let selected = selected_edj_keys(&app.session, &edj);
 
-    let outcome = match run_commands_with_context(&edj, playhead, in_frame, out_frame, &selected, &commands, &NleAudioContext::default()) {
+    // Build NleAudioContext from payload (speechSpans + fallback sourceLufs) and Rust-side BS.1770-4 loudness measurement.
+    let mut audio_ctx = parse_audio_context(p, fps);
+    if commands.iter().any(|c| c.id == "normalize") {
+        populate_native_loudness(app, &edj, &mut audio_ctx);
+    }
+
+    let outcome = match run_commands_with_context(&edj, playhead, in_frame, out_frame, &selected, &commands, &audio_ctx) {
         Ok(o) => o,
         Err(e) => return err(e),
     };
+
+    // Only apply source bindings after the entire batch succeeds (atomic rollback guarantee).
+    for (src_key, binding, source) in pending_bindings {
+        bind_source_binding(&mut app.creator, src_key, binding, Some(&source));
+    }
+
     if let Err(e) = commit_edj_undo_step(
         &mut app.session,
         &mut app.creator,
@@ -442,6 +675,229 @@ fn handle_nle_run(app: &mut FilmcraftApp, p: &Value) -> Outcome {
         return err(e);
     }
     ok(outcome.state)
+}
+
+fn parse_audio_context(p: &Value, fps: f64) -> NleAudioContext {
+    let mut ctx = NleAudioContext::default();
+    let Some(ac) = p.get("audioContext").and_then(Value::as_object) else {
+        return ctx;
+    };
+    if let Some(spans) = ac.get("speechSpans").and_then(Value::as_array) {
+        for sp in spans {
+            if let Some(pair) = sp.as_array()
+                && pair.len() == 2
+                && let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64())
+                && a.is_finite()
+                && b.is_finite()
+                && b > a
+            {
+                ctx.speech_spans.push((a, b));
+            }
+        }
+    } else if let Some(spans_s) = ac.get("speechSpansS").and_then(Value::as_array) {
+        for sp in spans_s {
+            if let Some(pair) = sp.as_array()
+                && pair.len() == 2
+                && let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64())
+                && a.is_finite()
+                && b.is_finite()
+                && b > a
+            {
+                ctx.speech_spans.push((a * fps, b * fps));
+            }
+        }
+    }
+    if let Some(lufs_map) = ac.get("sourceLufs").and_then(Value::as_object) {
+        for (k, v) in lufs_map {
+            if let Some(l) = v.as_f64().filter(|n| n.is_finite()) {
+                ctx.source_lufs.insert(k.clone(), l);
+            }
+        }
+    }
+    ctx
+}
+
+const MAX_LOUDNESS_CACHE_ENTRIES: usize = 64;
+const MAX_LOUDNESS_SCAN_SECONDS: usize = 20 * 60;
+
+fn populate_native_loudness(app: &mut FilmcraftApp, edj: &EdjTimeline, audio_ctx: &mut NleAudioContext) {
+    let mut audio_src_keys: Vec<String> = Vec::new();
+    for (tid, tr) in &edj.tracks {
+        if tid.starts_with('A') {
+            for it in &tr.items {
+                if !audio_src_keys.contains(&it.src) {
+                    audio_src_keys.push(it.src.clone());
+                }
+            }
+        }
+    }
+    if audio_src_keys.is_empty() {
+        return;
+    }
+
+    // Build lookup from EDJ source key -> FilmCraft project ItemId.
+    let mut key_to_item: BTreeMap<String, filmcraft_project::ItemId> = BTreeMap::new();
+    for (&item_id, item) in &app.session.project.items {
+        if let Some(sk) = item.metadata.get(META_SRC_KEY) {
+            key_to_item.insert(sk.clone(), item_id);
+        }
+    }
+
+    for src_key in audio_src_keys {
+        let path_tag = app.creator.media_map.get(&src_key).map(|b| b.file_path.as_str()).unwrap_or("");
+        let cache_key = format!("{src_key}:{path_tag}");
+
+        if let Some(cached) = app.creator.loudness_cache.get(&cache_key) {
+            if cached.integrated_lufs.is_some() && !cached.blocks.is_empty() {
+                audio_ctx.measured_blocks.insert(src_key.clone(), cached.blocks.clone());
+            }
+            if let Some(lufs) = cached.integrated_lufs {
+                audio_ctx.source_lufs.entry(src_key.clone()).or_insert(lufs);
+            }
+            continue;
+        }
+
+        let Some(&item_id) = key_to_item.get(&src_key) else {
+            continue;
+        };
+        let Some(media_src) = app.session.source(item_id) else {
+            continue;
+        };
+        if !media_src.info().has_audio() {
+            continue;
+        }
+        let measured = measure_source_loudness_blocks(&*media_src);
+        if measured.integrated_lufs.is_some() && !measured.blocks.is_empty() {
+            audio_ctx.measured_blocks.insert(src_key.clone(), measured.blocks.clone());
+        }
+        if let Some(lufs) = measured.integrated_lufs {
+            audio_ctx.source_lufs.insert(src_key.clone(), lufs);
+        }
+        if app.creator.loudness_cache.len() >= MAX_LOUDNESS_CACHE_ENTRIES {
+            app.creator.loudness_cache.clear();
+        }
+        app.creator.loudness_cache.insert(cache_key, measured);
+    }
+}
+
+/// Measure BS.1770-4 400 ms block energies (10 blocks/sec, dual-mono for mono) from a `MediaSource`.
+fn measure_source_loudness_blocks(src: &dyn filmcraft_media::MediaSource) -> CachedLoudness {
+    let sr: u32 = 48_000;
+    let total_samples = src.info().duration.to_units_floor(sr as i64).max(0).min((MAX_LOUDNESS_SCAN_SECONDS * sr as usize) as i64) as usize;
+    if total_samples == 0 {
+        return CachedLoudness { blocks: Vec::new(), integrated_lufs: None };
+    }
+
+    // K-weighting biquad coefficients at 48 kHz (BS.1770-4 exact bilinear prototype).
+    let sr_f = f64::from(sr);
+    let (pb0, pb1, pb2, pa1, pa2) = {
+        let (f0, gain_db, q) = (1681.974450955533_f64, 3.999843853973347_f64, 0.7071752369554196_f64);
+        let k = (std::f64::consts::PI * f0 / sr_f).tan();
+        let vh = 10.0_f64.powf(gain_db / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        ((vh + (vb * k) / q + k * k) / a0, (2.0 * (k * k - vh)) / a0, (vh - (vb * k) / q + k * k) / a0, (2.0 * (k * k - 1.0)) / a0, (1.0 - k / q + k * k) / a0)
+    };
+    let (rb0, rb1, rb2, ra1, ra2) = {
+        let (f0, q) = (38.13547087602444_f64, 0.5003270373238773_f64);
+        let k = (std::f64::consts::PI * f0 / sr_f).tan();
+        let a0 = 1.0 + k / q + k * k;
+        (1.0, -2.0, 1.0, (2.0 * (k * k - 1.0)) / a0, (1.0 - k / q + k * k) / a0)
+    };
+
+    let sub_len = (sr as usize) / 10; // 100 ms = 4800 samples at 48 kHz
+    let chunk_len = sr as usize * 4;
+    let mut z: Vec<[f64; 4]> = Vec::new();
+    let mut acc: Vec<f64> = Vec::new();
+    let mut ring = [0.0_f64; 4];
+    let mut ring_pos = 0usize;
+    let mut sub_pos = 0usize;
+    let mut seen = 0usize;
+    let mut blocks = Vec::new();
+
+    let mut pos = 0usize;
+    while pos < total_samples {
+        let take = chunk_len.min(total_samples - pos);
+        let Ok(buf) = src.audio(pos as i64, take, sr) else {
+            break;
+        };
+        let n_ch = buf.channels.len().min(2);
+        if n_ch == 0 {
+            break;
+        }
+        if z.len() < n_ch {
+            z.resize(n_ch, [0.0; 4]);
+            acc.resize(n_ch, 0.0);
+        }
+        let ch_scale = if n_ch == 1 { 2.0 } else { 1.0 }; // dual-mono matches playback loudness
+        let frames = buf.channels.first().map(|c| c.len()).unwrap_or(0);
+        let mut i = 0usize;
+        while i < frames {
+            let step = (frames - i).min(sub_len - sub_pos);
+            for (c, ch_samples) in buf.channels.iter().take(n_ch).enumerate() {
+                let mut z0 = z[c][0];
+                let mut z1 = z[c][1];
+                let mut z2 = z[c][2];
+                let mut z3 = z[c][3];
+                let mut a = acc[c];
+                for &sample in ch_samples.iter().skip(i).take(step) {
+                    let s = f64::from(sample);
+                    let y = pb0 * s + z0;
+                    z0 = pb1 * s - pa1 * y + z1;
+                    z1 = pb2 * s - pa2 * y;
+                    let w = rb0 * y + z2;
+                    z2 = rb1 * y - ra1 * w + z3;
+                    z3 = rb2 * y - ra2 * w;
+                    a += w * w;
+                }
+                z[c] = [z0, z1, z2, z3];
+                acc[c] = a;
+            }
+            i += step;
+            sub_pos += step;
+            if sub_pos == sub_len {
+                let mut e = 0.0;
+                for a in &mut acc {
+                    e += *a * ch_scale;
+                    *a = 0.0;
+                }
+                ring[ring_pos] = e;
+                ring_pos = (ring_pos + 1) % 4;
+                sub_pos = 0;
+                seen += 1;
+                if seen >= 4 {
+                    let mean_e = (ring[0] + ring[1] + ring[2] + ring[3]) / (4.0 * sub_len as f64);
+                    blocks.push(mean_e);
+                }
+            }
+        }
+        pos += take;
+    }
+
+    let abs_gate = 10.0_f64.powf((-70.0 + 0.691) / 10.0);
+    let (mut e1, mut n1) = (0.0, 0usize);
+    for &b in &blocks {
+        if b >= abs_gate {
+            e1 += b;
+            n1 += 1;
+        }
+    }
+    let integrated_lufs = if n1 == 0 {
+        None
+    } else {
+        let avg_lufs = -0.691 + 10.0 * (e1 / n1 as f64).log10();
+        let rel_gate = 10.0_f64.powf((avg_lufs - 10.0 + 0.691) / 10.0);
+        let (mut e2, mut n2) = (0.0, 0usize);
+        for &b in &blocks {
+            if b >= abs_gate && b >= rel_gate {
+                e2 += b;
+                n2 += 1;
+            }
+        }
+        (n2 > 0).then(|| -0.691 + 10.0 * (e2 / n2 as f64).log10())
+    };
+
+    CachedLoudness { blocks, integrated_lufs }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -539,10 +995,33 @@ fn handle_library_insert(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     edj.ensure_keys();
     let tl_fps = edj.fps();
     let playhead = current_playhead_frame(&app.session, tl_fps).max(0);
-    let clip_len = library_clip_length_frames(&source, tl_fps);
+    let rec = p.get("rec").and_then(Value::as_i64).map(|f| f.max(0)).unwrap_or(playhead);
+    let in_frame = p.get("in").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0);
+    let clip_len = p.get("len").and_then(Value::as_i64).filter(|&l| l >= 1).unwrap_or_else(|| library_clip_length_frames(&source, tl_fps));
+    let include_audio_opt = p.get("includeAudio").and_then(Value::as_bool);
+    let gain_db = p.get("gainDb").and_then(Value::as_f64).filter(|n| n.is_finite());
+    let kind = source.media_kind.as_deref().or(source.kind.as_deref()).unwrap_or("video").to_ascii_lowercase();
+    let default_track = if kind == "audio" { "A1" } else { "V1" };
+    let track = str_field(p, "track").unwrap_or(default_track).to_string();
+
     edj.sources.insert(version_id.clone(), source.clone());
 
-    let keys = insert_library_items(&mut edj, &version_id, &source, has_audio, playhead, clip_len);
+    let spec = PlaceClipSpec {
+        src: version_id.clone(),
+        track: Some(track),
+        rec,
+        in_frame,
+        len: clip_len,
+        mode: PlaceMode::Overwrite,
+        with_audio: include_audio_opt,
+        has_audio,
+        gain_db,
+        cover_zoom: false,
+    };
+    let keys = match place_clip_on_timeline(&mut edj, &spec) {
+        Ok(k) => k,
+        Err(e) => return err(e),
+    };
     let clip_name = source.name.as_deref().or(source.path.as_deref()).unwrap_or(&version_id);
     let label = format!("Add {clip_name}");
 
@@ -551,11 +1030,11 @@ fn handle_library_insert(app: &mut FilmcraftApp, p: &Value) -> Outcome {
         &mut app.creator,
         &edj,
         &label,
-        CommitOptions { playhead_frame: Some(playhead), selected_keys: Some(&keys), marks: None },
+        CommitOptions { playhead_frame: Some(rec), selected_keys: Some(&keys), marks: None },
     ) {
         return err(e);
     }
-    ok(json!({ "ok": true, "versionId": version_id, "keys": keys, "playhead": playhead }))
+    ok(json!({ "ok": true, "versionId": version_id, "keys": keys, "playhead": rec }))
 }
 
 fn library_clip_length_frames(source: &EdjSource, tl_fps: f64) -> i64 {
@@ -568,97 +1047,6 @@ fn library_clip_length_frames(source: &EdjSource, tl_fps: f64) -> i64 {
     };
     let sfps = source.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
     ((src_dur as f64 / sfps) * tl_fps).round().max(1.0) as i64
-}
-
-fn insert_library_items(edj: &mut EdjTimeline, src_key: &str, source: &EdjSource, has_audio: Option<bool>, playhead: i64, clip_len: i64) -> Vec<String> {
-    let kind = source.media_kind.as_deref().or(source.kind.as_deref()).unwrap_or("video").to_ascii_lowercase();
-    let is_audio_only = kind == "audio";
-    let is_image = kind == "image" || kind == "still";
-    let include_video = !is_audio_only;
-    let include_audio = is_audio_only || (!is_image && has_audio.unwrap_or(true));
-    let link = (include_video && include_audio).then(|| next_edj_link(edj));
-
-    let mut keys = Vec::new();
-    if include_video {
-        let key = push_inserted_item(edj, "V1", src_key, playhead, clip_len, link.clone());
-        keys.push(key);
-    }
-    if include_audio {
-        let key = push_inserted_item(edj, "A1", src_key, playhead, clip_len, link);
-        keys.push(key);
-    }
-    keys
-}
-
-fn push_inserted_item(edj: &mut EdjTimeline, track_id: &str, src_key: &str, rec: i64, len: i64, link: Option<EdjLink>) -> String {
-    let end = rec.saturating_add(len);
-    clear_range_for_insert(edj, track_id, rec, end);
-    let key = edj.next_handle();
-    let mut item = EdjItem::new(src_key, rec, len, 0.0);
-    item.link = link;
-    item.handle = Some(key.clone());
-    let track = edj.tracks.entry(track_id.to_string()).or_default();
-    track.items.push(item);
-    track.items.sort_by_key(|i| i.rec);
-    key
-}
-
-fn clear_range_for_insert(edj: &mut EdjTimeline, track_id: &str, start: i64, end: i64) {
-    let Some(track) = edj.tracks.get(track_id) else {
-        return;
-    };
-    let rates: Vec<f64> = track.items.iter().map(|it| edj.rate_of(it)).collect();
-    let Some(track) = edj.tracks.get_mut(track_id) else {
-        return;
-    };
-    let mut next_items = Vec::with_capacity(track.items.len());
-    for (it, rate) in track.items.drain(..).zip(rates) {
-        let it_end = it.end();
-        if it_end <= start || it.rec >= end {
-            next_items.push(it);
-        } else if it.rec < start && it_end > end {
-            let mut left = it.clone();
-            left.len = start - left.rec;
-            let mut right = it;
-            let shift = end - right.rec;
-            right.rec = end;
-            right.len = it_end - end;
-            right.in_frame += shift as f64 * rate;
-            right.handle = None;
-            right.trans = None;
-            next_items.push(left);
-            next_items.push(right);
-        } else if it.rec < start {
-            let mut left = it;
-            left.len = start - left.rec;
-            next_items.push(left);
-        } else if it_end > end {
-            let mut right = it;
-            let shift = end - right.rec;
-            right.rec = end;
-            right.len = it_end - end;
-            right.in_frame += shift as f64 * rate;
-            right.trans = None;
-            next_items.push(right);
-        }
-    }
-    track.items = next_items;
-    edj.ensure_keys();
-}
-
-fn next_edj_link(edj: &EdjTimeline) -> EdjLink {
-    let max_num = edj
-        .tracks
-        .values()
-        .flat_map(|tr| tr.items.iter())
-        .filter_map(|it| match &it.link {
-            Some(EdjLink::Num(n)) => Some(*n),
-            Some(EdjLink::Str(s)) => s.parse::<i64>().ok(),
-            None => None,
-        })
-        .max()
-        .unwrap_or(0);
-    EdjLink::Num(max_num.saturating_add(1))
 }
 
 fn handle_sources_prune_unused(app: &mut FilmcraftApp) -> Outcome {
@@ -733,6 +1121,7 @@ fn handle_relink(app: &mut FilmcraftApp, p: &Value) -> Outcome {
     ) {
         return err(e);
     }
+    app.creator.loudness_cache.clear();
     let local_count = local_sources_summary(&next_edj).all.len();
     ok(json!({ "relinked": true, "localCount": local_count }))
 }
@@ -896,10 +1285,11 @@ mod tests {
     }
 
     fn call(app: &mut FilmcraftApp, method: &str, params: Value) -> Value {
-        let (req, _) = ControlRequest::new(method, params);
+        let (req, rx) = ControlRequest::new(method, params);
         match dispatch(app, &egui::Context::default(), &req) {
             Outcome::Done(v) => v,
-            _ => panic!("ct.* method `{method}` must return Outcome::Done"),
+            Outcome::Pending => rx.recv_timeout(std::time::Duration::from_secs(15)).expect("pending ct.* request timed out"),
+            _ => panic!("ct.* method `{method}` must return Outcome::Done or Outcome::Pending"),
         }
     }
 
@@ -1613,5 +2003,115 @@ mod tests {
         let st2 = call(&mut app, "ct.nle.state", json!({}));
         assert!(st2["result"]["in"].is_null());
         assert!(st2["result"]["out"].is_null());
+    }
+
+    #[test]
+    fn nle_state_options_and_look_render_jpegs_without_moving_playhead() {
+        let mut app = test_app();
+        open_sample(&mut app);
+
+        // Move playhead to 1.0s (frame 30)
+        let seek = call(&mut app, "ct.nle.run", json!({ "commands": [{ "id": "seek", "params": { "seconds": 1.0 } }] }));
+        assert_eq!(seek["ok"], true, "{seek}");
+
+        // Windowed ct.nle.state with include: ["markers", "sources", "words", "details"]
+        let st = call(&mut app, "ct.nle.state", json!({ "from_s": 2.0, "to_s": 3.0, "include": ["markers", "sources", "words", "details"] }));
+        assert_eq!(st["ok"], true, "{st}");
+        let v1_clips = st["result"]["tracks"]["V1"]["clips"].as_array().expect("V1 clips");
+        assert_eq!(v1_clips.len(), 1);
+        assert_eq!(v1_clips[0]["ref"], "V1:2");
+        assert!(st["result"]["sources"]["ver_a"].is_object());
+        assert!(st["result"]["speech_clips"].as_array().is_some());
+
+        // ct.nle.look works even in read-only mode, returns valid JPEG base64, and leaves playhead at 1.0s
+        app.creator.read_only = true;
+        let look = call(&mut app, "ct.nle.look", json!({ "times": [0.5, 2.2], "max_width": 320 }));
+        assert_eq!(look["ok"], true, "{look}");
+        assert_eq!(look["result"]["playhead"], 1.0);
+        let images = look["result"]["images"].as_array().expect("images");
+        assert_eq!(images.len(), 2);
+        let b64 = images[0]["jpeg"].as_str().expect("jpeg base64");
+        assert!(b64.starts_with("/9j/"), "JPEG base64 must start with /9j/ (FF D8 FF), got prefix: {}", &b64[..b64.len().min(12)]);
+        assert_eq!(look["result"]["frames"][0]["clips"], json!(["V1:1"]));
+        assert_eq!(look["result"]["frames"][1]["clips"], json!(["V1:2"]));
+
+        // Playhead unchanged after look
+        let st_after = call(&mut app, "ct.nle.state", json!({}));
+        assert_eq!(st_after["result"]["playhead"], 1.0);
+
+        // Reject > 6 timestamps
+        let too_many = call(&mut app, "ct.nle.look", json!({ "times": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2] }));
+        assert_eq!(too_many["ok"], false);
+    }
+
+    #[test]
+    fn nle_run_source_bindings_audio_context_and_library_insert_options() {
+        let mut app = test_app();
+        open_sample(&mut app);
+
+        // Run placeClip using a brand-new external version via sourceBindings + normalize via audioContext
+        let run = call(
+            &mut app,
+            "ct.nle.run",
+            json!({
+                "sourceBindings": {
+                    "ver_broll": {
+                        "source": {
+                            "path": "broll.mp4",
+                            "name": "broll.mp4",
+                            "versionId": "ver_broll",
+                            "fps": 30.0,
+                            "dur": 120,
+                            "w": 1920,
+                            "h": 1080,
+                            "file_path": "/Users/test/broll.mp4"
+                        },
+                        "file_path": "/Users/test/broll.mp4",
+                        "proxy_path": "/Users/test/broll_proxy.mp4",
+                        "has_audio": false
+                    }
+                },
+                "audioContext": {
+                    "speechSpans": [[0.0, 2.0]],
+                    "sourceLufs": { "src_a": -21.0 }
+                },
+                "commands": [
+                    { "id": "placeClip", "params": { "src": "ver_broll", "track": "V2", "at": 0.5, "len": 1.5, "withAudio": false } },
+                    { "id": "normalize", "ref": "A1:1", "params": { "target": -16.0 } }
+                ]
+            }),
+        );
+        assert_eq!(run["ok"], true, "{run}");
+        assert_eq!(app.creator.media_map["ver_broll"].file_path, "/Users/test/broll.mp4");
+        assert_eq!(app.creator.media_map["ver_broll"].proxy_path.as_deref(), Some("/Users/test/broll_proxy.mp4"));
+
+        // Exported EDJ must have V2 clip, A1 norm_db = +5.0, and NO local disk paths on ver_broll source
+        let exported = call(&mut app, "ct.session.export_edj", json!({}));
+        assert_eq!(exported["ok"], true, "{exported}");
+        let edj = &exported["result"]["edj"];
+        assert_eq!(edj["tracks"]["V2"]["items"][0]["src"], "ver_broll");
+        assert!(edj["sources"]["ver_broll"].get("file_path").is_none());
+        assert_eq!(edj["tracks"]["A1"]["items"][0]["norm_db"], 5.0);
+
+        // Extended ct.library.insert placing onto V3 at explicit rec/len without audio
+        let ins = call(
+            &mut app,
+            "ct.library.insert",
+            json!({
+                "versionId": "ver_lib_2",
+                "track": "V3",
+                "rec": 30,
+                "in": 10,
+                "len": 45,
+                "includeAudio": false,
+                "source": { "path": "overlay.mp4", "fps": 30.0, "dur": 150, "w": 1920, "h": 1080 },
+                "file_path": "/Users/test/overlay.mp4"
+            }),
+        );
+        assert_eq!(ins["ok"], true, "{ins}");
+        let exported2 = call(&mut app, "ct.session.export_edj", json!({}));
+        assert_eq!(exported2["result"]["edj"]["tracks"]["V3"]["items"][0]["src"], "ver_lib_2");
+        assert_eq!(exported2["result"]["edj"]["tracks"]["V3"]["items"][0]["rec"], 30);
+        assert_eq!(exported2["result"]["edj"]["tracks"]["V3"]["items"][0]["len"], 45);
     }
 }

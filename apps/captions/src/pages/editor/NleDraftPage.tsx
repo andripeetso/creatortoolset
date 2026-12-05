@@ -19,6 +19,7 @@ import { macPlaces } from "@/lib/thisMac";
 import {
   fetchNativeBundle,
   hasNativeEditor,
+  nativeEditorNleLook,
   nativeEditorNleRun,
   nativeEditorNleState,
   nativeEditorStatus,
@@ -507,7 +508,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         }
         if (a.kind === "state") {
           try {
-            const result = await nativeEditorNleState();
+            const result = await nativeEditorNleState(a.options);
+            reply({ result });
+          } catch (err) {
+            reply({ error: message(err) });
+          }
+        } else if (a.kind === "look") {
+          try {
+            const result = await nativeEditorNleLook(a.options ?? {});
             reply({ result });
           } catch (err) {
             reply({ error: message(err) });
@@ -516,7 +524,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           reply({ error: "This timeline is read-only here." });
         } else {
           try {
-            const result = await nativeEditorNleRun(a.commands ?? []);
+            const result = await nativeEditorNleRun(a.commands ?? [], {
+              ...(a.resolvedSources ? { resolvedSources: a.resolvedSources } : {}),
+              ...(a.audioContext ? { audioContext: a.audioContext } : {}),
+            });
             reply({ result });
           } catch (err) {
             reply({ error: message(err) });

@@ -209,9 +209,14 @@ export async function pruneNativeUnusedSources(): Promise<void> {
 }
 
 /** Reads the live NLE state snapshot from the native editor for AI Chat (`api/editor/nle-bridge.ts`). */
-export async function nativeEditorNleState(): Promise<unknown> {
+export async function nativeEditorNleState(options?: Record<string, unknown>): Promise<unknown> {
   if (!hasNativeEditor()) throw new Error("Native editor is not available");
-  const r = await postBridge("native-editor:nle-state");
+  const hasOpts = options && Object.keys(options).length > 0;
+  let r = await postBridge(hasOpts ? `native-editor:nle-state:${JSON.stringify(options)}` : "native-editor:nle-state");
+  if (hasOpts && isThisMacFallback(r)) {
+    // Older Mac app build without parameterized nle-state: fall back to bare nle-state
+    r = await postBridge("native-editor:nle-state");
+  }
   if (!r) throw new Error("Native editor did not answer");
   if (r.ok !== true) {
     throw new Error(
@@ -223,10 +228,35 @@ export async function nativeEditorNleState(): Promise<unknown> {
   return r.result;
 }
 
-/** Runs live NLE commands from AI Chat directly on the open native editor timeline. */
-export async function nativeEditorNleRun(commands: unknown[]): Promise<unknown> {
+/** Captures headless Program monitor JPEG frames from the native editor without moving the playhead. */
+export async function nativeEditorNleLook(params: Record<string, unknown> = {}): Promise<unknown> {
   if (!hasNativeEditor()) throw new Error("Native editor is not available");
-  const r = await postBridge(`native-editor:nle-run:${JSON.stringify({ commands })}`);
+  const r = await postBridge(`native-editor:nle-look:${JSON.stringify(params)}`);
+  if (!r) throw new Error("Native editor did not answer");
+  if (r.ok !== true) {
+    throw new Error(
+      isThisMacFallback(r)
+        ? "Please update the Creator Toolset Mac app to use live frame capture (nle_look)."
+        : (errorOf(r) ?? "Native editor failed to capture frames"),
+    );
+  }
+  return r.result;
+}
+
+/** Runs live NLE commands from AI Chat directly on the open native editor timeline. */
+export async function nativeEditorNleRun(
+  commands: unknown[],
+  extra?: { resolvedSources?: Record<string, unknown>; audioContext?: Record<string, unknown> },
+): Promise<unknown> {
+  if (!hasNativeEditor()) throw new Error("Native editor is not available");
+  const payload: Record<string, unknown> = { commands };
+  if (extra?.resolvedSources && Object.keys(extra.resolvedSources).length > 0) {
+    payload.resolvedSources = extra.resolvedSources;
+  }
+  if (extra?.audioContext && Object.keys(extra.audioContext).length > 0) {
+    payload.audioContext = extra.audioContext;
+  }
+  const r = await postBridge(`native-editor:nle-run:${JSON.stringify(payload)}`);
   if (!r) throw new Error("Native editor did not answer");
   if (r.ok !== true) {
     throw new Error(

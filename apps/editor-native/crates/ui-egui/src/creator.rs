@@ -149,10 +149,19 @@ pub struct CreatorState {
     /// Revision-keyed cache `(document_epoch, revision) -> (keyed EdjTimeline, local_count)` so
     /// 60fps UI panels never re-export the whole project every frame.
     pub cached_edj: Option<((u64, u64), Arc<EdjTimeline>, usize)>,
+    /// Bounded per-source BS.1770-4 loudness cache (`(src_key, path) -> CachedLoudness`), cleared on open/close/relink.
+    pub loudness_cache: std::collections::HashMap<String, CachedLoudness>,
     /// Pending outbound events drained by `NativeEditorBridge.swift` via `ct.events.poll`.
     pub events: VecDeque<QueuedCreatorEvent>,
     /// Last `(dirty, local_count)` reported to Swift via dirty tracking.
     pub last_reported_dirty: Option<(bool, usize)>,
+}
+
+/// Cached BS.1770-4 400 ms block energies (10 blocks/s) and gated integrated loudness for one media source.
+#[derive(Clone, Debug)]
+pub struct CachedLoudness {
+    pub blocks: Vec<f64>,
+    pub integrated_lufs: Option<f64>,
 }
 
 /// Bounded, Drop-safe background image decoder for Media Library thumbnails.

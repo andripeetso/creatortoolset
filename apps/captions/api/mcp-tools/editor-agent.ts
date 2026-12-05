@@ -87,9 +87,26 @@ async function patch(
   };
 }
 
+/** Format a post-processing step definition with its option schema (keys, choices, defaults) so the AI never guesses values. */
+function formatStepDef(s: NonNullable<Edit["stepDefs"]>[number]): string {
+  const opts = (s.options ?? []).map((o) => {
+    const choices = o.choices?.length ? ` [${o.choices.map((c) => c.value).join("|")}]` : "";
+    return `${o.id}=${o.default}${choices}`;
+  });
+  return opts.length ? `${s.id} (${s.title}; options: ${opts.join(", ")})` : `${s.id} (${s.title})`;
+}
+
 /** The view a fresh chat turn reads first: brief, notes, the version's timeline and words, cards, open Review comments, critique, steps, lines. */
 async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const path = pathOf(a.edit);
+  const fromS = typeof a.from_s === "number" && Number.isFinite(a.from_s) ? Math.max(0, a.from_s) : undefined;
+  const toS = typeof a.to_s === "number" && Number.isFinite(a.to_s) ? Math.max(0, a.to_s) : undefined;
+  if (fromS !== undefined && toS !== undefined && toS < fromS) throw new ToolError("to_s must be >= from_s.");
+  const wordsOffset = typeof a.words_offset === "number" && Number.isFinite(a.words_offset) ? Math.max(0, Math.floor(a.words_offset)) : 0;
+  const linesOffset = typeof a.lines_offset === "number" && Number.isFinite(a.lines_offset) ? Math.max(0, Math.floor(a.lines_offset)) : 0;
+  const scriptOffset = typeof a.script_offset === "number" && Number.isFinite(a.script_offset) ? Math.max(0, Math.floor(a.script_offset)) : 0;
+  const includeScript = a.include_script !== false;
+
   const e = await ctx.json<Edit>(path);
   const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
   if (a.version && !e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
@@ -97,24 +114,53 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const out: string[] = [];
   out.push(`Edit "${e.name}" (${e.id}). Versions: ${e.drafts.join(", ") || "none yet"}. Showing ${draft}${d ? "" : " (not made yet)"}.`);
   out.push(`Brief: ${e.brief || "none"}`);
-  if (e.script) {
-    const truncated = e.script.length > 4000 ? ` … (showing first 4000 of ${e.script.length} chars)` : "";
-    out.push(`Script: ${e.script.slice(0, 4000)}${truncated}`);
+  if (e.script && includeScript) {
+    const sStart = Math.min(scriptOffset, e.script.length);
+    const sEnd = Math.min(e.script.length, sStart + 4000);
+    const truncated =
+      sStart > 0 || sEnd < e.script.length
+        ? ` … (showing chars ${sStart}–${sEnd} of ${e.script.length}${sEnd < e.script.length ? `; pass script_offset: ${sEnd} to read more` : ""})`
+        : "";
+    out.push(`Script: ${e.script.slice(sStart, sEnd)}${truncated}`);
   }
   // the route's view carries the notes, which the shared Edit type leaves out
   const notes = (e as Edit & { feedback?: EditFeedback[] }).feedback ?? [];
-  out.push(notes.length ? `Notes (${notes.length}${notes.length > 20 ? ", showing last 20" : ""}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
+  out.push(notes.length ? `Notes (${notes.length}${notes.length > 20 ? `, showing last 20 of ${notes.length}` : ""}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
   notes.slice(-20).forEach((f, i, all) => out.push(`- "${f.text}"${i === all.length - 1 ? "   <- newest" : ""}`));
   const last = (d?.notes as string[] | undefined)?.at(-1);
   if (last) out.push(`Last change to ${draft}: ${last}`);
   const v = d?.view as TimelineView | undefined;
   if (v) {
-    out.push(`Timeline ${draft} (${v.fps} fps, ${v.duration} frames). Keys are track:frame; "at" is the time on the cut:`);
-    for (const t of v.tracks) out.push(`${t.id}: ${t.items.map((i) => `${i.key} ${clock(i.rec / v.fps)} ${i.len}f ${i.detail ? `${i.detail}: ` : ""}"${i.label}"`).join(" | ") || "(empty)"}`);
+    const windowed = fromS !== undefined || toS !== undefined;
+    const winFrom = fromS ?? 0;
+    const winTo = toS ?? v.duration / v.fps;
+    const winTag = windowed ? `, window ${round2(winFrom)}–${round2(winTo)}s` : "";
+    out.push(`Timeline ${draft} (${v.fps} fps, ${v.duration} frames${winTag}). Keys are track:frame; "at" is the time on the cut:`);
+    for (const t of v.tracks) {
+      const items = windowed
+        ? t.items.filter((i) => (i.rec + i.len) / v.fps > winFrom && i.rec / v.fps < winTo)
+        : t.items;
+      out.push(`${t.id}: ${items.map((i) => `${i.key} ${clock(i.rec / v.fps)} ${i.len}f ${i.detail ? `${i.detail}: ` : ""}"${i.label}"`).join(" | ") || "(empty)"}`);
+    }
     if (v.words.length) {
-      const shown = v.words.slice(0, 400);
-      const more = v.words.length > shown.length ? ` … (showing first ${shown.length} of ${v.words.length} words)` : "";
-      out.push(`Words (word@frame): ${shown.map((w) => `${w.t}@${w.rs}`).join(" ")}${more}`);
+      if (windowed) {
+        const matching = v.words.filter((w) => w.re / v.fps > winFrom && w.rs / v.fps < winTo);
+        const shown = matching.slice(0, 600);
+        const more =
+          matching.length > shown.length
+            ? ` … (showing first ${shown.length} of ${matching.length} words in ${round2(winFrom)}–${round2(winTo)}s; narrow from_s/to_s to read more)`
+            : "";
+        out.push(`Words (word@frame, ${round2(winFrom)}–${round2(winTo)}s): ${shown.map((w) => `${w.t}@${w.rs}`).join(" ") || "(none)"}${more}`);
+      } else {
+        const wStart = Math.min(wordsOffset, v.words.length);
+        const shown = v.words.slice(wStart, wStart + 400);
+        const wEnd = wStart + shown.length;
+        const more =
+          wStart > 0 || wEnd < v.words.length
+            ? ` … (showing words ${wStart}–${wEnd} of ${v.words.length}${wEnd < v.words.length ? `; pass from_s/to_s or words_offset: ${wEnd} to read more` : ""})`
+            : "";
+        out.push(`Words (word@frame): ${shown.map((w) => `${w.t}@${w.rs}`).join(" ")}${more}`);
+      }
     }
   }
   const cardState = e.cards?.[draft];
@@ -149,16 +195,24 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const crit = d?.critique as { ok: boolean; fails: { at?: number; why: string }[] } | undefined;
   if (crit) out.push(`Look at ${draft} (critique): ${crit.ok ? "passed" : "found"}${crit.fails.map((f) => `\n- ${f.at != null ? `${clock(f.at)}: ` : ""}${f.why}`).join("")}`);
   out.push(d?.filed ? `${draft} is in Review.` : `${draft} is not in Review yet.`);
-  const steps = (e.stepDefs ?? []).map((s) => `${s.id} (${s.title})`);
+  const steps = (e.stepDefs ?? []).map(formatStepDef);
   const on = (e.steps ?? []).map((s) => s.id);
   out.push(steps.length ? `Post-processing steps: ${steps.join(", ")}. On for this edit: ${on.join(", ") || "none"}. A step is "not turned on" when its switch is off in Settings → AI Editor (editor_step_use turns it on) or its plug-in is not loaded here.` : "Post-processing steps: none are available on this server or its computers.");
   const flags = (e.flagDefs ?? []).map((f) => `${f.id} ${(e.flags as Record<string, boolean> | undefined)?.[f.id] ? "on" : "off"}`);
   if (flags.length) out.push(`Flags: ${flags.join(", ")}.`);
   const lines = e.lines ?? [];
   if (lines.length) {
+    const pageSize = linesOffset > 0 ? 60 : 40;
+    const lStart = Math.min(linesOffset, lines.length);
+    const shownLines = lines.slice(lStart, lStart + pageSize);
+    const lEnd = lStart + shownLines.length;
+    const lineRange =
+      lStart > 0 || lEnd < lines.length
+        ? `, showing lines ${lStart}–${lEnd} of ${lines.length}${lEnd < lines.length ? `; pass lines_offset: ${lEnd} to read more` : ""}`
+        : "";
     out.push(
-      `Script lines (${lines.length}${lines.length > 40 ? ", showing first 40" : ""}; take counts; editor_takes lists a line's takes):`,
-      ...lines.slice(0, 40).map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`),
+      `Script lines (${lines.length}${lineRange}; take counts; editor_takes lists a line's takes):`,
+      ...shownLines.map((l) => `- ${l.id} (${l.takes.length} takes) "${l.text.slice(0, 70)}"`),
     );
   }
   out.push(HOUSE_RULES);
@@ -170,20 +224,42 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_view",
       description:
-        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline by track with keys, times and words, its cards, open Review comments, critique, post steps and lines with take counts, and the house defaults. Read it first, every time. Make a checklist from the note (one line per thing asked, never dropped), then patch the last version.",
-      inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
+        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline by track with keys, times and words, its cards, open Review comments, critique, post steps (with options) and lines with take counts, and the house defaults. Pass from_s/to_s to window long timelines/words, or words_offset/lines_offset/script_offset to read past truncation, or include_script: false to skip script text.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          from_s: { type: "number", description: "Filter timeline clips & words to [from_s, to_s] in seconds" },
+          to_s: { type: "number", description: "End of time window in seconds" },
+          words_offset: { type: "integer", description: "Word index offset (default 0, page 400) when not using from_s/to_s" },
+          lines_offset: { type: "integer", description: "Script lines offset (default 0) to read past the first 40 lines" },
+          script_offset: { type: "integer", description: "Script character offset (default 0, page 4000)" },
+          include_script: { type: "boolean", description: "Default true; set false to omit script text" },
+        },
+        required: ["edit"],
+      },
     },
     {
       name: "editor_takes",
       description:
-        "A script line's takes, best first, with each one's seconds, score and the swap that puts it on a V1 shot (editor_patch take, with sources: [swap.src]). Use it when a note asks for another take of a line.",
+        "A script line's takes, best first, with each one's seconds (src, in_s, len_s, cuts_s? for nle_run swapTake), score, and ready frame-based swap for editor_patch take (with sources: [swap.src]).",
       inputSchema: { type: "object", properties: { edit, line: str }, required: ["edit", "line"] },
     },
     {
       name: "broll_search",
       description:
-        "B-roll from the Media Library (the edit's folder first) that fits a phrase, best first, with each clip's clean stretches in seconds and a ready add edit to put it on V2 (set rec to the timeline frame it goes on). Use it for a note asking for B-roll.",
-      inputSchema: { type: "object", properties: { edit, query: str, count: { type: "integer" } }, required: ["edit", "query"] },
+        "B-roll (or still images / audio beds via kind) from the Media Library (the edit's folder first) that fits a phrase, best first, with clean stretches, seconds fields (src, in_s, len_s for nle_run placeClip), and a ready add edit for editor_patch.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          query: str,
+          count: { type: "integer" },
+          kind: { type: "string", enum: ["video", "image", "audio"], description: 'Media kind to search (default "video")' },
+        },
+        required: ["edit", "query"],
+      },
     },
     {
       name: "editor_patch",
@@ -286,8 +362,12 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_step_use",
       description:
-        "Turn a post-processing step (editor_view lists them) on or off for this account: new edits use it. A step that is not turned on is off here (Settings → AI Editor) or its plug-in is not loaded.",
-      inputSchema: { type: "object", properties: { step: str, use: { type: "boolean" } }, required: ["step", "use"] },
+        "Turn a post-processing step (editor_view lists them) on or off for this account (new edits use it). Pass edit (and optional render: false) to also enable/disable the step on that edit in the same call without clearing other steps.",
+      inputSchema: {
+        type: "object",
+        properties: { step: str, use: { type: "boolean" }, edit, render: renderOpt },
+        required: ["step", "use"],
+      },
     },
   ],
   handlers: {
@@ -304,15 +384,23 @@ export const editorAgentTools: ToolModule = {
         takes: t.takes.map((k, i) => {
           const inF = k.cut[0]?.[0] ?? 0;
           const len = k.cut.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
+          const sfps = t.sources[k.src]?.fps || 30;
+          const inS = round2(inF / sfps);
+          const lenS = round2(len / sfps);
+          const cutsS = k.cut.length > 1 ? k.cut.map(([s, e]) => [round2(s / sfps), round2(e / sfps)]) : undefined;
           return {
             n: i + 1,
             score: round2(k.score),
             seconds: [round2(k.s), round2(k.e)],
             source: t.sources[k.src]?.name ?? k.src,
+            src: k.src,
+            in_s: inS,
+            len_s: lenS,
+            ...(cutsS ? { cuts_s: cutsS } : {}),
             swap: { src: k.src, in: inF, len, ...(k.cut.length > 1 ? { cuts: k.cut } : {}) },
           };
         }),
-        how: 'To put take n on a V1 shot: editor_patch with sources: [swap.src], the shot\'s key from editor_view, and {"key":"V1:<frame>","label":"…","take":<swap>}. Pass sources: [swap.src] so takes from alternate camera files are registered on the timeline.',
+        how: 'To put take n on a V1 shot: editor_patch with sources: [swap.src], the shot\'s key from editor_view, and {"key":"V1:<frame>","label":"…","take":<swap>}, or in the live editor nle_run swapTake with {src, in: in_s, len: len_s, cuts: cuts_s}.',
       };
     },
 
@@ -321,31 +409,50 @@ export const editorAgentTools: ToolModule = {
       const query = typeof a.query === "string" ? a.query.trim() : "";
       if (!query) throw new ToolError("Give query: the phrase the B-roll should show.");
       const n = Math.min(20, Math.max(1, Math.floor(Number(a.count) || 5)));
-      const r = await ctx.json<{ hits: { id: string; title: string; seconds: number; size: string; fps: number; clean: [number, number][] }[] }>(
-        `${path}/broll/search?q=${encodeURIComponent(query)}&n=${n}`,
+      const rawKind = typeof a.kind === "string" ? a.kind.trim().toLowerCase() : "";
+      if (rawKind && rawKind !== "video" && rawKind !== "image" && rawKind !== "audio") {
+        throw new ToolError("kind must be video, image or audio.");
+      }
+      const kind: "video" | "image" | "audio" = rawKind === "image" || rawKind === "audio" ? rawKind : "video";
+      const kindQ = rawKind ? `&kind=${encodeURIComponent(kind)}` : "";
+      const r = await ctx.json<{ hits: { id: string; title: string; kind?: string; seconds: number; size: string; fps: number; clean: [number, number][] }[] }>(
+        `${path}/broll/search?q=${encodeURIComponent(query)}&n=${n}${kindQ}`,
       );
+      const defaultTrack = kind === "audio" ? "A2" : "V2";
       return {
         // each hit's add edit is its own new clip (V2:new1, V2:new2 …): the cut takes them in one call
         hits: r.hits.map((h, i) => {
+          const hitKind = h.kind === "image" || h.kind === "audio" ? h.kind : kind;
           const fps = h.fps || 30;
           const span = h.clean[0];
-          const inF = span ? Math.round(span[0] * fps) : 0;
-          const totalF = Math.floor(h.seconds * fps);
+          const inF = hitKind === "image" ? 0 : span ? Math.round(span[0] * fps) : 0;
+          const totalF = hitKind === "image" ? Math.round(3 * fps) : Math.floor(h.seconds * fps);
           const avail = Math.max(0, totalF - inF);
           const spanF = span ? Math.round((span[1] - span[0]) * fps) : avail;
-          const len = Math.min(avail, Math.round(2.4 * fps), span ? spanF : Math.round(1.2 * fps));
+          const len =
+            hitKind === "image"
+              ? Math.round(3 * fps)
+              : hitKind === "audio"
+                ? Math.min(avail, Math.round(10 * fps))
+                : Math.min(avail, Math.round(2.4 * fps), span ? spanF : Math.round(1.2 * fps));
+          const inS = round2(inF / fps);
+          const lenS = round2(len / fps);
           return {
             id: h.id,
+            src: h.id,
             title: h.title,
+            ...(rawKind ? { kind: hitKind } : {}),
             seconds: h.seconds,
             size: h.size,
+            in_s: inS,
+            len_s: lenS,
             clean: h.clean.slice(0, 3).map(([x, y]) => [round2(x), round2(y)]),
             ...(len >= 1
-              ? { add: { key: `V2:new${i + 1}`, label: h.title, add: { track: "V2", src: h.id, in: inF, rec: "<timeline frame>", len } } }
+              ? { add: { key: `${defaultTrack}:new${i + 1}`, label: h.title, add: { track: defaultTrack, src: h.id, in: inF, rec: "<timeline frame>", len } } }
               : {}),
           };
         }),
-        note: "Put one on the cut with editor_patch: sources [its id] and its add edit, with rec set to the timeline frame it goes on.",
+        note: "Put one on the cut with editor_patch (sources [its id] and its add edit with rec set to the timeline frame), or live via nle_run placeClip with {src, in: in_s, len: len_s, at}.",
       };
     },
 
@@ -448,6 +555,26 @@ export const editorAgentTools: ToolModule = {
           }
         }),
       );
+      const sfxTracks = ["A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
+      const occupied = new Map<string, [number, number][]>(
+        sfxTracks.map((tid) => {
+          const fromView = (view.tracks.find((t) => t.id === tid)?.items ?? []).map((it): [number, number] => [it.rec, it.rec + it.len]);
+          const fromTl = (beforeDraft.timeline?.tracks?.[tid]?.items ?? []).map((it): [number, number] => [it.rec, it.rec + it.len]);
+          return [tid, [...fromView, ...fromTl]];
+        }),
+      );
+      const pickSfxTrack = (rec: number, recLen: number): string => {
+        const end = rec + recLen;
+        for (const tid of sfxTracks) {
+          const spans = occupied.get(tid)!;
+          if (!spans.some(([a, b]) => a < end && rec < b)) {
+            spans.push([rec, end]);
+            return tid;
+          }
+        }
+        occupied.get("A3")!.push([rec, end]);
+        return "A3";
+      };
       const edits: Args[] = [];
       const sources: string[] = [];
       const waiting: string[] = [];
@@ -476,14 +603,16 @@ export const editorAgentTools: ToolModule = {
         const srcFps = clip.source.fps || view.fps;
         const maxSrcLen = Math.floor((remRec * srcFps) / view.fps);
         const len = Math.min(clip.source.dur, maxSrcLen);
-        if (len < 1 || Math.floor((len * view.fps) / srcFps) < 1) {
+        const recLen = Math.floor((len * view.fps) / srcFps);
+        if (len < 1 || recLen < 1) {
           failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: `Sound at ${s.at} s does not fit before the end of the cut.` });
           return;
         }
+        const track = pickSfxTrack(rec, recLen);
         edits.push({
-          key: `A3:new${edits.length + 1}`,
+          key: `${track}:new${edits.length + 1}`,
           label: title,
-          add: { track: "A3", src: id, in: 0, rec, len },
+          add: { track, src: id, in: 0, rec, len },
           gain: typeof s.gain === "number" ? s.gain : -12,
         });
         if (!sources.includes(id)) sources.push(id);
@@ -659,7 +788,47 @@ export const editorAgentTools: ToolModule = {
       if (!step) throw new ToolError("Give step: a post-processing step's id, as editor_view lists them.");
       if (typeof a.use !== "boolean") throw new ToolError("Give use: true to turn the step on, false to turn it off.");
       await ctx.json(`/api/edit-steps/${encodeURIComponent(step)}`, "PUT", { use: a.use });
-      return { step, use: a.use, note: a.use ? "New edits use it. Drafts already cut keep their steps: editor_update steps runs post-processing on them again (pass render: false if staging alongside cards/SFX/patch, then call editor_render)." : "New edits leave it out." };
+      if (a.edit != null && String(a.edit).trim()) {
+        const editPath = pathOf(a.edit);
+        const before = await ctx.json<Edit>(editPath);
+        const stepDefs = before.stepDefs ?? [];
+        const q = step.toLowerCase();
+        const def = stepDefs.find((s) => s.id.toLowerCase() === q || s.title.toLowerCase() === q);
+        const current = (before.steps ?? []).map((s) => ({ id: s.id, values: { ...(s.values ?? {}) } }));
+        const stepId = def?.id ?? current.find((s) => s.id.toLowerCase() === q)?.id ?? step;
+        const next = a.use
+          ? current.some((s) => s.id === stepId)
+            ? current
+            : [...current, { id: stepId, values: {} }]
+          : current.filter((s) => s.id !== stepId);
+        const staged = a.render === false;
+        const updated = await ctx.json<Edit>(editPath, "PATCH", {
+          steps: next,
+          ...(staged ? { render: false } : {}),
+        });
+        return {
+          step: stepId,
+          use: a.use,
+          edit: updated.id,
+          applied: true,
+          ...(staged ? { staged: true } : {}),
+          steps: updated.steps ?? [],
+          note: a.use
+            ? staged
+              ? `Turned ${stepId} on in Settings and staged it on edit "${updated.name}" without rendering yet; call editor_render when ready.`
+              : `Turned ${stepId} on in Settings and applied it to edit "${updated.name}".`
+            : staged
+              ? `Turned ${stepId} off in Settings and staged its removal from edit "${updated.name}" without rendering yet.`
+              : `Turned ${stepId} off in Settings and removed it from edit "${updated.name}".`,
+        };
+      }
+      return {
+        step,
+        use: a.use,
+        note: a.use
+          ? "New edits use it. Drafts already cut keep their steps: pass edit here or call editor_update add_steps to apply it to an existing edit (pass render: false if staging alongside cards/SFX/patch, then call editor_render)."
+          : "New edits leave it out.",
+      };
     },
   },
   steps: {

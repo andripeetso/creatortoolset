@@ -108,7 +108,11 @@ export function introAgain(tl: Timeline, cut: Timeline): Timeline {
   return {
     ...body,
     sources: { ...tl.sources, ...cut.sources },
-    tracks: Object.fromEntries(Object.entries(body.tracks).map(([k, t]) => [k, { ...t, items: [...head.tracks[k as keyof Timeline["tracks"]].items, ...t.items] }])) as Timeline["tracks"],
+    tracks: Object.fromEntries(
+      Object.entries(body.tracks)
+        .filter((e): e is [string, NonNullable<typeof e[1]>] => !!e[1])
+        .map(([k, t]) => [k, { ...t, items: [...(head.tracks[k as keyof Timeline["tracks"]]?.items ?? []), ...t.items] }]),
+    ) as Timeline["tracks"],
     markers: [...head.markers, ...body.markers],
     ...(body.speakers || head.speakers ? { speakers: [...(head.speakers ?? []), ...(body.speakers ?? [])] } : {}),
   };

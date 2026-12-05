@@ -316,7 +316,7 @@ describe.skipIf(rootReplaced)("the AI Editor's page buttons as tools", () => {
     expect((await editOf(id)).brollCollectionId).toBeNull();
     // a folder that is someone else's, and a call that changes nothing
     expect(await tool(anaKey, "editor_update", { edit: id, broll_folder: "col_n" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
-    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, animation_style, intro, flags, steps or add_sources." });
+    expect(await tool(anaKey, "editor_update", { edit: id })).toMatchObject({ error: true, text: "Nothing to change: give name, brief, script, versions, target_s, broll_folder, animation_style, intro, flags, steps, add_sources, add_steps or remove_steps." });
 
     // once drafts are cut, a new brief says how it gets used, and broll_folder recommends from broll (preserving V1)
     standIn();

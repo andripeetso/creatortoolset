@@ -40,6 +40,7 @@ impl FilmcraftApp {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
+                control::Outcome::Pending => {}
                 control::Outcome::Retry(msg) => {
                     if now < deadline {
                         self.deferred.push((req, deadline));
@@ -81,6 +82,7 @@ impl FilmcraftApp {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
+                control::Outcome::Pending => {}
                 control::Outcome::Retry(msg) => {
                     if now < deadline {
                         self.ui_requests.push((req, deadline));

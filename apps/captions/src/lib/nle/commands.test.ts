@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COMMANDS, clipOfRef, commandLines, runAll, stateView, type NleState } from "./commands";
+import { COMMANDS, activeVideoClipRefsAt, clipOfRef, commandLines, nleCommandSummary, runAll, stateView, type NleState } from "./commands";
 import { commandOf, KEYS, RESOLVE_KEYS, type KeyAction } from "./keys";
 import { blade, clipsFrom, closeGap, copyOf, endOf, find, lengthOf, move, NO_MARKS, paste, remove, rippleToPlayhead, setItems, setMark, setTrack, toSaved, withKeys, type NleTimeline } from "./model";
 
@@ -129,8 +129,8 @@ describe("nle commands", () => {
     const tl = reel();
     const v = stateView(stateOf(tl, { sel: [key(tl, "V2", 90)], playhead: 50, marks: [25, null] }));
     expect(v).toMatchObject({ fps: 25, length: 6, playhead: 2, in: 1, out: null, selection: ["V2:1"] });
-    expect(v.tracks.V2.clips).toEqual([{ ref: "V2:1", rec: 3.6, len: 1.6, name: "Rolls", src: "roll.mp4" }]);
-    expect(JSON.stringify(v)).not.toContain("_k");
+    expect(v.tracks.V2.clips).toEqual([{ ref: "V2:1", rec: 3.6, len: 1.6, name: "Rolls", src: "roll.mp4", src_key: "b" }]);
+    expect(JSON.stringify(v)).not.toContain('"_k"');
     const lines = commandLines();
     expect(lines).toContain("setLength(seconds: the new length in seconds)");
     expect(lines).not.toMatch(/^save\b|^play\b|^undo\b/m);
@@ -225,5 +225,195 @@ describe("nle commands: markers, lift and extract, split all, gaps, transitions"
     const off = press("delete", stateOf(out, { trans: k })).tl;
     expect(off.tracks.V1.items[1].trans).toBeUndefined();
     expect(off.tracks.V1.items).toHaveLength(2);
+  });
+});
+
+describe("Step 1 NLE parity: stateView window/include, surgical commands, resolvedSources, audioContext", () => {
+  it("supports from_s/to_s windowing with global 1-based refs and include sections without leaking paths or color grading", () => {
+    const tl = reel();
+    tl.timeline.width = 1080;
+    tl.timeline.height = 1920;
+    tl.tracks.V1.items[1]!.zoom = 1.25;
+    tl.tracks.V1.items[1]!.pan = 12;
+    tl.tracks.A1.items[1]!.gain_db = -4;
+    tl.tracks.A1.items[1]!.fade_in = 5;
+    (tl.tracks.V1.items[1] as Record<string, unknown>).grade = { exposure: 0.5 };
+    tl.markers = [{ frame: 25, name: "M1", color: "Blue" }, { frame: 100, name: "M2", color: "Green" }];
+
+    // Default call includes markers, omits sources and speech_clips
+    const base = stateView(stateOf(tl));
+    expect(base.markers).toHaveLength(2);
+    expect(base.sources).toBeUndefined();
+    expect(base.speech_clips).toBeUndefined();
+    expect(base.counts).toMatchObject({ clips: 6, markers: 2 });
+
+    // Window [3.0, 5.5] keeps V1:2 (global 1-based ref, NOT V1:1), V2:1, A1:2, A2:1, and marker M2
+    const win = stateView(stateOf(tl), { from_s: 3.0, to_s: 5.5, include: ["details", "markers", "sources", "words"] });
+    expect(win.window).toEqual({ from_s: 3, to_s: 5.5 });
+    expect(win.tracks.V1.clips.map((c) => c.ref)).toEqual(["V1:2"]);
+    expect(win.tracks.V1.clips[0]).toMatchObject({
+      ref: "V1:2",
+      in: 16,
+      before: 16,
+      after: 21,
+      zoom: 1.25,
+      pan: 12,
+    });
+    expect(JSON.stringify(win.tracks.V1.clips[0])).not.toContain("exposure");
+    expect(win.tracks.A1.clips[0]).toMatchObject({ ref: "A1:2", gain_db: -4, fade_in: 0.2 });
+    expect(win.markers).toEqual([{ t: 4, name: "M2", color: "green" }]);
+    // Sources strip raw local paths
+    expect(win.sources).toBeDefined();
+    expect(win.sources!.cam).toMatchObject({ name: "cam.mp4", fps: 25, dur: 40 });
+    expect((win.sources!.cam as Record<string, unknown>).path).toBeUndefined();
+    // Speech clips emitted only when "words" requested (windowed to [3.0, 5.5])
+    expect(win.speech_clips).toEqual([
+      { ref: "A1:2", rec: 3, len: 3, in: 16, speed: 1, src_key: "cam" },
+    ]);
+    // Active video clips helper
+    expect(activeVideoClipRefsAt(tl, 100)).toEqual(["V1:2", "V2:1"]);
+    expect(activeVideoClipRefsAt(tl, 10)).toEqual(["V1:1"]);
+  });
+
+  it("omits camera and newText from nleCommandSummary and rejects camera in runAll", () => {
+    const summary = nleCommandSummary();
+    expect(summary).toContain("placeClip(");
+    expect(summary).toContain("placeSfx(");
+    expect(summary).toContain("swapTake(");
+    expect(summary).toContain("trimClip(");
+    expect(summary).toContain("slipClip(");
+    expect(summary).toContain("moveClip(");
+    expect(summary).toContain("setSpeed(");
+    expect(summary).toContain("setAudio(");
+    expect(summary).toContain("setFraming(");
+    expect(summary).not.toMatch(/\bcamera\b/);
+    expect(summary).not.toMatch(/\bnewText\b/);
+    expect(() => runAll(stateOf(reel()), [{ id: "camera", ref: "V1:1", params: { exposure: 0.5 } }])).toThrow("not a command here");
+  });
+
+  it("placeClip places external resolvedSources with path stripped, coverZoom, and auto_track stacking", () => {
+    const tl = reel();
+    tl.timeline.width = 1080;
+    tl.timeline.height = 1920;
+    const out = runAll(
+      stateOf(tl, { playhead: 95 }),
+      [
+        {
+          id: "placeClip",
+          params: { src: "ver_broll_1", track: "V2", at: 3.8, in: 0.5, len: 1.5, mode: "auto_track", coverZoom: true },
+        },
+        {
+          id: "placeClip",
+          params: { src: "ver_sfx_1", track: "A3", at: 1.0, len: 1.2, mode: "auto_track", gainDb: -9 },
+        },
+      ],
+      {
+        resolvedSources: {
+          ver_broll_1: { versionId: "ver_broll_1", name: "Gym Roll", fps: 25, dur: 250, w: 1920, h: 1080, path: "/secret/disk/roll.mp4", sound: true },
+          ver_sfx_1: { versionId: "ver_sfx_1", name: "Whoosh", fps: 25, dur: 100, w: 0, h: 0, mediaKind: "audio", sound: true },
+        },
+      },
+    );
+    // V2 was occupied at frame 95 (90..130), so auto_track bumped to V3
+    expect(out.tl.tracks.V3?.items).toHaveLength(1);
+    expect(out.tl.tracks.V3.items[0]).toMatchObject({ src: "ver_broll_1", rec: 95, len: 38 });
+    expect(out.tl.tracks.V3.items[0].zoom).toBeGreaterThan(3);
+    // Local disk directory path stripped to basename only
+    expect(out.tl.sources.ver_broll_1.path).toBe("roll.mp4");
+    expect(String(out.tl.sources.ver_broll_1.path)).not.toContain("/secret/disk");
+    // SFX placed on A3 with gainDb
+    expect(out.tl.tracks.A3?.items).toHaveLength(1);
+    expect(out.tl.tracks.A3.items[0]).toMatchObject({ src: "ver_sfx_1", rec: 25, len: 30, gain_db: -9 });
+  });
+
+  it("swapTake replaces a V1 clip (single & multi-cut), ripples downstream, and syncs linked A1", () => {
+    const tl = reel();
+    const out = runAll(
+      stateOf(tl),
+      [{ id: "swapTake", ref: "V1:1", params: { src: "ver_alt", cuts: [[1.0, 2.0], [3.0, 4.5]] } }],
+      { resolvedSources: { ver_alt: { versionId: "ver_alt", name: "Take 2", fps: 25, dur: 500, w: 1080, h: 1920, sound: true } } },
+    );
+    // Original V1:1 was 75f (3.0s). Two cuts = 25f + 38f = 63f (delta = -12f). V1:2 moves from 75 to 63.
+    expect(out.tl.tracks.V1.items.map((i) => [i.src, i.rec, i.len])).toEqual([
+      ["ver_alt", 0, 25],
+      ["ver_alt", 25, 38],
+      ["cam", 63, 75],
+    ]);
+    expect(out.tl.tracks.A1.items.map((i) => [i.src, i.rec, i.len])).toEqual([
+      ["ver_alt", 0, 25],
+      ["ver_alt", 25, 38],
+      ["cam", 63, 75],
+    ]);
+    // Rejects non-V1 target
+    expect(() => runAll(stateOf(tl), [{ id: "swapTake", ref: "V2:1", params: { src: "b", len: 1 } }])).toThrow("only works on V1");
+  });
+
+  it("trimClip, slipClip, moveClip, setSpeed, setAudio, setFraming work surgically and roll back atomically on error", () => {
+    const tl = reel();
+    // trimClip on V1:1 tail -0.4s (-10f) ripples V1:2 & A1:2 earlier by 10f
+    const trimmed = runAll(stateOf(tl), [{ id: "trimClip", ref: "V1:1", params: { tail: -0.4 } }]).tl;
+    expect(trimmed.tracks.V1.items.map((i) => [i.rec, i.len])).toEqual([[0, 65], [65, 75]]);
+    expect(trimmed.tracks.A1.items.map((i) => [i.rec, i.len])).toEqual([[0, 65], [65, 75]]);
+
+    // slipClip shifts source in-point without moving timeline rec
+    const slipped = runAll(stateOf(tl), [{ id: "slipClip", ref: "V1:1", params: { delta: 0.4 } }]).tl;
+    expect(slipped.tracks.V1.items[0]).toMatchObject({ rec: 0, len: 75, in: 110 });
+    expect(slipped.tracks.A1.items[0]).toMatchObject({ rec: 0, len: 75, in: 110 });
+    expect(() => runAll(stateOf(tl), [{ id: "slipClip", ref: "V2:1", params: { delta: -1 } }])).toThrow("head headroom");
+
+    // moveClip moves overlay across time and track (V2 -> V3); refuses V1 or cross-kind move
+    const moved = runAll(stateOf(tl), [{ id: "moveClip", ref: "V2:1", params: { at: 1.0, track: "V3" } }]).tl;
+    expect(moved.tracks.V2.items).toHaveLength(0);
+    expect(moved.tracks.V3?.items).toHaveLength(1);
+    expect(moved.tracks.V3.items[0]).toMatchObject({ rec: 25, len: 40 });
+    expect(() => runAll(stateOf(tl), [{ id: "moveClip", ref: "V1:1", params: { delta: 0.5 } }])).toThrow("overlay clips");
+    expect(() => runAll(stateOf(tl), [{ id: "moveClip", ref: "V2:1", params: { track: "A3" } }])).toThrow("cannot move V2 clip to track A3");
+
+    // setSpeed scales length and ripples V1 downstream
+    const sped = runAll(stateOf(tl), [{ id: "setSpeed", ref: "V1:1", params: { speed: 1.5 } }]).tl;
+    expect(sped.tracks.V1.items[0]).toMatchObject({ speed: 1.5, len: 50 });
+    expect(sped.tracks.V1.items[1].rec).toBe(50);
+    expect(sped.tracks.A1.items[0]).toMatchObject({ speed: 1.5, len: 50 });
+
+    // setAudio sets gain/fades/mute on audio clip or via linked video clip
+    const aud = runAll(stateOf(tl), [
+      { id: "setAudio", ref: "V1:1", params: { gainDb: -3, fadeIn: 0.2, fadeOut: 0.4 } },
+      { id: "setAudio", ref: "A2:1", params: { muted: true } },
+    ]).tl;
+    expect(aud.tracks.A1.items[0]).toMatchObject({ gain_db: -3, fade_in: 5, fade_out: 10 });
+    expect(aud.tracks.A2.items[0].enabled).toBe(false);
+
+    // setFraming sets zoom/pan/tilt on video clip and refuses audio clip
+    const framed = runAll(stateOf(tl), [{ id: "setFraming", ref: "V1:1", params: { zoom: 1.4, pan: -20, tilt: 15 } }]).tl;
+    expect(framed.tracks.V1.items[0]).toMatchObject({ zoom: 1.4, pan: -20, tilt: 15 });
+    expect(() => runAll(stateOf(tl), [{ id: "setFraming", ref: "A1:1", params: { zoom: 1.2 } }])).toThrow("video clips");
+
+    // Atomic rollback: second command throws, original timeline stays untouched
+    expect(() =>
+      runAll(stateOf(tl), [
+        { id: "setFraming", ref: "V1:1", params: { zoom: 1.5 } },
+        { id: "setSpeed", ref: "V1:1", params: { speed: 9 } },
+      ]),
+    ).toThrow("between 0.25 and 4.0");
+    expect(tl.tracks.V1.items[0].zoom).toBeUndefined();
+  });
+
+  it("uses host audioContext for lowerUnderVoice (speechSpansS) and normalize (sourceLufs)", () => {
+    const tl = reel();
+    const out = runAll(
+      stateOf(tl),
+      [
+        { id: "lowerUnderVoice", params: { track: 2, amount: 10 } },
+        { id: "normalize", ref: "A1:1", params: { target: -15 } },
+      ],
+      {
+        audioContext: {
+          speechSpansS: [[0.5, 2.0]],
+          sourceLufs: { cam: -21 },
+        },
+      },
+    ).tl;
+    expect(out.tracks.A2.items[0].keys?.gain_db?.length).toBeGreaterThan(0);
+    expect(out.tracks.A1.items[0].norm_db).toBe(6);
   });
 });

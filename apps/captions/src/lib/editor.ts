@@ -39,7 +39,20 @@ export const getEdit = (id: string) => send<Edit>(base(id));
 /** One line's takes for the take picker, each cut as a draft cuts it. */
 export const getLineTakes = (id: string, line: string) => send<LineTakes>(`${base(id)}/takes/${encodeURIComponent(line)}`);
 /** The chat's editor requests for this window (api/editor/nle-bridge.ts), each handed over once, and the page's answer. */
-export type NleAsk = { id: string; edit: string; draft: string; kind: "state" | "run"; commands?: NleRun[] };
+export type NleAsk = {
+  id: string;
+  edit: string;
+  draft: string;
+  kind: "state" | "look" | "run";
+  commands?: NleRun[];
+  options?: Record<string, unknown>;
+  resolvedSources?: Record<string, TimelineSource>;
+  audioContext?: {
+    speechSpans?: [number, number][];
+    speechSpansS?: [number, number][];
+    sourceLufs?: Record<string, number>;
+  };
+};
 export const nlePending = (client: string) => send<{ requests: NleAsk[] }>(`/api/editor/nle/pending?client=${encodeURIComponent(client)}`);
 export const nleReply = (r: { id: string; result?: unknown; error?: string }) => send<unknown>("/api/editor/nle/reply", "POST", r);
 export const runEdit = (id: string, from?: EditStep) => send<Edit>(`${base(id)}/run`, "POST", from ? { from } : {});

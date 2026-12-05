@@ -220,7 +220,12 @@ app.use(async (c, next) => {
   // The cap is read from the header alone, never from the body: asking the request for its body starts the node
   // request flowing into a web stream nobody reads, and a route that then streams the request itself (an upload
   // part, a Review reference) stalls after the first socket read (about 64 KB).
-  const cap = c.req.method === "POST" && /^\/api\/devices\/relay\/editor\/job\/\d+\/cards\/c[1-9]$/.test(c.req.path) ? 60 * 1024 * 1024 : MAX_BODY;
+  const cap =
+    c.req.method === "POST" && /^\/api\/devices\/relay\/editor\/job\/\d+\/cards\/c[1-9]$/.test(c.req.path)
+      ? 60 * 1024 * 1024
+      : c.req.method === "POST" && c.req.path === "/api/editor/nle/reply"
+        ? 4 * 1024 * 1024
+        : MAX_BODY;
   return Number(c.req.raw.headers.get("content-length")) > cap ? c.text("Payload Too Large", 413) : next();
 });
 
@@ -308,9 +313,13 @@ export const WRITE_GATES: [string, Tool][] = [
   ["/api/exports", "captions"],
 ];
 
+// NLE bridge POSTs enforce read-only per kind inside nle-bridge.ts (state/look are read-only; run checks mayChange("editor")).
+const NLE_BRIDGE_POST = /^\/api\/editor\/nle\/(?:wait|reply)$/;
+
 /** The app a write would change, when the account may only read it (WRITE_GATES); null for a read or an allowed write. */
 export function readOnlyFor(user: SessionUser, method: string, p: string): Tool | null {
   if (method === "GET" || method === "HEAD") return null;
+  if (method === "POST" && NLE_BRIDGE_POST.test(p)) return null;
   const gate = WRITE_GATES.find(([g]) => p === g || p.startsWith(g + "/"));
   return gate && !mayChange(user, gate[1]) ? gate[1] : null;
 }
@@ -504,7 +513,9 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
   }
   const write = c.req.method !== "GET" && c.req.method !== "HEAD";
-  const writeGate = !write ? undefined : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
+  const writeGate = !write || (c.req.method === "POST" && NLE_BRIDGE_POST.test(c.req.path))
+    ? undefined
+    : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
   // a plain browser is for viewing (users.ts viewOnlyIn): its sign-in changes nothing here but what VIEW_ONLY_WRITES names
   if (user.viewOnly && write && !VIEW_ONLY_WRITES.test(c.req.path)) {
     return c.json({ error: "A browser is for viewing: changes are made in the Mac app", code: "READ_ONLY" }, 403);

@@ -78,17 +78,20 @@ export const INSPECTOR_COMMANDS: NleCommand[] = [
     at: { type: "text", about: "centred on the cut, starting on it or ending on it", oneOf: ["center", "start", "end"], optional: true },
     sound: { type: "number", about: "1: the linked sound cross-fades with it, 0: it does not", optional: true },
   }),
-  // per source by design: every clip of the file gets it
-  cmd("camera", "Camera conversion", picked, (s, _p, t = {}) => {
-    const sources = { ...s.tl.sources };
-    for (const k of s.sel) {
-      const src = find(s.tl, k)!.item.src;
-      const was = sources[src];
-      if (!was || was.kind === "design") continue;
-      const camera = cameraOf(was.camera as EdjCamera | undefined, t.pick);
-      if (camera === undefined && t.pick !== "none") throw new Error(`${t.pick} is not a camera here`);
-      if (camera && JSON.stringify(camera) !== JSON.stringify(was.camera)) sources[src] = { ...was, camera };
-    }
-    return Object.keys(sources).some((k) => sources[k] !== s.tl.sources[k]) ? { ...s, tl: { ...s.tl, sources } } : s;
-  }, { pick: { type: "text", about: "none, file (what the file says), slog3, flog, flog2, applelog, vlog, clog2, clog3 or a LUT's id" } }),
+  // per source by design: every clip of the file gets it (manual UI only; excluded from AI chat nle_run)
+  {
+    ...cmd("camera", "Camera conversion", picked, (s, _p, t = {}) => {
+      const sources = { ...s.tl.sources };
+      for (const k of s.sel) {
+        const src = find(s.tl, k)!.item.src;
+        const was = sources[src];
+        if (!was || was.kind === "design") continue;
+        const camera = cameraOf(was.camera as EdjCamera | undefined, t.pick);
+        if (camera === undefined && t.pick !== "none") throw new Error(`${t.pick} is not a camera here`);
+        if (camera && JSON.stringify(camera) !== JSON.stringify(was.camera)) sources[src] = { ...was, camera };
+      }
+      return Object.keys(sources).some((k) => sources[k] !== s.tl.sources[k]) ? { ...s, tl: { ...s.tl, sources } } : s;
+    }, { pick: { type: "text", about: "none, file (what the file says), slog3, flog, flog2, applelog, vlog, clog2, clog3 or a LUT's id" } }),
+    chat: false,
+  },
 ];

@@ -474,4 +474,212 @@ describe("the sound effects, the cut's card, the new clips", () => {
     expect(staged).toMatchObject({ staged: true });
     expect(editorTools.work?.("editor_update", { render: false }, staged) ?? null).toBeNull();
   });
+
+  it("editor_view supports from_s/to_s windowing, pagination offsets, include_script: false, continuation hints, and step option schemas", async () => {
+    const words = Array.from({ length: 10 }, (_, i) => ({ t: `w${i}`, rs: i * 30, re: i * 30 + 15 }));
+    const lines = Array.from({ length: 5 }, (_, i) => ({ id: `l${i + 1}`, text: `Line ${i + 1}`, takes: [{}] }));
+    const bigView = {
+      name: "Tiny cut",
+      fps: 30,
+      duration: 300,
+      width: 1080,
+      height: 1920,
+      tracks: [
+        {
+          id: "V1",
+          items: [
+            { key: "V1:0", track: "V1", rec: 0, len: 90, label: "Shot 1" },
+            { key: "V1:90", track: "V1", rec: 90, len: 90, label: "Shot 2" },
+            { key: "V1:180", track: "V1", rec: 180, len: 120, label: "Shot 3" },
+          ],
+        },
+      ],
+      words,
+    };
+    const edit = {
+      id: EDIT,
+      name: "Tiny",
+      brief: "Three tips",
+      script: "A".repeat(4500),
+      drafts: ["v1"],
+      feedback: [],
+      previews: { v1: { assetId: "ast", n: 1 } },
+      lines,
+      flagDefs: [],
+      stepDefs: [
+        {
+          id: "broll",
+          title: "B-roll",
+          options: [
+            { id: "density", label: "Density", default: "light", choices: [{ value: "light", label: "Light" }, { value: "heavy", label: "Heavy" }] },
+            { id: "max", label: "Max", default: 5 },
+          ],
+        },
+      ],
+      steps: [],
+    };
+    const { ctx } = fakeCtx((path) => (path === `/api/editor/${EDIT}/drafts/v1` ? { notes: [], view: bigView } : edit));
+
+    // Window [3, 6] shows only V1:90 and words inside [3, 6], includes step option schema, and respects include_script: false
+    const windowed = (await editorAgentTools.handlers.editor_view!(
+      { edit: EDIT, from_s: 3, to_s: 6, lines_offset: 2, include_script: false },
+      ctx,
+    )) as { view: string };
+    expect(windowed.view).toContain("V1:90");
+    expect(windowed.view).not.toContain("V1:0 ");
+    expect(windowed.view).not.toContain("V1:180");
+    expect(windowed.view).toContain("w3@90");
+    expect(windowed.view).toContain("w4@120");
+    expect(windowed.view).not.toContain("w2@60");
+    expect(windowed.view).toContain("l3 (1 takes)");
+    expect(windowed.view).not.toContain("l1 (1 takes)");
+    expect(windowed.view).toContain("density=light [light|heavy]");
+    expect(windowed.view).toContain("max=5");
+    expect(windowed.view).not.toContain("Script:");
+
+    // Unwindowed words_offset skips earlier words; long script emits continuation hint with script_offset: 4000
+    const scripted = (await editorAgentTools.handlers.editor_view!({ edit: EDIT, words_offset: 4 }, ctx)) as { view: string };
+    expect(scripted.view).toContain("w4@120");
+    expect(scripted.view).not.toContain("w3@90");
+    expect(scripted.view).toContain("script_offset: 4000");
+    const page2 = (await editorAgentTools.handlers.editor_view!({ edit: EDIT, script_offset: 4000 }, ctx)) as { view: string };
+    expect(page2.view).toContain("showing chars 4000–4500 of 4500");
+  });
+
+  it("broll_search passes kind filter and returns src/in_s/len_s; editor_takes returns src/in_s/len_s/cuts_s", async () => {
+    const { ctx, calls } = fakeCtx((path) => {
+      if (path.includes("/broll/search")) {
+        return {
+          hits: [{ id: "img_1", title: "Poster", kind: "image", seconds: 4, size: "1080x1920", fps: 30, clean: [] }],
+        };
+      }
+      if (path.includes("/takes")) {
+        return {
+          text: "Tiny rolls",
+          sources: { ver_a: { name: "Take A", fps: 30 } },
+          takes: [{ src: "ver_a", s: 1.0, e: 3.5, score: 0.9, cut: [[30, 60], [75, 105]] }],
+        };
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const broll = (await handler("broll_search")({ edit: EDIT, query: "poster", kind: "image" }, ctx)) as {
+      hits: Array<{ src?: string; in_s?: number; len_s?: number; kind?: string }>;
+    };
+    expect(calls[0]!.path).toContain("kind=image");
+    expect(broll.hits[0]).toMatchObject({ src: "img_1", in_s: 0, len_s: 3, kind: "image" });
+
+    const takes = (await handler("editor_takes")({ edit: EDIT, line: "l1" }, ctx)) as {
+      takes: Array<{ src: string; in_s: number; len_s: number; cuts_s?: [number, number][] }>;
+    };
+    expect(takes.takes[0]).toMatchObject({
+      src: "ver_a",
+      in_s: 1,
+      len_s: 2,
+      cuts_s: [[1, 2], [2.5, 3.5]],
+    });
+  });
+
+  it("sfx_add auto-stacks overlapping SFX across A3..A9 instead of colliding on A3", async () => {
+    const tl = timeline(
+      {
+        V1: [item("V1", 0, 300, "Hello there")],
+        A3: [item("A3", 30, 60, "Existing", "ver_old", 0)],
+      },
+      { ver_speaker: { name: "Speaker", fps, dur: 300 }, ver_old: { name: "Old", fps, dur: 60 } },
+    );
+    const { ctx, calls } = cutOf((path, method, body) => {
+      if (path.endsWith("/sfx")) {
+        const prompt = (body as Args).prompt as string;
+        return { versionId: `ver_${prompt}`, title: prompt };
+      }
+      if (path.includes("/clips/")) return { source: { fps, dur: 60 } };
+      if (path.endsWith("/cut")) return { id: EDIT, name: "Tiny" };
+      if (path.endsWith("/drafts/v1") && method === "GET") return { timeline: tl };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    await handler("sfx_add")(
+      {
+        edit: EDIT,
+        version: "v1",
+        sounds: [
+          { at: 1.5, prompt: "whoosh" }, // overlaps A3 [30..90] -> goes to A4
+          { at: 1.8, prompt: "riser" }, // overlaps A3 & A4 -> goes to A5
+          { at: 5.0, prompt: "pop" }, // free on A3 -> goes to A3
+        ],
+      },
+      ctx,
+    );
+    const cut = calls.find((c) => c.path.endsWith("/cut"))!;
+    expect(((cut.body as Args).edits as Args[]).map((e) => (e.add as Args).track)).toEqual(["A4", "A5", "A3"]);
+  });
+
+  it("editor_step_use accepts optional edit + render and editor_update supports add_steps / remove_steps", async () => {
+    const { ctx, calls } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") {
+        return {
+          id: EDIT,
+          name: "Tiny",
+          drafts: ["v1"],
+          stepDefs: [
+            { id: "face", title: "Face" },
+            { id: "captions", title: "Captions" },
+            { id: "broll", title: "B-roll" },
+            { id: "music", title: "Music" },
+          ],
+          steps: [
+            { id: "face" },
+            { id: "captions" },
+          ],
+        };
+      }
+      if (path === `/api/editor/${EDIT}` && method === "PATCH") {
+        return { id: EDIT, name: "Tiny", drafts: ["v1"], steps: (body as Args).steps };
+      }
+      if (path === "/api/edit-steps/broll" && method === "PUT") {
+        return { id: "broll", use: (body as Args).use };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    // editor_step_use with edit: updates edit steps directly and persists setting
+    const stepOnEdit = (await handler("editor_step_use")({ step: "broll", use: true, edit: EDIT, render: false }, ctx)) as Record<string, unknown>;
+    expect(calls.some((c) => c.path === "/api/edit-steps/broll" && c.method === "PUT")).toBe(true);
+    expect(calls.at(-1)).toMatchObject({
+      path: `/api/editor/${EDIT}`,
+      method: "PATCH",
+      body: {
+        steps: [
+          { id: "face" },
+          { id: "captions" },
+          { id: "broll" },
+        ],
+        render: false,
+      },
+    });
+    expect(stepOnEdit).toMatchObject({ step: "broll", use: true, staged: true });
+
+    // editor_update add_steps / remove_steps preserves unrelated steps
+    const patched = (await handler("editor_update")(
+      { edit: EDIT, add_steps: [{ id: "music" }], remove_steps: ["face"], render: false },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(calls.at(-1)).toMatchObject({
+      path: `/api/editor/${EDIT}`,
+      method: "PATCH",
+      body: {
+        steps: [
+          { id: "captions" },
+          { id: "music" },
+        ],
+        render: false,
+      },
+    });
+    expect(patched).toMatchObject({ staged: true });
+
+    // Refuses combining steps with add_steps/remove_steps
+    await expect(
+      handler("editor_update")({ edit: EDIT, steps: [], add_steps: [{ id: "music" }] }, ctx),
+    ).rejects.toThrow(/either steps \(full list\) or add_steps\/remove_steps/);
+  });
 });

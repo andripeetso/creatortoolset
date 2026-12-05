@@ -9,7 +9,7 @@ import {
   loopNext, loopPart, markedPart, markerAt, markersCsv, markersOf, NO_MARKS, place, removeMarker, setItems, setMarker, setTrack, sourceTimeline,
   timecode, toSaved, unlink, withKeys, type Gap, type Marks, type NleItem, type NleSource, type NleTimeline, type PlaceMode,
 } from "@/lib/nle/model";
-import { COMMANDS, runAll, stateView, type NleRun, type NleState } from "@/lib/nle/commands";
+import { activeVideoClipRefsAt, COMMANDS, runAll, stateView, type NleRun, type NleState, type StateViewOptions } from "@/lib/nle/commands";
 import { nlePending, nleReply, type NleAsk } from "@/lib/editor";
 import { clientId, onTopic } from "@/lib/sync";
 import { dragging, type Dragged } from "@/lib/nle/drag";
@@ -877,30 +877,92 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   // here on the timeline as it is now, with its unsaved edits: a run is one undo step, unsaved like his own (Save stays his).
   const answer = useRef<(asks: NleAsk[]) => void>(() => {});
   answer.current = (asks) => {
-    const m = PAGE.exec(window.location.pathname);
-    const here = m && { edit: decodeURIComponent(m[1]), draft: decodeURIComponent(m[2]) };
-    let s = stateNow();
-    for (const a of asks) {
-      const reply = (r: { result?: unknown; error?: string }) => void nleReply({ id: a.id, ...r }).catch(() => {});
-      if (!here || here.edit !== a.edit || here.draft !== a.draft) {
-        reply({ error: `This window has ${here ? `draft ${here.draft} of edit ${here.edit}` : "no timeline"} open, not draft ${a.draft} of edit ${a.edit}.` });
-      } else if (a.kind === "state") reply({ result: stateView(s) });
-      else if (readOnly) reply({ error: "This timeline is read-only here." });
-      else if (tryOn) reply({ error: "A take is being tried on this timeline: it changes once the person keeps it (Enter) or drops it (Esc)." });
-      else {
-        try {
-          const list = a.commands ?? [];
-          const next = runAll(s, list);
-          const no = next.tl !== s.tl ? why(next.tl) : null;
-          if (no) throw new Error(no);
-          apply(s, next, CHAT_STEP + list.map((r) => COMMANDS[r.id]?.title ?? r.id).join(", "));
-          s = next;
-          reply({ result: stateView(next) });
-        } catch (e) {
-          reply({ error: (e as Error).message });
+    void (async () => {
+      const m = PAGE.exec(window.location.pathname);
+      const here = m && { edit: decodeURIComponent(m[1]), draft: decodeURIComponent(m[2]) };
+      let s = stateNow();
+      for (const a of asks) {
+        const reply = (r: { result?: unknown; error?: string }) => void nleReply({ id: a.id, ...r }).catch(() => {});
+        if (!here || here.edit !== a.edit || here.draft !== a.draft) {
+          reply({ error: `This window has ${here ? `draft ${here.draft} of edit ${here.edit}` : "no timeline"} open, not draft ${a.draft} of edit ${a.edit}.` });
+        } else if (a.kind === "state") {
+          reply({ result: stateView(s, a.options as StateViewOptions | undefined) });
+        } else if (a.kind === "look") {
+          try {
+            const box = viewerBox.current?.closest<HTMLElement>("[data-frame]");
+            if (!box) throw new Error("Program monitor is not mounted in this window.");
+            const opts = (a.options ?? {}) as { times?: number[]; max_width?: number };
+            const lenS = Math.max(0, lengthOf(s.tl) / fps);
+            const origT = now();
+            const rawTimes = Array.isArray(opts.times) && opts.times.length
+              ? opts.times.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).slice(0, 6)
+              : [origT];
+            const times = (rawTimes.length ? rawTimes : [origT]).map((t) => Math.max(0, Math.min(lenS, t)));
+            const maxW = Math.max(320, Math.min(1280, Math.round(typeof opts.max_width === "number" && Number.isFinite(opts.max_width) ? opts.max_width : 768)));
+            const [srcW, srcH] = [s.tl.timeline.width || 1080, s.tl.timeline.height || 1920];
+            const scale = Math.min(1, maxW / Math.max(srcW, srcH));
+            const outW = Math.max(2, Math.round(srcW * scale));
+            const outH = Math.max(2, Math.round(srcH * scale));
+            const needsSeek = times.some((t) => Math.abs(t - origT) > 0.5 / fps);
+            const wasPlaying = tln.playing;
+            if (needsSeek && wasPlaying) tln.play(false);
+            const frames: { t: number; frame: number; width: number; height: number; clips: string[] }[] = [];
+            const images: { text: string; jpeg: string }[] = [];
+            try {
+              for (const t of times) {
+                if (needsSeek) {
+                  tln.seek(t);
+                  await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 180)));
+                }
+                const file = await grabFrame(box, outW, outH);
+                const dataUrl = await new Promise<string>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result ?? ""));
+                  reader.onerror = () => reject(new Error("Could not encode captured frame"));
+                  reader.readAsDataURL(file);
+                });
+                const jpeg = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
+                const frame = Math.max(0, Math.round(t * fps));
+                const tRounded = Math.round(t * 1000) / 1000;
+                const clips = activeVideoClipRefsAt(s.tl, frame);
+                frames.push({ t: tRounded, frame, width: outW, height: outH, clips });
+                images.push({
+                  text: `Program @ ${tRounded.toFixed(2)}s (frame ${frame})${clips.length ? ` — ${clips.join(", ")}` : ""}`,
+                  jpeg,
+                });
+              }
+            } finally {
+              if (needsSeek) {
+                tln.seek(origT);
+                if (wasPlaying) tln.play(true);
+              }
+            }
+            reply({ result: { fps, playhead: Math.round(origT * 1000) / 1000, frames, images } });
+          } catch (e) {
+            reply({ error: (e as Error).message });
+          }
+        } else if (readOnly) {
+          reply({ error: "This timeline is read-only here." });
+        } else if (tryOn) {
+          reply({ error: "A take is being tried on this timeline: it changes once the person keeps it (Enter) or drops it (Esc)." });
+        } else {
+          try {
+            const list = a.commands ?? [];
+            const next = runAll(s, list, {
+              ...(a.resolvedSources ? { resolvedSources: a.resolvedSources } : {}),
+              ...(a.audioContext ? { audioContext: a.audioContext } : {}),
+            });
+            const no = next.tl !== s.tl ? why(next.tl) : null;
+            if (no) throw new Error(no);
+            apply(s, next, CHAT_STEP + list.map((r) => COMMANDS[r.id]?.title ?? r.id).join(", "));
+            s = next;
+            reply({ result: stateView(next) });
+          } catch (e) {
+            reply({ error: (e as Error).message });
+          }
         }
       }
-    }
+    })();
   };
   useEffect(() => {
     let on = true;

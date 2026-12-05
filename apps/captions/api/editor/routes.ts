@@ -6,6 +6,7 @@ import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { canStartEditTurn, chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn, unattended } from "../assistant";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
+import { wordsOf, type TimedWord } from "../library/transcribe";
 import { onUploadDone } from "../library/upload-done";
 import { ZipFile } from "yazl";
 import { exportGaps, handoverReadme } from "./carry";
@@ -1227,13 +1228,52 @@ editorApp.get("/:id/broll/search", async (c) => {
   const q = (c.req.query("q") ?? "").trim();
   if (!q) return c.json({ error: "Give q: the phrase to find B-roll for", code: "invalid" }, 400);
   const n = Math.min(20, Math.max(1, Number(c.req.query("n")) || 5));
-  let { rows } = await loadBrollCandidates(r.e, r.user, true);
-  if (!rows.length && !r.e.brollCollectionId && !r.e.sources.length) {
+  const rawKind = (c.req.query("kind") ?? "").trim().toLowerCase();
+  if (rawKind && rawKind !== "video" && rawKind !== "image" && rawKind !== "audio") {
+    return c.json({ error: "kind must be video, image or audio", code: "invalid" }, 400);
+  }
+  const kind: "video" | "image" | "audio" = rawKind === "image" || rawKind === "audio" ? rawKind : "video";
+  let rows: Awaited<ReturnType<typeof loadBrollCandidates>>["rows"] = [];
+  if (kind === "video") {
+    ({ rows } = await loadBrollCandidates(r.e, r.user, true));
+  } else if (r.e.brollCollectionId) {
+    const d = libraryDb();
+    const col = d.prepare("SELECT library_id, kind FROM collections WHERE id = ?").get(r.e.brollCollectionId) as { library_id: string; kind: string } | undefined;
+    if (col && col.kind !== "smart") {
+      const raw = d
+        .prepare(
+          `WITH RECURSIVE sub(id) AS (
+             SELECT id FROM collections WHERE id = ?
+             UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id
+           )
+           SELECT v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll
+           FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+           JOIN asset_versions v ON v.id = a.current_version_id
+           WHERE ci.collection_id IN (SELECT id FROM sub) AND a.kind = ?
+             AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+           GROUP BY v.id
+           ORDER BY MIN(CASE WHEN ci.collection_id = ? THEN 0 ELSE 1 END), MIN(ci.position), a.id`,
+        )
+        .all(r.e.brollCollectionId, kind, r.e.brollCollectionId) as unknown as typeof rows;
+      const viewer = await readerOf(r.user, col.library_id);
+      if (viewer) {
+        const filtered = raw.filter((row) => !r.e.sources.includes(row.id));
+        if (viewer.role === "owner") rows = filtered;
+        else {
+          for (const row of filtered) {
+            if (row.library_id && row.asset_id && (await canSee(viewer, assetRef(row.library_id, row.asset_id, row.id)))) rows.push(row);
+          }
+        }
+      }
+    }
+  }
+  if (!rows.length && (kind !== "video" || (!r.e.brollCollectionId && !r.e.sources.length))) {
     const libId = await ensureLibrary(r.user, r.e.projectId);
     const libWs = libId ? (libraryDb().prepare("SELECT workspace_id FROM libraries WHERE id = ?").get(libId) as { workspace_id: string } | undefined)?.workspace_id : undefined;
     if (libId && libWs === r.e.workspaceId) {
-      const built = buildAssetQuery(libId, { roll: "b", kind: ["video"], limit: BROLL_POOL_MAX }, { select: "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll", maxLimit: BROLL_POOL_MAX });
-      const raw = (libraryDb().prepare(built.sql).all(...built.params) as unknown as typeof rows).slice(0, built.limit);
+      const filter = kind === "video" ? { roll: "b" as const, kind: [kind], limit: BROLL_POOL_MAX } : { kind: [kind], limit: BROLL_POOL_MAX };
+      const built = buildAssetQuery(libId, filter, { select: "v.id, a.id AS asset_id, a.library_id, a.title, v.probe, a.filed_roll", maxLimit: BROLL_POOL_MAX });
+      const raw = (libraryDb().prepare(built.sql).all(...built.params) as unknown as typeof rows).slice(0, built.limit).filter((row) => !r.e.sources.includes(row.id));
       const viewer = await readerOf(r.user, libId);
       if (viewer) {
         if (viewer.role === "owner") rows = raw;
@@ -1248,13 +1288,13 @@ editorApp.get("/:id/broll/search", async (c) => {
     }
   }
   const { rank } = await buildBrollRanker(rows, r.user, [q]);
-  const quality = loadBrollQuality(rows);
+  const quality = kind === "video" ? loadBrollQuality(rows) : new Map<string, { good?: [number, number][] }>();
   const byId = new Map(rows.map((x) => [x.id, x]));
   const hits = rank(q).slice(0, n).flatMap((id) => {
     const row = byId.get(id);
     if (!row) return [];
     const p = row.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-    return [{ id, title: row.title, seconds: p ? Number(p.duration.toFixed(2)) : 0, size: p ? `${p.width}x${p.height}` : "", fps: p?.fps || 0, clean: quality.get(id)?.good ?? [] }];
+    return [{ id, title: row.title, kind, seconds: p ? Number((p.duration || 0).toFixed(2)) : 0, size: p && p.width && p.height ? `${p.width}x${p.height}` : "", fps: p?.fps || 0, clean: quality.get(id)?.good ?? [] }];
   });
   return c.json({ hits });
 });
@@ -1575,6 +1615,22 @@ editorApp.get("/:id/clips/:clip", async (c) => {
   const still = row?.kind === "image" && !!probe && probe.width > 0 && probe.height > 0;
   if (!row || (!probe?.duration && !still)) return c.json({ error: "This clip is not ready yet", code: "conflict" }, 409);
   return c.json({ source: sourceOf(clip, row.title, probe!, row.kind), sound: still ? false : mayHaveAudio(probe) });
+});
+
+/** Transcript words for library sources in this edit's workspace (used by nle_state and nle_run live word projection). */
+editorApp.get("/:id/words", async (c) => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const raw = (c.req.query("sources") ?? "").split(",").map((s) => s.trim()).filter((s) => s && !s.startsWith("local_"));
+  const ids = [...new Set(raw)].slice(0, 50);
+  const db = libraryDb();
+  const words: Record<string, TimedWord[]> = {};
+  for (const id of ids) {
+    if ((await editSources(r.user, [id])) !== r.e.workspaceId) continue;
+    const found = wordsOf(db, id);
+    if (found?.length) words[id] = found;
+  }
+  return c.json({ words });
 });
 
 /** The editor's sources' sound for Normalize and Lower Under Voice (sound.ts): `sources` are library version ids. */

@@ -80,6 +80,8 @@ pub struct ControlStatus {
 
 pub enum Outcome {
     Done(Value),
+    /// The handler already dispatched work asynchronously and will send the reply directly on `req.reply`.
+    Pending,
     /// Try again on a later frame (e.g. the element is not on screen yet).
     Retry(String),
     /// Reply once queued synthetic input has been processed.

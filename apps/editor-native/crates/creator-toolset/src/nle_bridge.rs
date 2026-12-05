@@ -67,40 +67,252 @@ pub struct NleRunOutcome {
     pub state: Value,
 }
 
+/// Options controlling `state_view_with_options` filtering and detail expansion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateViewOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_s: Option<f64>,
+    #[serde(default)]
+    pub include_details: bool,
+    #[serde(default = "default_true")]
+    pub include_markers: bool,
+    #[serde(default)]
+    pub include_sources: bool,
+    #[serde(default)]
+    pub include_speech_clips: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StateViewOptions {
+    fn default() -> Self {
+        Self { from_s: None, to_s: None, include_details: false, include_markers: true, include_sources: false, include_speech_clips: false }
+    }
+}
+
+impl StateViewOptions {
+    /// Parse `StateViewOptions` from RPC / MCP JSON params (`from_s`, `to_s`, `include`).
+    pub fn from_json_params(p: &Value) -> Self {
+        let mut opts = Self::default();
+        if let Some(v) = p.get("from_s").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+            opts.from_s = Some(v.max(0.0));
+        }
+        if let Some(v) = p.get("to_s").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+            opts.to_s = Some(v.max(0.0));
+        }
+        if let Some(arr) = p.get("include").and_then(Value::as_array) {
+            opts.include_details = false;
+            opts.include_markers = false;
+            opts.include_sources = false;
+            opts.include_speech_clips = false;
+            for v in arr {
+                match v.as_str() {
+                    Some("details") => opts.include_details = true,
+                    Some("markers") => opts.include_markers = true,
+                    Some("sources") => opts.include_sources = true,
+                    Some("words") => opts.include_speech_clips = true,
+                    _ => {}
+                }
+            }
+        }
+        if p.get("include_speech_clips").and_then(Value::as_bool) == Some(true) {
+            opts.include_speech_clips = true;
+        }
+        opts
+    }
+}
+
+/// Placement mode for `placeClip` and extended `ct.library.insert`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceMode {
+    #[default]
+    Overwrite,
+    Insert,
+    AutoTrack,
+}
+
+/// Specification for placing a source clip onto a timeline track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceClipSpec {
+    pub src: String,
+    pub track: Option<String>,
+    pub rec: i64,
+    pub in_frame: f64,
+    pub len: i64,
+    pub mode: PlaceMode,
+    pub with_audio: Option<bool>,
+    pub has_audio: Option<bool>,
+    pub gain_db: Option<f64>,
+    pub cover_zoom: bool,
+}
+
 // -------------------------------------------------------------------------------------------------
 // nle_state (`commands.ts` `stateView`)
 // -------------------------------------------------------------------------------------------------
 
-/// Serialize the timeline state in the exact JSON shape expected by Creator Toolset AI Chat (`nle_state`).
-pub fn state_view(
+fn trans_type_name(kind: TransType) -> &'static str {
+    match kind {
+        TransType::Dissolve => "dissolve",
+        TransType::DipBlack => "dip_black",
+        TransType::DipWhite => "dip_white",
+        TransType::Crossfade => "crossfade",
+    }
+}
+
+fn key_ease_name(ease: KeyEase) -> &'static str {
+    match ease {
+        KeyEase::Ease => "ease",
+        KeyEase::Linear => "linear",
+        KeyEase::Hold => "hold",
+    }
+}
+
+fn key_prop_public_name(prop: KeyProp) -> &'static str {
+    match prop {
+        KeyProp::Zoom => "zoom",
+        KeyProp::Pan => "pan",
+        KeyProp::Tilt => "tilt",
+        KeyProp::Rot => "rot",
+        KeyProp::Opacity => "opacity",
+        KeyProp::GainDb => "volume",
+    }
+}
+
+fn basename_only(raw: &str) -> &str {
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
+}
+
+fn safe_src_key(edj: &EdjTimeline, src_id: &str) -> String {
+    if let Some(vid) = edj.sources.get(src_id).and_then(|s| s.version_id.as_deref()).filter(|s| !s.is_empty()) {
+        return basename_only(vid).to_string();
+    }
+    if src_id.contains('/') || src_id.contains('\\') { basename_only(src_id).to_string() } else { src_id.to_string() }
+}
+
+fn source_kind_label(src: &crate::edj::EdjSource) -> &'static str {
+    if src.is_still() || src.media_kind.as_deref() == Some("image") || src.kind.as_deref() == Some("image") {
+        return "image";
+    }
+    if src.media_kind.as_deref() == Some("audio") || src.kind.as_deref() == Some("audio") {
+        return "audio";
+    }
+    if src.w.unwrap_or(0) == 0 && src.h.unwrap_or(0) == 0 && src.kind.as_deref() != Some("design") {
+        return "audio";
+    }
+    "video"
+}
+
+fn source_has_audio(src: &crate::edj::EdjSource) -> bool {
+    if source_kind_label(src) == "image" {
+        return false;
+    }
+    if let Some(b) = src.extra.get("sound").and_then(Value::as_bool) {
+        return b;
+    }
+    if let Some(b) = src.extra.get("hasAudio").and_then(Value::as_bool) {
+        return b;
+    }
+    true
+}
+
+fn overlaps_window(start: i64, end: i64, from_f: Option<i64>, to_f: Option<i64>) -> bool {
+    if let (Some(a), Some(b)) = (from_f, to_f)
+        && a == b
+    {
+        return start <= a && end >= a;
+    }
+    if let Some(a) = from_f
+        && end <= a
+    {
+        return false;
+    }
+    if let Some(b) = to_f
+        && start >= b
+    {
+        return false;
+    }
+    true
+}
+
+fn marker_in_window(frame: i64, from_f: Option<i64>, to_f: Option<i64>) -> bool {
+    if let Some(a) = from_f
+        && frame < a
+    {
+        return false;
+    }
+    if let Some(b) = to_f
+        && frame > b
+    {
+        return false;
+    }
+    true
+}
+
+fn clip_headroom_frames(edj: &EdjTimeline, it: &EdjItem) -> (i64, Option<i64>) {
+    let rate = edj.rate_of(it);
+    let before = if rate > 0.0 { (it.in_frame / rate + 1e-6).floor().max(0.0) as i64 } else { 0 };
+    let after = if it.freeze == Some(true) {
+        None
+    } else {
+        edj.sources.get(&it.src).and_then(|s| s.bounded_dur()).map(|dur| {
+            let total_avail = (((dur as f64) - it.in_frame) / rate + 1e-6).floor() as i64;
+            (total_avail - it.len).max(0)
+        })
+    };
+    (before, after)
+}
+
+/// Serialize the timeline state with default options (`state_view_with_options`).
+pub fn state_view(edj: &EdjTimeline, playhead_frame: i64, in_frame: Option<i64>, out_frame: Option<i64>, selected_keys: &[String]) -> Value {
+    state_view_with_options(edj, playhead_frame, in_frame, out_frame, selected_keys, &StateViewOptions::default())
+}
+
+/// Serialize the timeline state with optional time-window filtering, markers, clip details, sources, and speech clips.
+pub fn state_view_with_options(
     edj: &EdjTimeline,
     playhead_frame: i64,
     in_frame: Option<i64>,
     out_frame: Option<i64>,
     selected_keys: &[String],
+    opts: &StateViewOptions,
 ) -> Value {
     let fps = edj.fps();
     let sec = |f: i64| round3(f as f64 / fps);
+    let length_frames = edj.length_frames();
+    let length_s = sec(length_frames);
+
+    let from_f = opts.from_s.map(|s| (s.max(0.0) * fps).floor() as i64);
+    let to_f = opts.to_s.map(|s| (s.max(0.0) * fps).ceil() as i64);
 
     let mut key_to_ref: BTreeMap<String, String> = BTreeMap::new();
     let mut tracks_map = Map::new();
+    let mut total_clips: usize = 0;
 
     for (tid, tr) in &edj.tracks {
         let mut items: Vec<&EdjItem> = tr.items.iter().collect();
         items.sort_by_key(|i| i.rec);
+        total_clips += items.len();
+        let is_video = is_video_track(tid);
 
-        let mut clips = Vec::with_capacity(items.len());
+        let mut clips = Vec::new();
         for (idx, it) in items.iter().enumerate() {
+            // Global 1-based ref invariant: always computed against the full sorted track.
             let clip_ref = format!("{tid}:{}", idx + 1);
             if let Some(k) = &it.handle {
                 key_to_ref.insert(k.clone(), clip_ref.clone());
             }
-            let src_raw = edj
-                .sources
-                .get(&it.src)
-                .and_then(|s| s.path.as_deref())
-                .unwrap_or(&it.src);
-            let src_name = src_raw.rsplit('/').next().unwrap_or(src_raw);
+            if !overlaps_window(it.rec, it.end(), from_f, to_f) {
+                continue;
+            }
+            let src_entry = edj.sources.get(&it.src);
+            let src_raw = src_entry.and_then(|s| s.name.as_deref().or(s.path.as_deref())).unwrap_or(&it.src);
+            let src_name = basename_only(src_raw);
+            let src_key = safe_src_key(edj, &it.src);
 
             let mut obj = Map::new();
             obj.insert("ref".to_string(), Value::String(clip_ref));
@@ -110,12 +322,18 @@ pub fn state_view(
                 obj.insert("name".to_string(), Value::String(name.to_string()));
             }
             obj.insert("src".to_string(), Value::String(src_name.to_string()));
+            obj.insert("src_key".to_string(), Value::String(src_key));
             if it.enabled == Some(false) {
                 obj.insert("off".to_string(), Value::Bool(true));
             }
             if let Some(link) = &it.link {
                 obj.insert("link".to_string(), Value::String(link.as_canonical_string()));
             }
+
+            if opts.include_details {
+                append_clip_details(&mut obj, edj, tr, it, items.get(idx + 1).copied(), src_entry, is_video, fps);
+            }
+
             clips.push(Value::Object(obj));
         }
 
@@ -130,31 +348,262 @@ pub fn state_view(
         tracks_map.insert(tid.clone(), Value::Object(tr_obj));
     }
 
-    let selection: Vec<Value> = selected_keys
-        .iter()
-        .filter_map(|k| key_to_ref.get(k).cloned())
-        .map(Value::String)
-        .collect();
+    let selection: Vec<Value> = selected_keys.iter().filter_map(|k| key_to_ref.get(k).cloned()).map(Value::String).collect();
 
-    json!({
-        "fps": fps,
-        "length": sec(edj.length_frames()),
-        "playhead": sec(playhead_frame),
-        "in": in_frame.map(sec),
-        "out": out_frame.map(sec),
-        "selection": selection,
-        "tracks": Value::Object(tracks_map),
-    })
+    let mut root = Map::new();
+    root.insert("fps".to_string(), json!(fps));
+    root.insert("length".to_string(), json!(length_s));
+    if let (Some(w), Some(h)) = (edj.timeline.width, edj.timeline.height) {
+        root.insert("size".to_string(), json!([w, h]));
+    }
+    root.insert("playhead".to_string(), json!(sec(playhead_frame)));
+    root.insert("in".to_string(), json!(in_frame.map(sec)));
+    root.insert("out".to_string(), json!(out_frame.map(sec)));
+    root.insert("selection".to_string(), Value::Array(selection));
+    if opts.from_s.is_some() || opts.to_s.is_some() {
+        root.insert(
+            "window".to_string(),
+            json!({
+                "from_s": round3(opts.from_s.unwrap_or(0.0)),
+                "to_s": round3(opts.to_s.unwrap_or(length_s)),
+            }),
+        );
+    }
+    if opts.include_markers {
+        root.insert("markers".to_string(), Value::Array(build_markers_list(edj, from_f, to_f, fps)));
+    }
+    root.insert(
+        "counts".to_string(),
+        json!({
+            "clips": total_clips,
+            "markers": edj.markers.len(),
+        }),
+    );
+    root.insert("tracks".to_string(), Value::Object(tracks_map));
+
+    if opts.include_sources {
+        root.insert("sources".to_string(), Value::Object(build_sources_map(edj, fps)));
+    }
+    if opts.include_speech_clips {
+        root.insert("speech_clips".to_string(), Value::Array(build_speech_clips(edj, from_f, to_f, fps)));
+    }
+
+    Value::Object(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_clip_details(
+    obj: &mut Map<String, Value>,
+    edj: &EdjTimeline,
+    tr: &EdjTrack,
+    it: &EdjItem,
+    next_it: Option<&EdjItem>,
+    src_entry: Option<&crate::edj::EdjSource>,
+    is_video: bool,
+    fps: f64,
+) {
+    let sec = |f: i64| round3(f as f64 / fps);
+    let src_fps = src_entry.and_then(|s| s.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(fps);
+    let rate = edj.rate_of(it);
+    let (before_f, after_f) = clip_headroom_frames(edj, it);
+
+    obj.insert("in".to_string(), json!(round3(it.in_frame / src_fps)));
+    obj.insert("before".to_string(), json!(sec(before_f)));
+    if let Some(af) = after_f {
+        obj.insert("after".to_string(), json!(sec(af)));
+    }
+    let speed = it.speed.unwrap_or(1.0);
+    if (speed - 1.0).abs() > 1e-6 {
+        obj.insert("speed".to_string(), json!(round3(speed)));
+    }
+    if !is_video {
+        let gain = it.gain_db.unwrap_or(0.0);
+        if gain.abs() > 1e-6 {
+            obj.insert("gain_db".to_string(), json!(round3(gain)));
+        }
+        let norm = it.norm_db.unwrap_or(0.0);
+        if norm.abs() > 1e-6 {
+            obj.insert("norm_db".to_string(), json!(round3(norm)));
+        }
+    }
+    if let Some(fi) = it.fade_in.filter(|&f| f > 0) {
+        obj.insert("fade_in".to_string(), json!(sec(fi)));
+    }
+    if let Some(fo) = it.fade_out.filter(|&f| f > 0) {
+        obj.insert("fade_out".to_string(), json!(sec(fo)));
+    }
+    if it.enabled == Some(false) || tr.mute == Some(true) {
+        obj.insert("muted".to_string(), Value::Bool(true));
+    }
+    if is_video {
+        let zoom = it.zoom.unwrap_or(1.0);
+        if (zoom - 1.0).abs() > 1e-6 {
+            obj.insert("zoom".to_string(), json!(round3(zoom)));
+        }
+        let pan = it.pan.unwrap_or(0.0);
+        if pan.abs() > 1e-6 {
+            obj.insert("pan".to_string(), json!(round3(pan)));
+        }
+        let tilt = it.tilt.unwrap_or(0.0);
+        if tilt.abs() > 1e-6 {
+            obj.insert("tilt".to_string(), json!(round3(tilt)));
+        }
+        if let Some(cz) = it.extra.get("cover_zoom").and_then(Value::as_bool).filter(|&b| b) {
+            obj.insert("cover_zoom".to_string(), Value::Bool(cz));
+        }
+    }
+    if let Some(t) = &it.trans {
+        obj.insert("trans_in".to_string(), json!({ "type": trans_type_name(t.kind), "len": sec(t.len) }));
+    }
+    if let Some(next_it) = next_it
+        && next_it.rec == it.end()
+        && let Some(nt) = &next_it.trans
+    {
+        obj.insert("trans_out".to_string(), json!({ "type": trans_type_name(nt.kind), "len": sec(nt.len) }));
+    }
+    if let Some(kmap) = &it.keys {
+        let mut kf_obj = Map::new();
+        for (prop, keys) in kmap {
+            if keys.is_empty() {
+                continue;
+            }
+            let entries: Vec<Value> = keys
+                .iter()
+                .map(|k| {
+                    let t_rel = if rate > 0.0 { round3((k.0 - it.in_frame) / rate / fps) } else { 0.0 };
+                    let mut ko = Map::new();
+                    ko.insert("t".to_string(), json!(t_rel));
+                    ko.insert("v".to_string(), json!(round3(k.1)));
+                    if k.2 != KeyEase::Linear {
+                        ko.insert("ease".to_string(), Value::String(key_ease_name(k.2).to_string()));
+                    }
+                    Value::Object(ko)
+                })
+                .collect();
+            kf_obj.insert(key_prop_public_name(*prop).to_string(), Value::Array(entries));
+        }
+        if !kf_obj.is_empty() {
+            obj.insert("keyframes".to_string(), Value::Object(kf_obj));
+        }
+    }
+}
+
+fn build_markers_list(edj: &EdjTimeline, from_f: Option<i64>, to_f: Option<i64>, fps: f64) -> Vec<Value> {
+    let sec = |f: i64| round3(f as f64 / fps);
+    let mut sorted_markers: Vec<&EdjMarker> = edj.markers.iter().collect();
+    sorted_markers.sort_by_key(|m| m.frame);
+    sorted_markers
+        .into_iter()
+        .filter(|m| marker_in_window(m.frame, from_f, to_f))
+        .take(100)
+        .map(|m| {
+            let mut mo = Map::new();
+            mo.insert("t".to_string(), json!(sec(m.frame)));
+            mo.insert("name".to_string(), Value::String(m.name.clone()));
+            mo.insert("color".to_string(), Value::String(m.color.to_ascii_lowercase()));
+            if let Some(note) = m.note.as_deref().filter(|s| !s.is_empty()) {
+                mo.insert("note".to_string(), Value::String(note.to_string()));
+            }
+            Value::Object(mo)
+        })
+        .collect()
+}
+
+fn build_sources_map(edj: &EdjTimeline, fps: f64) -> Map<String, Value> {
+    let mut sources_map = Map::new();
+    for (src_id, src) in &edj.sources {
+        let sfps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(fps);
+        let dur_s = src.bounded_dur().map(|d| round3(d as f64 / sfps)).unwrap_or(0.0);
+        let name = basename_only(src.name.as_deref().or(src.path.as_deref()).unwrap_or(src_id));
+        let mut so = Map::new();
+        if let Some(vid) = src.version_id.as_deref().filter(|s| !s.is_empty()) {
+            so.insert("version_id".to_string(), Value::String(basename_only(vid).to_string()));
+        }
+        so.insert("name".to_string(), Value::String(name.to_string()));
+        so.insert("kind".to_string(), Value::String(source_kind_label(src).to_string()));
+        so.insert("dur".to_string(), json!(dur_s));
+        so.insert("fps".to_string(), json!(sfps));
+        if let (Some(w), Some(h)) = (src.w, src.h)
+            && w > 0
+            && h > 0
+        {
+            so.insert("size".to_string(), json!([w, h]));
+        }
+        so.insert("has_audio".to_string(), Value::Bool(source_has_audio(src)));
+        sources_map.insert(safe_src_key(edj, src_id), Value::Object(so));
+    }
+    sources_map
+}
+
+fn build_speech_clips(edj: &EdjTimeline, from_f: Option<i64>, to_f: Option<i64>, fps: f64) -> Vec<Value> {
+    let sec = |f: i64| round3(f as f64 / fps);
+    let speech_tid = if edj.tracks.get("A1").is_some_and(|t| !t.items.is_empty()) { "A1" } else { "V1" };
+    let mut speech_clips = Vec::new();
+    if let Some(tr) = edj.tracks.get(speech_tid) {
+        let mut items: Vec<&EdjItem> = tr.items.iter().collect();
+        items.sort_by_key(|i| i.rec);
+        for (idx, it) in items.iter().enumerate() {
+            if !overlaps_window(it.rec, it.end(), from_f, to_f) {
+                continue;
+            }
+            let src_fps = edj.sources.get(&it.src).and_then(|s| s.fps).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(fps);
+            let mut sc = Map::new();
+            sc.insert("ref".to_string(), Value::String(format!("{speech_tid}:{}", idx + 1)));
+            sc.insert("rec".to_string(), json!(sec(it.rec)));
+            sc.insert("len".to_string(), json!(sec(it.len)));
+            sc.insert("in".to_string(), json!(round3(it.in_frame / src_fps)));
+            sc.insert("speed".to_string(), json!(round3(it.speed.unwrap_or(1.0))));
+            sc.insert("src_key".to_string(), Value::String(safe_src_key(edj, &it.src)));
+            if it.enabled == Some(false) || tr.mute == Some(true) {
+                sc.insert("off".to_string(), Value::Bool(true));
+            }
+            speech_clips.push(Value::Object(sc));
+        }
+    }
+    speech_clips
+}
+
+/// Active enabled video clip refs (e.g. `["V1:3", "V2:1"]`) covering timeline `frame`.
+pub fn active_video_clip_refs_at(edj: &EdjTimeline, frame: i64) -> Vec<String> {
+    let mut video_tracks: Vec<(&String, &EdjTrack)> = edj.tracks.iter().filter(|(tid, tr)| is_video_track(tid) && tr.is_live()).collect();
+    video_tracks.sort_by_key(|(tid, _)| track_number(tid));
+
+    let mut out = Vec::new();
+    for (tid, tr) in video_tracks {
+        let mut items: Vec<&EdjItem> = tr.items.iter().collect();
+        items.sort_by_key(|i| i.rec);
+        for (idx, it) in items.iter().enumerate() {
+            if it.is_enabled() && it.rec <= frame && frame < it.end() {
+                out.push(format!("{tid}:{}", idx + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Validate a track id matching `V1..V9` or `A1..A9`, returning `(is_video, track_num)`.
+pub fn validate_track_id(track: &str) -> Result<(bool, u32), String> {
+    let bytes = track.as_bytes();
+    if bytes.len() != 2 {
+        return Err(format!("invalid track `{track}`: expected V1..V9 or A1..A9"));
+    }
+    let is_video = match bytes[0] {
+        b'V' => true,
+        b'A' => false,
+        _ => return Err(format!("invalid track `{track}`: expected V1..V9 or A1..A9")),
+    };
+    let num = match bytes[1] {
+        b'1'..=b'9' => u32::from(bytes[1] - b'0'),
+        _ => return Err(format!("invalid track `{track}`: expected V1..V9 or A1..A9")),
+    };
+    Ok((is_video, num))
 }
 
 /// Resolve `"V2:3"` (1-based index in `rec`-sorted track order) to the clip's `_k` handle (`commands.ts` `clipOfRef`).
 pub fn clip_of_ref(tl: &EdjTimeline, clip_ref: &str) -> Option<String> {
     let trimmed = clip_ref.trim();
     let (track_id, idx_str) = trimmed.split_once(':')?;
-    if !(track_id.starts_with('V') || track_id.starts_with('A'))
-        || track_id.len() < 2
-        || !track_id[1..].bytes().all(|b| b.is_ascii_digit())
-    {
+    if !(track_id.starts_with('V') || track_id.starts_with('A')) || track_id.len() < 2 || !track_id[1..].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let idx = idx_str.parse::<usize>().ok()?.checked_sub(1)?;
@@ -179,12 +628,7 @@ struct RunState {
 }
 
 /// Execute Creator Toolset AI Chat commands atomically against stable pre-batch `"V1:1"` refs.
-pub fn run_commands(
-    edj: &EdjTimeline,
-    playhead_frame: i64,
-    selected_keys: &[String],
-    commands: &[NleRunCommand],
-) -> Result<NleRunOutcome, String> {
+pub fn run_commands(edj: &EdjTimeline, playhead_frame: i64, selected_keys: &[String], commands: &[NleRunCommand]) -> Result<NleRunOutcome, String> {
     run_commands_with_context(edj, playhead_frame, None, None, selected_keys, commands, &NleAudioContext::default())
 }
 
@@ -245,14 +689,11 @@ pub fn run_commands_with_context(
 
 fn dispatch_command(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
     match cmd.id.as_str() {
-        "seek" | "select" | "deselect" | "selectAll" | "selectForward" | "selectBack" | "frameBack" | "frameOn" | "secondBack" | "secondOn"
-        | "prevEdit" | "nextEdit" | "start" | "end" | "markIn" | "markOut" | "clearMarks" | "clearIn" | "clearOut" => {
-            exec_nav_select_mark(s, cmd)
-        }
-        "split" | "delete" | "rippleDelete" | "rippleStart" | "rippleEnd" | "closeGap" | "move" | "setLength" | "enable" | "freezeFrame"
-        | "nudgeBack" | "nudgeOn" | "nudgeBack5" | "nudgeOn5" | "lock" | "copy" | "cut" | "paste" | "duplicate" => {
-            exec_timeline_edit(s, cmd)
-        }
+        "seek" | "select" | "deselect" | "selectAll" | "selectForward" | "selectBack" | "frameBack" | "frameOn" | "secondBack" | "secondOn" | "prevEdit"
+        | "nextEdit" | "start" | "end" | "markIn" | "markOut" | "clearMarks" | "clearIn" | "clearOut" => exec_nav_select_mark(s, cmd),
+        "split" | "delete" | "rippleDelete" | "rippleStart" | "rippleEnd" | "closeGap" | "move" | "setLength" | "enable" | "freezeFrame" | "nudgeBack"
+        | "nudgeOn" | "nudgeBack5" | "nudgeOn5" | "lock" | "copy" | "cut" | "paste" | "duplicate" => exec_timeline_edit(s, cmd),
+        "placeClip" | "swapTake" | "trimClip" | "slipClip" | "moveClip" | "setSpeed" | "setAudio" | "setFraming" => exec_surgical_cmd(s, cmd),
         "addMarker" | "editMarker" | "deleteMarker" | "prevMarker" | "nextMarker" => exec_marker_cmd(s, cmd),
         "addDissolve" | "addDipToBlack" | "addDipToWhite" | "transition" => exec_transition_cmd(s, cmd),
         "key" | "deleteKey" | "prevKey" | "nextKey" | "camera" | "burnCaptions" => exec_inspector_cmd(s, cmd),
@@ -272,10 +713,10 @@ fn req_num(params: &BTreeMap<String, Value>, key: &str) -> Result<f64, String> {
 
 fn opt_num(params: &BTreeMap<String, Value>, key: &str) -> Result<Option<f64>, String> {
     let Some(v) = params.get(key) else { return Ok(None) };
-    v.as_f64()
-        .filter(|n| n.is_finite())
-        .map(Some)
-        .ok_or_else(|| format!("{key} is a number"))
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_f64().filter(|n| n.is_finite()).map(Some).ok_or_else(|| format!("{key} is a number"))
 }
 
 fn req_str<'a>(params: &'a BTreeMap<String, Value>, key: &str) -> Result<&'a str, String> {
@@ -285,7 +726,18 @@ fn req_str<'a>(params: &'a BTreeMap<String, Value>, key: &str) -> Result<&'a str
 
 fn opt_str<'a>(params: &'a BTreeMap<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
     let Some(v) = params.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
     v.as_str().map(Some).ok_or_else(|| format!("{key} is text"))
+}
+
+fn opt_bool(params: &BTreeMap<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    let Some(v) = params.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool().map(Some).ok_or_else(|| format!("{key} is a boolean"))
 }
 
 fn frames_from_params(s: &RunState, params: &BTreeMap<String, Value>) -> Result<i64, String> {
@@ -319,12 +771,7 @@ fn exec_nav_select_mark(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Str
         "select" => {}
         "deselect" => s.sel.clear(),
         "selectAll" => {
-            s.sel = s
-                .tl
-                .tracks
-                .values()
-                .flat_map(|t| t.items.iter().filter_map(|i| i.handle.clone()))
-                .collect();
+            s.sel = s.tl.tracks.values().flat_map(|t| t.items.iter().filter_map(|i| i.handle.clone())).collect();
         }
         "selectForward" => {
             s.sel = clips_from(&s.tl, s.playhead, true);
@@ -377,12 +824,7 @@ fn clips_from(tl: &EdjTimeline, f: i64, forward: bool) -> Vec<String> {
     tl.tracks
         .values()
         .filter(|t| !t.is_locked())
-        .flat_map(|t| {
-            t.items
-                .iter()
-                .filter(move |i| if forward { i.end() > f } else { i.rec < f })
-                .filter_map(|i| i.handle.clone())
-        })
+        .flat_map(|t| t.items.iter().filter(move |i| if forward { i.end() > f } else { i.rec < f }).filter_map(|i| i.handle.clone()))
         .collect()
 }
 
@@ -404,12 +846,8 @@ fn edit_points(tl: &EdjTimeline) -> Vec<i64> {
 fn exec_timeline_edit(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
     match cmd.id.as_str() {
         "split" => {
-            let under: Vec<String> = s
-                .sel
-                .iter()
-                .filter(|k| s.tl.find_by_key(k).is_some_and(|(_, i)| i.rec < s.playhead && s.playhead < i.end()))
-                .cloned()
-                .collect();
+            let under: Vec<String> =
+                s.sel.iter().filter(|k| s.tl.find_by_key(k).is_some_and(|(_, i)| i.rec < s.playhead && s.playhead < i.end())).cloned().collect();
             let keys = if under.is_empty() { None } else { Some(under.as_slice()) };
             s.tl = blade_tl(&s.tl, s.playhead, keys);
         }
@@ -502,11 +940,7 @@ fn exec_timeline_edit(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Strin
         "duplicate" => {
             require_picked(s)?;
             let all = s.tl.with_linked(&s.sel);
-            let max_end = all
-                .iter()
-                .filter_map(|k| s.tl.find_by_key(k).map(|(_, i)| i.end()))
-                .max()
-                .unwrap_or(0);
+            let max_end = all.iter().filter_map(|k| s.tl.find_by_key(k).map(|(_, i)| i.end())).max().unwrap_or(0);
             let clip_buf = copy_clips(&s.tl, &s.sel);
             let (next_tl, keys) = paste_clips(&s.tl, &clip_buf, max_end);
             s.tl = next_tl;
@@ -562,8 +996,7 @@ fn gap_at(tl: &EdjTimeline, track: &str, f: i64) -> Option<(i64, i64)> {
 }
 
 fn locked_any(tl: &EdjTimeline, keys: &[String]) -> bool {
-    keys.iter()
-        .any(|k| tl.find_by_key(k).is_some_and(|(tid, _)| tl.tracks.get(tid).is_some_and(EdjTrack::is_locked)))
+    keys.iter().any(|k| tl.find_by_key(k).is_some_and(|(tid, _)| tl.tracks.get(tid).is_some_and(EdjTrack::is_locked)))
 }
 
 fn snap_in(tl: &EdjTimeline, item: &EdjItem, raw_in: f64, len: i64) -> f64 {
@@ -628,19 +1061,9 @@ fn clear_range_on_track(tl: &mut EdjTimeline, track: &str, a: i64, b: i64, keep:
 fn ripple_tracks(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<String>, head: bool) -> i64 {
     if d < 0 {
         for tr in tl.tracks.values().filter(|t| !t.is_locked()) {
-            let before_max = tr
-                .items
-                .iter()
-                .filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec < at)
-                .map(EdjItem::end)
-                .max()
-                .unwrap_or(0);
-            let later_min = tr
-                .items
-                .iter()
-                .filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec >= at)
-                .map(|i| i.rec)
-                .min();
+            let before_max =
+                tr.items.iter().filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec < at).map(EdjItem::end).max().unwrap_or(0);
+            let later_min = tr.items.iter().filter(|i| !i.handle.as_ref().is_some_and(|h| skip.contains(h)) && i.rec >= at).map(|i| i.rec).min();
             if let Some(lm) = later_min {
                 let anchor = if head { lm } else { at };
                 d = d.max(before_max - anchor);
@@ -670,9 +1093,7 @@ fn ripple_tracks(tl: &mut EdjTimeline, at: i64, mut d: i64, skip: &BTreeSet<Stri
 }
 
 fn blade_tl(tl: &EdjTimeline, f: i64, keys: Option<&[String]>) -> EdjTimeline {
-    let want: Option<BTreeSet<String>> = keys
-        .filter(|k| !k.is_empty())
-        .map(|k| tl.with_linked(k).into_iter().collect());
+    let want: Option<BTreeSet<String>> = keys.filter(|k| !k.is_empty()).map(|k| tl.with_linked(k).into_iter().collect());
     let mut out = tl.clone();
     let mut any = false;
     let tids: Vec<String> = out.tracks.keys().cloned().collect();
@@ -684,9 +1105,7 @@ fn blade_tl(tl: &EdjTimeline, f: i64, keys: Option<&[String]>) -> EdjTimeline {
         let items = out.tracks.get(&tid).map(|t| t.items.clone()).unwrap_or_default();
         let mut next_items = Vec::with_capacity(items.len());
         for it in items {
-            let matches_want = want
-                .as_ref()
-                .is_none_or(|w| it.handle.as_ref().is_some_and(|h| w.contains(h)));
+            let matches_want = want.as_ref().is_none_or(|w| it.handle.as_ref().is_some_and(|h| w.contains(h)));
             if !matches_want || f <= it.rec || f >= it.end() {
                 next_items.push(it);
                 continue;
@@ -718,11 +1137,7 @@ fn move_clips(tl: &EdjTimeline, keys: &[String], mut d: i64) -> EdjTimeline {
     if all.is_empty() || locked_any(tl, &all) {
         return tl.clone();
     }
-    let min_rec = all
-        .iter()
-        .filter_map(|k| tl.find_by_key(k).map(|(_, i)| i.rec))
-        .min()
-        .unwrap_or(0);
+    let min_rec = all.iter().filter_map(|k| tl.find_by_key(k).map(|(_, i)| i.rec)).min().unwrap_or(0);
     d = d.max(-min_rec);
     if d == 0 {
         return tl.clone();
@@ -780,10 +1195,7 @@ fn lift_range(tl: &EdjTimeline, a: i64, b: i64) -> EdjTimeline {
     if b <= a {
         return tl.clone();
     }
-    let hit = tl
-        .tracks
-        .values()
-        .any(|t| !t.is_locked() && t.items.iter().any(|i| i.rec < b && i.end() > a));
+    let hit = tl.tracks.values().any(|t| !t.is_locked() && t.items.iter().any(|i| i.rec < b && i.end() > a));
     if !hit {
         return tl.clone();
     }
@@ -820,11 +1232,7 @@ fn clip_at<'a>(tl: &'a EdjTimeline, f: i64, picked: &[String]) -> Option<(&'a st
             }
         }
     }
-    let mine: Vec<(&str, &EdjItem)> = hits
-        .iter()
-        .copied()
-        .filter(|(_, it)| it.handle.as_ref().is_some_and(|h| picked.contains(h)))
-        .collect();
+    let mine: Vec<(&str, &EdjItem)> = hits.iter().copied().filter(|(_, it)| it.handle.as_ref().is_some_and(|h| picked.contains(h))).collect();
     let mut pool = if mine.is_empty() { hits } else { mine };
     pool.sort_by_key(|(t, _)| (if is_video_track(t) { 0 } else { 1000 }) + track_number(t));
     pool.first().copied()
@@ -836,11 +1244,8 @@ fn trim_clip(tl: &EdjTimeline, key: &str, head: bool, mut d: i64, ripple: bool) 
         return tl.clone();
     }
     let at = if head { hit_item.rec } else { hit_item.end() };
-    let group: Vec<String> = tl
-        .with_linked(&[key.to_string()])
-        .into_iter()
-        .filter(|k| tl.find_by_key(k).is_some_and(|(_, i)| (if head { i.rec } else { i.end() }) == at))
-        .collect();
+    let group: Vec<String> =
+        tl.with_linked(&[key.to_string()]).into_iter().filter(|k| tl.find_by_key(k).is_some_and(|(_, i)| (if head { i.rec } else { i.end() }) == at)).collect();
     if locked_any(tl, &group) {
         return tl.clone();
     }
@@ -848,13 +1253,8 @@ fn trim_clip(tl: &EdjTimeline, key: &str, head: bool, mut d: i64, ripple: bool) 
     for k in &group {
         let Some((tid, it)) = tl.find_by_key(k) else { continue };
         let (before, after) = tl.room_of(it);
-        let near: Vec<&EdjItem> = tl
-            .tracks
-            .get(tid)
-            .into_iter()
-            .flat_map(|t| t.items.iter())
-            .filter(|x| !x.handle.as_ref().is_some_and(|h| skip.contains(h)))
-            .collect();
+        let near: Vec<&EdjItem> =
+            tl.tracks.get(tid).into_iter().flat_map(|t| t.items.iter()).filter(|x| !x.handle.as_ref().is_some_and(|h| skip.contains(h))).collect();
         if !head {
             d = d.max(1 - it.len);
             if let Some(a) = after {
@@ -917,10 +1317,7 @@ fn ripple_to_playhead(tl: &EdjTimeline, f: i64, head: bool, picked: &[String]) -
 }
 
 fn length_to(tl: &EdjTimeline, f: i64) -> EdjTimeline {
-    let last_v1 = tl
-        .tracks
-        .get("V1")
-        .and_then(|t| t.items.iter().max_by_key(|i| i.end()));
+    let last_v1 = tl.tracks.get("V1").and_then(|t| t.items.iter().max_by_key(|i| i.end()));
     let longer = match last_v1 {
         Some(last) if last.end() < f => match &last.handle {
             Some(k) => trim_clip(tl, k, false, f - last.end(), false),
@@ -960,10 +1357,7 @@ fn freeze_frame_tl(tl: &EdjTimeline, keys: &[String], f: i64) -> EdjTimeline {
     if v1.is_locked() {
         return tl.clone();
     }
-    let hit = keys.iter().find_map(|k| {
-        tl.find_by_key(k)
-            .filter(|(t, i)| *t == "V1" && i.rec <= f && f < i.end())
-    });
+    let hit = keys.iter().find_map(|k| tl.find_by_key(k).filter(|(t, i)| *t == "V1" && i.rec <= f && f < i.end()));
     let Some((_, item)) = hit else { return tl.clone() };
     if item.freeze == Some(true) || item.rev == Some(true) {
         return tl.clone();
@@ -985,10 +1379,7 @@ fn freeze_frame_tl(tl: &EdjTimeline, keys: &[String], f: i64) -> EdjTimeline {
 
 fn copy_clips(tl: &EdjTimeline, keys: &[String]) -> Vec<(String, EdjItem)> {
     let all = tl.with_linked(keys);
-    let hits: Vec<(String, EdjItem)> = all
-        .iter()
-        .filter_map(|k| tl.find_by_key(k).map(|(t, i)| (t.to_string(), i.clone())))
-        .collect();
+    let hits: Vec<(String, EdjItem)> = all.iter().filter_map(|k| tl.find_by_key(k).map(|(t, i)| (t.to_string(), i.clone()))).collect();
     let min_rec = hits.iter().map(|(_, i)| i.rec).min().unwrap_or(0);
     hits.into_iter()
         .map(|(t, mut i)| {
@@ -1039,9 +1430,7 @@ fn paste_clips(tl: &EdjTimeline, clip_buf: &[(String, EdjItem)], at: i64) -> (Ed
 // -------------------------------------------------------------------------------------------------
 
 fn marker_at(tl: &EdjTimeline, f: i64) -> Option<usize> {
-    tl.markers
-        .iter()
-        .position(|m| f >= m.frame && f < m.frame + m.dur.unwrap_or(1).max(1))
+    tl.markers.iter().position(|m| f >= m.frame && f < m.frame + m.dur.unwrap_or(1).max(1))
 }
 
 fn validate_marker_color(color: &str) -> Result<String, String> {
@@ -1059,22 +1448,13 @@ fn exec_marker_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> 
                 return Err("a marker is already at the playhead".to_string());
             }
             let frame = s.playhead.max(0);
-            let name = opt_str(&cmd.params, "name")?
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Marker {}", s.tl.markers.len() + 1));
+            let name = opt_str(&cmd.params, "name")?.map(str::to_string).unwrap_or_else(|| format!("Marker {}", s.tl.markers.len() + 1));
             let color = match opt_str(&cmd.params, "color")? {
                 Some(c) => validate_marker_color(c)?,
                 None => "Blue".to_string(),
             };
             let note = opt_str(&cmd.params, "note")?.filter(|n| !n.is_empty()).map(str::to_string);
-            s.tl.markers.push(EdjMarker {
-                frame,
-                name,
-                color,
-                note,
-                dur: None,
-                extra: BTreeMap::new(),
-            });
+            s.tl.markers.push(EdjMarker { frame, name, color, note, dur: None, extra: BTreeMap::new() });
             s.tl.markers.sort_by_key(|m| m.frame);
         }
         "editMarker" => {
@@ -1144,11 +1524,7 @@ fn at_cut_group(tl: &EdjTimeline, key: &str) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|k| {
             let (t, i) = tl.find_by_key(&k)?;
-            if i.rec == rec && !tl.tracks.get(t).is_some_and(EdjTrack::is_locked) {
-                Some((t.to_string(), k))
-            } else {
-                None
-            }
+            if i.rec == rec && !tl.tracks.get(t).is_some_and(EdjTrack::is_locked) { Some((t.to_string(), k)) } else { None }
         })
         .collect()
 }
@@ -1285,11 +1661,7 @@ fn exec_edit_transition(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Str
 
 fn ease_quintic(u: f64) -> f64 {
     let u = u.clamp(0.0, 1.0);
-    if u < 0.5 {
-        16.0 * u.powi(5)
-    } else {
-        1.0 - (2.0 - 2.0 * u).powi(5) / 2.0
-    }
+    if u < 0.5 { 16.0 * u.powi(5) } else { 1.0 - (2.0 - 2.0 * u).powi(5) / 2.0 }
 }
 
 fn value_at(tl: &EdjTimeline, it: &EdjItem, prop: KeyProp, f: f64) -> f64 {
@@ -1327,18 +1699,9 @@ fn shot_to_keys(it: &mut EdjItem, rate: f64) {
     if !it.extra.contains_key("zoom_to") {
         return;
     }
-    let (u0, u1) = it
-        .extra
-        .get("move")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() >= 2)
-        .and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?)))
-        .unwrap_or((0.0, 1.0));
-    let how = if it.extra.get("ease").and_then(Value::as_str) == Some("linear") {
-        KeyEase::Linear
-    } else {
-        KeyEase::Ease
-    };
+    let (u0, u1) =
+        it.extra.get("move").and_then(Value::as_array).filter(|a| a.len() >= 2).and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?))).unwrap_or((0.0, 1.0));
+    let how = if it.extra.get("ease").and_then(Value::as_str) == Some("linear") { KeyEase::Linear } else { KeyEase::Ease };
     let len = it.len.max(1) as f64;
     let mut keys = it.keys.clone().unwrap_or_default();
 
@@ -1354,13 +1717,7 @@ fn shot_to_keys(it: &mut EdjItem, rate: f64) {
         } else {
             let k0 = (-u0 * len) / (u1 - u0);
             let k1 = ((1.0 - u0) * len) / (u1 - u0);
-            keys.insert(
-                prop,
-                vec![
-                    EdjKey(it.in_frame + k0 * rate, a, how),
-                    EdjKey(it.in_frame + k1 * rate, b, how),
-                ],
-            );
+            keys.insert(prop, vec![EdjKey(it.in_frame + k0 * rate, a, how), EdjKey(it.in_frame + k1 * rate, b, how)]);
         }
     }
     for k in ["zoom_to", "pan_to", "tilt_to", "move", "ease"] {
@@ -1429,10 +1786,7 @@ fn keys_in_clip(tl: &EdjTimeline, key: &str, prop: KeyProp) -> Vec<f64> {
     let Some((_, it)) = tl.find_by_key(key) else { return Vec::new() };
     let rate = tl.rate_of(it);
     let Some(list) = it.keys.as_ref().and_then(|m| m.get(&prop)) else { return Vec::new() };
-    list.iter()
-        .map(|k| it.rec as f64 + (k.0 - it.in_frame) / rate)
-        .filter(|&f| f >= it.rec as f64 - 1e-6 && f < it.end() as f64 - 1e-6)
-        .collect()
+    list.iter().map(|k| it.rec as f64 + (k.0 - it.in_frame) / rate).filter(|&f| f >= it.rec as f64 - 1e-6 && f < it.end() as f64 - 1e-6).collect()
 }
 
 fn camera_of(was: Option<&EdjCamera>, pick: &str) -> Result<Option<EdjCamera>, String> {
@@ -1445,36 +1799,17 @@ fn camera_of(was: Option<&EdjCamera>, pick: &str) -> Result<Option<EdjCamera>, S
     }
     if pick == "file" {
         return match was {
-            Some(w) if w.from.as_deref() == Some("file") && w.curve.is_some() => Ok(Some(EdjCamera {
-                curve: w.curve.clone(),
-                lut: None,
-                from: Some("file".to_string()),
-                on: true,
-                extra: BTreeMap::new(),
-            })),
+            Some(w) if w.from.as_deref() == Some("file") && w.curve.is_some() => {
+                Ok(Some(EdjCamera { curve: w.curve.clone(), lut: None, from: Some("file".to_string()), on: true, extra: BTreeMap::new() }))
+            }
             _ => Err("file is not a camera here".to_string()),
         };
     }
     if matches!(pick, "slog3" | "flog" | "flog2" | "applelog" | "vlog" | "clog2" | "clog3") {
-        return Ok(Some(EdjCamera {
-            curve: Some(pick.to_string()),
-            lut: None,
-            from: None,
-            on: true,
-            extra: BTreeMap::new(),
-        }));
+        return Ok(Some(EdjCamera { curve: Some(pick.to_string()), lut: None, from: None, on: true, extra: BTreeMap::new() }));
     }
-    if pick.starts_with("lut_")
-        && pick.len() > 4
-        && pick[4..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Ok(Some(EdjCamera {
-            curve: None,
-            lut: Some(pick.to_string()),
-            from: None,
-            on: true,
-            extra: BTreeMap::new(),
-        }));
+    if pick.starts_with("lut_") && pick.len() > 4 && pick[4..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Ok(Some(EdjCamera { curve: None, lut: Some(pick.to_string()), from: None, on: true, extra: BTreeMap::new() }));
     }
     Err(format!("{pick} is not a camera here"))
 }
@@ -1484,8 +1819,7 @@ fn exec_inspector_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Strin
         "key" => {
             require_picked(s)?;
             let prop_name = req_str(&cmd.params, "prop")?;
-            let prop = KeyProp::from_name(prop_name)
-                .ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
+            let prop = KeyProp::from_name(prop_name).ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
             let val = opt_num(&cmd.params, "value")?;
             let ease = match opt_str(&cmd.params, "ease")? {
                 Some(e) => Some(KeyEase::from_name(e).ok_or_else(|| "ease is one of ease, linear, hold".to_string())?),
@@ -1498,14 +1832,9 @@ fn exec_inspector_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Strin
         }
         "deleteKey" => {
             let prop_name = req_str(&cmd.params, "prop")?;
-            let prop = KeyProp::from_name(prop_name)
-                .ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
-            let on_key: Vec<String> = s
-                .sel
-                .iter()
-                .filter(|k| keys_in_clip(&s.tl, k, prop).iter().any(|&f| (f - s.playhead as f64).abs() < 1e-2))
-                .cloned()
-                .collect();
+            let prop = KeyProp::from_name(prop_name).ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
+            let on_key: Vec<String> =
+                s.sel.iter().filter(|k| keys_in_clip(&s.tl, k, prop).iter().any(|&f| (f - s.playhead as f64).abs() < 1e-2)).cloned().collect();
             for k in &on_key {
                 s.tl = del_key_on_clip(&s.tl, k, prop, s.playhead as f64);
             }
@@ -1513,13 +1842,8 @@ fn exec_inspector_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Strin
         "prevKey" | "nextKey" => {
             require_picked(s)?;
             let prop_name = req_str(&cmd.params, "prop")?;
-            let prop = KeyProp::from_name(prop_name)
-                .ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
-            let mut frames: Vec<i64> = s
-                .sel
-                .iter()
-                .flat_map(|k| keys_in_clip(&s.tl, k, prop).into_iter().map(|f| f.round() as i64))
-                .collect();
+            let prop = KeyProp::from_name(prop_name).ok_or_else(|| "prop is one of zoom, pan, tilt, rot, opacity, gain_db".to_string())?;
+            let mut frames: Vec<i64> = s.sel.iter().flat_map(|k| keys_in_clip(&s.tl, k, prop).into_iter().map(|f| f.round() as i64)).collect();
             frames.sort_unstable();
             frames.dedup();
             if cmd.id == "prevKey" {
@@ -1533,11 +1857,7 @@ fn exec_inspector_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), Strin
         "camera" => {
             require_picked(s)?;
             let pick = req_str(&cmd.params, "pick")?;
-            let srcs: Vec<String> = s
-                .sel
-                .iter()
-                .filter_map(|k| s.tl.find_by_key(k).map(|(_, i)| i.src.clone()))
-                .collect();
+            let srcs: Vec<String> = s.sel.iter().filter_map(|k| s.tl.find_by_key(k).map(|(_, i)| i.src.clone())).collect();
             for src_key in srcs {
                 let Some(src) = s.tl.sources.get_mut(&src_key) else { continue };
                 if src.is_design() {
@@ -1594,11 +1914,7 @@ fn gated_lufs(blocks: &[f64]) -> Option<f64> {
             n2 += 1;
         }
     }
-    if n2 == 0 {
-        None
-    } else {
-        Some(energy_to_lufs(e2 / n2 as f64))
-    }
+    if n2 == 0 { None } else { Some(energy_to_lufs(e2 / n2 as f64)) }
 }
 
 fn blocks_in_clip(tl: &EdjTimeline, it: &EdjItem, blocks: &[f64]) -> Vec<f64> {
@@ -1654,13 +1970,16 @@ fn exec_normalize(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
 
     for (tid, k) in &sound_keys {
         let Some((_, it)) = s.tl.find_by_key(k) else { continue };
-        if let Some(blocks) = s.audio_ctx.measured_blocks.get(&it.src) {
+        let measured = s.audio_ctx.measured_blocks.get(&it.src).and_then(|blocks| {
             let sub = blocks_in_clip(&s.tl, it, blocks);
-            if let Some(l) = gated_lufs(&sub) {
-                clip_lufs.push((tid.clone(), k.clone(), l));
-                pooled_blocks.extend(sub);
-            }
-        } else if let Some(&l) = s.audio_ctx.source_lufs.get(&it.src) && l.is_finite() {
+            gated_lufs(&sub).map(|l| (l, sub))
+        });
+        if let Some((l, sub)) = measured {
+            clip_lufs.push((tid.clone(), k.clone(), l));
+            pooled_blocks.extend(sub);
+        } else if let Some(&l) = s.audio_ctx.source_lufs.get(&it.src)
+            && l.is_finite()
+        {
             clip_lufs.push((tid.clone(), k.clone(), l));
             pooled_blocks.push(lufs_to_energy(l));
         }
@@ -1750,14 +2069,13 @@ fn exec_lower_under_voice(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), S
     let rel = ((release_ms / 1000.0) * fps).max(1.0);
     let ducks = merge_spans(&raw_spans, att + rel);
 
-    let clip_info: Vec<(String, i64, i64, f64)> = s
-        .tl
-        .tracks
-        .get(&tid)
-        .into_iter()
-        .flat_map(|t| t.items.iter())
-        .filter_map(|i| Some((i.handle.clone()?, i.rec, i.end(), i.gain_db.unwrap_or(0.0))))
-        .collect();
+    let clip_info: Vec<(String, i64, i64, f64)> =
+        s.tl.tracks
+            .get(&tid)
+            .into_iter()
+            .flat_map(|t| t.items.iter())
+            .filter_map(|i| Some((i.handle.clone()?, i.rec, i.end(), i.gain_db.unwrap_or(0.0))))
+            .collect();
 
     for (k, rec, end, base) in clip_info {
         if let Some(tr) = s.tl.tracks.get_mut(&tid)
@@ -1777,6 +2095,892 @@ fn exec_lower_under_voice(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), S
             s.tl = set_key_on_clip(&s.tl, &k, KeyProp::GainDb, a, Some(base + amount), None);
             s.tl = set_key_on_clip(&s.tl, &k, KeyProp::GainDb, b, Some(base + amount), None);
             s.tl = set_key_on_clip(&s.tl, &k, KeyProp::GainDb, b + rel, Some(base), None);
+        }
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------------------------------------
+// Media placement, take swap, and direct surgical clip commands
+// -------------------------------------------------------------------------------------------------
+
+fn find_source_key(tl: &EdjTimeline, raw: &str) -> Option<String> {
+    if tl.sources.contains_key(raw) {
+        return Some(raw.to_string());
+    }
+    tl.sources.iter().find(|(_, src)| src.version_id.as_deref() == Some(raw)).map(|(k, _)| k.clone())
+}
+
+fn next_unique_link(tl: &EdjTimeline) -> EdjLink {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for tr in tl.tracks.values() {
+        for it in &tr.items {
+            if let Some(lk) = &it.link {
+                used.insert(lk.as_canonical_string());
+            }
+        }
+    }
+    let mut n: u64 = 1;
+    loop {
+        let cand = format!("L{n}");
+        if !used.contains(&cand) {
+            return EdjLink::Str(cand);
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn cover_zoom_for(src: &crate::edj::EdjSource, tl: &EdjTimeline) -> Option<f64> {
+    let (sw, sh) = (src.w.filter(|&v| v > 0)? as f64, src.h.filter(|&v| v > 0)? as f64);
+    let (tw, th) = (tl.timeline.width.filter(|&v| v > 0)? as f64, tl.timeline.height.filter(|&v| v > 0)? as f64);
+    let scale = (tw / sw).min(th / sh);
+    let fitted_w = sw * scale;
+    let fitted_h = sh * scale;
+    if fitted_w <= 0.0 || fitted_h <= 0.0 {
+        return None;
+    }
+    let z = (tw / fitted_w).max(th / fitted_h);
+    if z > 1.001 { Some((z * 1e4).ceil() / 1e4) } else { None }
+}
+
+fn track_has_overlap(tl: &EdjTimeline, track_id: &str, rec: i64, end: i64) -> bool {
+    tl.tracks.get(track_id).is_some_and(|tr| tr.items.iter().any(|it| it.rec < end && it.end() > rec))
+}
+
+fn find_free_track(tl: &EdjTimeline, is_video: bool, start_num: u32, rec: i64, end: i64) -> Option<String> {
+    let prefix = if is_video { 'V' } else { 'A' };
+    for n in start_num..=9 {
+        let tid = format!("{prefix}{n}");
+        if tl.tracks.get(&tid).is_some_and(EdjTrack::is_locked) {
+            continue;
+        }
+        if !track_has_overlap(tl, &tid, rec, end) {
+            return Some(tid);
+        }
+    }
+    None
+}
+
+fn ref_of_key(tl: &EdjTimeline, key: &str) -> String {
+    if let Some((tid, _)) = tl.find_by_key(key)
+        && let Some(tr) = tl.tracks.get(tid)
+    {
+        let mut items: Vec<&EdjItem> = tr.items.iter().collect();
+        items.sort_by_key(|i| i.rec);
+        if let Some(pos) = items.iter().position(|i| i.handle.as_deref() == Some(key)) {
+            return format!("{tid}:{}", pos + 1);
+        }
+    }
+    key.to_string()
+}
+
+/// Core shared helper for `placeClip` and extended `ct.library.insert`.
+pub fn place_clip_on_timeline(tl: &mut EdjTimeline, spec: &PlaceClipSpec) -> Result<Vec<String>, String> {
+    let src_key = find_source_key(tl, &spec.src).ok_or_else(|| format!("unknown source `{}`", spec.src))?;
+    let src = tl.sources.get(&src_key).cloned().ok_or_else(|| format!("unknown source `{}`", spec.src))?;
+    let kind = source_kind_label(&src);
+
+    let default_track = if kind == "audio" { "A3" } else { "V2" };
+    let req_track = spec.track.as_deref().unwrap_or(default_track);
+    let (target_is_video, target_num) = validate_track_id(req_track)?;
+
+    if target_is_video && kind == "audio" {
+        return Err(format!("audio-only source `{}` cannot be placed on video track {req_track}", spec.src));
+    }
+    if !target_is_video && kind == "image" {
+        return Err(format!("image source `{}` cannot be placed on audio track {req_track}", spec.src));
+    }
+    if spec.rec < 0 {
+        return Err("at must be >= 0".to_string());
+    }
+    if !spec.in_frame.is_finite() || spec.in_frame < 0.0 {
+        return Err("in must be >= 0".to_string());
+    }
+    if spec.len < 1 {
+        return Err("len must be > 0".to_string());
+    }
+    if let Some(g) = spec.gain_db
+        && (!g.is_finite() || !(-48.0..=24.0).contains(&g))
+    {
+        return Err("gainDb must be between -48 and 24".to_string());
+    }
+
+    let tl_fps = tl.fps();
+    let src_fps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
+    let rate = src_fps / tl_fps;
+    if let Some(dur) = src.bounded_dur() {
+        let need_end = spec.in_frame + (spec.len as f64) * rate;
+        if need_end > dur as f64 + 1e-2 {
+            let avail_s = round3(((dur as f64 - spec.in_frame).max(0.0)) / src_fps);
+            let req_s = round3(spec.len as f64 / tl_fps);
+            return Err(format!("source `{}` only has {avail_s}s available from in={}; requested {req_s}s", spec.src, round3(spec.in_frame / src_fps)));
+        }
+    }
+
+    let include_secondary_audio =
+        target_is_video && spec.with_audio.unwrap_or(req_track == "V1") && kind != "image" && spec.has_audio.unwrap_or_else(|| source_has_audio(&src));
+
+    let end = spec.rec.saturating_add(spec.len);
+
+    let (primary_track, audio_track) = match spec.mode {
+        PlaceMode::AutoTrack => {
+            let p = find_free_track(tl, target_is_video, target_num, spec.rec, end).ok_or_else(|| {
+                let kind_lbl = if target_is_video { "V" } else { "A" };
+                format!("no free {kind_lbl}{target_num}..{kind_lbl}9 track available at {}s", round3(spec.rec as f64 / tl_fps))
+            })?;
+            let a = if include_secondary_audio {
+                let a_start = track_number(&p).max(1) as u32;
+                let a_tid = find_free_track(tl, false, a_start, spec.rec, end)
+                    .ok_or_else(|| format!("no free A{a_start}..A9 track available at {}s", round3(spec.rec as f64 / tl_fps)))?;
+                Some(a_tid)
+            } else {
+                None
+            };
+            (p, a)
+        }
+        PlaceMode::Overwrite | PlaceMode::Insert => {
+            let p = req_track.to_string();
+            let a = if include_secondary_audio { Some(format!("A{target_num}")) } else { None };
+            (p, a)
+        }
+    };
+
+    if tl.tracks.get(&primary_track).is_some_and(EdjTrack::is_locked) {
+        return Err(format!("{primary_track} is locked"));
+    }
+    if let Some(at) = &audio_track
+        && tl.tracks.get(at).is_some_and(EdjTrack::is_locked)
+    {
+        return Err(format!("{at} is locked"));
+    }
+
+    match spec.mode {
+        PlaceMode::Overwrite => {
+            let keep = BTreeSet::new();
+            clear_range_on_track(tl, &primary_track, spec.rec, end, &keep);
+            if let Some(at) = &audio_track {
+                clear_range_on_track(tl, at, spec.rec, end, &keep);
+            }
+        }
+        PlaceMode::Insert => {
+            // Split any unlocked clips straddling spec.rec before rippling forward.
+            *tl = blade_tl(tl, spec.rec, None);
+            ripple_tracks(tl, spec.rec, spec.len, &BTreeSet::new(), false);
+        }
+        PlaceMode::AutoTrack => {}
+    }
+
+    let link = audio_track.as_ref().map(|_| next_unique_link(tl));
+    let mut keys = Vec::new();
+
+    let primary_key = tl.next_handle();
+    let mut primary_item = EdjItem::new(src_key.clone(), spec.rec, spec.len, spec.in_frame);
+    primary_item.link = link.clone();
+    primary_item.handle = Some(primary_key.clone());
+    if !target_is_video {
+        if let Some(g) = spec.gain_db
+            && g.abs() > 1e-6
+        {
+            primary_item.gain_db = Some(round3(g));
+        }
+    } else if spec.cover_zoom
+        && let Some(z) = cover_zoom_for(&src, tl)
+    {
+        primary_item.zoom = Some(z);
+        primary_item.extra.insert("cover_zoom".to_string(), Value::Bool(true));
+    }
+    {
+        let tr = tl.tracks.entry(primary_track).or_default();
+        tr.items.push(primary_item);
+        tr.items.sort_by_key(|i| i.rec);
+    }
+    keys.push(primary_key);
+
+    if let Some(at) = audio_track {
+        let audio_key = tl.next_handle();
+        let mut audio_item = EdjItem::new(src_key, spec.rec, spec.len, spec.in_frame);
+        audio_item.link = link;
+        audio_item.handle = Some(audio_key.clone());
+        if let Some(g) = spec.gain_db
+            && g.abs() > 1e-6
+        {
+            audio_item.gain_db = Some(round3(g));
+        }
+        let tr = tl.tracks.entry(at).or_default();
+        tr.items.push(audio_item);
+        tr.items.sort_by_key(|i| i.rec);
+        keys.push(audio_key);
+    }
+
+    tl.fix_trans();
+    Ok(keys)
+}
+
+fn exec_surgical_cmd(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    match cmd.id.as_str() {
+        "placeClip" => exec_place_clip(s, cmd),
+        "swapTake" => exec_swap_take(s, cmd),
+        "trimClip" => exec_trim_clip(s, cmd),
+        "slipClip" => exec_slip_clip(s, cmd),
+        "moveClip" => exec_move_clip(s, cmd),
+        "setSpeed" => exec_set_speed(s, cmd),
+        "setAudio" => exec_set_audio(s, cmd),
+        "setFraming" => exec_set_framing(s, cmd),
+        _ => Err("unknown command".to_string()),
+    }
+}
+
+fn exec_place_clip(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    let raw_src = req_str(&cmd.params, "src")?;
+    let src_key = find_source_key(&s.tl, raw_src).ok_or_else(|| format!("unknown source `{raw_src}`"))?;
+    let src = s.tl.sources.get(&src_key).cloned().ok_or_else(|| format!("unknown source `{raw_src}`"))?;
+
+    let tl_fps = s.tl.fps();
+    let src_fps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
+
+    let at_s = opt_num(&cmd.params, "at")?;
+    let rec = match at_s {
+        Some(sec) => {
+            if sec < 0.0 {
+                return Err("at must be >= 0".to_string());
+            }
+            (sec * tl_fps).round() as i64
+        }
+        None => s.playhead.max(0),
+    };
+
+    let in_s = opt_num(&cmd.params, "in")?.unwrap_or(0.0);
+    if in_s < 0.0 {
+        return Err("in must be >= 0".to_string());
+    }
+    let in_frame = in_s * src_fps;
+
+    let len = match opt_num(&cmd.params, "len")? {
+        Some(sec) => {
+            if sec <= 0.0 {
+                return Err("len must be > 0".to_string());
+            }
+            (sec * tl_fps).round().max(1.0) as i64
+        }
+        None => {
+            if let Some(dur) = src.bounded_dur() {
+                let rem_s = ((dur as f64 - in_frame).max(0.0)) / src_fps;
+                if rem_s <= 0.0 {
+                    return Err(format!("in={in_s}s is past the end of `{raw_src}`"));
+                }
+                (rem_s * tl_fps).round().max(1.0) as i64
+            } else {
+                (5.0 * tl_fps).round().max(1.0) as i64
+            }
+        }
+    };
+
+    let mode = match opt_str(&cmd.params, "mode")? {
+        None | Some("overwrite") => PlaceMode::Overwrite,
+        Some("insert") => PlaceMode::Insert,
+        Some("auto_track") => PlaceMode::AutoTrack,
+        Some(other) => return Err(format!("invalid mode `{other}`: expected overwrite, insert, or auto_track")),
+    };
+
+    let track = opt_str(&cmd.params, "track")?.map(str::to_string);
+    let with_audio = opt_bool(&cmd.params, "withAudio")?;
+    let gain_db = opt_num(&cmd.params, "gainDb")?;
+    let cover_zoom = opt_bool(&cmd.params, "coverZoom")?.unwrap_or(false);
+
+    let spec = PlaceClipSpec { src: src_key, track, rec, in_frame, len, mode, with_audio, has_audio: None, gain_db, cover_zoom };
+    let mut next = s.tl.clone();
+    let keys = place_clip_on_timeline(&mut next, &spec)?;
+    s.tl = next;
+    s.sel = keys;
+    Ok(())
+}
+
+fn exec_swap_take(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    if s.sel.len() != 1 {
+        return Err("swapTake targets a single V1 clip ref".to_string());
+    }
+    let v1_key = s.sel[0].clone();
+    let (tid, v1_old) = s.tl.find_by_key(&v1_key).map(|(t, i)| (t.to_string(), i.clone())).ok_or_else(|| "target clip not found".to_string())?;
+    if tid != "V1" {
+        return Err(format!("swapTake only works on V1 clips (got {tid})"));
+    }
+    if s.tl.tracks.get("V1").is_some_and(EdjTrack::is_locked) {
+        return Err("V1 is locked".to_string());
+    }
+    if s.tl.tracks.get("A1").is_some_and(EdjTrack::is_locked) {
+        return Err("A1 is locked".to_string());
+    }
+
+    let mut a1_old: Option<EdjItem> = None;
+    if let Some(link) = &v1_old.link {
+        let link_str = link.as_canonical_string();
+        let linked_a1: Vec<&EdjItem> =
+            s.tl.tracks
+                .get("A1")
+                .into_iter()
+                .flat_map(|t| t.items.iter())
+                .filter(|i| i.link.as_ref().map(EdjLink::as_canonical_string).as_deref() == Some(link_str.as_str()))
+                .collect();
+        if linked_a1.len() > 1 {
+            return Err("cannot swapTake: V1 clip has split/multiple linked A1 voice clips".to_string());
+        }
+        if let Some(&a1) = linked_a1.first() {
+            if a1.rec != v1_old.rec || a1.len != v1_old.len {
+                return Err("cannot swapTake: linked A1 voice is offset (L/J-cut); trim flush first".to_string());
+            }
+            a1_old = Some(a1.clone());
+        }
+    }
+
+    let raw_src = req_str(&cmd.params, "src")?;
+    let src_key = find_source_key(&s.tl, raw_src).ok_or_else(|| format!("unknown source `{raw_src}`"))?;
+    let src = s.tl.sources.get(&src_key).cloned().ok_or_else(|| format!("unknown source `{raw_src}`"))?;
+
+    let tl_fps = s.tl.fps();
+    let src_fps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
+    let rate = src_fps / tl_fps;
+
+    let mut segments: Vec<(f64, i64)> = Vec::new();
+    if let Some(cuts_val) = cmd.params.get("cuts").filter(|v| !v.is_null()) {
+        let arr = cuts_val.as_array().filter(|a| !a.is_empty()).ok_or_else(|| "cuts must be a non-empty array of [start_s, end_s] pairs".to_string())?;
+        for pair in arr {
+            let p = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| "each cut must be [start_s, end_s]".to_string())?;
+            let a = p[0].as_f64().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| "cut start_s must be a non-negative number".to_string())?;
+            let b = p[1].as_f64().filter(|n| n.is_finite() && *n > a).ok_or_else(|| "cut end_s must be greater than start_s".to_string())?;
+            let seg_in = a * src_fps;
+            let seg_len = ((b - a) * tl_fps).round().max(1.0) as i64;
+            segments.push((seg_in, seg_len));
+        }
+    } else {
+        let in_s = opt_num(&cmd.params, "in")?.unwrap_or(0.0);
+        if in_s < 0.0 {
+            return Err("in must be >= 0".to_string());
+        }
+        let len_s = req_num(&cmd.params, "len")?;
+        if len_s <= 0.0 {
+            return Err("len must be > 0".to_string());
+        }
+        segments.push((in_s * src_fps, (len_s * tl_fps).round().max(1.0) as i64));
+    }
+
+    if let Some(dur) = src.bounded_dur() {
+        for &(seg_in, seg_len) in &segments {
+            if seg_in + (seg_len as f64) * rate > dur as f64 + 1e-2 {
+                return Err(format!("swapTake range exceeds source `{raw_src}` duration ({}s)", round3(dur as f64 / src_fps)));
+            }
+        }
+    }
+
+    let old_rec = v1_old.rec;
+    let old_len = v1_old.len;
+    let old_end = v1_old.end();
+    let new_total_len: i64 = segments.iter().map(|(_, l)| *l).sum();
+    let delta = new_total_len - old_len;
+
+    let mut out = s.tl.clone();
+    let a1_old_key = a1_old.as_ref().and_then(|a| a.handle.clone());
+    if let Some(v1) = out.tracks.get_mut("V1") {
+        v1.items.retain(|i| i.handle.as_deref() != Some(v1_key.as_str()));
+    }
+    if let Some(ref ak) = a1_old_key
+        && let Some(a1) = out.tracks.get_mut("A1")
+    {
+        a1.items.retain(|i| i.handle.as_deref() != Some(ak.as_str()));
+    }
+
+    if delta != 0 {
+        for tr in out.tracks.values_mut().filter(|t| !t.is_locked()) {
+            for it in &mut tr.items {
+                if it.rec >= old_end {
+                    it.rec = (it.rec + delta).max(0);
+                }
+            }
+        }
+        let floor_mark = old_rec + new_total_len;
+        for m in &mut out.markers {
+            if m.frame >= old_end {
+                m.frame = (m.frame + delta).max(floor_mark);
+            }
+        }
+    }
+
+    let include_a1 = a1_old.is_some() && source_has_audio(&src);
+    let mut cursor = old_rec;
+    let mut new_v1_keys = Vec::with_capacity(segments.len());
+
+    for (seg_in, seg_len) in segments {
+        let link = include_a1.then(|| next_unique_link(&out));
+        let vk = out.next_handle();
+        let mut v_item = EdjItem::new(src_key.clone(), cursor, seg_len, seg_in);
+        v_item.link = link.clone();
+        v_item.handle = Some(vk.clone());
+        // Preserve existing non-default V1 framing.
+        v_item.zoom = v1_old.zoom;
+        v_item.pan = v1_old.pan;
+        v_item.tilt = v1_old.tilt;
+        v_item.rot = v1_old.rot;
+        v_item.opacity = v1_old.opacity;
+        out.tracks.entry("V1".to_string()).or_default().items.push(v_item);
+        new_v1_keys.push(vk);
+
+        if include_a1 {
+            let ak = out.next_handle();
+            let mut a_item = EdjItem::new(src_key.clone(), cursor, seg_len, seg_in);
+            a_item.link = link;
+            a_item.handle = Some(ak);
+            if let Some(ref old_a) = a1_old {
+                a_item.gain_db = old_a.gain_db;
+                a_item.norm_db = old_a.norm_db;
+            }
+            out.tracks.entry("A1".to_string()).or_default().items.push(a_item);
+        }
+        cursor += seg_len;
+    }
+
+    for tr in out.tracks.values_mut() {
+        tr.items.sort_by_key(|i| i.rec);
+    }
+    out.fix_trans();
+    s.tl = out;
+    s.sel = new_v1_keys;
+    Ok(())
+}
+
+fn flush_linked_group(tl: &EdjTimeline, key: &str) -> Vec<(String, String)> {
+    let Some((tid, base)) = tl.find_by_key(key) else {
+        return Vec::new();
+    };
+    let mut out = vec![(tid.to_string(), key.to_string())];
+    if let Some(link) = &base.link {
+        let ls = link.as_canonical_string();
+        for (t, tr) in &tl.tracks {
+            for it in &tr.items {
+                if it.handle.as_deref() != Some(key)
+                    && it.link.as_ref().map(EdjLink::as_canonical_string).as_deref() == Some(ls.as_str())
+                    && it.rec == base.rec
+                    && it.len == base.len
+                    && let Some(h) = &it.handle
+                {
+                    out.push((t.clone(), h.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn exec_trim_clip(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let key = s.sel[0].clone();
+    let ref_lbl = ref_of_key(&s.tl, &key);
+    let (tid, item) = s.tl.find_by_key(&key).map(|(t, i)| (t.to_string(), i.clone())).ok_or_else(|| "target clip not found".to_string())?;
+
+    let head_s = opt_num(&cmd.params, "head")?;
+    let tail_s = opt_num(&cmd.params, "tail")?;
+    if head_s.is_none() && tail_s.is_none() {
+        return Err("trimClip needs head and/or tail (seconds)".to_string());
+    }
+    let ripple = opt_bool(&cmd.params, "ripple")?.unwrap_or(tid == "V1");
+
+    let group = flush_linked_group(&s.tl, &key);
+    for (gt, _) in &group {
+        if s.tl.tracks.get(gt).is_some_and(EdjTrack::is_locked) {
+            return Err(format!("{gt} is locked"));
+        }
+    }
+
+    let fps = s.tl.fps();
+    let head_f = head_s.map(|v| (v * fps).round() as i64).unwrap_or(0);
+    let tail_f = tail_s.map(|v| (v * fps).round() as i64).unwrap_or(0);
+
+    let new_len = item.len + head_f + tail_f;
+    if new_len < 1 {
+        return Err(format!("{ref_lbl} cannot be trimmed to <= 0s (current length {}s)", round3(item.len as f64 / fps)));
+    }
+
+    for (_, gk) in &group {
+        if let Some((_, git)) = s.tl.find_by_key(gk) {
+            let (before_f, after_f) = clip_headroom_frames(&s.tl, git);
+            if head_f > before_f {
+                return Err(format!("{ref_lbl} only has {}s of head headroom; requested +{}s", round3(before_f as f64 / fps), round3(head_f as f64 / fps)));
+            }
+            if let Some(af) = after_f
+                && tail_f > af
+            {
+                return Err(format!("{ref_lbl} only has {}s of tail headroom; requested +{}s", round3(af as f64 / fps), round3(tail_f as f64 / fps)));
+            }
+        }
+    }
+
+    let group_keys: BTreeSet<String> = group.iter().map(|(_, k)| k.clone()).collect();
+    let old_rec = item.rec;
+    let old_end = item.end();
+
+    if !ripple {
+        let new_rec = old_rec - head_f;
+        if new_rec < 0 {
+            return Err(format!("{ref_lbl} cannot extend head before 0s"));
+        }
+        let new_end = new_rec + new_len;
+        for (gt, _) in &group {
+            if let Some(tr) = s.tl.tracks.get(gt) {
+                for other in &tr.items {
+                    if other.handle.as_ref().is_some_and(|h| group_keys.contains(h)) {
+                        continue;
+                    }
+                    if other.rec < new_end && other.end() > new_rec {
+                        return Err(format!("{ref_lbl} trim would overlap neighboring clip on {gt}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = s.tl.clone();
+    let delta = head_f + tail_f;
+
+    if ripple && delta > 0 {
+        ripple_tracks(&mut out, old_end, delta, &group_keys, false);
+    }
+
+    for (gt, gk) in &group {
+        let rate = out.find_by_key(gk).map(|(_, i)| out.rate_of(i)).unwrap_or(1.0);
+        if let Some(tr) = out.tracks.get_mut(gt)
+            && let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(gk.as_str()))
+        {
+            if !ripple {
+                it.rec -= head_f;
+            }
+            it.len = new_len;
+            it.in_frame = (it.in_frame - (head_f as f64) * rate).max(0.0);
+        }
+    }
+
+    if ripple && delta < 0 {
+        for tr in out.tracks.values_mut().filter(|t| !t.is_locked()) {
+            for it in &mut tr.items {
+                if !it.handle.as_ref().is_some_and(|h| group_keys.contains(h)) && it.rec >= old_end {
+                    it.rec = (it.rec + delta).max(0);
+                }
+            }
+        }
+        let floor_mark = old_rec + new_len;
+        for m in &mut out.markers {
+            if m.frame >= old_end {
+                m.frame = (m.frame + delta).max(floor_mark);
+            }
+        }
+    }
+
+    for tr in out.tracks.values_mut() {
+        tr.items.sort_by_key(|i| i.rec);
+    }
+    out.fix_trans();
+    s.tl = out;
+    Ok(())
+}
+
+fn exec_slip_clip(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let delta_s = req_num(&cmd.params, "delta")?;
+    let all = s.tl.with_linked(&s.sel);
+    if locked_any(&s.tl, &all) {
+        return Err("target clip is on a locked track".to_string());
+    }
+
+    let fps = s.tl.fps();
+    let delta_tl = (delta_s * fps).round() as i64;
+    let mut updates: Vec<(String, String, f64)> = Vec::new();
+
+    for k in &all {
+        let Some((tid, it)) = s.tl.find_by_key(k) else { continue };
+        let ref_lbl = ref_of_key(&s.tl, k);
+        let rate = s.tl.rate_of(it);
+        let new_in = it.in_frame + (delta_tl as f64) * rate;
+        if new_in < -1e-3 {
+            let (before_f, _) = clip_headroom_frames(&s.tl, it);
+            return Err(format!("{ref_lbl} only has {}s of head headroom; cannot slip by {}s", round3(before_f as f64 / fps), round3(delta_s)));
+        }
+        if it.freeze != Some(true)
+            && let Some(dur) = s.tl.sources.get(&it.src).and_then(|src| src.bounded_dur())
+            && new_in + (it.len as f64) * rate > dur as f64 + 1e-2
+        {
+            let (_, after_f) = clip_headroom_frames(&s.tl, it);
+            let avail = after_f.map(|f| round3(f as f64 / fps)).unwrap_or(0.0);
+            return Err(format!("{ref_lbl} only has {avail}s of tail headroom; cannot slip by +{}s", round3(delta_s)));
+        }
+        updates.push((tid.to_string(), k.clone(), new_in.max(0.0)));
+    }
+
+    for (tid, k, new_in) in updates {
+        if let Some(tr) = s.tl.tracks.get_mut(&tid)
+            && let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(k.as_str()))
+        {
+            it.in_frame = new_in;
+        }
+    }
+    s.tl.fix_trans();
+    Ok(())
+}
+
+fn exec_move_clip(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let at_s = opt_num(&cmd.params, "at")?;
+    let delta_s = opt_num(&cmd.params, "delta")?;
+    let target_track = opt_str(&cmd.params, "track")?.map(str::to_string);
+    if at_s.is_none() && delta_s.is_none() && target_track.is_none() {
+        return Err("moveClip needs at, delta, or track".to_string());
+    }
+    if let Some(a) = at_s
+        && a < 0.0
+    {
+        return Err("at must be >= 0".to_string());
+    }
+
+    let key = s.sel[0].clone();
+    let (src_tid, item) = s.tl.find_by_key(&key).map(|(t, i)| (t.to_string(), i.clone())).ok_or_else(|| "target clip not found".to_string())?;
+    let src_is_video = is_video_track(&src_tid);
+    let src_num = track_number(&src_tid);
+    if src_num <= 1 {
+        return Err(format!("moveClip is for overlay clips (V2..V9, A2..A9), not {src_tid}"));
+    }
+    if s.tl.tracks.get(&src_tid).is_some_and(EdjTrack::is_locked) {
+        return Err(format!("{src_tid} is locked"));
+    }
+
+    let dest_tid = match target_track {
+        Some(t) => {
+            let (dest_is_video, dest_num) = validate_track_id(&t)?;
+            if dest_is_video != src_is_video {
+                return Err(format!("cannot move {src_tid} clip to track {t}"));
+            }
+            if dest_num <= 1 {
+                return Err(format!("cannot move overlay clip onto {t}; use V2..V9 or A2..A9"));
+            }
+            t
+        }
+        None => src_tid.clone(),
+    };
+    if s.tl.tracks.get(&dest_tid).is_some_and(EdjTrack::is_locked) {
+        return Err(format!("{dest_tid} is locked"));
+    }
+
+    let fps = s.tl.fps();
+    let new_rec = if let Some(a) = at_s {
+        (a * fps).round() as i64
+    } else if let Some(d) = delta_s {
+        (item.rec + (d * fps).round() as i64).max(0)
+    } else {
+        item.rec
+    };
+
+    let mut out = s.tl.clone();
+    let mut moved = item;
+    moved.rec = new_rec;
+    if let Some(tr) = out.tracks.get_mut(&src_tid) {
+        tr.items.retain(|i| i.handle.as_deref() != Some(key.as_str()));
+    }
+    let keep = BTreeSet::from([key]);
+    clear_range_on_track(&mut out, &dest_tid, moved.rec, moved.end(), &keep);
+    let tr = out.tracks.entry(dest_tid).or_default();
+    tr.items.push(moved);
+    tr.items.sort_by_key(|i| i.rec);
+    out.fix_trans();
+    s.tl = out;
+    Ok(())
+}
+
+fn exec_set_speed(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let new_speed = req_num(&cmd.params, "speed")?;
+    if !(0.25..=4.0).contains(&new_speed) {
+        return Err("speed must be between 0.25 and 4.0".to_string());
+    }
+
+    let key = s.sel[0].clone();
+    let (tid, item) = s.tl.find_by_key(&key).map(|(t, i)| (t.to_string(), i.clone())).ok_or_else(|| "target clip not found".to_string())?;
+    let ripple = opt_bool(&cmd.params, "ripple")?.unwrap_or(tid == "V1");
+
+    let group = flush_linked_group(&s.tl, &key);
+    for (gt, _) in &group {
+        if s.tl.tracks.get(gt).is_some_and(EdjTrack::is_locked) {
+            return Err(format!("{gt} is locked"));
+        }
+    }
+
+    let old_speed = item.speed.unwrap_or(1.0);
+    let old_len = item.len;
+    let old_rec = item.rec;
+    let old_end = item.end();
+    let new_len = ((old_len as f64) * old_speed / new_speed).round().max(1.0) as i64;
+    let delta = new_len - old_len;
+    let group_keys: BTreeSet<String> = group.iter().map(|(_, k)| k.clone()).collect();
+
+    let mut out = s.tl.clone();
+    if ripple && delta > 0 {
+        ripple_tracks(&mut out, old_end, delta, &group_keys, false);
+    }
+
+    let speed_field = if (new_speed - 1.0).abs() < 1e-6 { None } else { Some(round3(new_speed)) };
+
+    for (gt, gk) in &group {
+        if let Some(tr) = out.tracks.get_mut(gt)
+            && let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(gk.as_str()))
+        {
+            it.speed = speed_field;
+            it.len = new_len;
+        }
+    }
+
+    if ripple && delta < 0 {
+        for tr in out.tracks.values_mut().filter(|t| !t.is_locked()) {
+            for it in &mut tr.items {
+                if !it.handle.as_ref().is_some_and(|h| group_keys.contains(h)) && it.rec >= old_end {
+                    it.rec = (it.rec + delta).max(0);
+                }
+            }
+        }
+        let floor_mark = old_rec + new_len;
+        for m in &mut out.markers {
+            if m.frame >= old_end {
+                m.frame = (m.frame + delta).max(floor_mark);
+            }
+        }
+    } else if !ripple && delta > 0 {
+        for (gt, _) in &group {
+            clear_range_on_track(&mut out, gt, old_end, old_rec + new_len, &group_keys);
+        }
+    }
+
+    for tr in out.tracks.values_mut() {
+        tr.items.sort_by_key(|i| i.rec);
+    }
+    out.fix_trans();
+    s.tl = out;
+    Ok(())
+}
+
+fn exec_set_audio(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let gain_db = opt_num(&cmd.params, "gainDb")?;
+    let fade_in = opt_num(&cmd.params, "fadeIn")?;
+    let fade_out = opt_num(&cmd.params, "fadeOut")?;
+    let muted = opt_bool(&cmd.params, "muted")?;
+    if gain_db.is_none() && fade_in.is_none() && fade_out.is_none() && muted.is_none() {
+        return Err("setAudio needs gainDb, fadeIn, fadeOut, or muted".to_string());
+    }
+    if let Some(g) = gain_db
+        && !(-48.0..=24.0).contains(&g)
+    {
+        return Err("gainDb must be between -48 and 24".to_string());
+    }
+    if let Some(fi) = fade_in
+        && !(0.0..=10.0).contains(&fi)
+    {
+        return Err("fadeIn must be between 0 and 10 seconds".to_string());
+    }
+    if let Some(fo) = fade_out
+        && !(0.0..=10.0).contains(&fo)
+    {
+        return Err("fadeOut must be between 0 and 10 seconds".to_string());
+    }
+
+    // Target audio clips directly, or fall back to linked audio clips if V* refs were passed.
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for k in &s.sel {
+        if let Some((tid, _)) = s.tl.find_by_key(k) {
+            if !is_video_track(tid) {
+                targets.push((tid.to_string(), k.clone()));
+            } else {
+                for lk in s.tl.with_linked(std::slice::from_ref(k)) {
+                    if let Some((lt, _)) = s.tl.find_by_key(&lk)
+                        && !is_video_track(lt)
+                        && !targets.iter().any(|(_, ek)| ek == &lk)
+                    {
+                        targets.push((lt.to_string(), lk));
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err("setAudio requires an audio clip (e.g. A1:1, A2:1)".to_string());
+    }
+    for (tid, _) in &targets {
+        if s.tl.tracks.get(tid).is_some_and(EdjTrack::is_locked) {
+            return Err(format!("{tid} is locked"));
+        }
+    }
+
+    let fps = s.tl.fps();
+    for (tid, k) in targets {
+        if let Some(tr) = s.tl.tracks.get_mut(&tid)
+            && let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(k.as_str()))
+        {
+            if let Some(g) = gain_db {
+                it.gain_db = if g.abs() < 1e-6 { None } else { Some(round3(g)) };
+            }
+            if let Some(fi) = fade_in {
+                let f = (fi * fps).round().max(0.0) as i64;
+                it.fade_in = if f > 0 { Some(f.min(it.len)) } else { None };
+            }
+            if let Some(fo) = fade_out {
+                let f = (fo * fps).round().max(0.0) as i64;
+                let max_fo = it.len.saturating_sub(it.fade_in.unwrap_or(0));
+                it.fade_out = if f > 0 && max_fo > 0 { Some(f.min(max_fo)) } else { None };
+            }
+            if let Some(m) = muted {
+                it.enabled = if m { Some(false) } else { None };
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_set_framing(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String> {
+    require_picked(s)?;
+    let zoom = opt_num(&cmd.params, "zoom")?;
+    let pan = opt_num(&cmd.params, "pan")?;
+    let tilt = opt_num(&cmd.params, "tilt")?;
+    if zoom.is_none() && pan.is_none() && tilt.is_none() {
+        return Err("setFraming needs zoom, pan, or tilt".to_string());
+    }
+    if let Some(z) = zoom
+        && !(1.0..=4.0).contains(&z)
+    {
+        return Err("zoom must be between 1.0 and 4.0".to_string());
+    }
+
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for k in &s.sel {
+        if let Some((tid, _)) = s.tl.find_by_key(k) {
+            if !is_video_track(tid) {
+                return Err(format!("setFraming only applies to video clips (got {tid})"));
+            }
+            if s.tl.tracks.get(tid).is_some_and(EdjTrack::is_locked) {
+                return Err(format!("{tid} is locked"));
+            }
+            targets.push((tid.to_string(), k.clone()));
+        }
+    }
+    if targets.is_empty() {
+        return Err("setFraming requires a video clip".to_string());
+    }
+
+    for (tid, k) in targets {
+        if let Some(tr) = s.tl.tracks.get_mut(&tid)
+            && let Some(it) = tr.items.iter_mut().find(|i| i.handle.as_deref() == Some(k.as_str()))
+        {
+            if let Some(z) = zoom {
+                it.zoom = if (z - 1.0).abs() < 1e-6 { None } else { Some(round3(z)) };
+            }
+            if let Some(p) = pan {
+                it.pan = if p.abs() < 1e-6 { None } else { Some(round3(p)) };
+            }
+            if let Some(t) = tilt {
+                it.tilt = if t.abs() < 1e-6 { None } else { Some(round3(t)) };
+            }
         }
     }
     Ok(())

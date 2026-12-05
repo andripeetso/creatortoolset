@@ -1,4 +1,4 @@
-import { DEFAULT_EYELINE, isStillSource, TRACKS, type Item, type Timeline, type TimelineSource, type TrackId } from "../../contracts/editor";
+import { DEFAULT_EYELINE, defaultTrackName, isOverlayTrack, isStillSource, isTrackId, timelineTrackIds, TRACKS, type AnyTrackId, type Item, type Timeline, type TimelineSource, type Track } from "../../contracts/editor";
 import { editedSpan, playPlan, splitView, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
 import type { PathKey } from "./framing";
@@ -61,7 +61,9 @@ const colourName = (c: string) => (c ? c[0]!.toUpperCase() + c.slice(1).toLowerC
 
 /** The draft as Review's timeline. `words`: each source's transcript, for the words lane and each shot's label. */
 export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {}): TimelineView {
-  const off = (track: TrackId, i: Item) => i.enabled === false || !!tl.tracks[track].mute || (track === "V2" && !!tl.tracks.V2.hidden);
+  const trackIds = timelineTrackIds(tl.tracks);
+  const off = (track: AnyTrackId, i: Item) =>
+    i.enabled === false || !!tl.tracks[track]?.mute || (track.startsWith("V") && track !== "V1" && !!tl.tracks[track]?.hidden);
   const said: TimelineView["words"] = [];
   const line = new Map<number, string>(); // a shot's first words, by its frame
   for (const a of tl.tracks.A1.items) {
@@ -85,7 +87,7 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
     const w = Math.round(windowOf(s, tl.width, tl.height, i.zoom ?? fillZoom(s, tl.width, tl.height)) * 1e4) / 1e4;
     return { path: i.path ?? [{ t: 0, x: 0.5 }], from: Math.round(inS * 1000) / 1000, w, follow, ...(i.crop ? { crop: i.crop } : {}) };
   };
-  const item = (track: TrackId, i: Item): TimelineItem => {
+  const item = (track: AnyTrackId, i: Item): TimelineItem => {
     const s = tl.sources[i.src];
     const sfps = s?.fps || tl.fps;
     const window = track === "V1" ? windowIn(i, s, sfps) : undefined;
@@ -113,13 +115,13 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
   return {
     name: tl.name,
     fps: tl.fps,
-    duration: Math.max(0, ...TRACKS.flatMap((t) => tl.tracks[t].items.filter((i) => !off(t, i)).map(end))),
+    duration: Math.max(0, ...trackIds.flatMap((t) => (tl.tracks[t]?.items ?? []).filter((i) => !off(t, i)).map(end))),
     width: tl.width,
     height: tl.height,
-    tracks: TRACKS.filter((t) => t === "V1" || t === "A1" || tl.tracks[t].items.length).map((t) => ({
+    tracks: trackIds.filter((t) => t === "V1" || t === "A1" || (tl.tracks[t]?.items.length ?? 0) > 0).map((t) => ({
       id: t,
-      name: tl.tracks[t].name,
-      items: [...tl.tracks[t].items].sort((a, b) => a.rec - b.rec).map((i) => item(t, i)),
+      name: tl.tracks[t]!.name,
+      items: [...tl.tracks[t]!.items].sort((a, b) => a.rec - b.rec).map((i) => item(t, i)),
     })),
     markers: tl.markers.map((m) => ({ frame: m.rec, name: m.name, color: colourName(m.color) })),
     words: said.sort((a, b) => a.rs - b.rs),
@@ -127,17 +129,15 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
   };
 }
 
-const ADD_TRACKS = ["V2", "A2", "A3"];
-
 /** A clip added by hand: where it can't go, why; undefined when it can. When `cutEnd` is given, also checks it stays within the cut. */
 function addWhy(tl: Timeline, e: ItemEdit, cutEnd?: number): string | undefined {
   const a = e.add!;
   const src = tl.sources[a.src];
   const sfps = src?.fps || tl.fps;
-  if (!ADD_TRACKS.includes(a.track) || e.key.split(":")[0] !== a.track) return `${e.label}: a clip can only be added to V2, A2 or A3`;
+  if (!isOverlayTrack(a.track) || e.key.split(":")[0] !== a.track) return `${e.label}: a clip can only be added to V2..V9 or A2..A9`;
   if (!src) return `${e.label}: no source ${a.src} on this timeline`;
-  if (a.track === "V2" && (!(src.w > 0 && src.h > 0) || src.mediaKind === "audio")) return `${e.label}: source ${a.src} has no picture for V2`;
-  if (a.track === "A2" || a.track === "A3") {
+  if (a.track.startsWith("V") && (!(src.w > 0 && src.h > 0) || src.mediaKind === "audio")) return `${e.label}: source ${a.src} has no picture for ${a.track}`;
+  if (a.track.startsWith("A")) {
     if (isStillSource(src)) return `${e.label}: a still can't be added to ${a.track}`;
     if ((src as { sound?: boolean }).sound === false) return `${e.label}: source ${a.src} has no sound for ${a.track}`;
   }
@@ -201,7 +201,7 @@ function refusals(tl: Timeline, items: TimelineItem[], edits: ItemEdit[]): strin
       why.push(`${e.label} is not on this version's timeline`);
       continue;
     }
-    if (!(TRACKS as readonly string[]).includes(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || e.track === "V1" || e.track === "A1"))) {
+    if (!isTrackId(e.track ?? it.track) || (e.track && (e.track[0] !== it.track[0] || !isOverlayTrack(e.track)))) {
       why.push(`${e.label}: this editor has no layer ${e.track ?? it.track}`);
       continue;
     }
@@ -257,9 +257,10 @@ export function timelineDiff(before: Timeline, after: Timeline): string[] {
   const name = (tl: Timeline, i: Item) => tl.sources[i.src]?.name ?? i.src;
   const cropEq = (x: Item["crop"], y: Item["crop"]) => JSON.stringify(x ?? null) === JSON.stringify(y ?? null);
   const out: string[] = [];
-  for (const t of TRACKS) {
-    const was = [...before.tracks[t].items];
-    const now = [...after.tracks[t].items];
+  const trackIds = timelineTrackIds([...timelineTrackIds(before.tracks), ...timelineTrackIds(after.tracks)]);
+  for (const t of trackIds) {
+    const was = [...(before.tracks[t]?.items ?? [])];
+    const now = [...(after.tracks[t]?.items ?? [])];
     const pairs: [Item, Item][] = [];
     // each clip goes with the nearest candidate: an added clip from the same source at the same start stays apart
     const match = (ok: (b: Item, a: Item) => boolean) => {
@@ -343,8 +344,15 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const muted = (r: number) => plan.mutes.some(([a, b]) => r >= a && r < b);
   const toSrc = (frames: number, src: string) => Math.round((frames * sfps(src)) / tl.fps);
   const inOf = (i: TimelineItem) => Math.round((i.ins ?? 0) * sfps(i.src!));
-  // each track as it was set (hidden, muted), its clips made below
-  const tracks = Object.fromEntries(TRACKS.map((t) => [t, { ...tl.tracks[t], items: [] as Item[] }])) as Timeline["tracks"];
+  // each track as it was set (hidden, muted), plus any dynamically created overlay tracks (V2..V9, A2..A9)
+  const targetTrackIds = timelineTrackIds([
+    ...TRACKS,
+    ...timelineTrackIds(tl.tracks),
+    ...edits.flatMap((e) => [e.track, e.add?.track].filter((t): t is string => typeof t === "string")),
+  ]);
+  const tracks = Object.fromEntries(
+    targetTrackIds.map((t): [AnyTrackId, Track] => [t, { ...(tl.tracks[t] ?? { name: defaultTrackName(t) }), items: [] as Item[] }]),
+  ) as Timeline["tracks"];
 
   // the speaker and his voice: each shot as its edit leaves it, cut where its voice goes silent, changes gain, or comes back
   const voiceOf = (v: Item) => (v.link ? tl.tracks.A1.items.find((a) => a.link === v.link && a.rec === v.rec && a.len === v.len) : undefined);
@@ -510,8 +518,8 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     }),
     top,
   ];
-  const laid = Object.fromEntries(TRACKS.map((t) => [t, [] as Item[]])) as Record<TrackId, Item[]>;
-  const lay = (track: TrackId, top: Item) => {
+  const laid = Object.fromEntries(targetTrackIds.map((t) => [t, [] as Item[]])) as Record<AnyTrackId, Item[]>;
+  const lay = (track: AnyTrackId, top: Item) => {
     // A3 SFX mix concurrently (preview.ts sfxMix), so never split/truncate overlapping A3 items
     if (track === "A3") laid[track].push(top);
     else laid[track] = layInto(laid[track], top);
@@ -520,7 +528,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   const origin = (p: TimelineItem): Item | undefined => {
     let q = p;
     for (let n = 0; q.copyOf && n < 50; n++) q = items.find((i) => i.key === q.copyOf) ?? { ...q, copyOf: undefined };
-    return tl.tracks[q.track as TrackId]?.items.find((i) => i.rec <= q.rec && q.rec < end(i));
+    return tl.tracks[q.track as AnyTrackId]?.items.find((i) => i.rec <= q.rec && q.rec < end(i));
   };
   // a sound put on A1 by hand, or an L/J cut slid or trimmed apart from its shot: carried as the other sound is
   const bound = new Set(tl.tracks.V1.items.map(voiceOf).filter((a): a is Item => !!a));
@@ -535,7 +543,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       if (!!e !== edited) continue;
       const span = editedSpan(p, e);
       const first = Math.max(0, inOf(p) + toSrc((e?.slip ?? 0) - (e?.head ?? 0), p.src!));
-      const targetTrack = (e?.track ?? p.track) as TrackId;
+      const targetTrack = (e?.track ?? p.track) as AnyTrackId;
       const item: Item = { ...origin(p), src: p.src!, in: first, len: span.len, rec: Math.max(0, span.rec) };
       delete item.link;
       if (e?.gain !== undefined && targetTrack[0] === "A") {
@@ -545,11 +553,11 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       if (e?.off === true) item.enabled = false;
       clampFades(item, item.len);
       if (edited) lay(targetTrack, item);
-      else laid[p.track as TrackId].push(item);
+      else laid[p.track as AnyTrackId].push(item);
     }
   }
   // then onto the new timeline: shorter by the frames taken out under it, longer by the frames gained, as far as its clip goes
-  for (const t of TRACKS) {
+  for (const t of targetTrackIds) {
     for (const o of laid[t]) {
       const [a, b] = [at(o.rec), at(end(o))];
       const gone = skips.find(([x, y]) => o.rec >= x && o.rec < y); // its start was under frames taken out
@@ -559,34 +567,34 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
       if (len > 0) {
         const placed: Item = { ...o, in: first, rec: a, len };
         clampFades(placed, len);
-        tracks[t].items.push(placed);
+        tracks[t]!.items.push(placed);
       }
     }
   }
   // clips added by hand are validated against the post-edit timeline end and laid directly onto post-edit tracks
   const postCutEnd = tracks.V1.items.length
     ? Math.max(0, ...tracks.V1.items.map(end))
-    : Math.max(0, ...TRACKS.flatMap((t) => tracks[t].items.map(end)));
+    : Math.max(0, ...targetTrackIds.flatMap((t) => tracks[t]!.items.map(end)));
   const addEndWhy = edits.filter((e) => e.add).map((e) => addWhy(tl, e, postCutEnd)).filter((w): w is string => !!w);
   if (addEndWhy.length) throw new EditRefused(addEndWhy.join(". "));
   for (const e of edits) {
     if (!e.add) continue;
-    const t = e.add.track as TrackId;
+    const t = e.add.track as AnyTrackId;
     const src = tl.sources[e.add.src]!;
     const item: Item = {
       src: e.add.src,
       in: e.add.in,
       len: recFrames(e.add.len, sfps(e.add.src), tl.fps),
       rec: e.add.rec,
-      ...(t === "V2" ? coverZoom(src, tl) : {}),
+      ...(t.startsWith("V") ? coverZoom(src, tl) : {}),
       ...(t[0] === "A" && e.gain !== undefined && e.gain !== 0 ? { gainDb: e.gain } : {}),
     };
     if (t === "A3") tracks.A3.items.push(item);
-    else tracks[t].items = layInto(tracks[t].items, item);
+    else tracks[t]!.items = layInto(tracks[t]!.items, item);
   }
-  if (!TRACKS.some((t) => tracks[t].items.length)) throw new EditRefused("Nothing would be left of the cut");
-  for (const t of TRACKS) tracks[t].items.sort((x, y) => x.rec - y.rec);
-  const used = new Set(TRACKS.flatMap((t) => tracks[t].items.map((i) => i.src)));
+  if (!targetTrackIds.some((t) => tracks[t]!.items.length)) throw new EditRefused("Nothing would be left of the cut");
+  for (const t of targetTrackIds) tracks[t]!.items.sort((x, y) => x.rec - y.rec);
+  const used = new Set(targetTrackIds.flatMap((t) => tracks[t]!.items.map((i) => i.src)));
   return {
     // everything the timeline carries that a cut doesn't touch (its size, its processing, its reframe paths, its plan)
     ...tl,

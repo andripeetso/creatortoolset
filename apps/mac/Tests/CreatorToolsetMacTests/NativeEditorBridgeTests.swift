@@ -131,6 +131,8 @@ final class NativeEditorBridgeTests: XCTestCase {
         XCTAssertTrue(isNativeEditorAsk("native-editor:prune-unused"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:open:{}"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:relink:{}"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:nle-state:{}"))
+        XCTAssertTrue(isNativeEditorAsk("native-editor:nle-look:{}"))
         XCTAssertTrue(isNativeEditorAsk("native-editor:nle-run:{}"))
 
         XCTAssertFalse(isNativeEditorAsk("state"))
@@ -171,11 +173,35 @@ final class NativeEditorBridgeTests: XCTestCase {
         }
         XCTAssertNil(nativeEditorAsk(#"native-editor:relink:{"localKey":"loc_1","versionId":"../bad","source":{}}"#))
 
+        // Valid nle-state with and without options
+        if case .nleState(let opts) = nativeEditorAsk("native-editor:nle-state") {
+            XCTAssertNil(opts)
+        } else {
+            XCTFail("Expected .nleState(nil)")
+        }
+        if case .nleState(let opts) = nativeEditorAsk(#"native-editor:nle-state:{"from_s":5.0,"include":["details"]}"#) {
+            XCTAssertEqual(opts?["from_s"] as? Double, 5.0)
+        } else {
+            XCTFail("Expected .nleState(options)")
+        }
+        XCTAssertNil(nativeEditorAsk("native-editor:nle-state:not-json"))
+
+        // Valid nle-look
+        if case .nleLook(let params) = nativeEditorAsk(#"native-editor:nle-look:{"at":[1.5,3.0],"max_width":640}"#) {
+            XCTAssertEqual((params["at"] as? [Double])?.count, 2)
+            XCTAssertEqual(params["max_width"] as? Int, 640)
+        } else {
+            XCTFail("Expected .nleLook")
+        }
+        XCTAssertNil(nativeEditorAsk("native-editor:nle-look:[]"))
+
         // Valid nle-run
-        if case .nleRun(let commands) = nativeEditorAsk(
-            #"native-editor:nle-run:{"commands":[{"op":"cut","at":1.5}]}"#
+        if case .nleRun(let commands, let resolvedSources, let audioContext) = nativeEditorAsk(
+            #"native-editor:nle-run:{"commands":[{"op":"cut","at":1.5}],"resolvedSources":{"v1":{"name":"clip.mp4"}},"audioContext":{"speechSpans":[[0,2]]}}"#
         ) {
             XCTAssertEqual(commands.count, 1)
+            XCTAssertEqual(resolvedSources?["v1"]?["name"] as? String, "clip.mp4")
+            XCTAssertNotNil(audioContext?["speechSpans"])
         } else {
             XCTFail("Expected valid .nleRun ask")
         }
@@ -1285,4 +1311,70 @@ final class NativeEditorBridgeTests: XCTestCase {
 
         bridge.terminateSynchronously()
     }
+
+    @MainActor
+    func testNleStateOptionsLookAndRunSourceBindings() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-nle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fake = FakeSite()
+        fake.answer = { req in
+            if req.method == "GET", req.path == "/api/library/media/ver_ext/play" {
+                return (200, "fake-video-bytes")
+            }
+            return (200, "{}")
+        }
+
+        let token = try NativeEditorRPC.generateToken()
+        let control = MockControlServer(token: token) { call in
+            switch call.method {
+            case "ct.nle.state":
+                return ["ok": true, "result": ["fps": 30, "echo": call.params]]
+            case "ct.nle.look":
+                return ["ok": true, "result": ["images": [["text": "1.0s", "jpeg": "/9j/abc"]], "frames": [["t": 1.0]]]]
+            case "ct.nle.run":
+                return ["ok": true, "result": ["applied": (call.params["commands"] as? [Any])?.count ?? 0]]
+            default:
+                return ["ok": true, "result": [:]]
+            }
+        }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.attachForTesting(port: control.port, token: token, editId: "ed_1", draftName: "v1", libraryId: "lib_1", serverBase: fake.url)
+
+        // 1. nle-state forwards options to ct.nle.state
+        let stReply = await bridge.handleAsk(#"native-editor:nle-state:{"from_s":2.0,"to_s":8.0,"include":["details","words"]}"#)
+        XCTAssertEqual(stReply["ok"] as? Bool, true)
+        let stCall = try XCTUnwrap(control.calls.last { $0.method == "ct.nle.state" })
+        XCTAssertEqual(stCall.params["from_s"] as? Double, 2.0)
+        XCTAssertEqual(stCall.params["to_s"] as? Double, 8.0)
+
+        // 2. nle-look forwards params to ct.nle.look
+        let lookReply = await bridge.handleAsk(#"native-editor:nle-look:{"at":[1.0],"max_width":480}"#)
+        XCTAssertEqual(lookReply["ok"] as? Bool, true)
+        let lookCall = try XCTUnwrap(control.calls.last { $0.method == "ct.nle.look" })
+        XCTAssertEqual(lookCall.params["max_width"] as? Int, 480)
+
+        // 3. nle-run resolves resolvedSources via NativeEditorMedia -> sourceBindings (stripping local disk keys from source) and forwards audioContext
+        let runReply = await bridge.handleAsk(
+            #"native-editor:nle-run:{"commands":[{"id":"placeClip","params":{"src":"ver_ext","track":"V2","at":1.0}}],"resolvedSources":{"ver_ext":{"name":"broll.mp4","versionId":"ver_ext","file_path":"/stale/path"}},"audioContext":{"speechSpans":[[0.0,3.5]]}}"#
+        )
+        XCTAssertEqual(runReply["ok"] as? Bool, true)
+        let runCall = try XCTUnwrap(control.calls.last { $0.method == "ct.nle.run" })
+        let bindings = try XCTUnwrap(runCall.params["sourceBindings"] as? [String: [String: Any]])
+        let extBinding = try XCTUnwrap(bindings["ver_ext"])
+        let extSrc = try XCTUnwrap(extBinding["source"] as? [String: Any])
+        XCTAssertNil(extSrc["file_path"], "local disk path must be stripped from source")
+        let resolvedPath = try XCTUnwrap(extBinding["file_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resolvedPath))
+        let audioCtx = try XCTUnwrap(runCall.params["audioContext"] as? [String: Any])
+        XCTAssertNotNil(audioCtx["speechSpans"])
+
+        bridge.terminateSynchronously()
+    }
 }
+

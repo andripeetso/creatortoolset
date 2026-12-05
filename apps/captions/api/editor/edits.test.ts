@@ -249,8 +249,8 @@ describe("timeline edits made into a cut", () => {
       return "";
     };
     expect(refused(edit({ key: "V1:31", label: "Old shot", remove: true }))).toBe("Old shot is not on this version's timeline");
-    expect(refused(edit({ key: "A1:30", label: "Voice", move: 4 }), edit({ key: "V2:40", label: "Roll", track: "V3" })))
-      .toBe("Voice: a voice stays with its picture, it can only be cut or removed. Roll: this editor has no layer V3");
+    expect(refused(edit({ key: "A1:30", label: "Voice", move: 4 }), edit({ key: "V2:40", label: "Roll", track: "V10" })))
+      .toBe("Voice: a voice stays with its picture, it can only be cut or removed. Roll: this editor has no layer V10");
     expect(refused(edit({ key: "V1:0", label: "Hook", grade: { exposure: 1 } as never }))).toContain("a colour change");
     expect(refused(edit({ key: "V1:0", label: "Hook", head: 60 }))).toBe("Hook: no more footage there");
     expect(refused(...["V1:0", "V1:30", "V1:60"].map((key) => edit({ key, remove: true })))).toBe("Nothing would be left of the cut");
@@ -381,7 +381,7 @@ describe("clips added and takes swapped by hand", () => {
       }
       return "";
     };
-    expect(refused(addRoll(0, 30, "V1"))).toBe("Logo: a clip can only be added to V2, A2 or A3");
+    expect(refused(addRoll(0, 30, "V1"))).toBe("Logo: a clip can only be added to V2..V9 or A2..A9");
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "Z", in: 0, rec: 0, len: 30 } }))).toBe("Logo: no source Z on this timeline");
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "R", in: 890, rec: 0, len: 20 } }))).toBe("Logo: no more footage there");
     expect(refused(addRoll(-5, 30))).toBe("Logo starts before the timeline or has no valid frames");
@@ -655,5 +655,47 @@ describe("clips added and takes swapped by hand", () => {
     const faded = three();
     faded.tracks.A1.items[0]!.fade_in = 15;
     expect(timelineDiff(three(), faded)).toEqual(["A1 Take A: fade in 0.50 s"]);
+  });
+
+  it("supports V3..V9 and A4..A9 overlay tracks for add, track moves, trim, gain, off, draftView, and timelineDiff", () => {
+    const base = three();
+    base.sources.SFX = { versionId: "SFX", name: "Whoosh", fps: 30, tc: 0, dur: 90, w: 0, h: 0 };
+
+    const added = make(
+      base,
+      { key: "V3:new1", label: "Top B-roll", add: { track: "V3", src: "R", in: 0, rec: 10, len: 30 } },
+      { key: "A4:new1", label: "Sfx 4", add: { track: "A4", src: "SFX", in: 0, rec: 15, len: 20 }, gain: -8 },
+      { key: "A9:new1", label: "Sfx 9", add: { track: "A9", src: "SFX", in: 0, rec: 25, len: 15 } },
+    );
+    expect(added.tracks.V3?.items).toEqual([{ src: "R", in: 0, len: 30, rec: 10 }]);
+    expect(added.tracks.A4?.items).toEqual([{ src: "SFX", in: 0, len: 20, rec: 15, gainDb: -8 }]);
+    expect(added.tracks.A9?.items).toEqual([{ src: "SFX", in: 0, len: 15, rec: 25 }]);
+
+    // draftView includes dynamic overlay tracks in natural order
+    const view = draftView(added);
+    expect(view.tracks.map((t) => t.id)).toEqual(["V1", "V2", "V3", "A1", "A4", "A9"]);
+
+    // timelineDiff reports additions on V3/A4/A9
+    const diff = timelineDiff(base, added);
+    expect(diff).toContain("V3 Roll: added at 0.33 s");
+    expect(diff).toContain("A4 Whoosh: added at 0.50 s");
+    expect(diff).toContain("A9 Whoosh: added at 0.83 s");
+
+    // Moving V3 -> V5, trimming V3, muting/disabling A9, and adjusting gain on A4 all work
+    const edited = make(
+      added,
+      { key: "V3:10", track: "V5", tail: -5 },
+      { key: "A4:15", gain: -4 },
+      { key: "A9:25", off: true },
+    );
+    expect(edited.tracks.V3?.items ?? []).toEqual([]);
+    expect(edited.tracks.V5?.items).toEqual([{ src: "R", in: 0, len: 25, rec: 10 }]);
+    expect(edited.tracks.A4?.items[0]?.gainDb).toBe(-4);
+    expect(edited.tracks.A9?.items[0]?.enabled).toBe(false);
+
+    // Invalid track numbers (V10, A10, V1 add) are refused
+    expect(() =>
+      applyEdits(base, [edit({ key: "V10:new1", add: { track: "V10" as never, src: "R", in: 0, rec: 0, len: 10 } })]),
+    ).toThrow(EditRefused);
   });
 });

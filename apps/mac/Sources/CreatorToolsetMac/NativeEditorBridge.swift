@@ -18,8 +18,9 @@ enum NativeEditorAsk {
     case focus
     case close
     case relink(localKey: String, versionId: String, source: [String: Any])
-    case nleState
-    case nleRun(commands: [Any])
+    case nleState(options: [String: Any]?)
+    case nleLook(params: [String: Any])
+    case nleRun(commands: [Any], resolvedSources: [String: [String: Any]]?, audioContext: [String: Any]?)
     case save
     case pruneUnused
 }
@@ -33,6 +34,8 @@ func isNativeEditorAsk(_ ask: String) -> Bool {
     default:
         return ask.hasPrefix("native-editor:open:")
             || ask.hasPrefix("native-editor:relink:")
+            || ask.hasPrefix("native-editor:nle-state:")
+            || ask.hasPrefix("native-editor:nle-look:")
             || ask.hasPrefix("native-editor:nle-run:")
             || ask.hasPrefix("native-editor:viewport:")
     }
@@ -50,7 +53,7 @@ func nativeEditorAsk(_ ask: String) -> NativeEditorAsk? {
     case "native-editor:status": return .status
     case "native-editor:focus": return .focus
     case "native-editor:close": return .close
-    case "native-editor:nle-state": return .nleState
+    case "native-editor:nle-state": return .nleState(options: nil)
     case "native-editor:save": return .save
     case "native-editor:prune-unused": return .pruneUnused
     default: break
@@ -86,13 +89,29 @@ func nativeEditorAsk(_ ask: String) -> NativeEditorAsk? {
         }
         return .relink(localKey: localKey, versionId: versionId, source: source)
     }
+    if ask.hasPrefix("native-editor:nle-state:") {
+        let payload = String(ask.dropFirst("native-editor:nle-state:".count))
+        guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else {
+            return nil
+        }
+        return .nleState(options: json)
+    }
+    if ask.hasPrefix("native-editor:nle-look:") {
+        let payload = String(ask.dropFirst("native-editor:nle-look:".count))
+        guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else {
+            return nil
+        }
+        return .nleLook(params: json)
+    }
     if ask.hasPrefix("native-editor:nle-run:") {
         let payload = String(ask.dropFirst("native-editor:nle-run:".count))
         guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
               let commands = json["commands"] as? [Any] else {
             return nil
         }
-        return .nleRun(commands: commands)
+        let resolvedSources = json["resolvedSources"] as? [String: [String: Any]]
+        let audioContext = json["audioContext"] as? [String: Any]
+        return .nleRun(commands: commands, resolvedSources: resolvedSources, audioContext: audioContext)
     }
     return nil
 }
@@ -497,10 +516,12 @@ final class NativeEditorBridge {
             return ["ok": true]
         case .relink(let localKey, let versionId, let source):
             return await relinkSource(localKey: localKey, versionId: versionId, source: source)
-        case .nleState:
-            return await nleState()
-        case .nleRun(let commands):
-            return await nleRun(commands: commands)
+        case .nleState(let options):
+            return await nleState(options: options)
+        case .nleLook(let params):
+            return await nleLook(params: params)
+        case .nleRun(let commands, let resolvedSources, let audioContext):
+            return await nleRun(commands: commands, resolvedSources: resolvedSources, audioContext: audioContext)
         case .save:
             return await saveSession()
         case .pruneUnused:
@@ -832,19 +853,7 @@ final class NativeEditorBridge {
         }
     }
 
-    private func nleState() async -> [String: Any] {
-        guard isRunning, let port = controlPort, let token = controlToken else {
-            return ["ok": false, "error": "Native editor is not running."]
-        }
-        do {
-            let result = try await NativeEditorRPC.call(port: port, token: token, method: "ct.nle.state", params: [:])
-            return ["ok": true, "result": result]
-        } catch {
-            return ["ok": false, "error": error.localizedDescription]
-        }
-    }
-
-    private func nleRun(commands: [Any]) async -> [String: Any] {
+    private func nleState(options: [String: Any]? = nil) async -> [String: Any] {
         guard isRunning, let port = controlPort, let token = controlToken else {
             return ["ok": false, "error": "Native editor is not running."]
         }
@@ -852,8 +861,96 @@ final class NativeEditorBridge {
             let result = try await NativeEditorRPC.call(
                 port: port,
                 token: token,
+                method: "ct.nle.state",
+                params: options ?? [:],
+                timeout: 8
+            )
+            return ["ok": true, "result": result]
+        } catch {
+            return ["ok": false, "error": error.localizedDescription]
+        }
+    }
+
+    private func nleLook(params: [String: Any]) async -> [String: Any] {
+        guard isRunning, let port = controlPort, let token = controlToken else {
+            return ["ok": false, "error": "Native editor is not running."]
+        }
+        do {
+            let result = try await NativeEditorRPC.call(
+                port: port,
+                token: token,
+                method: "ct.nle.look",
+                params: params,
+                timeout: 20
+            )
+            return ["ok": true, "result": result]
+        } catch {
+            return ["ok": false, "error": error.localizedDescription]
+        }
+    }
+
+    private func nleRun(
+        commands: [Any],
+        resolvedSources: [String: [String: Any]]? = nil,
+        audioContext: [String: Any]? = nil
+    ) async -> [String: Any] {
+        guard isRunning, let port = controlPort, let token = controlToken else {
+            return ["ok": false, "error": "Native editor is not running."]
+        }
+        let gen = sessionGeneration
+        var params: [String: Any] = ["commands": commands]
+        if let audioContext {
+            params["audioContext"] = audioContext
+        }
+        if let resolvedSources, !resolvedSources.isEmpty {
+            var cleanSources: [String: [String: Any]] = [:]
+            for (key, rawSrc) in resolvedSources where !key.isEmpty {
+                var clean = Self.stripLocalMediaKeys(from: rawSrc)
+                if clean["versionId"] == nil && NativeEditorMedia.isValidVersionID(key) {
+                    clean["versionId"] = key
+                }
+                cleanSources[key] = clean
+            }
+            var resolvedMedia: [String: NativeEditorMedia.ResolvedMedia] = [:]
+            if !cleanSources.isEmpty, let site = await siteForSession() {
+                guard sessionGeneration == gen else {
+                    return ["ok": false, "error": "Editor session changed."]
+                }
+                resolvedMedia = await resolveMediaSources(
+                    cleanSources,
+                    site: site,
+                    workspace: activeWorkspaceId,
+                    libraryIds: activeLibraryIds,
+                    editId: activeEditId,
+                    generation: gen
+                )
+                guard sessionGeneration == gen else {
+                    return ["ok": false, "error": "Editor session changed."]
+                }
+            }
+            var sourceBindings: [String: [String: Any]] = [:]
+            for (key, cleanSrc) in cleanSources {
+                var entry: [String: Any] = ["source": cleanSrc]
+                if let resolved = resolvedMedia[key] {
+                    entry["file_path"] = resolved.filePath
+                    if let proxyPath = resolved.proxyPath {
+                        entry["proxy_path"] = proxyPath
+                    }
+                }
+                sourceBindings[key] = entry
+            }
+            params["sourceBindings"] = sourceBindings
+        }
+        guard isRunning, sessionGeneration == gen, let currentPort = controlPort, let currentToken = controlToken else {
+            return ["ok": false, "error": "Editor session changed."]
+        }
+        do {
+            let result = try await NativeEditorRPC.call(
+                port: currentPort,
+                token: currentToken,
                 method: "ct.nle.run",
-                params: ["commands": commands]
+                params: params,
+                timeout: 25
             )
             return ["ok": true, "result": result]
         } catch {

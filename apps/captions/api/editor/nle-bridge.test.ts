@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 // The chat's editor commands (mcp-tools/nle.ts, editor/nle-bridge.ts): listed only on a turn sent from a timeline page,
 // run by a fake page that takes the request and answers it, refused for another workspace and for a Read only member.
@@ -23,6 +23,14 @@ await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "cl
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 const cookie = (await app.request("/api/auth/login", json({ username: "nle-ana", password: "password1" }))).headers.get("set-cookie")!.split(";")[0]!;
 const CLIENT = "tab-1";
+const activeReplies: string[] = [];
+
+afterEach(async () => {
+  while (activeReplies.length) {
+    const replyId = activeReplies.pop()!;
+    await app.request("/api/assistant/stop", json({ reply: replyId }, { cookie }));
+  }
+});
 
 /** A message sent from `page` in its own chat: the token its reply's tools are called with. */
 async function turnFrom(page: string, workspace?: string): Promise<string> {
@@ -30,17 +38,33 @@ async function turnFrom(page: string, workspace?: string): Promise<string> {
   const sent = await app.request(`/api/assistant/chats/${id}/turn`, json({ text: "Make it 26 s", context: { path: page, title: "Editor", client: CLIENT }, ...(workspace ? { workspace } : {}) }, { cookie }));
   expect(sent.status).toBe(202);
   const chat = (await (await app.request(`/api/assistant/chats/${id}`, { headers: { cookie } })).json()) as { messages: Array<{ id: string }> };
-  return `Bearer ${mintJobToken("nle-ana", chat.messages.at(-1)!.id)}`;
+  const replyId = chat.messages.at(-1)!.id;
+  activeReplies.push(replyId);
+  return `Bearer ${mintJobToken("nle-ana", replyId)}`;
 }
 const rpc = async (token: string, method: string, params: Record<string, unknown> = {}) =>
   ((await (await app.request("/api/mcp", json({ jsonrpc: "2.0", id: 1, method, params }, { authorization: token }))).json()) as { result: Record<string, unknown> }).result;
 const names = async (token: string) => ((await rpc(token, "tools/list")).tools as Array<{ name: string }>).map((t) => t.name);
 const call = async (token: string, name: string, args: Record<string, unknown> = {}) => {
-  const r = (await rpc(token, "tools/call", { name, arguments: args })) as { content: Array<{ text: string }>; isError?: boolean };
-  return { error: !!r.isError, text: r.content[0]!.text };
+  const r = (await rpc(token, "tools/call", { name, arguments: args })) as {
+    content: Array<{ type?: string; text?: string; mimeType?: string; data?: string }>;
+    isError?: boolean;
+  };
+  return { error: !!r.isError, text: r.content[0]!.text ?? "", content: r.content };
 };
 /** The page: waits for the requests for its window. */
-async function pending(): Promise<Array<{ id: string; kind: string; edit: string; draft: string; commands?: unknown[] }>> {
+async function pending(): Promise<
+  Array<{
+    id: string;
+    kind: string;
+    edit: string;
+    draft: string;
+    options?: Record<string, unknown>;
+    commands?: unknown[];
+    resolvedSources?: Record<string, Record<string, unknown>>;
+    audioContext?: Record<string, unknown>;
+  }>
+> {
   for (let i = 0; i < 200; i++) {
     const r = (await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json()) as { requests: Awaited<ReturnType<typeof pending>> };
     if (r.requests.length) return r.requests;
@@ -67,8 +91,11 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
 
     const editor = await turnFrom(`/editor/${made.id}/${made.draft}?t=3`, tiny);
     const listed = (await rpc(editor, "tools/list")).tools as Array<{ name: string; description: string }>;
-    expect(listed.filter((t) => t.name.startsWith("nle_")).map((t) => t.name)).toEqual(["nle_state", "nle_run"]);
-    expect(listed.find((t) => t.name === "nle_run")!.description).toContain("setLength(seconds: the new length in seconds)");
+    expect(listed.filter((t) => t.name.startsWith("nle_")).map((t) => t.name)).toEqual(["nle_state", "nle_look", "nle_run"]);
+    const runDesc = listed.find((t) => t.name === "nle_run")!.description;
+    expect(runDesc).toContain("setLength(seconds)");
+    expect(runDesc).toContain("placeClip(");
+    expect(runDesc).not.toMatch(/\bcamera\b/);
     expect(listed.find((t) => t.name === "nle_state")!.description).toContain("Never name a child");
 
     // the round trip: the page takes the request and answers; a second answer to it is dropped
@@ -87,7 +114,7 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     expect(refused.error).toBe(true);
     expect(refused.text).toContain("Command 1 (nudgeOn): nothing to do it on");
 
-    // nobody answers in 5 s: the editor is not open there
+    // nobody answers in 8 s: the editor is not open there
     const quiet = await call(editor, "nle_state");
     expect(JSON.parse(quiet.text)).toMatchObject({ status: "not_open" });
     expect(quiet.text).toContain("navigate");
@@ -96,10 +123,144 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     const elsewhere = await turnFrom(`/editor/${made.id}/${made.draft}`, other);
     expect((await call(elsewhere, "nle_state")).text).toContain("another workspace");
 
-    // a Read only member of the Editor asks nothing of the page
+    // a Read only member of the Editor may inspect (nle_state / nle_look) but cannot mutate (nle_run)
     setRead(ana, ["editor"]);
     expect((await call(editor, "nle_run", { commands: [{ id: "start" }] })).text).toContain("read-only");
-    setRead(ana, []);
+    expect((await call(editor, "nle_run", { commands: [{ id: "placeSfx", params: { prompt: "whoosh" } }] })).text).toContain("read-only");
     expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
-  }, 20_000);
+    // read-only nle_state still works and the page can reply
+    const roState = call(editor, "nle_state");
+    const [roAsk] = await pending();
+    expect(roAsk.kind).toBe("state");
+    expect((await reply({ id: roAsk.id, result: { fps: 30, length: 10, playhead: 0, tracks: {} } })).status).toBe(204);
+    expect(JSON.parse((await roState).text)).toMatchObject({ status: "done", result: { length: 10 } });
+    setRead(ana, []);
+  }, 25_000);
+
+  it("nle_look captures frames as MCP image blocks, clamps max_width, and rejects >6 timestamps", async () => {
+    const make = async (name: string) => ((await (await app.request("/api/workshop/projects", json({ name }, { cookie }))).json()) as { id: string }).id;
+    const tiny = await make("Tiny Acrobatics Look");
+    const made = (await (await app.request("/api/editor/empty", json({ name: "Look Reel", projectId: tiny }, { cookie }))).json()) as { id: string; draft: string };
+    const editor = await turnFrom(`/editor/${made.id}/${made.draft}`, tiny);
+
+    // Rejects >6 times before asking page
+    const tooMany = await call(editor, "nle_look", { times: [0, 1, 2, 3, 4, 5, 6] });
+    expect(tooMany.error).toBe(true);
+    expect(tooMany.text).toContain("at most 6");
+
+    // Valid call clamps max_width and converts images -> MCP image content blocks (without base64 in JSON text)
+    const look = call(editor, "nle_look", { times: [1.5], max_width: 100 });
+    const [asked] = await pending();
+    expect(asked).toMatchObject({ kind: "look", options: { times: [1.5], max_width: 320 } });
+    await reply({
+      id: asked.id,
+      result: {
+        fps: 30,
+        playhead: 0,
+        images: [{ t: 1.5, frame: 45, width: 320, height: 568, clips: ["V1:1", "V2:1"], jpeg: "FAKEJPEGDATA" }],
+      },
+    });
+    const out = await look;
+    expect(out.error).toBe(false);
+    expect(out.text).not.toContain("FAKEJPEGDATA");
+    expect(JSON.parse(out.text)).toMatchObject({
+      status: "done",
+      fps: 30,
+      playhead: 0,
+      frames: [{ t: 1.5, frame: 45, width: 320, height: 568, clips: ["V1:1", "V2:1"] }],
+    });
+    expect(out.content.some((c) => c.type === "text" && c.text?.includes("Program @ 1.50s (frame 45) — V1:1, V2:1"))).toBe(true);
+    expect(out.content.some((c) => c.type === "image" && c.mimeType === "image/jpeg" && c.data === "FAKEJPEGDATA")).toBe(true);
+  });
+
+  it("nle_state projects live words from /words and strips speech_clips; nle_run rejects camera and pre-resolves workspace clips", async () => {
+    const { libraryDb } = await import("../library/db");
+    const { saveTranscript } = await import("../library/transcribe");
+    const make = async (name: string) => ((await (await app.request("/api/workshop/projects", json({ name }, { cookie }))).json()) as { id: string }).id;
+    const tiny = await make("Tiny Acrobatics Live");
+    const other = await make("Other Workspace Live");
+    const made = (await (await app.request("/api/editor/empty", json({ name: "Live Reel", projectId: tiny }, { cookie }))).json()) as { id: string; draft: string };
+
+    const probe = JSON.stringify({ duration: 10, width: 1080, height: 1920, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" });
+    libraryDb()
+      .prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES (?, ?, ?, 'local', '{}', 0)")
+      .run("lib_nle_tiny", "nle-ana", "Tiny Lib");
+    libraryDb()
+      .prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES (?, ?, ?, 'local', '{}', 0)")
+      .run("lib_nle_other", "other-ws", "Other Lib");
+    libraryDb()
+      .prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_nle_1', 'lib_nle_tiny', 'video', 'Clip A', 'nle-ana', 0), ('ast_nle_2', 'lib_nle_other', 'video', 'Foreign Clip', 'nle-ana', 0)")
+      .run();
+    libraryDb()
+      .prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES ('ver_nle_1', 'ast_nle_1', 1, 'k1', 1, 's1', 'ready', ?, 'nle-ana', 0), ('ver_nle_2', 'ast_nle_2', 1, 'k2', 1, 's2', 'ready', ?, 'nle-ana', 0)")
+      .run(probe, probe);
+    saveTranscript(
+      libraryDb(),
+      "ver_nle_1",
+      "deepgram",
+      "en",
+      [{ start: 1.0, end: 2.6, text: "Hello Tiny Acrobatics" }],
+      [
+        { w: "Hello", s: 1.0, e: 1.4 },
+        { w: "Tiny", s: 1.5, e: 1.9 },
+        { w: "Acrobatics", s: 2.0, e: 2.6 },
+      ],
+    );
+
+    const editor = await turnFrom(`/editor/${made.id}/${made.draft}`, tiny);
+
+    // nle_state with include: ["words"] projects live words accounting for unsaved speed=2.0
+    const st = call(editor, "nle_state", { include: ["words"] });
+    const [stAsk] = await pending();
+    expect(stAsk).toMatchObject({ kind: "state", options: { include: ["words"] } });
+    await reply({
+      id: stAsk.id,
+      result: {
+        fps: 30,
+        length: 5,
+        playhead: 0,
+        tracks: {},
+        counts: { clips: 1, markers: 0 },
+        speech_clips: [{ ref: "A1:1", rec: 0, len: 1.0, in: 1.0, speed: 2.0, src_key: "ver_nle_1" }],
+      },
+    });
+    const stRes = JSON.parse((await st).text);
+    expect(stRes.result.speech_clips).toBeUndefined();
+    expect(stRes.result.words).toEqual([
+      ["Hello", 0, 0.2],
+      ["Tiny", 0.25, 0.45],
+      ["Acrobatics", 0.5, 0.8],
+    ]);
+    expect(stRes.result.words_window).toEqual({ from_s: 0, to_s: 5, total: 3, truncated: false });
+    expect(stRes.result.counts.words).toBe(3);
+
+    // nle_run rejects camera immediately without touching the page
+    const cam = await call(editor, "nle_run", { commands: [{ id: "camera", ref: "V1:1", params: { exposure: 0.4 } }] });
+    expect(cam.error).toBe(true);
+    expect(cam.text).toContain("Color grading");
+
+    // nle_run pre-resolves external library version into flat resolvedSources
+    const place = call(editor, "nle_run", {
+      commands: [{ id: "placeClip", params: { src: "ver_nle_1", track: "V2", at: 1.0, len: 2.0 } }],
+    });
+    const [preState] = await pending();
+    expect(preState).toMatchObject({ kind: "state", options: { include: ["sources"] } });
+    await reply({ id: preState.id, result: { fps: 30, length: 5, playhead: 0, tracks: {}, sources: {} } });
+    const [runAsk] = await pending();
+    expect(runAsk.kind).toBe("run");
+    expect(runAsk.resolvedSources?.ver_nle_1).toMatchObject({ versionId: "ver_nle_1", name: "Clip A", fps: 30, sound: true });
+    expect(runAsk.resolvedSources?.ver_nle_1?.path).toBeUndefined();
+    await reply({ id: runAsk.id, result: { length: 5 } });
+    expect(JSON.parse((await place).text)).toMatchObject({ status: "done" });
+
+    // nle_run refuses a clip from another workspace before sending run to the editor
+    const bad = call(editor, "nle_run", {
+      commands: [{ id: "placeClip", params: { src: "ver_nle_2", track: "V2", at: 0 } }],
+    });
+    const [preBad] = await pending();
+    await reply({ id: preBad.id, result: { fps: 30, length: 5, playhead: 0, tracks: {}, sources: {} } });
+    const badRes = await bad;
+    expect(badRes.error).toBe(true);
+    expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
+  });
 });

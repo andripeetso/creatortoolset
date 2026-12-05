@@ -373,6 +373,26 @@ export const DEFAULT_EYELINE = 0.38;
 
 export const TRACKS = ["V1", "V2", "A1", "A2", "A3"] as const;
 export type TrackId = (typeof TRACKS)[number];
+export type OverlayTrackId = `V${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}` | `A${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
+export type AnyTrackId = TrackId | OverlayTrackId;
+export type Track = { name: string; items: Item[]; /** a picture track switched off, a sound track muted (the editor's) */ hidden?: boolean; mute?: boolean };
+
+export const isOverlayTrack = (t: string): t is OverlayTrackId => /^[VA][2-9]$/.test(t);
+export const isTrackId = (t: string): t is AnyTrackId => /^[VA][1-9]$/.test(t);
+
+const BASE_TRACK_NAMES: Record<TrackId, string> = { V1: "Speaker", V2: "B-roll", A1: "Voice", A2: "Music", A3: "Sound effects" };
+export const defaultTrackName = (t: AnyTrackId): string =>
+  (BASE_TRACK_NAMES as Record<string, string>)[t] ?? (t.startsWith("V") ? `Video ${t.slice(1)}` : `Audio ${t.slice(1)}`);
+
+/** All valid track ids present in `tracks` (or a set of track ids), ordered naturally: V1..V9 then A1..A9. */
+export function timelineTrackIds(tracks: Record<string, Track | undefined> | Iterable<string>): AnyTrackId[] {
+  const raw = Symbol.iterator in tracks ? [...tracks] : Object.keys(tracks).filter((k) => tracks[k] !== undefined);
+  const uniq = [...new Set(raw.filter(isTrackId))];
+  return uniq.sort((a, b) => {
+    if (a[0] !== b[0]) return a[0] === "V" ? -1 : 1;
+    return Number(a.slice(1)) - Number(b.slice(1));
+  });
+}
 
 /**
  * One clip on a track. `rec` and `len` are timeline frames; `in` is the first frame used, in the source's own frames
@@ -477,8 +497,8 @@ export interface Timeline {
   width: number;
   height: number;
   sources: Record<string, TimelineSource>;
-  /** V1 speaker, V2 B-roll (cutaways over the speaker, which keeps running under them), A1 voice, A2 music, A3 sound effects */
-  tracks: Record<TrackId, { name: string; items: Item[]; /** a picture track switched off, a sound track muted (the editor's) */ hidden?: boolean; mute?: boolean }>;
+  /** V1 speaker, V2..V9 B-roll/overlays (cutaways over the speaker, which keeps running under them), A1 voice, A2 music, A3..A9 sound effects/audio */
+  tracks: Record<TrackId, Track> & Partial<Record<OverlayTrackId, Track>>;
   /** one per script line, at the line's first frame; colour is an OTIO marker colour (RED, BLUE, …) */
   markers: { rec: number; name: string; color: string; note: string }[];
   /**

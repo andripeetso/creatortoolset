@@ -27,11 +27,11 @@ const HOW_TO_CUT = [
   "edits is a list with one edit per clip, each naming its clip by key. Every number in an edit counts frames of this version's timeline as listed here.",
   "Edit the speaker on V1 and leave A1 alone: the voice follows every V1 edit. remove: true takes a shot out with its voice. head and tail change its start and end: negative = shorter (those words go), positive = longer (more of the take with its voice, at most `more`).",
   'split: [frames] cuts a clip at those frames of the timeline. Each piece after the first is a clip of its own with the key <track>:<the frame it starts at>, and takes its own edit in the same list: {"key":"V1:0","split":[39]} with {"key":"V1:39","remove":true} cuts a shot at frame 39 and takes its second part out.',
-  'B-roll and other sound (V2, A2, A3) take remove, head, tail and split too, and also move (frames later; negative = earlier) and slip (it plays that many frames later in its own clip, in the same place). A copy is one edit: its key is where the copy goes, copy_of the clip it copies, and it can carry head, tail and slip, so {"key":"V2:0","copy_of":"V2:195","tail":-30} puts a copy of V2:195 at the start, 30 frames shorter. A clip placed on another takes its place there.',
+  'B-roll and other sound (V2..V9, A2..A9) take remove, head, tail and split too, and also move (frames later; negative = earlier) and slip (it plays that many frames later in its own clip, in the same place). A copy is one edit: its key is where the copy goes, copy_of the clip it copies, and it can carry head, tail and slip, so {"key":"V2:0","copy_of":"V2:195","tail":-30} puts a copy of V2:195 at the start, 30 frames shorter. A clip placed on another takes its place there.',
   "The order things happen in: every edit is made on this version first, and only then does what V1 lost or gained move everything after it, on every track, up or later. So B-roll that should stay on the same words needs no move when a shot before it goes: it moves up with them. Give move only to shift it against the words, in this version's frames. B-roll lying wholly over frames that go is taken out with them, and one lying partly over them gets shorter at its end.",
   "Use A1 only to silence a voice while its picture stays: remove: true, a negative head or tail, or split it around the words and remove that piece. A voice never moves or gets longer by itself.",
   "words lists [word, its first frame, the frame after its last]: cut on those.",
-  "add: {track, src, in, rec, len} puts a library clip on V2, A2 or A3 (key <track>:new<n>; src is its version_id, in and len are source frames, rec a timeline frame); take: {src, in, len} cuts a V1 shot from another take of its speaker (source frames); gain: dB on a sound clip (-12 is the house sound level); zoom (1–3, with optional pan/tilt in px) punches in on a V1 shot; off: true disables an overlay clip (V2/A2/A3) without removing it.",
+  "add: {track, src, in, rec, len} puts a library clip on V2..V9 or A2..A9 (key <track>:new<n>; src is its version_id, in and len are source frames, rec a timeline frame); take: {src, in, len} cuts a V1 shot from another take of its speaker (source frames); gain: dB on a sound clip (-12 is the house sound level); zoom (1–3, with optional pan/tilt in px) punches in on a V1 shot; off: true disables an overlay clip (V2..V9/A2..A9) without removing it.",
   "All the edits are made or none: one that can't be made is refused by its clip's label. The answer lists the cut as it now stands (now): check it against what was asked. editor_get says when the new version is in Review, and this tool then reads that version.",
 ].join(" ");
 
@@ -123,7 +123,7 @@ export const editorTools: ToolModule = {
     {
       name: "editor_update",
       description:
-        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear; editor_get lists available_steps; changing them re-runs post-processing on existing drafts unless render is false), render (set false to stage steps/animation_style without starting a render yet, then call editor_render once all changes are staged), and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
+        'Change an Editor edit: name, brief, script, versions (1-5), target_s (seconds, 0 = as long as it needs), broll_folder (a Media Library folder id, or "none"), animation_style (an animation style\'s id or name for animated cards, or "none"; changing it alone queues cards on existing drafts), intro (someone else\'s video that opens each version, a different stretch each: {source: its version_id, seconds: about how long, reaction: the version_id of the user\'s reaction shown small over its end, corner: bottom-left, bottom-right, top-left or top-right}, or "none"), flags ({id: true or false}; a wrong id is answered with the ones this edit has), steps (full list of post-processing steps such as face refinement: [{id, values?}] or ["id"], [] to clear), add_steps (add/update specific steps without clearing others: [{id, values?}] or ["id"]), remove_steps (remove specific step ids without clearing others; editor_get/editor_view list available steps and options; changing steps re-runs post-processing on existing drafts unless render is false), render (set false to stage steps/animation_style without starting a render yet, then call editor_render once all changes are staged), and add_sources (more footage for it: version_id, as editor_create takes them, up to 50 in all). Footage the user sends after an edit was started ("and here\'s some B-roll") goes into that edit with add_sources, never into a new edit with the first one in the trash: only a different video is a new edit. Drafts already cut stay as they are until the edit runs again.',
       inputSchema: {
         type: "object",
         properties: {
@@ -138,6 +138,8 @@ export const editorTools: ToolModule = {
           intro: { anyOf: [str, { type: "object", properties: { source: str, seconds: { type: "integer" }, reaction: str, corner: str }, required: ["source"] }] },
           flags: { type: "object", additionalProperties: { type: "boolean" } },
           steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
+          add_steps: { type: "array", items: { anyOf: [str, { type: "object", properties: { id: str, values: { type: "object", additionalProperties: str } }, required: ["id"] }] } },
+          remove_steps: { type: "array", items: str },
           render: { type: "boolean" },
           add_sources: { type: "array", items: str },
         },
@@ -195,8 +197,14 @@ export const editorTools: ToolModule = {
     },
     editor_update: async (a, ctx) => {
       const path = pathOf(a.edit);
+      if (a.steps != null && (a.add_steps != null || a.remove_steps != null)) {
+        throw new ToolError("Give either steps (full list) or add_steps/remove_steps, not both.");
+      }
       const sent = (Object.keys(FIELDS) as (keyof typeof FIELDS)[]).filter((k) => a[k] != null);
-      if (!sent.length) throw new ToolError(`Nothing to change: give ${Object.keys(FIELDS).join(", ").replace(/, add_sources$/, " or add_sources")}.`);
+      const hasStepDelta = a.add_steps != null || a.remove_steps != null;
+      if (!sent.length && !hasStepDelta) {
+        throw new ToolError(`Nothing to change: give ${[...Object.keys(FIELDS), "add_steps", "remove_steps"].join(", ").replace(/, remove_steps$/, " or remove_steps")}.`);
+      }
       const before = await ctx.json(path);
       const body: Args = Object.fromEntries(sent.map((k) => [FIELDS[k], a[k]]));
       if (a.broll_folder != null && /^(none)?$/i.test(String(a.broll_folder).trim())) body.brollCollectionId = null;
@@ -217,19 +225,32 @@ export const editorTools: ToolModule = {
         }
         if (wrong.length || !Object.keys(given).length) throw new ToolError(`flags is {id: true or false}. This edit's flags: ${defs.map((d) => `${String(d.id)} (${String(d.label)})`).join(", ")}.`);
       }
-      if (a.steps != null) {
-        if (!Array.isArray(a.steps)) throw new ToolError('steps is a list of step ids or {id, values?} objects (use [] to clear).');
-        const currentIds = new Set(((before.steps as Args[] | undefined) ?? []).map((s) => String(s.id)));
-        const findStep = (raw: string) => {
-          const q = raw.trim().toLowerCase();
-          return stepDefs.find((s) => String(s.id).toLowerCase() === q || String(s.title).toLowerCase() === q);
-        };
-        const normalized: { id: string; values: Record<string, string> }[] = [];
+      const findStep = (raw: string) => {
+        const q = raw.trim().toLowerCase();
+        return stepDefs.find((s) => String(s.id).toLowerCase() === q || String(s.title).toLowerCase() === q);
+      };
+      const currentSteps = ((before.steps as Args[] | undefined) ?? []).map((s) => ({
+        id: String(s.id),
+        values:
+          s.values && typeof s.values === "object" && !Array.isArray(s.values)
+            ? (Object.fromEntries(Object.entries(s.values as Record<string, unknown>).filter(([, v]) => typeof v === "string")) as Record<string, string>)
+            : {},
+      }));
+      const currentIds = new Set(currentSteps.map((s) => s.id));
+      const unknownStepError = (unknown: string[]) =>
+        new ToolError(
+          stepDefs.length
+            ? `Unknown step: ${unknown.join(", ")}. Available steps: ${stepDefs.map((s) => `${String(s.id)} (${String(s.title)})`).join(", ")}.`
+            : "No post-processing steps are turned on yet (on this server or on a paired computer): turn the step on in Settings → AI Editor on the Mac first.",
+        );
+      const parseStepList = (list: unknown, fieldName: string): { id: string; values: Record<string, string>; hasValues: boolean }[] => {
+        if (!Array.isArray(list)) throw new ToolError(`${fieldName} is a list of step ids or {id, values?} objects.`);
+        const out: { id: string; values: Record<string, string>; hasValues: boolean }[] = [];
         const unknown: string[] = [];
         const seen = new Set<string>();
-        for (const item of a.steps as unknown[]) {
+        for (const item of list as unknown[]) {
           const rawId = typeof item === "string" ? item.trim() : item && typeof item === "object" && !Array.isArray(item) && typeof (item as Args).id === "string" ? String((item as Args).id).trim() : "";
-          if (!rawId) throw new ToolError('Each step must be a step id string or {id, values?}.');
+          if (!rawId) throw new ToolError("Each step must be a step id string or {id, values?}.");
           const def = findStep(rawId);
           const id = def ? String(def.id) : rawId;
           if (!def && !currentIds.has(id)) {
@@ -238,18 +259,50 @@ export const editorTools: ToolModule = {
           }
           if (seen.has(id)) continue;
           seen.add(id);
-          const rawVals = item && typeof item === "object" && !Array.isArray(item) && (item as Args).values && typeof (item as Args).values === "object" && !Array.isArray((item as Args).values) ? ((item as Args).values as Record<string, unknown>) : {};
+          const hasValues = !!(item && typeof item === "object" && !Array.isArray(item) && (item as Args).values && typeof (item as Args).values === "object" && !Array.isArray((item as Args).values));
+          const rawVals = hasValues ? ((item as Args).values as Record<string, unknown>) : {};
           const values = Object.fromEntries(Object.entries(rawVals).filter(([, v]) => typeof v === "string")) as Record<string, string>;
-          normalized.push({ id, values });
+          out.push({ id, values, hasValues });
         }
-        if (unknown.length) {
-          throw new ToolError(
-            stepDefs.length
-              ? `Unknown step: ${unknown.join(", ")}. Available steps: ${stepDefs.map((s) => `${String(s.id)} (${String(s.title)})`).join(", ")}.`
-              : "No post-processing steps are turned on yet (on this server or on a paired computer): turn the step on in Settings → AI Editor on the Mac first.",
-          );
+        if (unknown.length) throw unknownStepError(unknown);
+        return out;
+      };
+      if (a.steps != null) {
+        body.steps = parseStepList(a.steps, "steps").map(({ id, values }) => ({ id, values }));
+      } else if (hasStepDelta) {
+        let next = currentSteps.map((s) => ({ id: s.id, values: { ...s.values } }));
+        if (a.remove_steps != null) {
+          if (!Array.isArray(a.remove_steps)) throw new ToolError("remove_steps is a list of step ids.");
+          const removeIds = new Set<string>();
+          const unknown: string[] = [];
+          for (const raw of a.remove_steps as unknown[]) {
+            if (typeof raw !== "string" || !raw.trim()) throw new ToolError("Each entry in remove_steps must be a step id string.");
+            const trimmed = raw.trim();
+            const def = findStep(trimmed);
+            const cur = currentSteps.find((s) => s.id.toLowerCase() === trimmed.toLowerCase());
+            const id = def ? String(def.id) : cur?.id;
+            if (!id) {
+              unknown.push(trimmed);
+              continue;
+            }
+            removeIds.add(id);
+          }
+          if (unknown.length) throw unknownStepError(unknown);
+          next = next.filter((s) => !removeIds.has(s.id));
         }
-        body.steps = normalized;
+        if (a.add_steps != null) {
+          const additions = parseStepList(a.add_steps, "add_steps");
+          for (const add of additions) {
+            const idx = next.findIndex((s) => s.id === add.id);
+            if (idx >= 0) {
+              if (add.hasValues) next[idx] = { id: add.id, values: { ...next[idx]!.values, ...add.values } };
+            } else {
+              next.push({ id: add.id, values: add.values });
+            }
+          }
+        }
+        body.steps = next;
+        if (!sent.includes("steps")) sent.push("steps");
       }
       const staged = a.render === false;
       if (staged) body.render = false;
