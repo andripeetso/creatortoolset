@@ -86,6 +86,19 @@ final class ConsentTests: XCTestCase {
         XCTAssertEqual(ConsentStore(defaults: defaults).chatAnswers("studio.example.com"), false)
     }
 
+    func testHasChatConsentNeverPromptsAndReflectsStoredConsent() {
+        let store = ConsentStore(defaults: defaults)
+        let consent = Consent(host: "studio.example.com", store: store) { _, _, _, _ in
+            XCTFail("hasChatConsent must never pop an alert")
+            return true
+        }
+        XCTAssertFalse(consent.hasChatConsent)
+        store.setChatAnswers("studio.example.com", false)
+        XCTAssertFalse(consent.hasChatConsent)
+        store.setChatAnswers("studio.example.com", true)
+        XCTAssertTrue(consent.hasChatConsent)
+    }
+
     // 35: a server not in the window never opens anything; its kept answers still hold
     func testAServerNotInTheWindowIsNeverAskedAndNothingIsKeptOrSilenced() throws {
         Consent.show("other.example.com")

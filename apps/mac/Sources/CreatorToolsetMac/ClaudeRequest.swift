@@ -329,8 +329,9 @@ func homeEnv(_ home: String) -> [String: String] {
 /// Allowed Claude Code `--permission-mode` values for an assistant turn (`asks`).
 let claudePermissionModes = ["manual", "auto", "bypassPermissions"]
 
-/// Effective `--permission-mode` for an assistant turn: non-manual modes require this Mac's chat-approval
-/// consent (`consent.chatAnswers()`) so a remote server can never bypass local Mac permission alerts.
+/// Effective `--permission-mode` for an assistant turn: non-manual modes require stored chat-approval
+/// consent (`consent.hasChatConsent`) so a remote server can never bypass local Mac permission alerts
+/// or trigger a blocking alert before the stream keep-alive starts.
 func effectivePermissionMode(_ req: RelayRequest, chatAnswers: () -> Bool) -> String {
     guard req.asks, req.permissionMode != "manual", claudePermissionModes.contains(req.permissionMode) else { return "manual" }
     return chatAnswers() ? req.permissionMode : "manual"

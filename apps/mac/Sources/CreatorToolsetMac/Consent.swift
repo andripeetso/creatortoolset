@@ -154,6 +154,9 @@ final class Consent {
         return RelayError(message: "This Mac did not allow \(host) \(what). Allow it on the Mac when \(when), or \(fix) in Settings → Providers.")
     }
 
+    /// Whether this Mac already gave the server permission to answer the assistant's questions (read-only; never prompts).
+    var hasChatConsent: Bool { store.chatAnswers(host) == true }
+
     /// Whether the server's chat answers the assistant's questions: asked on this Mac the first time, then kept. A server
     /// not in the window gets no, not kept, so it asks once it is shown.
     func chatAnswers() -> Bool {

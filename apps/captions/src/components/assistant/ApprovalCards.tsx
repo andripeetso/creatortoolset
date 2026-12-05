@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Clock, ShieldQuestion, X } from "lucide-react";
 import type { AssistantApproval } from "@contracts/assistant";
 import { answerApproval } from "@/lib/assistant";
+import { confirmDialog } from "@/lib/dialogs";
 import { useWorkPrefs } from "@/lib/setup";
 import { cn } from "@/lib/utils";
 
@@ -36,18 +37,23 @@ function Approval({ a }: { a: AssistantApproval }) {
     }
   };
   const allowAll = async () => {
+    const ok = await confirmDialog({
+      title: "Allow all Mac commands?",
+      body: "Future commands and file changes in all chats will run on your Mac without asking. You can change this anytime in Settings → General → Command approvals.",
+      ok: "Allow all",
+    });
+    if (!ok) return;
     setError(null);
     setClicked("allowed");
-    const saved = await useWorkPrefs.getState().put({ macPermissions: "allow" });
-    if (!saved) {
-      setClicked(null);
-      setError("Could not save preference");
-      return;
-    }
     const r = await answerApproval(a.id, true);
     if (!r.ok) {
       setClicked(null);
       setError(r.error);
+      return;
+    }
+    const saved = await useWorkPrefs.getState().put({ macPermissions: "allow" });
+    if (!saved) {
+      setError("Allowed this command, but could not save Allow all preference");
     }
   };
   return (
