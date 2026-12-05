@@ -237,7 +237,7 @@ function persist(): void {
       const snapshot = JSON.stringify({ users }, null, 2);
       seen = new Map((JSON.parse(snapshot) as { users: UserRecord[] }).users.map((u) => [u.username, u]));
       await mkdir(env.dataDir, { recursive: true });
-      const tmp = USERS_FILE + ".tmp";
+      const tmp = `${USERS_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       await writeFile(tmp, snapshot);
       await rename(tmp, USERS_FILE);
     } catch (e) {

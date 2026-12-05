@@ -283,8 +283,10 @@ export const TOOL_GATES: [string, Tool[]][] = [
   // the Analyzer and the Workshop read each other's APIs
   ["/api/instagram", ["instagram", "workshop"]],
   ["/api/workshop", ["instagram", "workshop"]],
+  ["/api/workshop-share", ["instagram", "workshop"]],
   // the Designer's designs, and with them its two AI tools (they call these routes as the account)
   ["/api/designs", ["design"]],
+  ["/api/folders/design", ["design"]],
 ];
 
 // Apps set to Read for an account (users.ts `read`): it opens them, but nothing but GET and HEAD reaches their routes.
@@ -292,6 +294,7 @@ export const TOOL_GATES: [string, Tool[]][] = [
 export const WRITE_GATES: [string, Tool][] = [
   ["/api/instagram", "instagram"],
   ["/api/workshop", "workshop"],
+  ["/api/workshop-share", "workshop"],
   ["/api/enhance", "enhance"],
   ["/api/projects", "captions"],
   ["/api/review", "review"],
@@ -459,7 +462,7 @@ app.use("/api/*", async (c, next) => {
     c.set("user", signedIn!);
     return c.json({ error: `Viewing as ${viewed.username}: read-only`, code: "VIEW_AS" }, 403);
   }
-  const user = viewed ? sessionOf(viewed) : signedIn;
+  const user: SessionUser | null = viewed ? { ...sessionOf(viewed), viewOnly: true } : signedIn;
   if (
     c.req.method === "GET" &&
     (PUBLIC_CLIP_GET.test(c.req.path) ||
@@ -537,9 +540,15 @@ app.route("/api/sync", syncApp);
 // another site never reaches them: the browser must say it came from here and, for a POST, send JSON (which no plain
 // form can). A device's own token is exempt; the connect service's signed calls carry JSON and no Origin, so they pass.
 // DELETE and PATCH from another site need a CORS preflight, which nothing here answers, so the Origin check is enough.
-const ACCESS_WRITE = /^\/api\/(?:auth\/(?:pairing-links|clients|login|ticket|api-key|password|identity\/[a-z]+|link(?:\/[\w-]+)?|code(?:\/(?:new|on|off))?|account)|connect)(?:\/|$)/;
+const ACCESS_WRITE = /^\/api\/(?:auth\/(?:pairing-links|clients|login|ticket|api-key|password|identity\/[a-z]+|link(?:\/[\w-]+)?|invite\/[^/]+|code(?:\/(?:new|on|off))?|account)|connect)(?:\/|$)/;
 const sameSiteWrites: MiddlewareHandler = async (c, next) => {
   const method = c.req.method;
+  if (method === "POST" && c.req.path === "/api/auth/logout" && !c.req.header("authorization")) {
+    if (crossOriginWrite(method, c.req.url, c.req.header("origin"), undefined)) {
+      return c.json({ error: "Sent from another site" }, 403);
+    }
+    return next();
+  }
   if (!["POST", "PATCH", "DELETE"].includes(method) || !ACCESS_WRITE.test(c.req.path) || c.req.header("authorization")) return next();
   if (crossOriginWrite(method, c.req.url, c.req.header("origin"), undefined) || (method === "POST" && !/^application\/json\b/i.test(c.req.header("content-type") ?? ""))) {
     return c.json({ error: "Sent from another site" }, 403);

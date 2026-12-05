@@ -429,8 +429,11 @@ export function checkPack(raw: unknown): PackCheck {
         if (!fw.whenToUse) problems.push(`${at}.whenToUse: required`);
         if (!fw.steps || fw.steps.some((s) => !s)) problems.push(`${at}.steps: 1–${PACK_LIMITS.steps} non-empty steps`);
         if (fw.pairsWith === null || fw.example === null) problems.push(`${at}: pairsWith/example too long`);
-        for (const t of [fw.summary, fw.whenToUse, fw.example, ...(fw.steps ?? [])])
-          if (t && LINK.test(t)) { problems.push(`${at}: has a link or web address`); break; }
+        for (const t of [fw.name, fw.summary, fw.whenToUse, fw.pairsWith, fw.example, ...(fw.steps ?? [])]) {
+          if (!t) continue;
+          if (LINK.test(t)) { problems.push(`${at}: has a link or web address`); break; }
+          if (TAKEOVER.some((re) => re.test(t))) { problems.push(`${at}: tries to change the AI's own instructions or asks for secrets`); break; }
+        }
         if (fw.name && fw.role && fw.summary && fw.whenToUse && fw.steps?.every(Boolean))
           frameworks.push({
             name: fw.name, role: fw.role, summary: fw.summary, whenToUse: fw.whenToUse, steps: fw.steps as string[],

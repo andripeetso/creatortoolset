@@ -27,7 +27,8 @@ import { finished, keptByWeek, keptShare } from "./lib/workshop/kept";
 import { closestPairs, splitPosts } from "./lib/workshop/closest";
 import { PLAIN_VOICE } from "./lib/workshop/plain-voice";
 import { providerSettings, routeFor } from "./lib/providers";
-import { isOnline, isThisMachine } from "./lib/devices";
+import { deviceOf, isOnline, isThisMachine } from "./lib/devices";
+import { readOfficialPacks } from "./official-packs";
 import { finalsProjectOf, watchAllowed, watchFinals } from "./library/watch";
 import { kindOf } from "./library/routes";
 import { parseStorageFile, pathOn, storageFilePath } from "./lib/storage";
@@ -1239,7 +1240,27 @@ async function turnFolder(
   if (index) files["sessions/INDEX.md"] = index;
   Object.assign(files, libraryFiles(await libraryForWorkshop(user, session.projectId)));
   await ensureSeeds(user.username);
-  Object.assign(files, frameworkFiles(onFor(allIn((await listRecords<Framework>(DIRS.frameworks, user)).filter((f) => f.owner === user.username).map(withRole), project?.id), project)));
+  const trustedFramework = (f: Framework) =>
+    !f.from ||
+    readOfficialPacks().some(
+      (o) =>
+        o.pack.id === f.from!.pack &&
+        (o.pack.frameworks ?? []).some((pf) => pf.name === f.name && pf.summary === f.summary && pf.whenToUse === f.whenToUse),
+    );
+  Object.assign(
+    files,
+    frameworkFiles(
+      onFor(
+        allIn(
+          (await listRecords<Framework>(DIRS.frameworks, user))
+            .filter((f) => f.owner === user.username && trustedFramework(f))
+            .map(withRole),
+          project?.id,
+        ),
+        project,
+      ),
+    ),
+  );
   const log = (await readEditLog(session.owner)).filter((p) => inProject(p, session.projectId));
   if (log.length) files["my-edits/INDEX.md"] = editsFile(log);
   return files;
@@ -1925,9 +1946,9 @@ function fableProvider(user: SessionUser): MacOpts["provider"] {
   const p = workshopAi(user).mac?.provider;
   if (p?.driver === "claude") return { ...p, model: REVIEW_MODEL };
   const ws = providerSettings();
-  // the workspace's Claude answers admins only (lib/providers.ts routeFor)
+  // the workspace's Claude answers admins only (lib/providers.ts routeFor), and only on a device they own
   if (user.role !== "admin") return p;
-  const c = ws.instances.find((i) => i.enabled && i.driver === "claude");
+  const c = ws.instances.find((i) => i.enabled && i.driver === "claude" && (!i.device || deviceOf(i.device)?.owner === user.username));
   return c ? { instance: c.id, driver: c.driver, home: c.home, device: c.device ?? "", scope: "workspace", model: REVIEW_MODEL, effort: p?.effort ?? "xhigh" } : p;
 }
 

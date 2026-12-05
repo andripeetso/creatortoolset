@@ -92,5 +92,9 @@ describe("a .cube someone adds", () => {
     expect(readCube("LUT_3D_SIZE 200\n0 0 0")).toEqual({ error: expect.stringContaining("2 to 129") });
     expect(readCube("LUT_3D_SIZE 2\n0 0 0\n255 255 255\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0")).toEqual({ error: expect.stringContaining("is not three numbers") });
     expect(readCube("0 0 0")).toEqual({ error: expect.stringContaining("no LUT_3D_SIZE") });
+    expect(readCube("LUT_3D_SIZE 2\n0 0 0\nLUT_3D_SIZE 2\n0 0 0")).toEqual({ error: expect.stringContaining("more than one LUT_3D_SIZE") });
+    const clamped = readCube(cube((rgb) => rgb, 1));
+    expect("error" in clamped).toBe(false);
+    if (!("error" in clamped)) expect(clamped.size).toBe(2);
   });
 });

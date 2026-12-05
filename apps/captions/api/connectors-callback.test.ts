@@ -49,3 +49,15 @@ it("rejects backslash open-redirect paths in back query parameter", async () => 
   expect(res.status).toBe(302);
   expect(res.headers.get("location")).toBe("/settings/connectors?error=access_denied");
 });
+
+it("refuses callback when signed in as a different account and sets anti-framing headers", async () => {
+  const { createUser } = await import("./users");
+  const { sessionCookieFor } = await import("./auth");
+  createUser("bob", "bob-password-123");
+  const bobCookie = sessionCookieFor("bob", false)!;
+  const state = new URL((await app.request("/api/connectors/login/meta")).headers.get("location")!).searchParams.get("state")!;
+  const res = await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`, { headers: { cookie: bobCookie } });
+  expect(res.status).toBe(403);
+  expect(res.headers.get("x-frame-options")).toBe("DENY");
+  expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+});

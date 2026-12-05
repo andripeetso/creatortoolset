@@ -134,4 +134,16 @@ describe("a talent shot played faster or slower (speed)", () => {
   it("a slower shot (50 %) takes twice the frames", () => {
     expect(editedFrame(playPlan(view, [e("V1:226", { speed: 0.5 })]), 280)).toBe(334);
   });
+
+  it("merges overlapping head+tail skips and drops inverted speed spans", async () => {
+    const plan = playPlan(view, [e("V1:149", { head: -60, tail: -60, speed: 2 })]);
+    expect(plan.skips).toEqual([[149, 226]]);
+    expect(plan.rates).toBeUndefined();
+    expect(editedFrame(plan, 226)).toBe(149);
+    const { cropToFraming, framingToCrop, clampCrop, cameraIn } = await import("./edit-timeline");
+    expect(Number.isFinite(cropToFraming({ zoom: 1, pan: 0, tilt: 0 }, { x: 0, y: 0, k: 0 }, 1080, 1920).zoom)).toBe(true);
+    expect(Number.isFinite(framingToCrop({ zoom: 1, pan: 0, tilt: 0 }, { zoom: 0, pan: 0, tilt: 0 }, 0, 0).k)).toBe(true);
+    expect(Number.isFinite(clampCrop({ zoom: 0, pan: 0, tilt: 0 }, { x: 0, y: 0, k: 1 }, 0, 0).k)).toBe(true);
+    expect(Number.isFinite(cameraIn({ zoom: 1, pan: 0, tilt: 0 }, { x: 0, y: 0, k: 0 }, 0, 0).s)).toBe(true);
+  });
 });

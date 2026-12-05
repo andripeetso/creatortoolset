@@ -4,7 +4,7 @@ import type { Context } from "hono";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { env } from "./lib/env";
 import { connectState } from "./connect/state";
-import { getSessionUser } from "./auth";
+import { getSessionUser, ruleFor } from "./auth";
 import { originOf } from "./sign-in";
 import { findUser, newAiKey } from "./users";
 
@@ -174,6 +174,9 @@ oauthApp.get("/oauth/authorize", (c) => {
     const here = new URL(c.req.url);
     return c.redirect(`/login?next=${encodeURIComponent(here.pathname + here.search)}`);
   }
+  if (ruleFor(me.username)?.missing) {
+    return problem(c, "Your team signs in with Google or Apple: link one in Settings → Account before connecting an AI app.");
+  }
   const ask = sign("ask", { u: me.username, c: q.client_id!, r: q.redirect_uri!, ch: q.code_challenge!, ...(q.state ? { s: q.state } : {}), e: Date.now() + ASK_MS } satisfies Ask);
   const host = new URL(q.redirect_uri!).host;
   return page(
@@ -199,6 +202,9 @@ oauthApp.post("/oauth/authorize", async (c) => {
   // the form is signed for the account that saw it: another browser or account can't press Allow for it
   if (!ask || ask.e < Date.now() || !me || me.username !== ask.u || !findUser(me.username)) {
     return problem(c, "This page is out of date. Start connecting again from the app.");
+  }
+  if (ruleFor(me.username)?.missing) {
+    return problem(c, "Your team signs in with Google or Apple: link one in Settings → Account before connecting an AI app.");
   }
   if (form.do !== "allow") return back(c, ask.r, { error: "access_denied", state: ask.s });
   const now = Date.now();

@@ -220,7 +220,7 @@ const loaded = (async () => {
         await readFile(path.join(jobDir(id), "job.json"), "utf-8"),
       );
       const task = taskFor(EXPORT_TASK, id)?.state;
-      if ((job.status === "queued" || job.status === "running") && task !== "queued" && task !== "running") {
+      if ((job.status === "queued" || job.status === "running") && task !== "queued" && task !== "running" && task !== "done") {
         job.status = move(EXPORT_MOVES, job.status, "error", "export job");
         job.error = "Interrupted by a server restart — export again.";
         job.finishedAt = Date.now();
@@ -628,6 +628,12 @@ exportsApp.post("/", async (c) => {
   } else if (kind === "overlay") {
     const ext = OVERLAY_FORMATS[format];
     if (!ext) return c.json({ error: "Unsupported format" }, 400);
+    const user = c.get("user");
+    const pid = okId(body.projectId ?? "") ? body.projectId! : undefined;
+    const meta = pid ? await projectMeta(pid) : null;
+    if (pid && user.role !== "admin" && meta?.owner !== user.username) {
+      return c.json({ error: "Invalid project" }, 400);
+    }
     job = {
       id: randomUUID(),
       kind,
@@ -645,10 +651,10 @@ exportsApp.post("/", async (c) => {
         duration,
         // overlay renders don't read project files, but tagging the source
         // project lets project deletion clean these up too
-        projectId: okId(body.projectId ?? "") ? body.projectId : undefined,
-        workspace: okId(body.projectId ?? "")
-          ? workspaceOf(await projectMeta(body.projectId!))
-          : await currentWorkspaceId(c.get("user")),
+        projectId: pid,
+        workspace: pid
+          ? workspaceOf(meta)
+          : await currentWorkspaceId(user),
       },
     };
   } else {

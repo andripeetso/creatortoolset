@@ -403,22 +403,31 @@ export async function accountTicketUser(o: { ticket: string; verifier: string; j
   }
 }
 
+const htmlPage = (c: Context, html: string, status: 200 | 400 | 403 = 200) => {
+  c.header("X-Frame-Options", "DENY");
+  c.header("Content-Security-Policy", "frame-ancestors 'none'");
+  c.header("Cache-Control", "no-store");
+  return c.html(html, status);
+};
+
 /** The press on a link's page above: the link is made, and the person goes back to the app (its window reloads on focus). */
 signInCallbackApp.post("/link-confirm", async (c) => {
   if (!hasTeam()) return c.notFound();
+  const origin = c.req.header("origin");
+  if (origin && origin !== originOf(c)) return htmlPage(c, plainPage("That didn't link", "Sent from another site."), 403);
   const f = await c.req.parseBody();
   const id = typeof f.id === "string" ? f.id : "";
   const p = pendingLinks.get(id);
-  if (!p || Date.now() - p.at > STATE_MS) return c.html(EXPIRED, 400);
+  if (!p || Date.now() - p.at > STATE_MS) return htmlPage(c, EXPIRED, 400);
   pendingLinks.delete(id); // single use
   const user = findUser(p.username);
   try {
     if (!user) throw new Error("Account not found");
     linkIdentity(user, p.who);
   } catch (e) {
-    return c.html(plainPage("That didn't link", `${escHtml(e instanceof Error ? e.message : String(e))}.`), 400);
+    return htmlPage(c, plainPage("That didn't link", `${escHtml(e instanceof Error ? e.message : String(e))}.`), 400);
   }
-  return c.html(plainPage(`${SIGNIN_NAME[p.who.provider]} is linked`, "You can close this page and go back to Creator Toolset."));
+  return htmlPage(c, plainPage(`${SIGNIN_NAME[p.who.provider]} is linked`, "You can close this page and go back to Creator Toolset."));
 });
 
 const EXPIRED = plainPage("That sign-in expired", "Start it again from Creator Toolset.");
@@ -436,13 +445,13 @@ const failTo = (c: Context, mode: Mode, withCookie = false) => (msg: string) =>
   mode.type !== "link"
     ? c.redirect(`${mode.app ? APP_LINK : "/login"}?error=${encodeURIComponent(msg)}`)
     : withCookie && !sessionHere(c, mode.username)
-      ? c.html(plainPage("That didn't link", `${escHtml(msg)}. Go back to Creator Toolset and try again.`), 400)
+      ? htmlPage(c, plainPage("That didn't link", `${escHtml(msg)}. Go back to Creator Toolset and try again.`), 400)
       : c.redirect(`/settings/account?signin=${encodeURIComponent(msg)}`);
 
 async function callback(c: Context, kind: Kind, p: { code: string; state: string; error?: string; userJson?: string }) {
   const st = states.get(p.state);
   states.delete(p.state); // single use
-  if (!st || st.kind !== kind || Date.now() - st.at > STATE_MS) return c.html(EXPIRED, 400);
+  if (!st || st.kind !== kind || Date.now() - st.at > STATE_MS) return htmlPage(c, EXPIRED, 400);
   const fail = failTo(c, st.mode, kind !== "apple");
   if (p.error || !p.code) return fail("Sign-in was cancelled");
   try {
@@ -468,10 +477,10 @@ function finish(c: Context, mode: Mode, who: Who, withCookie: boolean) {
   if (mode.type === "link") {
     const user = findUser(mode.username);
     if (!user) return fail("Account not found");
-    if (withCookie && !sessionHere(c, mode.username)) {
-      // this browser is not signed in here as the account that started the link (the Mac app's sign-in finishes in the
-      // system browser): it names the account and links only on a press, so a link sent to someone else shows them
-      // whose account they would be adding their sign-in to
+    if (!withCookie || !sessionHere(c, mode.username)) {
+      // this browser did not prove it holds the session of the account that started the link (either the Mac app
+      // finished in the system browser, or Apple's cross-site POST carried no cookie): name the account and link only
+      // on an explicit press, so a link sent to someone else shows them whose account they would be adding their sign-in to
       const other = findByIdentity(kind, who.sub);
       if (other && other !== user) return fail(`That ${SIGNIN_NAME[kind]} account already signs in to another account here`);
       sweep();
@@ -479,7 +488,8 @@ function finish(c: Context, mode: Mode, who: Who, withCookie: boolean) {
       pendingLinks.set(id, { username: user.username, who, at: Date.now() });
       const name = escHtml(user.displayName || user.username);
       const them = escHtml(who.email || who.name || `this ${SIGNIN_NAME[kind]} account`);
-      return c.html(
+      return htmlPage(
+        c,
         plainPage(
           `Link ${SIGNIN_NAME[kind]}?`,
           `<b>${them}</b> will sign in to <b>${name}</b> on ${escHtml(new URL(originOf(c)).host)}. Not your account? Close this page.`,

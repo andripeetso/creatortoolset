@@ -335,6 +335,7 @@ export type Framing = { zoom: number; pan: number; tilt: number };
 export type CropBox = { x: number; y: number; k: number };
 
 export function cropToFraming(f: Framing, b: CropBox, w: number, h: number): Framing {
+  if (!(b.k > 0 && f.zoom > 0 && w > 0 && h > 0)) return { ...f };
   const zoom = Math.min(3, f.zoom / b.k);
   const k = f.zoom / zoom;
   const lim = (v: number, half: number) => Math.round(Math.max(-(zoom - 1) * half, Math.min((zoom - 1) * half, v)) * 10) / 10;
@@ -346,6 +347,7 @@ export function cropToFraming(f: Framing, b: CropBox, w: number, h: number): Fra
 }
 
 export function framingToCrop(f: Framing, g: Framing, w: number, h: number): CropBox {
+  if (!(g.zoom > 0 && w > 0 && h > 0)) return { x: 0, y: 0, k: 1 };
   const k = f.zoom / g.zoom;
   return { x: (w / 2 + f.pan - (g.pan + w / 2) * k) / w, y: (h / 2 - f.tilt - (h / 2 - g.tilt) * k) / h, k };
 }
@@ -357,6 +359,7 @@ export function framingToCrop(f: Framing, g: Framing, w: number, h: number): Cro
  * when `f` is zoomed in) and never shows past the camera frame's edges.
  */
 export function clampCrop(f: Framing, b: CropBox, w: number, h: number): CropBox {
+  if (!(f.zoom > 0 && w > 0 && h > 0)) return { x: 0, y: 0, k: 1 };
   const k = Math.min(f.zoom, Math.max(f.zoom / 3, b.k));
   const [x0, y0] = [0.5 + f.pan / w - f.zoom / 2, 0.5 - f.tilt / h - f.zoom / 2]; // the camera frame's corner, in the render
   const r = (v: number) => Math.round(v * 1e6) / 1e6;
@@ -364,9 +367,10 @@ export function clampCrop(f: Framing, b: CropBox, w: number, h: number): CropBox
 }
 
 /** Where the camera frame sits in the reframe window (fractions of the window: corner, size). */
-export const cameraIn = (f: Framing, b: CropBox, w: number, h: number) => ({
-  x: (0.5 + f.pan / w - f.zoom / 2 - b.x) / b.k, y: (0.5 - f.tilt / h - f.zoom / 2 - b.y) / b.k, s: f.zoom / b.k,
-});
+export const cameraIn = (f: Framing, b: CropBox, w: number, h: number) =>
+  b.k > 0 && w > 0 && h > 0
+    ? { x: (0.5 + f.pan / w - f.zoom / 2 - b.x) / b.k, y: (0.5 - f.tilt / h - f.zoom / 2 - b.y) / b.k, s: f.zoom / b.k }
+    : { x: 0, y: 0, s: 1 };
 
 /** Talent shots framed like this one: the same camera take at the same zoom. */
 export const likeThis = (view: TimelineView, it: TimelineItem) =>
@@ -422,6 +426,18 @@ function minus(a: [number, number], cuts: [number, number][]): [number, number][
   return out.filter(([x0, x1]) => x1 > x0);
 }
 
+/** Sorts and merges overlapping or adjacent [a, b) spans so skips/mutes are never double-subtracted. */
+function mergeSpans(spans: [number, number][]): [number, number][] {
+  const valid = spans.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out: [number, number][] = [];
+  for (const [a, b] of valid) {
+    const prev = out.at(-1);
+    if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
 export function playPlan(view: TimelineView, edits: ItemEdit[], holes: PlanHole[] = []): PlayPlan {
   const items = view.tracks.flatMap((t) => t.items);
   const covers = items.filter((i) => i.track !== "V1" && i.track[0] === "V").map((i): [number, number] => [i.rec, i.rec + i.len]);
@@ -433,16 +449,16 @@ export function playPlan(view: TimelineView, edits: ItemEdit[], holes: PlanHole[
     if (it.track === "A1") { // the render has the voice: what's taken out plays silent (a longer one can't be heard here)
       if (e.remove || e.move) plan.mutes.push([it.rec, end]); // moved: gone from here (where it goes, the render has other sound)
       else {
-        if ((e.head ?? 0) < 0) plan.mutes.push([it.rec, it.rec - e.head!]);
-        if ((e.tail ?? 0) < 0) plan.mutes.push([end + e.tail!, end]);
+        if ((e.head ?? 0) < 0) plan.mutes.push([it.rec, Math.min(end, it.rec - e.head!)]);
+        if ((e.tail ?? 0) < 0) plan.mutes.push([Math.max(it.rec, end + e.tail!), end]);
       }
       continue;
     }
     if (it.track === "V1") {
       if (e.remove) plan.skips.push([it.rec, end]);
       if (e.remove) continue;
-      if ((e.head ?? 0) < 0) plan.skips.push([it.rec, it.rec - e.head!]);
-      if ((e.tail ?? 0) < 0) plan.skips.push([end + e.tail!, end]);
+      if ((e.head ?? 0) < 0) plan.skips.push([it.rec, Math.min(end, it.rec - e.head!)]);
+      if ((e.tail ?? 0) < 0) plan.skips.push([Math.max(it.rec, end + e.tail!), end]);
       if ((e.head ?? 0) > 0) plan.holds.push({ at: it.rec, frames: e.head! });
       if ((e.tail ?? 0) > 0) plan.holds.push({ at: end - 1, frames: e.tail! });
       if (e.zoom !== undefined) {
@@ -452,7 +468,11 @@ export function playPlan(view: TimelineView, edits: ItemEdit[], holes: PlanHole[
       }
       if (e.grade) for (const [from, to] of minus([it.rec, end], covers)) plan.grades.push({ from, to, key: it.key, was: it.grade, grade: e.grade });
       // what's left of the shot plays at its speed (a shot made longer and faster is refused: the frames would not agree)
-      if (e.speed && e.speed !== 1) (plan.rates ??= []).push({ from: it.rec + Math.max(0, -(e.head ?? 0)), to: end - Math.max(0, -(e.tail ?? 0)), rate: e.speed });
+      if (e.speed && e.speed !== 1) {
+        const from = it.rec + Math.max(0, -(e.head ?? 0));
+        const to = end - Math.max(0, -(e.tail ?? 0));
+        if (from < to) (plan.rates ??= []).push({ from, to, rate: e.speed });
+      }
       continue;
     }
     const now = editedSpan(it, e);
@@ -478,6 +498,8 @@ export function playPlan(view: TimelineView, edits: ItemEdit[], holes: PlanHole[
     (moved || e.slip ? [is] : minus(is, [was]).map(([a, b]): [number, number] => [a === end ? a - 1 : a, b === it.rec ? b + 1 : b]))
       .forEach(card("added", e.track ?? it.track));
   }
+  plan.skips = mergeSpans(plan.skips);
+  plan.mutes = mergeSpans(plan.mutes);
   for (const h of holes) {
     plan.cards.push({ from: h.rec, to: h.rec + h.len, track: h.track, label: h.text || "Placeholder", kind: "hole",
       look: h.look ?? "card", ...(h.color ? { color: h.color } : {}) });

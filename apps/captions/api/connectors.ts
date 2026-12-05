@@ -130,13 +130,22 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
   const who = getSessionUser(c.req.header("cookie"));
   const here = !env.appSecret || (st ? who?.username === st.user : !!who);
   const to = st?.back ?? "/settings/connectors";
+  const page = (html: string, status: 200 | 400 | 403 = 200) => {
+    c.header("X-Frame-Options", "DENY");
+    c.header("Content-Security-Policy", "frame-ancestors 'none'");
+    c.header("Cache-Control", "no-store");
+    return c.html(html, status);
+  };
   const back = (q: string) => {
     if (here) return c.redirect(`${to}${to.includes("?") ? "&" : "?"}${q}`);
     const p = new URLSearchParams(q);
-    if (p.get("pick")) return c.html(plainPage("Choose an account", "Choose which account to add in Creator Toolset. This tab can be closed."));
-    return p.get("connected") ? c.html(plainPage("Connected", "The account is in Settings → Social accounts. This tab can be closed.")) : c.html(plainPage("Not connected", escHtml(p.get("error") ?? "")), 400);
+    if (p.get("pick")) return page(plainPage("Choose an account", "Choose which account to add in Creator Toolset. This tab can be closed."));
+    return p.get("connected") ? page(plainPage("Connected", "The account is in Settings → Social accounts. This tab can be closed.")) : page(plainPage("Not connected", escHtml(p.get("error") ?? "")), 400);
   };
   if (!st || st.kind !== kind || Date.now() - st.at > STATE_MS) return back(`error=${encodeURIComponent("The sign-in expired")}`);
+  if (env.appSecret && who && who.username !== st.user) {
+    return page(plainPage("Not connected", "This sign-in was started by another account."), 403);
+  }
   const user = st.user;
   states.delete(c.req.query("state")!);
   const denied = c.req.query("error_description") || c.req.query("error");

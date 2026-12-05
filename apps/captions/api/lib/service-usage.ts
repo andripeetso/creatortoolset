@@ -173,7 +173,7 @@ function spentByWorkspace(service: ServiceId, holder: Holder, now: number): Map<
     if (!hour.startsWith(month)) continue;
     for (const [key, x] of Object.entries(cells)) {
       const [s, , whose, u, ws] = JSON.parse(key) as [string, string, Whose, string, string];
-      if (s === service && (user === null ? whose === "server" : whose === "own" && u === user)) out.set(ws, (out.get(ws) ?? 0) + x.costUsd);
+      if (s === service && (user === null ? (whose === "server" || whose === "team") : whose === "own" && u === user)) out.set(ws, (out.get(ws) ?? 0) + x.costUsd);
     }
   }
   spentCache.set(id, out);

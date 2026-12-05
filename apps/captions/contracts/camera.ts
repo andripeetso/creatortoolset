@@ -123,10 +123,11 @@ export function convert(p: Profile): (rgb: Vec) => Vec {
 
 /** A .cube 3D LUT of `fn` (Adobe/Resolve layout: red changes fastest), as ffmpeg's lut3d reads it. */
 export function cube(fn: (rgb: Vec) => Vec, size = 33): string {
-  const lines = [`LUT_3D_SIZE ${size}`, "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
-  for (let b = 0; b < size; b++)
-    for (let g = 0; g < size; g++)
-      for (let r = 0; r < size; r++) lines.push(fn([r / (size - 1), g / (size - 1), b / (size - 1)]).map((v) => Math.min(1, Math.max(0, v)).toFixed(6)).join(" "));
+  const s = Math.max(2, Math.floor(size));
+  const lines = [`LUT_3D_SIZE ${s}`, "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
+  for (let b = 0; b < s; b++)
+    for (let g = 0; g < s; g++)
+      for (let r = 0; r < s; r++) lines.push(fn([r / (s - 1), g / (s - 1), b / (s - 1)]).map((v) => Math.min(1, Math.max(0, v)).toFixed(6)).join(" "));
   return lines.join("\n") + "\n";
 }
 
@@ -158,9 +159,11 @@ export function readCube(text: string): { size: number; values: Float32Array; ti
       if (key === "LUT_1D_SIZE") return { error: "This .cube has a 1D shaper (LUT_1D_SIZE): export it as a 3D LUT only" };
       if (key === "TITLE") title = line.slice(5).trim().replace(/^"|"$/g, "");
       if (key === "LUT_3D_SIZE") {
+        if (values) return { error: "It has more than one LUT_3D_SIZE line" };
         size = Number(rest[0]);
         if (!Number.isInteger(size) || size < 2 || size > 129) return { error: "Its LUT_3D_SIZE is not a size from 2 to 129" };
         values = new Float32Array(size ** 3 * 3);
+        n = 0;
       }
       continue; // DOMAIN_MIN, DOMAIN_MAX, LUT_3D_INPUT_RANGE and the like
     }

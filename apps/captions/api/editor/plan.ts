@@ -1090,12 +1090,12 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   let end = Math.min(asked, left, total);
   const beats = beat ? beat.beats.map((b) => b - beat.startS).filter((b) => b > 0) : [];
   const strong = beat && song ? beat.strong.map((b) => b - beat.startS) : [];
-  if (song) {
+  if (song && beat && beat.bpm > 0) {
     // the end on a beat, when one is close; on a downbeat within a bar when the edit has a limit of its own
     const near = beats.reduce<number | undefined>((best, b) => (b <= Math.min(asked, left, total) + 1e-9 && (best === undefined || Math.abs(b - end) < Math.abs(best - end)) ? b : best), undefined);
-    const down = len.max && !len.about ? beat!.downbeats.map((b) => b - beat!.startS).filter((b) => b > MIN_SHOT_S && b <= end + 1e-9 && end - b < 240 / beat!.bpm && b >= len.min - 1e-9).pop() : undefined;
+    const down = len.max && !len.about ? beat.downbeats.map((b) => b - beat.startS).filter((b) => b > MIN_SHOT_S && b <= end + 1e-9 && end - b < 240 / beat.bpm && b >= len.min - 1e-9).pop() : undefined;
     if (down !== undefined) end = down;
-    else if (near !== undefined && end - near < 60 / beat!.bpm) end = near;
+    else if (near !== undefined && end - near < 60 / beat.bpm) end = near;
   }
   if (len.about && end < len.max - 0.5)
     notes.push(`It is ${end.toFixed(1)} s, ${len.max} s were asked for: ${left <= total && left < asked ? "the song ends there" : "the plan had no more shots"}`);
@@ -1331,7 +1331,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
 
 /** The footage in turn, a shot every two beats (else 3 s), until `upTo`: an edit when the AI gave none. */
 function fallbackShots(c: RepairContext, upTo: number): (Omit<PlanShot, "src" | "at" | "split"> & { src: Src })[] {
-  const step = c.index.song?.bpm ? 120 / c.index.song.bpm : 3;
+  const step = c.index.song?.bpm && c.index.song.bpm > 0 ? 120 / c.index.song.bpm : 3;
   const want = Math.min(upTo, c.targetS || 30);
   const pics = c.index.sources.filter(pictured);
   const out: (Omit<PlanShot, "src" | "at" | "split"> & { src: Src })[] = [];

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { env } from "../lib/env";
 
@@ -23,30 +24,52 @@ export interface ConnectState {
 
 const file = () => path.join(env.dataDir, "connect.json");
 let cache: ConnectState | null | undefined;
+let cacheStamp = "";
+
+function stampOf(p: string): string | null {
+  try {
+    const st = statSync(p);
+    return `${p}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
 
 export function connectState(): ConnectState | null {
-  if (cache !== undefined) return cache;
+  const p = file();
+  const stamp = stampOf(p);
+  if (!stamp) {
+    cache = null;
+    cacheStamp = "";
+    return null;
+  }
+  if (cache !== undefined && stamp === cacheStamp) return cache;
   try {
-    cache = JSON.parse(readFileSync(file(), "utf8")) as ConnectState;
+    cache = JSON.parse(readFileSync(p, "utf8")) as ConnectState;
+    cacheStamp = stamp;
   } catch {
     cache = null; // not linked (or unreadable: then nothing is trusted)
+    cacheStamp = "";
   }
   return cache;
 }
 
 export function saveConnectState(next: ConnectState | null): void {
+  const p = file();
   if (next === null) {
     // unlink: the tunnel token must not stay on disk
     cache = null;
-    rmSync(file(), { force: true });
+    cacheStamp = "";
+    rmSync(p, { force: true });
     return;
   }
   mkdirSync(env.dataDir, { recursive: true });
   // a whole new file, then swapped in: a crash mid-write never leaves a cut-off connect.json (the link would be lost)
-  const tmp = `${file()}.${process.pid}.tmp`;
+  const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
-  renameSync(tmp, file());
+  renameSync(tmp, p);
   cache = next;
+  cacheStamp = stampOf(p) ?? "";
 }
 
 /** The tunnel hostname of a linked computer, or null. Requests whose Host is this name came through the tunnel. */

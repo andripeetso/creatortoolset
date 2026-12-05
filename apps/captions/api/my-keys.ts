@@ -113,7 +113,9 @@ export function teamAiKey(username: string, job: JobId): KeyRoute {
   if (left <= 0) return { key: "", missing: "Budget used up this month: ask the admin" };
   if (refused === "team budget") return { key: "", missing: "Team budget used up this month: ask the admin" };
   const key = process.env.ANTHROPIC_API_KEY || "";
-  return key ? { key } : { key: "", missing: "Needs an Anthropic key on this server: ask the admin" };
+  if (!key) return { key: "", missing: "Needs an Anthropic key on this server: ask the admin" };
+  const cap = budgetRefusal("ANTHROPIC_API_KEY", "server");
+  return cap ? { key: "", missing: cap } : { key };
 }
 
 /** The actor has this key (their own, or the server's that serves them), whatever its budget: for "which keys are set" (Home, setup), never to run a call. */
