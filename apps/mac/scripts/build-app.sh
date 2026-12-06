@@ -210,6 +210,10 @@ if [ "${CT_SKIP_NATIVE_EDITOR:-0}" != "1" ]; then
   cp "$cargo_target/aarch64-apple-darwin/release/libfilmcraft_embed.dylib" "$native_editor"
   install_name_tool -id @rpath/libfilmcraft_embed.dylib "$native_editor"
   file -b "$native_editor" | grep -q 'arm64' || { echo "the native editor is not arm64: $(file -b "$native_editor")" >&2; exit 1; }
+  # FilmCraft's own licence and bundled font notices travel with libfilmcraft_embed.dylib
+  mkdir -p "$app/Contents/Resources/filmcraft"
+  cp "$repo/apps/editor-native/LICENSE-MIT" "$repo/apps/editor-native/NOTICE" "$repo/apps/editor-native/ATTRIBUTION.md" \
+    "$repo/apps/editor-native/assets/fonts"/OFL-*.txt "$app/Contents/Resources/filmcraft/"
 fi
 
 # inside out: the server's programs, the native editor, Sparkle's helpers, Sparkle, then the app (Sparkle's documented order)

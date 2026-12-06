@@ -52,16 +52,45 @@ The app also bundles Node.js (its licence is `server/NODE-LICENSE` inside the ap
 
 Creator Toolset bundles the native FilmCraft video editor (`apps/editor-native/`, shipped inside the Mac app as
 `Contents/Frameworks/libfilmcraft_embed.dylib`), adapted from FilmCraft, https://github.com/storytold/filmcraft.
-Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors. FilmCraft is dual-licensed under the MIT License
-or the Apache License 2.0 (see `apps/editor-native/LICENSE-MIT`, `apps/editor-native/LICENSE-APACHE`,
-`apps/editor-native/NOTICE` and `apps/editor-native/ATTRIBUTION.md`).
+FilmCraft is dual-licensed under the MIT License or the Apache License 2.0; Creator Toolset uses it under the MIT
+License (full source notices are in `apps/editor-native/LICENSE-MIT`, `apps/editor-native/LICENSE-APACHE`,
+`apps/editor-native/NOTICE` and `apps/editor-native/ATTRIBUTION.md`, and the Mac app ships `LICENSE-MIT`, `NOTICE`,
+`ATTRIBUTION.md` and the editor's bundled font licences `OFL-*.txt` in `Contents/Resources/filmcraft/`).
+
+```
+MIT License
+
+Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 - `craft-libs` (workspace crates inside `apps/editor-native/`): dual-licensed MIT OR Apache-2.0.
 - `symphonia` (audio demuxing/decoding crates linked into `libfilmcraft_embed.dylib`): MPL-2.0, unmodified; its source
   is on crates.io and at https://github.com/pdeljanov/Symphonia.
+- Bundled editor fonts (`Inter`, `Noto Serif`, `JetBrains Mono`, OFL-1.1) and egui fallback fonts (`egui-icons` MIT,
+  `Noto Emoji` OFL-1.1, `Ubuntu Light` Ubuntu Font Licence 1.0, `Hack` MIT / Bitstream Vera License): their full
+  copyright notices and licence texts are in `apps/editor-native/NOTICE` and `apps/editor-native/assets/fonts/OFL-*.txt`
+  (copied into `Contents/Resources/filmcraft/` in the Mac app).
 - The web editor's loudness meter and Normalize (`apps/captions/src/lib/nle/loudness.ts`: BS.1770 K-weighting,
   gating and true-peak oversampling) are ported from FilmCraft's `crates/audio-dsp` (`loudness.rs`, `oversample.rs`),
-  used under the MIT License, whose terms are in this repository's [LICENSE](LICENSE) with that copyright line.
+  used under the MIT License above.
 
 ## Fonts
 
@@ -203,7 +232,8 @@ Google account you sign in with apply to it, not this project's licence. Delete 
     their npm dependencies, each with its licence file in `node_modules`.
 - The native video editor (`apps/mac/scripts/build-app.sh` puts it in `Contents/Frameworks/libfilmcraft_embed.dylib`):
   built from `apps/editor-native/` (FilmCraft and `craft-libs`, MIT OR Apache-2.0, with `symphonia` under MPL-2.0
-  unmodified; see the FilmCraft section above and `apps/editor-native/NOTICE` and `ATTRIBUTION.md`).
+  unmodified; its `LICENSE-MIT`, `NOTICE`, `ATTRIBUTION.md` and bundled font licences `OFL-*.txt` are copied into
+  `Contents/Resources/filmcraft/`, and see the FilmCraft section above).
 
 ## Dictation code in the Mac app
 

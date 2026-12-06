@@ -270,7 +270,7 @@ to run, and the rules for each app. Found a bug or want a feature? Open an issue
 
 ## License and credits
 
-Creator Toolset's source code is [MIT](LICENSE), copyright 2026 Creator Toolset contributors. The MIT license covers source code only and does not grant rights to the Creator Toolset name, logos, or icons — see [TRADEMARK.md](TRADEMARK.md). The fonts in `apps/captions/public/fonts/` are Google Fonts under the SIL Open Font License 1.1. Other
+Creator Toolset's source code is [MIT](LICENSE), copyright 2026 Creator Toolset contributors. The MIT license covers source code only and does not grant rights to the Creator Toolset name, logos, or icons — see [TRADEMARK.md](TRADEMARK.md). The native video editor is adapted from [FilmCraft](https://github.com/storytold/filmcraft) by the ArtCraft team (MIT / Apache-2.0), and the Mac app's dictation is adapted from [Parrot](https://github.com/humanitas-labs/parrot) by Humanitas Labs (MIT). The fonts in `apps/captions/public/fonts/` are Google Fonts under the SIL Open Font License 1.1. Other
 third-party parts, including the GPL FFmpeg build that the Docker image downloads, are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
