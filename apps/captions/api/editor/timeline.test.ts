@@ -15,7 +15,7 @@ const { libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { saveTranscript } = await import("../library/transcribe");
 const { ENERGY_PER_SECOND, energyFile } = await import("./analyze");
-const { createEdit, editDir, readDraft, readStep, saveDraft, saveEdit, saveStep, viewOf, readEdit } = await import("./store");
+const { createEdit, editDir, postUnfinished, readDraft, readStep, saveDraft, saveEdit, saveStep, summaryOf, viewOf, readEdit } = await import("./store");
 const { along, buildTimeline, sourceOf, timecodeFrames } = await import("./timeline");
 const { tick } = await import("./worker");
 const { fillZoom, tiltFor } = await import("./framing");
@@ -455,5 +455,30 @@ describe("AI Editor timeline", () => {
     }).timeline;
     expect(fillTl.tracks.V1.items[0]!.zoom).toBeUndefined();
     expect(fillTl.tracks.V1.items[1]!.zoom).toBeCloseTo(fillZoom(srcLandscape, 1080, 1920), 3);
+  });
+
+  it("draftStep fan-out removes orphaned edit_jobs rows and clears stale optional rows on re-cut versions without dropping post", async () => {
+    const e = (await createEdit("mem-a", { sources: ["ver_a"], versions: 1 }))!;
+    await saveStep(e.id, "analysis", { sentences, notes: [] });
+    const one = { name: "v1", title: "Clean cut", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }] };
+    await saveStep(e.id, "plan", { lines, plans: [one], notes: [] });
+    const db = libraryDb();
+    // Seed run-1 rows: a dropped v2 preview failure, plus stale failed cards/preview and failed post on kept v1
+    enqueueJob(db, "mem-a", `${e.id}:v2`, "preview", "mem-a", true, "edit_jobs");
+    enqueueJob(db, "mem-a", `${e.id}:v1`, "cards", "mem-a", true, "edit_jobs");
+    enqueueJob(db, "mem-a", `${e.id}:v1`, "post", "mem-a", true, "edit_jobs");
+    enqueueJob(db, "mem-a", `${e.id}:v1`, "preview", "mem-a", true, "edit_jobs");
+    db.prepare("UPDATE edit_jobs SET state = 'failed', error = 'Video is 0.2 s short' WHERE edit_id = ? AND kind IN ('preview', 'cards', 'post')").run(e.id);
+    // In-place rerun of lower-id analyze (id created by createEdit) must beat higher-id failed preview in summaryOf
+    enqueueJob(db, "mem-a", `${e.id}:`, "analyze", "mem-a", true, "edit_jobs");
+    expect(summaryOf(readEdit(e.id)!).last).toMatchObject({ kind: "analyze", state: "queued" });
+    db.prepare("UPDATE edit_jobs SET state = 'done' WHERE edit_id = ? AND kind = 'analyze'").run(e.id);
+
+    enqueueJob(db, "mem-a", `${e.id}:`, "draft", "mem-a", true, "edit_jobs");
+    await tick();
+    expect(db.prepare("SELECT kind, state FROM edit_jobs WHERE edit_id = ? AND version_id = ?").all(e.id, `${e.id}:v2`)).toEqual([]);
+    const v1Kinds = (db.prepare("SELECT kind FROM edit_jobs WHERE edit_id = ? AND version_id = ? ORDER BY kind").all(e.id, `${e.id}:v1`) as { kind: string }[]).map((r) => r.kind);
+    expect(v1Kinds).toEqual(["draft", "post"]);
+    expect(postUnfinished(e.id, "v1")).toBe(true);
   });
 });

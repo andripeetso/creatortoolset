@@ -1144,7 +1144,10 @@ export function jobsOf(id: string): EditJob[] {
 
 export function summaryOf(e: EditMeta, drafts?: string[]): EditSummary {
   // a step the person stopped is saved as failed with "Stopped" (worker.ts): `stopped` keeps it off Home's failed list
-  const row = libraryDb().prepare("SELECT id, kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY id DESC LIMIT 1").get(e.id) as
+  // active rows beat higher-id rows from an earlier run because reruns update edit_jobs in place (UNIQUE(version_id, kind))
+  const row = libraryDb()
+    .prepare("SELECT id, kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, id DESC LIMIT 1")
+    .get(e.id) as
     { id: number; kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
   const last = row ? { id: row.id, kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);

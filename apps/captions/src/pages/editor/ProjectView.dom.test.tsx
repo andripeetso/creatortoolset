@@ -365,4 +365,100 @@ describe("the edit's page", () => {
     );
     expect(ro.named("Retry")).toEqual([]);
   });
+
+  it("hides stale downstream failures, lookaway, and disabled stages while an upstream rebuild is queued, failed, or stopped", async () => {
+    const j = (id: number, kind: string, state: "done" | "running" | "queued" | "failed", variant = "", extra: Partial<Edit["jobs"][number]> = {}) => ({
+      id, kind, variant, state, attempts: 1, error: null, ...extra,
+    });
+    const staleRebuild = edit({
+      id: "e-rebuild",
+      animation: null,
+      drafts: ["v1", "v2"],
+      plans: [
+        { name: "v1", title: "Receipt Shock Hook", lines: [] },
+        { name: "v2", title: "Toyota Engine Hook", lines: [] },
+      ] as never,
+      jobs: [
+        j(1, "analyze", "queued"),
+        j(2, "script", "done"),
+        j(3, "draft", "done"),
+        j(4, "draft", "done", "v1"),
+        j(5, "broll", "done", "v1"),
+        j(6, "lookaway", "done", "v1"),
+        j(7, "cards", "done", "v1"),
+        j(8, "post", "done", "v1"),
+        j(9, "sound", "done", "v1"),
+        j(10, "preview", "failed", "v1", { error: "Video is 0.2 s short" }),
+      ],
+    });
+    expect(editPipeline(staleRebuild).map((s) => [s.label, s.state])).toEqual([
+      ["Analyze", "active"],
+      ["Script", "upcoming"],
+      ["Cut", "upcoming"],
+      ["B-roll", "upcoming"],
+      ["Sound", "upcoming"],
+      ["Preview", "upcoming"],
+    ]);
+
+    const { host, named } = await open(staleRebuild, 1);
+    expect(host.textContent).toContain("Queued · Analyze");
+    expect(host.textContent).toContain("Preview renders after Analyze");
+    expect(host.textContent).not.toContain("Video is 0.2 s short");
+    expect(host.textContent).not.toContain("lookaway");
+    expect(named("Retry")).toEqual([]);
+    expect((named("Send to Review")[0] as HTMLButtonElement).disabled).toBe(true);
+
+    // If Analyze itself fails during the rebuild, the panel and cards report Analyze — not the stale run-1 Preview error
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const failedAnalyze = await open(
+      edit({
+        ...staleRebuild,
+        id: "e-rebuild-fail",
+        jobs: [j(1, "analyze", "failed", "", { error: "Footage missing" }), ...staleRebuild.jobs.slice(1)],
+      }),
+      1,
+    );
+    expect(failedAnalyze.host.textContent).toContain("Analyze failed");
+    expect(failedAnalyze.host.textContent).toContain("Footage missing");
+    expect(failedAnalyze.host.textContent).not.toContain("Video is 0.2 s short");
+    expect(failedAnalyze.named("Retry")).toHaveLength(1);
+
+    // If Analyze is stopped, Resume only retries Analyze and never surfaces run-1's failed Preview
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const stoppedAnalyze = await open(
+      edit({
+        ...staleRebuild,
+        id: "e-rebuild-stop",
+        jobs: [j(1, "analyze", "failed", "", { error: "Stopped" }), ...staleRebuild.jobs.slice(1)],
+      }),
+      1,
+    );
+    expect(stoppedAnalyze.host.textContent).toContain("Stopped at Analyze");
+    expect(stoppedAnalyze.host.textContent).not.toContain("Video is 0.2 s short");
+    await act(async () => stoppedAnalyze.named("Resume")[0]!.click());
+    await act(async () => new Promise<void>((done) => setTimeout(done, 0)));
+    expect(fake.retried).toEqual([["e-rebuild-stop", 1]]);
+
+    // Targeted per-variant rerun suppresses that variant's stale preview failure without hiding another variant's live failure
+    const targeted = edit({
+      jobs: [
+        j(1, "analyze", "done"),
+        j(2, "script", "done"),
+        j(3, "draft", "done"),
+        j(4, "broll", "running", "v1"),
+        j(5, "preview", "failed", "v1", { error: "Video is 0.2 s short" }),
+        j(6, "preview", "failed", "v2", { error: "Frame could not be read" }),
+      ],
+    });
+    expect(editPipeline(targeted).map((s) => [s.label, s.state])).toEqual([
+      ["Analyze", "done"],
+      ["Script", "done"],
+      ["Cut", "done"],
+      ["B-roll", "active"],
+      ["Sound", "upcoming"],
+      ["Preview", "failed"],
+    ]);
+  });
 });

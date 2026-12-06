@@ -49,13 +49,14 @@ const useEdit = (id: string) => useCachedLoad<Edit>(editUrl(id), () => getEdit(i
 const busyJob = (j: EditJob) => j.state === "queued" || j.state === "running";
 const isFailedJob = (j: EditJob) => (j.state === "failed" || j.state === "needs_key") && j.error !== "Stopped";
 const isStoppedJob = (j: EditJob) => j.state === "failed" && j.error === "Stopped";
-const STEP_NAME: Record<string, string> = { revise: "Revise from comments", analyze: "Analyze", script: "Script", draft: "Draft", preview: "Preview", critique: "Check the cut", file: "File in Review", broll: "B-roll", cards: "Animate", "cards-draw": "Render animations", post: "Post-processing", sound: "Sound" };
+const STEP_NAME: Record<string, string> = { revise: "Revise from comments", analyze: "Analyze", script: "Script", draft: "Draft", preview: "Preview", critique: "Check the cut", file: "File in Review", broll: "B-roll", lookaway: "Eye contact", cards: "Animate", "cards-draw": "Render animations", post: "Post-processing", sound: "Sound" };
 const ACTIVE_VERB: Record<string, string> = {
   analyze: "Analyzing footage",
   script: "Writing script",
   draft: "Cutting timeline",
   revise: "Revising from comments",
   broll: "Picking B-roll",
+  lookaway: "Checking eye contact",
   cards: "Animating",
   "cards-draw": "Rendering animations",
   post: "Post-processing",
@@ -87,21 +88,61 @@ const STAGE_LABEL: Record<StageKey, string> = {
 };
 
 function stageKeyOf(kind: string): string {
+  if (kind === "lookaway") return "broll";
   if (kind === "cards-draw") return "cards";
   if (kind === "post") return "sound";
   if (kind === "critique" || kind === "file") return "preview";
   return kind;
 }
 
+const KIND_ORDER: Record<string, number> = {
+  analyze: 0,
+  script: 1,
+  draft: 2,
+  broll: 3,
+  lookaway: 3,
+  cards: 4,
+  "cards-draw": 4,
+  revise: 5,
+  post: 6,
+  sound: 7,
+  preview: 8,
+  critique: 9,
+  file: 9,
+};
+
 const isIncompleteState = (s: StageState) => s === "active" || s === "waiting" || s === "failed" || s === "stopped";
+const isIncompleteJob = (j: EditJob) => !!j.sheet || busyJob(j) || isFailedJob(j) || isStoppedJob(j);
 
 /**
- * Projects the user-facing stages for the edit's current run, collapsing internal sub-steps (draft fan-out, cards-draw,
- * post/sound, preview/critique/file). Because edit_jobs updates rows in place on reruns (UNIQUE(version_id, kind)), any
- * downstream stage still marked done from an earlier run is shown as upcoming once an earlier stage is incomplete.
+ * Drops stale downstream rows left over from an earlier run (edit_jobs updates rows in place on reruns via
+ * UNIQUE(version_id, kind)). Any non-active downstream job covered by an earlier incomplete whole-edit or same-variant
+ * step is stale until that upstream step finishes and reaches it again.
+ */
+function liveJobs(jobs: EditJob[]): EditJob[] {
+  const blockers = jobs.filter(isIncompleteJob);
+  if (!blockers.length) return jobs;
+  return jobs.filter((j) => {
+    if (busyJob(j) || j.sheet) return true;
+    const jOrder = KIND_ORDER[j.kind];
+    if (jOrder === undefined) return true;
+    return !blockers.some((b) => {
+      const bOrder = KIND_ORDER[b.kind];
+      if (bOrder === undefined) return false;
+      if (bOrder < jOrder) return !b.variant || b.variant === j.variant;
+      return bOrder === jOrder && !b.variant && !!j.variant;
+    });
+  });
+}
+
+/**
+ * Projects the user-facing stages for the edit's current run, collapsing internal sub-steps (draft fan-out, lookaway,
+ * cards-draw, post/sound, preview/critique/file). Because edit_jobs updates rows in place on reruns (UNIQUE(version_id,
+ * kind)), stale downstream rows from an earlier run are filtered out and any remaining downstream done stage is shown
+ * as upcoming once an earlier stage is incomplete.
  */
 export function editPipeline(e: Pick<Edit, "jobs" | "animation" | "style" | "moments" | "handMade" | "passes">): PipelineStage[] {
-  const jobs = e.jobs;
+  const jobs = liveJobs(e.jobs);
   if (!jobs.length) return [];
   const hasKind = (k: string) => jobs.some((j) => stageKeyOf(j.kind) === k);
   const revisingNow = jobs.some((j) => j.kind === "revise" && (busyJob(j) || isFailedJob(j) || isStoppedJob(j)));
@@ -169,7 +210,7 @@ export function editPipeline(e: Pick<Edit, "jobs" | "animation" | "style" | "mom
 /** Primary actionable failed/needs_key job when nothing is actively running. */
 function primaryFailedJob(e: Pick<Edit, "jobs">): EditJob | undefined {
   if (e.jobs.some(busyJob)) return undefined;
-  return [...e.jobs].reverse().find(isFailedJob);
+  return [...liveJobs(e.jobs)].reverse().find(isFailedJob);
 }
 
 /** Status tone for an edit chip in a multi-edit project switcher. */
@@ -178,7 +219,7 @@ function editStatusTone(e: Edit | null | undefined): "running" | "waiting" | "fa
   if (e.jobs.some((j) => !!j.sheet)) return "waiting";
   if (e.jobs.some(busyJob)) return "running";
   if (primaryFailedJob(e)) return "failed";
-  if (e.passes?.waiting && e.passes.next && !e.jobs.some(isStoppedJob)) return "waiting";
+  if (e.passes?.waiting && e.passes.next && !liveJobs(e.jobs).some(isStoppedJob)) return "waiting";
   return null;
 }
 
@@ -532,9 +573,13 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
   const [opening, setOpening] = useState(false);
   const pv = e.previews[n];
   const title = versionTitle(e, n);
-  const job = e.jobs.find((j) => j.state === "running" && j.variant === n) ?? e.jobs.find((j) => busyJob(j) && j.variant === n);
-  // the last step of this version failed: said on the card, with its reason
-  const last = [...e.jobs].reverse().find((j) => j.variant === n);
+  const job =
+    e.jobs.find((j) => j.state === "running" && j.variant === n) ??
+    e.jobs.find((j) => busyJob(j) && j.variant === n) ??
+    e.jobs.find((j) => j.state === "running" && !j.variant) ??
+    e.jobs.find((j) => busyJob(j) && !j.variant);
+  // the last non-stale step of this version failed: said on the card, with its reason
+  const last = [...liveJobs(e.jobs)].reverse().find((j) => j.variant === n);
   const failed = !job && last && isFailedJob(last) ? last : undefined;
   const showCardFailedActions = !!failed && failed.id !== panelFailedJobId;
   // its newest post step not done: the server refuses the export (api/editor/store.ts postUnfinished)
@@ -1115,7 +1160,7 @@ function EditRunPanel({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   const sheetJob = e.jobs.find((j) => !!j.sheet);
   const busyJobs = e.jobs.filter((j) => busyJob(j) && !j.sheet);
   const failedJob = !busyJobs.length && !sheetJob ? primaryFailedJob(e) : undefined;
-  const stoppedJobs = !busyJobs.length && !sheetJob && !failedJob ? e.jobs.filter(isStoppedJob) : [];
+  const stoppedJobs = !busyJobs.length && !sheetJob && !failedJob ? liveJobs(e.jobs).filter(isStoppedJob) : [];
   const stoppedJob = [...stoppedJobs].reverse().find((j) => j.kind !== "cards-draw") ?? stoppedJobs.at(-1);
   const waitingPass = !busyJobs.length && !sheetJob && !failedJob && !stoppedJobs.length && e.passes?.waiting && e.passes.next ? e.passes.next : null;
 

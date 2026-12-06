@@ -350,7 +350,15 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
       return !!d && (cutByHand(d) || handCut(edit.id, n, d) !== null);
     };
     const keep = new Set([...plan.plans.map((p) => p.name), ...draftNames(edit.id).filter(mine)]);
+    const planned = new Set(plan.plans.map((p) => p.name));
     for (const n of draftNames(edit.id)) if (!keep.has(n)) await rm(path.join(editDir(edit.id), "drafts", `${n}.json`), { force: true });
+    const oldJobs = db.prepare("SELECT DISTINCT version_id FROM edit_jobs WHERE edit_id = ?").all(edit.id) as { version_id: string }[];
+    for (const r of oldJobs) {
+      const v = r.version_id.slice(edit.id.length + 1);
+      if (!v) continue;
+      if (!keep.has(v)) db.prepare("DELETE FROM edit_jobs WHERE edit_id = ? AND version_id = ?").run(edit.id, r.version_id);
+      else if (planned.has(v)) db.prepare("DELETE FROM edit_jobs WHERE edit_id = ? AND version_id = ? AND kind NOT IN ('draft', 'post')").run(edit.id, r.version_id);
+    }
     const postDir = path.join(editDir(edit.id), "post");
     for (const n of await readdir(postDir).catch(() => [])) if (!keep.has(n) && n !== "_") await rm(path.join(postDir, n), { recursive: true, force: true });
     const post = readStep(edit.id, "post");
