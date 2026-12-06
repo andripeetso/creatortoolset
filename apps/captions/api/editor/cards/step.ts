@@ -17,7 +17,7 @@ import { whoFor } from "../../library/describe";
 import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
 import { Waiting } from "../analyze";
-import { findAnimation, fitJpeg, pictureFile, tilePictures } from "../animation-styles";
+import { findAnimation, fitJpeg, pictureFile, saveStylePreview, tilePictures } from "../animation-styles";
 import { registerDeviceKinds } from "../device-kinds";
 import type { StepContext } from "../engine";
 import { extractAudioEnvelope, renderCardsOnServer } from "../generate";
@@ -704,6 +704,14 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
   }
   if (left.join("\n") !== (st.left ?? []).join("\n") || (placed ?? []).join(",") !== (st.placed ?? []).join(",")) {
     await saveCards(editId, variant, { ...st, left, ...(placed !== undefined ? { placed } : {}) });
+  }
+  if (st.style && st.style !== "custom") {
+    const firstDrawn = (st.cards ?? []).find((x) => st.drawn.includes(x.id));
+    const clipFile = firstDrawn ? cardClipFile(editId, variant, firstDrawn) : null;
+    const edit = clipFile ? readEdit(editId) : null;
+    if (edit && clipFile) {
+      await saveStylePreview(ownerOf(edit), st.style, clipFile, firstDrawn!.mode === "overlay", edit.projectId);
+    }
   }
 }
 

@@ -56,7 +56,7 @@ import {
   type EcPatchEdit,
   type EcProjectInfo,
 } from "./effectcraft";
-import { addPicture, animationApp, findAnimation } from "./editor/animation-styles";
+import { addPicture, animationApp, findAnimation, saveStylePreview } from "./editor/animation-styles";
 import { fixPrompt, makePrompt, parseScript } from "./editor/cards/prompts";
 import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
 import { answer, macStatus, MAKE_PICTURES, stylePictures, withdraw } from "./editor/cards/step";
@@ -914,6 +914,9 @@ async function runEffectCraftRender(owner: string, id: string, modeOverride?: An
     fresh.rev += 1;
     fresh.updatedAt = Date.now();
     writeAnimatorMetaSync(fresh);
+    if (fresh.styleId) {
+      await saveStylePreview(owner, fresh.styleId, outClip, mode === "overlay", fresh.projectId);
+    }
     return { meta: fresh, bytes: rendered.bytes, durationMs: rendered.durationMs };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

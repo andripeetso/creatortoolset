@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import {
@@ -18,10 +18,12 @@ import {
   type AnimationStyle,
   type AnimationStylesView,
   type StylePicture,
+  type StylePreview,
 } from "../../contracts/editor-styles";
 import { picturesInChat } from "../assistant";
 import { jobTurn, type AuthVars } from "../auth";
 import { env } from "../lib/env";
+import { sendFile } from "../lib/send-file";
 import { libraryDb } from "../library/db";
 import { canReferenceLibraryFromWorkspace } from "../library/access";
 import { currentWorkspaceId, inCurrentWorkspace, workspaceScope } from "../lib/workspace-scope";
@@ -29,7 +31,7 @@ import { workspaceOwnerFor, workspacePermissionsOf } from "../lib/workspaces";
 import { pictureMade } from "../lib/clip-frame";
 import { mayChange } from "../users";
 import { notTyped } from "./own-words";
-import { sourcesWorkspace } from "./store";
+import { ownerOf, sourcesWorkspace } from "./store";
 import { change, changeWorkspaceStyles, listedIn, ownedWorkspaceIds, read, type Saved } from "./styles";
 
 /**
@@ -407,6 +409,260 @@ export async function removePicture(username: string, styleId: string, pictureId
   return saved;
 }
 
+interface ResolvedPreview {
+  file: string;
+  type: string;
+  kind: StylePreview["kind"];
+  alpha?: boolean;
+  rev: number;
+  rank: number;
+}
+
+const CARD_ID = /^[a-zA-Z0-9_-]{1,32}$/;
+const statMtime = (p: string): number | null => {
+  try {
+    const st = statSync(p);
+    return st.isFile() && st.size > 0 ? Math.floor(st.mtimeMs) : null;
+  } catch {
+    return null;
+  }
+};
+const readJsonSync = <T>(p: string): T | null => {
+  try {
+    return JSON.parse(readFileSync(p, "utf8")) as T;
+  } catch {
+    return null;
+  }
+};
+
+function savedPreviewDir(username: string, styleId: string, ws?: string): string | null {
+  if (!USER.test(username) || !ID.test(styleId)) return null;
+  const targetWs = animWorkspaceFor(username, styleId, ws);
+  if (targetWs) return wsDirOf(targetWs, styleId);
+  const owner = isSafeWs(ws) ? (workspaceOwnerFor(username, ws) ?? username) : username;
+  if (inFile(read(owner), styleId)) return dirOf(owner, styleId);
+  if (owner !== username && inFile(read(username), styleId)) return dirOf(username, styleId);
+  return null;
+}
+
+/**
+ * Best-effort copies a rendered sample clip into the style's own folder so its looping preview survives
+ * card redraws, edit re-runs, and trashing. Never throws.
+ */
+export async function saveStylePreview(
+  username: string,
+  styleId: string,
+  clipPath: string,
+  alpha: boolean,
+  workspaceId?: string,
+): Promise<void> {
+  try {
+    const ws = workspaceId ?? workspaceScope.getStore()?.id;
+    const dir = savedPreviewDir(username, styleId, ws);
+    if (!dir || !statMtime(clipPath)) return;
+    await mkdir(dir, { recursive: true });
+    const ext = alpha ? "webm" : "mp4";
+    const stale = alpha ? "mp4" : "webm";
+    const dest = path.join(dir, `preview.${ext}`);
+    const tmp = `${dest}.${randomUUID()}.tmp`;
+    await copyFile(clipPath, tmp);
+    await rename(tmp, dest);
+    await rm(path.join(dir, `preview.${stale}`), { force: true });
+  } catch {
+    // preview caching is best-effort; never fail a render
+  }
+}
+
+function consider(best: Map<string, ResolvedPreview>, styleId: string, cand: ResolvedPreview): void {
+  const cur = best.get(styleId);
+  if (!cur || cand.rank < cur.rank || (cand.rank === cur.rank && cand.rev > cur.rev)) {
+    best.set(styleId, cand);
+  }
+}
+
+/**
+ * Resolves the best visual preview for each animation style id in one pass:
+ * 1. Saved style preview clip (`preview.webm` / `preview.mp4`)
+ * 2. Standalone Animator renders matching `styleId`
+ * 3. Drawn Editor card clips matching `style`
+ * 4. Filed Review videos for edits using that style
+ * 5. Still fallbacks (Animator / card / Review thumbnails)
+ */
+function resolveStylePreviews(username: string, styleIds: string[], ws?: string): Map<string, ResolvedPreview> {
+  const best = new Map<string, ResolvedPreview>();
+  if (!USER.test(username) || !styleIds.length) return best;
+  const owner = (isSafeWs(ws) ? workspaceOwnerFor(username, ws) : null) ?? username;
+  const restrictWs = isSafeWs(ws) && username !== owner ? ws : null;
+  const missing = new Set<string>();
+
+  for (const id of styleIds) {
+    if (!ID.test(id)) continue;
+    const dir = savedPreviewDir(username, id, ws);
+    if (dir) {
+      for (const [ext, type, alpha] of [
+        ["webm", "video/webm", true],
+        ["mp4", "video/mp4", false],
+      ] as const) {
+        const file = path.join(dir, `preview.${ext}`);
+        const rev = statMtime(file);
+        if (rev) {
+          consider(best, id, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: 1 });
+          break;
+        }
+      }
+    }
+    if (!best.has(id)) missing.add(id);
+  }
+  if (!missing.size) return best;
+
+  // 2. Standalone Animator items for owner
+  const animRoot = path.join(env.dataDir, "animator", owner);
+  let animIds: string[] = [];
+  try {
+    animIds = readdirSync(animRoot);
+  } catch {
+    animIds = [];
+  }
+  for (const itemId of animIds) {
+    if (!ID.test(itemId)) continue;
+    const itemDir = path.join(animRoot, itemId);
+    const meta = readJsonSync<{ styleId?: string; projectId?: string }>(path.join(itemDir, "meta.json"));
+    if (!meta?.styleId || !missing.has(meta.styleId)) continue;
+    if (restrictWs && meta.projectId && meta.projectId !== restrictWs) continue;
+    let clipFound = false;
+    for (const [name, type, alpha] of [
+      ["clip.webm", "video/webm", true],
+      ["clip.mp4", "video/mp4", false],
+    ] as const) {
+      const file = path.join(itemDir, name);
+      const rev = statMtime(file);
+      if (rev) {
+        consider(best, meta.styleId, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: 2 });
+        clipFound = true;
+        break;
+      }
+    }
+    if (!clipFound) {
+      for (const [name, type] of [
+        ["middle.png", "image/png"],
+        ["preview.jpg", "image/jpeg"],
+      ] as const) {
+        const file = path.join(itemDir, name);
+        const rev = statMtime(file);
+        if (rev) {
+          consider(best, meta.styleId, { file, type, kind: "image", rev, rank: 5 });
+          break;
+        }
+      }
+    }
+  }
+
+  // 3 & 4. Editor drawn cards and filed Review videos owned by owner
+  const editorRoot = path.join(env.dataDir, "editor");
+  let editIds: string[] = [];
+  try {
+    editIds = readdirSync(editorRoot);
+  } catch {
+    editIds = [];
+  }
+  for (const editId of editIds) {
+    if (!ID.test(editId)) continue;
+    const editDir = path.join(editorRoot, editId);
+    const edit = readJsonSync<{
+      createdBy?: string;
+      workspaceId?: string;
+      projectId?: string;
+      animation?: string;
+      style?: { animation?: string };
+      trashedAt?: number;
+    }>(path.join(editDir, "edit.json"));
+    if (!edit?.createdBy || ownerOf({ createdBy: edit.createdBy, workspaceId: edit.workspaceId }) !== owner) continue;
+    if (restrictWs && edit.projectId && edit.projectId !== restrictWs) continue;
+
+    const cardsRoot = path.join(editDir, "cards");
+    let cardEntries: string[] = [];
+    try {
+      cardEntries = readdirSync(cardsRoot);
+    } catch {
+      cardEntries = [];
+    }
+    const cardRank = edit.trashedAt ? 3.5 : 3;
+    for (const entry of cardEntries) {
+      if (!entry.endsWith(".json")) continue;
+      const variant = entry.slice(0, -5);
+      if (!SAFE_WS.test(variant) || variant.includes("..")) continue;
+      const st = readJsonSync<{ style?: string; drawn?: unknown }>(path.join(cardsRoot, entry));
+      if (!st?.style || !missing.has(st.style) || !Array.isArray(st.drawn) || !st.drawn.length) continue;
+      const vdir = path.join(cardsRoot, variant);
+      for (const cid of st.drawn) {
+        if (typeof cid !== "string" || !CARD_ID.test(cid)) continue;
+        let hitClip = false;
+        for (const [ext, type, alpha] of [
+          ["webm", "video/webm", true],
+          ["mp4", "video/mp4", false],
+        ] as const) {
+          const file = path.join(vdir, `${cid}.${ext}`);
+          const rev = statMtime(file);
+          if (rev) {
+            consider(best, st.style, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: cardRank });
+            hitClip = true;
+            break;
+          }
+        }
+        if (hitClip) break;
+        const still = path.join(vdir, `${cid}.middle.png`);
+        const rev = statMtime(still);
+        if (rev) consider(best, st.style, { file: still, type: "image/png", kind: "image", rev, rank: 5 });
+      }
+    }
+
+    const editAnim = edit.animation || edit.style?.animation;
+    if (editAnim && missing.has(editAnim)) {
+      const revMap = readJsonSync<Record<string, { assetId?: string; n?: number }>>(path.join(editDir, "review.json"));
+      if (revMap && typeof revMap === "object") {
+        const revRank = edit.trashedAt ? 4.5 : 4;
+        for (const entry of Object.values(revMap)) {
+          if (!entry || typeof entry.assetId !== "string" || !ID.test(entry.assetId)) continue;
+          if (typeof entry.n !== "number" || !Number.isInteger(entry.n) || entry.n < 1) continue;
+          const filed = readJsonSync<{ timeline?: { sources?: Record<string, unknown> }; sources?: Record<string, unknown> }>(
+            path.join(editDir, "filed", `${entry.assetId}.${entry.n}.json`),
+          );
+          const filedSources = filed?.timeline?.sources ?? filed?.sources;
+          if (!filedSources || !Object.keys(filedSources).some((k) => k.startsWith("card-"))) continue;
+          const vdir = path.join(env.dataDir, "review", entry.assetId, `v${entry.n}`);
+          const proxy = path.join(vdir, "proxy.mp4");
+          const source = path.join(vdir, "source");
+          const clipFile = statMtime(proxy) ? proxy : statMtime(source) ? source : null;
+          if (clipFile) {
+            const rev = statMtime(clipFile)!;
+            consider(best, editAnim, { file: clipFile, type: "video/mp4", kind: "clip", rev, rank: revRank });
+          } else {
+            const thumb = path.join(vdir, "thumb.jpg");
+            const rev = statMtime(thumb);
+            if (rev) consider(best, editAnim, { file: thumb, type: "image/jpeg", kind: "image", rev, rank: 5 });
+          }
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+function resolveStylePreview(username: string, styleId: string, ws?: string): ResolvedPreview | null {
+  return resolveStylePreviews(username, [styleId], ws).get(styleId) ?? null;
+}
+
+function attachPreviews(username: string, styles: AnimationStyle[], kind: StyleKind, ws?: string): AnimationStyle[] {
+  if (kind !== "animation" || !styles.length) return styles;
+  const previews = resolveStylePreviews(username, styles.map((s) => s.id), ws);
+  if (!previews.size) return styles;
+  return styles.map((s) => {
+    const p = previews.get(s.id);
+    return p ? { ...s, preview: { kind: p.kind, ...(p.alpha ? { alpha: true } : {}), rev: p.rev } } : s;
+  });
+}
+
 const notFound = { error: "Not found", code: "not_found" };
 const json = async (req: { json: () => Promise<unknown> }): Promise<Record<string, unknown>> => {
   const b = await req.json().catch(() => null);
@@ -429,9 +685,10 @@ function stylesApp(kind: StyleKind) {
   app.get("/", async (c) => {
     const user = c.get("user");
     const ws = await currentWorkspaceId(user);
-    if (ws) return c.json({ styles: stylesOf(user.username, kind, ws) } satisfies AnimationStylesView);
+    if (ws) return c.json({ styles: attachPreviews(user.username, stylesOf(user.username, kind, ws), kind, ws) } satisfies AnimationStylesView);
     const keep = kind === "carousel" ? await inCurrentWorkspace(user) : null;
-    return c.json({ styles: stylesOf(user.username, kind).filter((s) => !keep || keep(s.projectId)) } satisfies AnimationStylesView);
+    const list = stylesOf(user.username, kind).filter((s) => !keep || keep(s.projectId));
+    return c.json({ styles: attachPreviews(user.username, list, kind) } satisfies AnimationStylesView);
   });
 
   // the brief is the person's own words, also when the assistant saves it (own-words.ts)
@@ -594,6 +851,17 @@ function stylesApp(kind: StyleKind) {
     const at = Number((await json(c.req)).at);
     const s = Number.isFinite(at) ? restoreBrief(user.username, c.req.param("id"), at, kind, ws) : null;
     return s ? c.json(s) : c.json(notFound, 404);
+  });
+
+  app.get("/:id/preview", async (c) => {
+    if (kind !== "animation") return c.json(notFound, 404);
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    const id = c.req.param("id");
+    if (!ofKind(user.username, id, ws)) return c.json(notFound, 404);
+    const found = resolveStylePreview(user.username, id, ws);
+    if (!found) return c.json(notFound, 404);
+    return sendFile(c, found.file, found.type, undefined, "private, max-age=3600");
   });
 
   app.get("/:id/pictures/:pid", async (c) => {

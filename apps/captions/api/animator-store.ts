@@ -231,6 +231,10 @@ export function finishAnimatorDraw(vid: string): void {
   meta.rev += 1;
   meta.updatedAt = Date.now();
   writeAnimatorMetaSync(meta);
+  if (meta.styleId) {
+    const clip = animatorClipPath(ref.owner, ref.id, mode, false);
+    void import("./editor/animation-styles").then((m) => m.saveStylePreview(ref.owner, meta.styleId!, clip, mode === "overlay", meta.projectId)).catch(() => {});
+  }
   announce(ref.owner, "animator");
 }
 

@@ -33,7 +33,7 @@ const app = (await import("../boot")).default;
 // A loaded plug-in that replaces /api/editor answers the root itself, so these tests (which drive the built-in root) run only without one.
 const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor");
 const { libraryDb } = await import("../library/db");
-const { addPicture, pictureFile } = await import("./animation-styles");
+const { addPicture, pictureFile, saveStylePreview } = await import("./animation-styles");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -227,6 +227,68 @@ describe.skipIf(rootReplaced)("animation styles", () => {
     expect(existsSync(folder)).toBe(false);
     const left = (await json<{ styles: EditingStyle[] }>(call("maker", "GET", "/api/editor/styles"))).styles.find((x) => x.id === withCards.id)!;
     expect(left.animation).toBeNull();
+  });
+
+  it("discovers looping visual previews from drawn cards, filed Review videos, and saved style clips with auth isolation", async () => {
+    const cardStyle = await make("maker", { name: "Card preview style" });
+    const revStyle = await make("maker", { name: "Review preview style" });
+    expect((await list("maker")).find((x) => x.id === cardStyle.id)?.preview).toBeUndefined();
+    expect((await call("maker", "GET", `${base}/${cardStyle.id}/preview`)).status).toBe(404);
+
+    // 1. Drawn card clip on an edit owned by maker
+    const editId = "11111111-1111-4111-8111-111111111111";
+    const cardDir = path.join(dir, "editor", editId, "cards", "v1");
+    mkdirSync(cardDir, { recursive: true });
+    writeFileSync(path.join(dir, "editor", editId, "edit.json"), JSON.stringify({ id: editId, createdBy: "maker", animation: cardStyle.id }));
+    writeFileSync(path.join(dir, "editor", editId, "cards", "v1.json"), JSON.stringify({ style: cardStyle.id, drawn: ["c1"] }));
+    writeFileSync(path.join(cardDir, "c1.mp4"), Buffer.from("0123456789abcdef"));
+
+    // 2. Filed Review video on an edit whose cards were cleared: ignored until its filed draft actually placed cards
+    const revEditId = "22222222-2222-4222-8222-222222222222";
+    const revAssetId = "33333333-3333-4333-8333-333333333333";
+    mkdirSync(path.join(dir, "editor", revEditId, "filed"), { recursive: true });
+    mkdirSync(path.join(dir, "review", revAssetId, "v1"), { recursive: true });
+    writeFileSync(path.join(dir, "editor", revEditId, "edit.json"), JSON.stringify({ id: revEditId, createdBy: "maker", animation: revStyle.id }));
+    writeFileSync(path.join(dir, "editor", revEditId, "review.json"), JSON.stringify({ v1: { assetId: revAssetId, n: 1 } }));
+    writeFileSync(path.join(dir, "editor", revEditId, "filed", `${revAssetId}.1.json`), JSON.stringify({ variant: "v1", timeline: { sources: { raw1: {} } } }));
+    writeFileSync(path.join(dir, "review", revAssetId, "v1", "source"), Buffer.from("review-mp4-bytes"));
+
+    expect((await list("maker")).find((x) => x.id === revStyle.id)?.preview).toBeUndefined();
+
+    writeFileSync(path.join(dir, "editor", revEditId, "filed", `${revAssetId}.1.json`), JSON.stringify({ variant: "v1", timeline: { sources: { "card-c1": {} } } }));
+
+    const found = await list("maker");
+    expect(found.find((x) => x.id === cardStyle.id)?.preview).toMatchObject({ kind: "clip" });
+    expect(found.find((x) => x.id === revStyle.id)?.preview).toMatchObject({ kind: "clip" });
+
+    // Range-capable serving via both /api/editor/animation-styles and /api/animator/styles
+    const ranged = await app.request(`${base}/${cardStyle.id}/preview`, { headers: { cookie: cookies.maker!, range: "bytes=0-3" } });
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get("content-type")).toBe("video/mp4");
+    expect(await ranged.text()).toBe("0123");
+
+    const viaAnimator = await call("maker", "GET", `/api/animator/styles/${revStyle.id}/preview`);
+    expect(viaAnimator.status).toBe(200);
+    expect(await viaAnimator.text()).toBe("review-mp4-bytes");
+
+    // Another user cannot read maker's preview
+    expect((await call("other", "GET", `${base}/${cardStyle.id}/preview`)).status).toBe(404);
+
+    // 3. Saved transparent WebM preview takes priority and survives edit removal
+    const sampleWebm = path.join(dir, "sample.webm");
+    writeFileSync(sampleWebm, Buffer.from("webm-alpha-bytes"));
+    await saveStylePreview("maker", cardStyle.id, sampleWebm, true);
+    rmSync(path.join(dir, "editor", editId), { recursive: true, force: true });
+
+    const afterSave = (await list("maker")).find((x) => x.id === cardStyle.id);
+    expect(afterSave?.preview).toMatchObject({ kind: "clip", alpha: true });
+    const webmRes = await call("maker", "GET", `${base}/${cardStyle.id}/preview`);
+    expect(webmRes.status).toBe(200);
+    expect(webmRes.headers.get("content-type")).toBe("video/webm");
+    expect(await webmRes.text()).toBe("webm-alpha-bytes");
+
+    await call("maker", "DELETE", `${base}/${cardStyle.id}`);
+    await call("maker", "DELETE", `${base}/${revStyle.id}`);
   });
 });
 

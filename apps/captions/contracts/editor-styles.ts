@@ -206,6 +206,7 @@ export interface EditStyleCopy {
  *                                                           the stills: ask again): stills spread over a library video become inspirations
  *   POST   /api/editor/animation-styles/:id/restore         { at } → AnimationStyle: an earlier brief (AnimationStyle.earlier) is the brief again
  *   GET    /api/editor/animation-styles/:id/pictures/:pid   the picture (JPEG)
+ *   GET    /api/editor/animation-styles/:id/preview         best looping clip (MP4/WebM) or still preview for the style
  *   DELETE /api/editor/animation-styles/:id/pictures/:pid   → AnimationStyle
  */
 
@@ -241,6 +242,16 @@ export interface StylePicture {
   video?: string;
 }
 
+/** Visual preview resolved for an animation style from its saved sample clip, rendered animations/cards, or filed Review videos. */
+export interface StylePreview {
+  /** `"clip"` when a looping video (MP4/WebM) is available; `"image"` when only a still image is available. */
+  kind: "clip" | "image";
+  /** True when the clip is a transparent WebM overlay (rendered over a checkerboard backdrop). */
+  alpha?: boolean;
+  /** Cache-busting revision (file mtime in ms). */
+  rev: number;
+}
+
 /** Earlier briefs a style keeps, newest first: each change of the brief keeps the one before, so it can be put back. */
 export const MAX_EARLIER_BRIEFS = 10;
 /** Stills a reference video gives a style when the request names no number. */
@@ -254,6 +265,8 @@ export interface AnimationStyle {
   /** its briefs before this one, newest first (MAX_EARLIER_BRIEFS), each as the person wrote it and when it was replaced */
   earlier?: { brief: string; at: number }[];
   pictures: StylePicture[];
+  /** Looping clip or still preview discovered on read (not persisted in JSON). */
+  preview?: StylePreview;
   /** where it was installed from; absent for a style the person made. Only a style without it makes cards. */
   from?: string;
   /** a carousel style's workspace (the brand it was made in); absent on an animation style and one from before workspaces */

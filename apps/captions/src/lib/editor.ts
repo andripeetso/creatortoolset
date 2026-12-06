@@ -122,6 +122,7 @@ export const updateAnimationStyle = (id: string, body: { name?: string; brief?: 
 export const restoreStyleBrief = (id: string, at: number, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(`${stylesAt(kind, base)}/${id}/restore`, "POST", { at });
 export const deleteAnimationStyle = (id: string, kind: StyleKind = "animation", base?: string) => send<{ ok: true }>(`${stylesAt(kind, base)}/${id}`, "DELETE");
 export const stylePictureUrl = (id: string, pictureId: string, kind: StyleKind = "animation", base?: string) => `${stylesAt(kind, base)}/${id}/pictures/${pictureId}`;
+export const stylePreviewUrl = (id: string, rev: number, kind: StyleKind = "animation", base?: string) => `${stylesAt(kind, base)}/${id}/preview?rev=${rev}`;
 export const removeStylePicture = (id: string, pictureId: string, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(stylePictureUrl(id, pictureId, kind, base), "DELETE");
 /** Adds pictures to a style, each as an inspiration. */
 export async function addStylePictures(id: string, files: File[], kind: StyleKind = "animation", made = false, base?: string): Promise<AnimationStyle> {

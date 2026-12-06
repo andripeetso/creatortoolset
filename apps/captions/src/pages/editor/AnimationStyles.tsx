@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Loader2, Plus, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Film, Image as ImageIcon, Loader2, Plus, X } from "lucide-react";
 import { ANIMATION_BRIEF_MAX, CAROUSEL_BRIEF_MAX, STYLE_NAME_MAX, type AnimationStyle, type StylePicture } from "@contracts/editor-styles";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { RowMenu } from "@/components/settings/ui";
-import { addStylePictures, createAnimationStyle, deleteAnimationStyle, listAnimationStyles, removeStylePicture, restoreStyleBrief, stylePictureUrl, updateAnimationStyle, type StyleKind } from "@/lib/editor";
+import { addStylePictures, createAnimationStyle, deleteAnimationStyle, listAnimationStyles, removeStylePicture, restoreStyleBrief, stylePictureUrl, stylePreviewUrl, updateAnimationStyle, type StyleKind } from "@/lib/editor";
 import { cn } from "@/lib/utils";
 
 /**
@@ -20,6 +20,14 @@ import { cn } from "@/lib/utils";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+const DARK_CHECKER_STYLE = {
+  backgroundColor: "#14161e",
+  backgroundImage:
+    "linear-gradient(45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(-45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.055) 75%), linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.055) 75%)",
+  backgroundSize: "24px 24px",
+  backgroundPosition: "0 0, 0 12px, 12px -12px, -12px 0",
+} as const;
+
 /** What the two kinds of style are called, and what their sheet asks. */
 export const STYLE_WORDS = {
   animation: { one: "Animation style", new: "New animation style", describe: "Describe the animation style", brief: ANIMATION_BRIEF_MAX },
@@ -27,6 +35,103 @@ export const STYLE_WORDS = {
 } as const;
 
 export type OpenAnimation = AnimationStyle | "new" | null;
+
+/**
+ * Visual stage for a style card or sheet: plays a looping video preview when one exists, cycles through the style's
+ * pictures as a looping visual reel when multiple stills exist, shows a single still/image preview, or a quiet empty stage.
+ */
+function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; kind: StyleKind; base?: string; className?: string }) {
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [frame, setFrame] = useState(0);
+
+  const orderedPictures = useMemo(() => {
+    const made = style.pictures.filter((p) => p.kind === "made").sort((a, b) => b.at - a.at);
+    const insp = style.pictures.filter((p) => p.kind !== "made").sort((a, b) => b.at - a.at);
+    return [...made, ...insp].slice(0, 8);
+  }, [style.pictures]);
+
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [style.id, style.preview?.rev]);
+
+  const showClip = style.preview?.kind === "clip" && !videoFailed;
+  const cycleCount = !showClip ? orderedPictures.length : 0;
+
+  useEffect(() => {
+    setFrame(0);
+    if (cycleCount <= 1) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const t = window.setInterval(() => setFrame((n) => (n + 1) % cycleCount), 1600);
+    return () => window.clearInterval(t);
+  }, [cycleCount, style.id]);
+
+  if (showClip && style.preview) {
+    const poster = orderedPictures[0] ? stylePictureUrl(style.id, orderedPictures[0].id, kind, base) : undefined;
+    return (
+      <div
+        className={cn("relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-zinc-950", className)}
+        style={style.preview.alpha ? DARK_CHECKER_STYLE : undefined}
+      >
+        <video
+          src={stylePreviewUrl(style.id, style.preview.rev, kind, base)}
+          poster={poster}
+          autoPlay
+          loop
+          muted
+          playsInline
+          preload="metadata"
+          onError={() => setVideoFailed(true)}
+          className="h-full w-full object-contain"
+        />
+      </div>
+    );
+  }
+
+  if (orderedPictures.length > 0) {
+    const active = orderedPictures[frame % orderedPictures.length]!;
+    return (
+      <div className={cn("relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-zinc-950", className)}>
+        <img
+          src={stylePictureUrl(style.id, active.id, kind, base)}
+          alt=""
+          className="h-full w-full object-contain"
+        />
+        {orderedPictures.length > 1 && (
+          <span className="pointer-events-none absolute bottom-2 left-1/2 flex -translate-x-1/2 gap-1 rounded-full bg-black/55 px-2 py-1 backdrop-blur-sm">
+            {orderedPictures.map((p, idx) => (
+              <span
+                key={p.id}
+                className={cn("h-1.5 w-1.5 rounded-full transition-colors", idx === frame % orderedPictures.length ? "bg-white" : "bg-white/35")}
+              />
+            ))}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (style.preview?.kind === "image") {
+    return (
+      <div className={cn("relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-zinc-950", className)}>
+        <img
+          src={stylePreviewUrl(style.id, style.preview.rev, kind, base)}
+          alt=""
+          className="h-full w-full object-contain"
+        />
+      </div>
+    );
+  }
+
+  const EmptyIcon = kind === "animation" ? Film : ImageIcon;
+  return (
+    <div className={cn("flex aspect-[4/3] w-full flex-col items-center justify-center gap-1.5 border-b border-zinc-500/15 bg-zinc-500/[0.05] px-4 text-center", className)}>
+      <EmptyIcon className="h-5 w-5 text-zinc-400" />
+      <span className="text-[11px] text-zinc-500">
+        {kind === "animation" ? "No preview yet — add pictures or render with this style" : "No preview yet — add pictures"}
+      </span>
+    </div>
+  );
+}
 
 /** `editable` false (the app is set to Read): styles open to look at; no new one, no delete, nothing saved. */
 export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind = "animation", base, editable = true }: { styles: AnimationStyle[]; open: OpenAnimation; onOpen: (s: OpenAnimation) => void; onChanged: () => Promise<unknown>; onChat?: () => void; kind?: StyleKind; base?: string; editable?: boolean }) {
@@ -45,25 +150,28 @@ export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind 
           )}
         </div>
       ) : (
-        <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {styles.map((s) => (
-            <li key={s.id} className="relative">
+            <li key={s.id} className="relative flex flex-col overflow-hidden rounded-xl border border-zinc-500/20 bg-card transition-colors hover:border-violet-500/60">
               <button
                 type="button"
                 onClick={() => onOpen(s)}
-                className="flex h-full w-full flex-col gap-1.5 rounded-xl border border-zinc-500/20 p-3.5 text-left transition-colors hover:border-violet-500/60"
+                className="flex flex-1 flex-col text-left"
               >
-                <span className="w-full truncate pr-8 text-sm font-medium">{s.name}</span>
-                {s.brief && <span className="line-clamp-2 whitespace-pre-line text-xs text-zinc-500">{s.brief}</span>}
-                {s.pictures.length > 0 && (
-                  <span className="mt-1 flex gap-1.5">
-                    {s.pictures.slice(-4).map((p) => (
-                      <img key={p.id} src={stylePictureUrl(s.id, p.id, kind, base)} alt="" className="h-14 w-14 rounded-md bg-zinc-800 object-cover" />
-                    ))}
-                  </span>
-                )}
+                <StyleVisual style={s} kind={kind} base={base} />
+                <div className="flex flex-1 flex-col gap-1 p-3.5 pr-10">
+                  <span className="w-full truncate text-sm font-medium">{s.name}</span>
+                  {s.brief && <span className="line-clamp-2 whitespace-pre-line text-xs text-zinc-500">{s.brief}</span>}
+                  {s.preview?.kind === "clip" && s.pictures.length > 0 && (
+                    <span className="mt-1.5 flex gap-1.5">
+                      {s.pictures.slice(-4).map((p) => (
+                        <img key={p.id} src={stylePictureUrl(s.id, p.id, kind, base)} alt="" className="h-8 w-8 rounded bg-zinc-800 object-cover" />
+                      ))}
+                    </span>
+                  )}
+                </div>
               </button>
-              <div className="absolute right-2 top-2.5">
+              <div className="absolute bottom-2.5 right-2">
                 {editable && <RowMenu
                   label={`More for ${s.name}`}
                   items={[{ label: "Delete", destructive: true, confirm: { title: `Delete “${s.name}”?` }, onSelect: () => deleteAnimationStyle(s.id, kind, base).then(onChanged) }]}
@@ -179,6 +287,14 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ba
           }}
         >
           <SheetTitle className="text-base">{style ? words.one : words.new}</SheetTitle>
+          {saved && (saved.preview ?? style?.preview) && (
+            <StyleVisual
+              style={{ ...saved, preview: saved.preview ?? style?.preview }}
+              kind={kind}
+              base={base}
+              className="rounded-lg border border-zinc-500/20"
+            />
+          )}
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="animation-name">Name</Label>
             <Input id="animation-name" disabled={!editable} value={name} onChange={(e) => setName(e.target.value)} maxLength={STYLE_NAME_MAX} autoFocus={!style} />
