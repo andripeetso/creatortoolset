@@ -7,7 +7,8 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import { LOAD_PREFERENCES, type Device, type DeviceWaits } from "../contracts/providers";
 import { addAgain } from "../src/lib/wording";
-import { CARDS_DRAW_KIND, COPY_KIND, CUTOUT_KIND, FOLDER_BROWSE_KIND, FOLDER_LIST_KIND, HELPER_CHECK_KIND, LIBRARY_LOOK_KIND, LOOKAWAY_KIND, parseKinds, parseModels, RESOLVE_KIND, SPLIT_KIND, TRANSCRIBE_KIND, type DeviceClaim, type DeviceHint } from "../contracts/devices";
+import { ANIMATOR_APP_KIND, ANIMATOR_CLI_KIND, CARDS_DRAW_KIND, COPY_KIND, CUTOUT_KIND, FOLDER_BROWSE_KIND, FOLDER_LIST_KIND, HELPER_CHECK_KIND, LIBRARY_LOOK_KIND, LOOKAWAY_KIND, parseKinds, parseModels, RESOLVE_KIND, SPLIT_KIND, TRANSCRIBE_KIND, type DeviceClaim, type DeviceHint } from "../contracts/devices";
+import { animatorCliJob } from "./animator-relay";
 import { clientAddress, phoneOrigin, type AuthVars } from "./auth";
 import { claimableBy, usesFootage } from "./editor/engine";
 import { fitsFor, footageFor, heldCopy } from "./editor/reach";
@@ -71,7 +72,7 @@ export const devicesApp = new Hono<{ Variables: AuthVars }>();
  * (lib/helper-check.ts), shot descriptions of a file on a Mac (library/mac-look.ts) and the Media Library's copies
  * (library/copies.ts), then each plug-in's.
  */
-const deviceJobs = () => [folderListJob, folderImportJob, folderBrowseJob, helperCheckJob, macLookJob, copyJob, ...pluginDeviceJobs()];
+const deviceJobs = () => [folderListJob, folderImportJob, folderBrowseJob, helperCheckJob, macLookJob, copyJob, animatorCliJob, ...pluginDeviceJobs()];
 
 /** The device behind a ctd_ token on an editor route; a 401 when there is none. Keeps the device here (it is alive). */
 function deviceCaller(c: Context): Device | null {
@@ -168,7 +169,7 @@ async function declared(d: Device, kinds: string[]): Promise<string[]> {
   // the Resolve bridge is switched on by a pack with Resolve items (the owner's Resolve plug-in or a downloaded one)
   const granted = kinds.includes(RESOLVE_KIND) && (await resolveGranted(d.owner));
   const plugin = new Set(deviceJobs().map((j) => j.kind));
-  const claimable = [...claimableBy(kinds).filter((k) => k !== RESOLVE_KIND || granted), ...kinds.filter((k) => k === CUTOUT_KIND || k === SPLIT_KIND || k === TRANSCRIBE_KIND || plugin.has(k))];
+  const claimable = [...claimableBy(kinds).filter((k) => k !== RESOLVE_KIND || granted), ...kinds.filter((k) => k === CUTOUT_KIND || k === SPLIT_KIND || k === TRANSCRIBE_KIND || k === ANIMATOR_APP_KIND || plugin.has(k))];
   setDeviceKinds(d.id, claimable);
   return balancedKinds(d, claimable);
 }
@@ -492,7 +493,7 @@ async function balancedKinds(d: Device, kinds: string[]): Promise<string[]> {
   // a folder listing goes to the computer that holds it, a look is placed per file (library/mac-look.ts placedOn), a check to the computer checked (even one set to Off), cards-draw is balanced per job among Macs that have its required capability (CARDS_ALPHA_KIND or CARDS_DRAW_KIND, editor/reach.ts fitsFor), and a step that reads footage is balanced per step among
   // the computers that get at its files (editor/reach.ts fitsFor): by kind, a stronger computer without the files would
   // hold it back from every one that has them
-  return kinds.filter((k) => k === TRANSCRIBE_KIND || k === FOLDER_LIST_KIND || k === FOLDER_BROWSE_KIND || k === HELPER_CHECK_KIND || k === LIBRARY_LOOK_KIND || k === COPY_KIND || k === CARDS_DRAW_KIND || usesFootage(k) || mayClaim(k, d.id, workers, balance, now, ONLINE_MS));
+  return kinds.filter((k) => k === TRANSCRIBE_KIND || k === FOLDER_LIST_KIND || k === FOLDER_BROWSE_KIND || k === HELPER_CHECK_KIND || k === LIBRARY_LOOK_KIND || k === COPY_KIND || k === CARDS_DRAW_KIND || k === ANIMATOR_CLI_KIND || usesFootage(k) || mayClaim(k, d.id, workers, balance, now, ONLINE_MS));
 }
 
 /** Accounts only: not a share-link visitor. */

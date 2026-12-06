@@ -1150,6 +1150,7 @@ final class Shell: NSObject, ObservableObject {
         worker.onNeedsUpdate = { UpdateWhenIdle.shared.neededByServer() }
         let relay = RelayRunner(base: url, token: token, work: work,
             prompt: windowConsentPrompt(window: { [weak self] in self?.webView.window }), speech: SpeechModels.link(host: host),
+            animator: { EffectCraftBridge.discover() },
             onStatus: { [weak self] status in
                 Task { @MainActor in
                     guard let self, self.runners.isCurrent(host, id) else { return }

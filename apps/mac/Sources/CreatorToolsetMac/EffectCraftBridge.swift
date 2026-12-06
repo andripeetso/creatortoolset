@@ -39,17 +39,31 @@ enum EffectCraftBridge {
 
         var cliCandidates: [String] = []
         if let envCLI, !envCLI.isEmpty { cliCandidates.append(envCLI) }
+        if let bundledCLI = Bundle.main.resourceURL?.appendingPathComponent("server/runtime/effectcraft-cli").path {
+            cliCandidates.append(bundledCLI)
+        }
         cliCandidates.append(contentsOf: [
             "/Applications/EffectCraft.app/Contents/MacOS/effectcraft-cli",
             "/Applications/Creator Toolset/EffectCraft.app/Contents/MacOS/effectcraft-cli",
             "\(home)/Applications/EffectCraft.app/Contents/MacOS/effectcraft-cli",
+            "/opt/homebrew/bin/effectcraft-cli",
+            "/usr/local/bin/effectcraft-cli",
+            "\(home)/.local/bin/effectcraft-cli",
+            "\(home)/.cargo/bin/effectcraft-cli",
             "/Volumes/WinningFriends/GitHub/artcraft/effectcraft/target/release/effectcraft-cli",
             "/Volumes/WinningFriends/GitHub/artcraft/effectcraft/target/debug/effectcraft-cli",
         ])
 
+        let pathDirs = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
+        let findInPath: (String) -> String? = { name in
+            pathDirs.map { "\($0)/\(name)" }.first { fileManager.isExecutableFile(atPath: $0) }
+        }
+
         let foundBundle = bundleCandidates.first { fileManager.fileExists(atPath: $0) }
-        let foundBin = foundBundle == nil ? binCandidates.first { fileManager.isExecutableFile(atPath: $0) } : nil
-        let foundCLI = cliCandidates.first { fileManager.isExecutableFile(atPath: $0) }
+        let foundBin = foundBundle == nil
+            ? (binCandidates.first { fileManager.isExecutableFile(atPath: $0) } ?? findInPath("effectcraft"))
+            : nil
+        let foundCLI = cliCandidates.first { fileManager.isExecutableFile(atPath: $0) } ?? findInPath("effectcraft-cli")
 
         return EffectCraftInstallation(
             appURL: (foundBundle ?? foundBin).map { URL(fileURLWithPath: $0) },
@@ -65,9 +79,9 @@ enum EffectCraftBridge {
 
         var errorDescription: String? {
             switch self {
-            case .invalidProjectFile: "Expected an existing .ecproj file."
-            case .notInstalled: "EffectCraft is not installed on this Mac."
-            case let .launchFailed(reason): "Could not launch EffectCraft: \(reason)"
+            case .invalidProjectFile: "Expected an existing animation project file."
+            case .notInstalled: "The desktop animation editor is not installed on this Mac."
+            case let .launchFailed(reason): "Could not launch the desktop animation editor: \(reason)"
             }
         }
     }

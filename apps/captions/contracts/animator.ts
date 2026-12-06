@@ -1,8 +1,7 @@
 /**
- * Animator (api/animator.ts, api/effectcraft.ts, src/pages/AnimatorPage.tsx):
- * Layered motion graphics & transparent overlays backed by real EffectCraft `.ecproj` projects
- * (editable by hand in EffectCraft GUI with live Dynamic Link re-render, and authored/patched by AI),
- * with backward compatibility for legacy `kitFrame` cards.
+ * Animator (api/animator.ts, api/animator-relay.ts, src/pages/AnimatorPage.tsx):
+ * Layered motion graphics & transparent overlays (editable by hand in the desktop editor with live sync,
+ * and authored/patched by AI), plus standard AI/script motion graphics drawn via Mac.
  */
 
 export type AnimationEngine = "effectcraft" | "kit";
@@ -53,6 +52,8 @@ export interface EffectCraftStatus {
   cli: boolean;
   app: boolean;
   version?: string;
+  /** True when the layered engine runs through a connected Mac relay instead of the local server machine. */
+  remote?: boolean;
 }
 
 export interface AnimationSummary {

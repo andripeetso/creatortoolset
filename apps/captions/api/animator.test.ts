@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type CardsDraw } from "../contracts/devices";
+import { ANIMATOR_APP_KIND, ANIMATOR_CLI_KIND, CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type CardsDraw } from "../contracts/devices";
 
 const aiMock = vi.hoisted(() => ({
   impl: null as ((actor: string, prompt: { system: string; user: string }, images: unknown[], parse: (text: string) => unknown, signal?: AbortSignal) => Promise<unknown>) | null,
@@ -482,6 +482,338 @@ describe("standalone Animator API", () => {
       expect((await claim(macBasic.token, [CARDS_DRAW_KIND])).job).toBeNull();
     } finally {
       aiMock.impl = null;
+    }
+  });
+
+  it("defaults to kit on Cloud when no layered-capable Mac is online, supports engine switching, and relays build + render via a paired Mac", async () => {
+    const { resetEffectCraftCache } = await import("./effectcraft");
+    const prevServer = process.env.CT_SERVER;
+    process.env.CT_SERVER = "cloud";
+    resetEffectCraftCache();
+
+    try {
+      // 1. No layered-capable Mac online -> GET /api/animator reports cli:false and POST defaults to kit
+      const listEmpty = (await (await call("maker", "GET", "/api/animator")).json()) as {
+        effectcraft: { cli: boolean; app: boolean; remote?: boolean };
+      };
+      expect(listEmpty.effectcraft).toEqual({ cli: false, app: false });
+
+      const createdKit = await call("maker", "POST", "/api/animator", { name: "Cloud Kit Default", text: "Hello" });
+      expect(createdKit.status).toBe(201);
+      const { item: kitItem } = (await createdKit.json()) as { item: { id: string; engine: string } };
+      expect(kitItem.engine).toBe("kit");
+
+      // PATCH allows switching engine cleanly between kit and effectcraft
+      const switched = await call("maker", "PATCH", `/api/animator/${kitItem.id}`, { engine: "effectcraft" });
+      expect(switched.status).toBe(200);
+      expect(((await switched.json()) as { item: { engine: string } }).item.engine).toBe("effectcraft");
+
+      const switchedBack = await call("maker", "PATCH", `/api/animator/${kitItem.id}`, { engine: "kit" });
+      expect(switchedBack.status).toBe(200);
+      expect(((await switchedBack.json()) as { item: { engine: string } }).item.engine).toBe("kit");
+
+      // 2. Pair a Mac advertising animator-cli + animator-app -> status flips to remote:true and POST defaults to effectcraft
+      const macAnim = pairDevice("maker", "Mac Animator");
+      touchDevice(macAnim.device.id);
+      await claim(macAnim.token, [ANIMATOR_CLI_KIND, ANIMATOR_APP_KIND]);
+
+      const listRemote = (await (await call("maker", "GET", "/api/animator")).json()) as {
+        effectcraft: { cli: boolean; app: boolean; remote?: boolean };
+      };
+      expect(listRemote.effectcraft).toEqual({ cli: true, app: true, remote: true });
+
+      const createdLayered = await call("maker", "POST", "/api/animator", {
+        name: "Remote Layered",
+        text: "Mac Rendered",
+        mode: "overlay",
+      });
+      expect(createdLayered.status).toBe(201);
+      const { item: layered } = (await createdLayered.json()) as { item: { id: string; engine: string } };
+      expect(layered.engine).toBe("effectcraft");
+
+      const fakeInfo = {
+        compName: "Remote Layered",
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        duration: 2,
+        layers: [{ id: 1, index: 1, name: "Headline", type: "text", in: 0, out: 2, parent: null, threeD: false, enabled: true }],
+      };
+
+      // 3. Relay build: POST /build awaits Mac claiming animator-cli, reading input, and posting project + info
+      const buildPromise = call("maker", "POST", `/api/animator/${layered.id}/build`, {
+        script: "// starter script",
+        preview: false,
+      });
+
+      let buildJob: { id: number; kind: string; options?: Record<string, string> } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macAnim.token, [ANIMATOR_CLI_KIND, ANIMATOR_APP_KIND]);
+        if (res.job) buildJob = res.job as typeof buildJob;
+        expect(buildJob).not.toBeNull();
+      });
+      expect(buildJob!.kind).toBe(ANIMATOR_CLI_KIND);
+      expect(buildJob!.options?.op).toBe("build");
+
+      const inRes = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${buildJob!.id}`, {
+        headers: { authorization: `Bearer ${macAnim.token}` },
+      });
+      expect(inRes.status).toBe(200);
+      expect(((await inRes.json()) as { script: string }).script).toBe("// starter script");
+
+      const ansRes = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${buildJob!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macAnim.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          info: fakeInfo,
+          output: "ok",
+          durationMs: 42,
+          projectBase64: Buffer.from("FAKE_ECPROJ").toString("base64"),
+        }),
+      });
+      expect(ansRes.status).toBe(200);
+
+      const buildHttp = await buildPromise;
+      expect(buildHttp.status).toBe(200);
+      const buildBody = (await buildHttp.json()) as { item: { hasProject: boolean; layers: unknown[] } };
+      expect(buildBody.item.hasProject).toBe(true);
+      expect(buildBody.item.layers).toHaveLength(1);
+
+      // 4. Relay render: Mac uploads WebM clip via /file then posts stills + sheet + info
+      const renderPromise = call("maker", "POST", `/api/animator/${layered.id}/render`, { mode: "overlay" });
+
+      let renderJob: { id: number; kind: string; options?: Record<string, string> } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macAnim.token, [ANIMATOR_CLI_KIND, ANIMATOR_APP_KIND]);
+        if (res.job) renderJob = res.job as typeof renderJob;
+        expect(renderJob).not.toBeNull();
+      });
+      expect(renderJob!.options?.op).toBe("render");
+
+      const upRes = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJob!.id}/file?name=clip.webm`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macAnim.token}`, "content-type": "video/webm" },
+        body: FAKE_WEBM,
+      });
+      expect(upRes.status).toBe(200);
+
+      const renderDone = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJob!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macAnim.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          info: fakeInfo,
+          stills: {
+            first: FAKE_PNG.toString("base64"),
+            middle: FAKE_PNG.toString("base64"),
+            last: FAKE_PNG.toString("base64"),
+          },
+          bytes: FAKE_WEBM.length,
+          durationMs: 120,
+        }),
+      });
+      expect(renderDone.status).toBe(200);
+
+      const renderHttp = await renderPromise;
+      expect(renderHttp.status).toBe(200);
+      const rendered = (await renderHttp.json()) as { item: { status: string; hasClip: boolean; hasStill: boolean } };
+      expect(rendered.item).toMatchObject({ status: "done", hasClip: true, hasStill: true });
+
+      const clipRes = await call("maker", "GET", `/api/animator/${layered.id}/clip`);
+      expect(clipRes.status).toBe(200);
+      expect(clipRes.headers.get("content-type")).toBe("video/webm");
+    } finally {
+      if (prevServer === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = prevServer;
+      resetEffectCraftCache();
+    }
+  });
+
+  it("handles engine-switch failure reset, same-Mac app capability, concurrent render 409, mid-relay delete, and open auto-build failures", async () => {
+    const { existsSync } = await import("node:fs");
+    const { animatorItemDir, readAnimatorMeta, writeAnimatorMetaSync } = await import("./animator-store");
+    const { resetEffectCraftCache } = await import("./effectcraft");
+    const prevServer = process.env.CT_SERVER;
+    process.env.CT_SERVER = "cloud";
+    resetEffectCraftCache();
+
+    try {
+      await login("relay2");
+      const macCliOnly = pairDevice("relay2", "Mac CLI Only");
+      const macAppOnly = pairDevice("relay2", "Mac App Only");
+      touchDevice(macCliOnly.device.id);
+      touchDevice(macAppOnly.device.id);
+      await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+      await claim(macAppOnly.token, [ANIMATOR_APP_KIND]);
+
+      // App capability is only true when CLI and app live on the SAME online Mac
+      const splitStatus = (await (await call("relay2", "GET", "/api/animator")).json()) as {
+        effectcraft: { cli: boolean; app: boolean; remote?: boolean };
+      };
+      expect(splitStatus.effectcraft).toEqual({ cli: true, app: false, remote: true });
+
+      const created = await call("relay2", "POST", "/api/animator", { name: "Relay Edge Cases", text: "Hi", mode: "cutaway" });
+      expect(created.status).toBe(201);
+      const { item } = (await created.json()) as { item: { id: string } };
+
+      // Switching engine clears stale failed status & error
+      const m = readAnimatorMeta("relay2", item.id)!;
+      m.status = "failed";
+      m.error = "Old failure";
+      writeAnimatorMetaSync(m);
+      const switched = await call("relay2", "PATCH", `/api/animator/${item.id}`, { engine: "kit" });
+      expect(switched.status).toBe(200);
+      expect(((await switched.json()) as { item: { engine: string; status: string; error?: string } }).item).toMatchObject({
+        engine: "kit",
+        status: "draft",
+      });
+      expect(readAnimatorMeta("relay2", item.id)?.error).toBeUndefined();
+      expect((await call("relay2", "PATCH", `/api/animator/${item.id}`, { engine: "effectcraft" })).status).toBe(200);
+
+      // POST /:id/open auto-build failure returns 409 JSON (not unhandled 500)
+      const openPromise = call("relay2", "POST", `/api/animator/${item.id}/open`, {});
+      let openBuildJob: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) openBuildJob = res.job;
+        expect(openBuildJob).not.toBeNull();
+      });
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${openBuildJob!.id}/fail`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ error: "Build syntax failed" }),
+      });
+      const openHttp = await openPromise;
+      expect(openHttp.status).toBe(409);
+      expect(((await openHttp.json()) as { error: string }).error).toContain("Build syntax failed");
+
+      // Build project so we can test concurrent render 409 + cutaway MP4 upload + mid-relay delete
+      const fakeInfo = {
+        compName: "Relay Edge Cases",
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        duration: 2,
+        layers: [],
+      };
+      const buildPromise = call("relay2", "POST", `/api/animator/${item.id}/build`, { script: "// ok", preview: false });
+      let buildJob: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) buildJob = res.job;
+        expect(buildJob).not.toBeNull();
+      });
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${buildJob!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ info: fakeInfo, output: "ok", projectBase64: Buffer.from("PROJ").toString("base64") }),
+      });
+      expect((await buildPromise).status).toBe(200);
+
+      // Start a cutaway render; concurrent render AND concurrent patch must both get 409
+      const render1 = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      let renderJob1: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) renderJob1 = res.job;
+        expect(renderJob1).not.toBeNull();
+      });
+      const dupRender = await call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      expect(dupRender.status).toBe(409);
+      const dupPatch = await call("relay2", "POST", `/api/animator/${item.id}/patch`, { edits: [{ layer: "Title", prop: "Opacity", value: 50 }] });
+      expect(dupPatch.status).toBe(409);
+
+      // Upload valid cutaway MP4 and complete render1
+      const mp4Up = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJob1!.id}/file?name=clip.mp4`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "video/mp4" },
+        body: FAKE_MP4,
+      });
+      expect(mp4Up.status).toBe(200);
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJob1!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ info: fakeInfo, bytes: FAKE_MP4.length }),
+      });
+      expect((await render1).status).toBe(200);
+
+      // Re-render whose Mac answer skips /file upload must fail (never silently reuse the older clip on disk)
+      const renderNoUpload = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      let renderJobNoUp: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) renderJobNoUp = res.job;
+        expect(renderJobNoUp).not.toBeNull();
+      });
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJobNoUp!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ info: fakeInfo, bytes: FAKE_MP4.length }),
+      });
+      expect((await renderNoUpload).status).toBe(400);
+
+      // Re-render that uploads a clip and then fails before answer preserves the earlier good clip untouched
+      const renderFailAfterUp = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      let renderJobFailUp: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) renderJobFailUp = res.job;
+        expect(renderJobFailUp).not.toBeNull();
+      });
+      const newMp4 = Buffer.concat([FAKE_MP4, Buffer.from("NEWDATA")]);
+      const up2 = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJobFailUp!.id}/file?name=clip.mp4`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "video/mp4" },
+        body: newMp4,
+      });
+      expect(up2.status).toBe(200);
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJobFailUp!.id}/fail`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ error: "Preview failed after upload" }),
+      });
+      expect((await renderFailAfterUp).status).toBe(400);
+      const preservedClip = Buffer.from(await (await call("relay2", "GET", `/api/animator/${item.id}/clip`)).arrayBuffer());
+      expect(preservedClip.equals(FAKE_MP4)).toBe(true);
+
+      // Negative-only preview timestamps are dropped so Mac uses the 3 default timestamps
+      const pvNeg = call("relay2", "POST", `/api/animator/${item.id}/preview`, { times: [-1, -0.25] });
+      let pvJob: { id: number; options?: Record<string, string> } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) pvJob = res.job as typeof pvJob;
+        expect(pvJob).not.toBeNull();
+      });
+      const pvPayload = JSON.parse(pvJob!.options?.payload ?? "{}") as { times?: number[] };
+      expect(pvPayload.times).toBeUndefined();
+      await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${pvJob!.id}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ info: fakeInfo, frames: [{ time: 0.3, label: "t=0.30s", jpegBase64: FAKE_PNG.toString("base64") }] }),
+      });
+      expect((await pvNeg).status).toBe(200);
+
+      // Start another render, then DELETE /:id mid-relay -> cancels ask & never resurrects folder
+      const render2 = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      let renderJob2: { id: number } | null = null;
+      await vi.waitFor(async () => {
+        const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);
+        if (res.job) renderJob2 = res.job;
+        expect(renderJob2).not.toBeNull();
+      });
+      expect((await call("relay2", "DELETE", `/api/animator/${item.id}`)).status).toBe(200);
+      expect((await render2).status).toBe(400);
+
+      const lateUpload = await app.request(`/api/devices/relay/job/${ANIMATOR_CLI_KIND}/${renderJob2!.id}/file?name=clip.mp4`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${macCliOnly.token}`, "content-type": "video/mp4" },
+        body: FAKE_MP4,
+      });
+      expect(lateUpload.status).toBe(404);
+      expect(existsSync(animatorItemDir("relay2", item.id))).toBe(false);
+    } finally {
+      if (prevServer === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = prevServer;
+      resetEffectCraftCache();
     }
   });
 });

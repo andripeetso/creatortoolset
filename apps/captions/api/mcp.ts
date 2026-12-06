@@ -40,6 +40,8 @@ import { one } from "./mcp-tools/editor-styles";
 import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { finalsTools } from "./mcp-tools/finals";
 import { libraryTools } from "./mcp-tools/library";
+import { ANIMATOR_TOOLS } from "./mcp-tools/animator";
+import { animatorEngineStatus } from "./animator-relay";
 import { NLE_TOOLS } from "./mcp-tools/nle";
 import { nleHere } from "./editor/nle-bridge";
 import { mainSourceFor } from "./library/access";
@@ -146,10 +148,10 @@ edit by hand. You do the designing: design_get lists the designs and reads one (
 of it, and how a design is written and changed), design_make starts one, design_update changes whole frames or
 single layers and shows you the result. Look at what you made and fix it before you say it is done.
 
-Animator: real layered motion graphics backed by EffectCraft (.ecproj) so both you and the user can edit layers by hand.
-For quick simple titles/callouts on an open timeline, prefer FilmCraft nle_run addGraphic/editGraphic. For full kinetic
-typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays, use anim_build (ExtendScript), anim_inspect,
-anim_patch (preserves hand edits), anim_preview (fast GPU frames over real footage or dark checkerboard), and anim_render.
+Animator: layered motion graphics and transparent overlays that both you and the user can edit.
+For quick simple titles/callouts on an open timeline, prefer nle_run addGraphic/editGraphic. For full kinetic
+typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays (when the layered Animator tools are available), use anim_build, anim_inspect,
+anim_patch (preserves hand edits), anim_preview (fast preview frames over real footage or dark checkerboard), and anim_render.
 Always inspect the preview frames before calling anim_render.
 
 Review: his videos waiting for feedback, their versions and timed comments (with the frame each points at).
@@ -586,6 +588,8 @@ export type ToolSessionOptions = {
   skills?: boolean;
   /** Whether live timeline NLE tools are active for this turn (overrides page-based NLE gating when set). */
   nle?: boolean;
+  /** Whether layered Animator tools (`anim_*`) are backed by a local engine or connected Mac (default true when omitted). */
+  animator?: boolean;
   /** Whether `editor_style_use` is available for this user (default true when omitted). */
   hasEditorStyle?: boolean;
   /** Plugin tools registered on the server. */
@@ -606,6 +610,7 @@ export function listToolsForSession(opts: ToolSessionOptions = {}): ToolDef[] {
   const includeAll = opts.includeAll === true;
   const finalsOff = opts.finalsOff === true;
   const skills = opts.skills === true;
+  const allowAnimator = opts.animator !== false;
   const hasEditorStyle = opts.hasEditorStyle !== false;
   const plugged = opts.plugged;
 
@@ -640,6 +645,7 @@ export function listToolsForSession(opts: ToolSessionOptions = {}): ToolDef[] {
       if (notHere(t.name, finalsOff)) return false;
       if (!skills && t.name === "skill_read") return false;
       if (!allowNle && NLE_TOOLS.has(t.name)) return false;
+      if (!allowAnimator && ANIMATOR_TOOLS.has(t.name)) return false;
       if (dock && t.name === "upload_file") return false;
       if (t.name === "editor_style_use" && !hasEditorStyle) return false;
       if (!loadAll && !activeDomains.has(domainOfTool(t.name))) return false;
@@ -1851,6 +1857,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
       const finalsHidden = !!(await mainSourceFor(user.username));
       const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
+      const animator = animatorEngineStatus(user.username).cli;
       const enabledSet = new Set<ToolDomain>(domains);
       const unlocked = listToolsForSession({
         domains,
@@ -1858,16 +1865,21 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
         finalsOff: finalsHidden,
         skills,
         nle,
+        animator,
         hasEditorStyle: hasStyle(user.username),
         plugged,
       }).filter((t) => enabledSet.has(domainOfTool(t.name)));
+      const animNote =
+        domains.includes("animator") && !animator
+          ? " Layered Animator is not available right now (no local engine or connected Mac running Creator Toolset); use card_make or visual_generate for motion graphics instead."
+          : "";
       return {
         enabled: domains,
         active_domains: ["core", ...active],
         count: unlocked.length,
         tool_names: unlocked.map((t) => t.name),
         tools: unlocked,
-        note: `Enabled domain${domains.length > 1 ? "s" : ""} ${domains.join(", ")} for this session. Subsequent tools/list calls include these tools, and all tools are immediately callable.`,
+        note: `Enabled domain${domains.length > 1 ? "s" : ""} ${domains.join(", ")} for this session. Subsequent tools/list calls include these tools, and all tools are immediately callable.${animNote}`,
       };
     };
   } else if (name === "editor_cut" && !notHere("editor_cut", finalsOff) && usesPatchFeatures(normArgs)) {
@@ -2059,6 +2071,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
       const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
       // the editor commands (mcp-tools/nle.ts): only on a turn sent from a timeline page, so no other chat carries them
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
+      const animator = animatorEngineStatus(user.username).cli;
       const sessionKey = sessionKeyOf(user.username, auth, typeof params.session_key === "string" ? params.session_key : undefined);
 
       const paramPage = typeof params.page === "string" ? params.page : undefined;
@@ -2084,6 +2097,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         finalsOff,
         skills,
         nle,
+        animator,
         hasEditorStyle: hasStyle(user.username),
         plugged,
       });

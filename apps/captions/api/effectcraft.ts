@@ -126,6 +126,10 @@ export function resolveEffectCraftBinaries(force = false): ResolvedBinaries {
     "/Applications/EffectCraft.app/Contents/MacOS/effectcraft-cli",
     "/Applications/Creator Toolset/EffectCraft.app/Contents/MacOS/effectcraft-cli",
     path.join(os.homedir(), "Applications/EffectCraft.app/Contents/MacOS/effectcraft-cli"),
+    "/opt/homebrew/bin/effectcraft-cli",
+    "/usr/local/bin/effectcraft-cli",
+    path.join(os.homedir(), ".local/bin/effectcraft-cli"),
+    path.join(os.homedir(), ".cargo/bin/effectcraft-cli"),
     "/Volumes/WinningFriends/GitHub/artcraft/effectcraft/target/release/effectcraft-cli",
     "/Volumes/WinningFriends/GitHub/artcraft/effectcraft/target/debug/effectcraft-cli",
     ...candidateRoots().flatMap((r) => [
@@ -210,7 +214,7 @@ interface ExecResult {
 
 function runSubprocess(bin: string, args: string[], cwd: string, timeoutMs: number): Promise<ExecResult> {
   if (isCloud()) {
-    return Promise.reject(new Error("EffectCraft runs only on a local machine, never on Cloud."));
+    return Promise.reject(new Error("Layered animation rendering runs on a connected Mac, not on Cloud."));
   }
   return new Promise((resolve, reject) => {
     const started = Date.now();
@@ -244,7 +248,7 @@ function runSubprocess(bin: string, args: string[], cwd: string, timeoutMs: numb
       clearTimeout(timer);
       const durationMs = Date.now() - started;
       if (killed) {
-        reject(new Error(`EffectCraft timed out after ${Math.round(timeoutMs / 1000)}s`));
+        reject(new Error(`Animation render timed out after ${Math.round(timeoutMs / 1000)}s`));
         return;
       }
       resolve({ code: code ?? 1, stdout, stderr, durationMs });
@@ -270,13 +274,13 @@ function requireCli(): string {
   const cli = resolveEffectCraftBinaries().cliPath;
   if (!cli) {
     throw new Error(
-      "EffectCraft CLI is not installed on this machine. Install EffectCraft.app or set EFFECTCRAFT_CLI.",
+      "Layered animation engine is not available on this machine. Connect a Mac running Creator Toolset or use standard Animator.",
     );
   }
   return cli;
 }
 
-/* ---- Starter ExtendScript generator ---- */
+/* ---- Starter animation script generator ---- */
 
 export function starterExtendScript(opts: {
   name?: string;
@@ -299,7 +303,7 @@ export function starterExtendScript(opts: {
   const fontSize = Math.round(Math.min(w, h) * 0.056);
   const outStart = Math.max(0.6, +(dur - 0.35).toFixed(2));
 
-  return `// EffectCraft ExtendScript — editable layered animation
+  return `// Layered animation script
 app.beginUndoGroup("Build ${compName}");
 var comp = app.project.items.addComp(${JSON.stringify(compName)}, ${w}, ${h}, 1, ${dur}, ${fps});
 
@@ -361,11 +365,11 @@ export async function ecInspect(
 ): Promise<{ info: EcProjectInfo; layerProps?: EcLayerProps[]; diagnostics: string[] }> {
   const cli = requireCli();
   const safeProj = assertInsideDir(itemDir, projectPath);
-  if (!existsSync(safeProj)) throw new Error("Project file (.ecproj) does not exist yet.");
+  if (!existsSync(safeProj)) throw new Error("Animation project has not been built yet.");
 
   const res = await runSubprocess(cli, ["info", "--project", safeProj, "--json"], itemDir, INSPECT_TIMEOUT_MS);
   if (res.code !== 0) {
-    throw new Error(`EffectCraft info failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
+    throw new Error(`Animation inspect failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
   }
   const raw = JSON.parse(res.stdout) as Record<string, unknown>;
   const ac = (raw.activeComp as Record<string, unknown> | null) ?? null;
@@ -463,8 +467,8 @@ export async function ecBuild(
   }
   if (res.code !== 0 || parsed.ok === false) {
     const loc = parsed.error?.line ? ` (line ${parsed.error.line}${parsed.error.column ? `:${parsed.error.column}` : ""})` : "";
-    const msg = parsed.error?.message || res.stderr.trim() || res.stdout.trim() || "ExtendScript execution failed";
-    throw new Error(`EffectCraft script error${loc}: ${msg}`);
+    const msg = parsed.error?.message || res.stderr.trim() || res.stdout.trim() || "Animation script execution failed";
+    throw new Error(`Animation script error${loc}: ${msg}`);
   }
 
   const { info } = await ecInspect(itemDir, safeProj);
@@ -482,7 +486,7 @@ export async function ecPatch(
 ): Promise<{ info: EcProjectInfo; applied: string[]; durationMs: number }> {
   const cli = requireCli();
   const safeProj = assertInsideDir(itemDir, projectPath);
-  if (!existsSync(safeProj)) throw new Error("Project file (.ecproj) does not exist yet. Run anim_build first.");
+  if (!existsSync(safeProj)) throw new Error("Animation project has not been built yet. Run anim_build first.");
 
   const started = Date.now();
   const applied: string[] = [];
@@ -493,7 +497,7 @@ export async function ecPatch(
       await writeFile(cmdFile, JSON.stringify(patch.commands), "utf8");
       const res = await runSubprocess(cli, ["run", "--commands", cmdFile, "--project", safeProj, "--save", "--json"], itemDir, SCRIPT_TIMEOUT_MS);
       if (res.code !== 0) {
-        throw new Error(`EffectCraft command patch failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
+        throw new Error(`Animation command patch failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
       }
       applied.push(`${patch.commands.length} command(s)`);
     } finally {
@@ -528,7 +532,7 @@ export async function ecPatch(
       }
       if (res.code !== 0 || parsed.ok === false) {
         const loc = parsed.error?.line ? ` (line ${parsed.error.line})` : "";
-        throw new Error(`EffectCraft patch script error${loc}: ${parsed.error?.message || res.stderr.trim() || res.stdout.trim()}`);
+        throw new Error(`Animation patch script error${loc}: ${parsed.error?.message || res.stderr.trim() || res.stdout.trim()}`);
       }
       applied.push("script patch");
     } finally {
@@ -641,9 +645,10 @@ export async function ecPreview(
   const { info } = await ecInspect(itemDir, safeProj);
 
   const dur = Math.max(0.1, info.duration);
+  const validTimes = (opts?.times ?? []).filter((t) => Number.isFinite(t) && t >= 0).slice(0, 6);
   const rawTimes =
-    opts?.times && opts.times.length > 0
-      ? opts.times.filter((t) => Number.isFinite(t) && t >= 0).slice(0, 6)
+    validTimes.length > 0
+      ? validTimes
       : [+(dur * 0.15).toFixed(2), +(dur * 0.5).toFixed(2), +(dur * 0.85).toFixed(2)];
   const times = rawTimes.map((t) => Math.max(0, Math.min(dur, t)));
   const maxSide = Math.max(320, Math.min(1080, opts?.maxSide ?? 768));
@@ -667,7 +672,7 @@ export async function ecPreview(
     if (transparent) args.push("--transparent");
     const res = await runSubprocess(cli, args, itemDir, FRAME_TIMEOUT_MS);
     if (res.code !== 0 || !existsSync(pngPath)) {
-      throw new Error(`EffectCraft render-frame at ${t}s failed: ${(res.stderr || res.stdout).trim().slice(0, 300)}`);
+      throw new Error(`Animation preview frame at ${t}s failed: ${(res.stderr || res.stdout).trim().slice(0, 300)}`);
     }
 
     const composited = await compositeOverBackdrop(pngPath, jpgPath, itemDir, outW, outH, opts?.backdropPath);
@@ -714,7 +719,7 @@ export async function ecRender(
   const cli = requireCli();
   const safeProj = assertInsideDir(itemDir, projectPath);
   const safeOut = assertInsideDir(itemDir, outClipPath);
-  if (!existsSync(safeProj)) throw new Error("Project file (.ecproj) does not exist yet.");
+  if (!existsSync(safeProj)) throw new Error("Animation project has not been built yet.");
 
   const started = Date.now();
   const args =
@@ -724,7 +729,7 @@ export async function ecRender(
 
   const res = await runSubprocess(cli, args, itemDir, RENDER_TIMEOUT_MS);
   if (res.code !== 0 || !existsSync(safeOut)) {
-    throw new Error(`EffectCraft render failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
+    throw new Error(`Animation render failed: ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
   }
 
   const bytes = statSync(safeOut).size;
@@ -738,7 +743,7 @@ export async function ecRender(
   return { info, bytes, durationMs: Date.now() - started };
 }
 
-/* ---- Dynamic Link: Launch EffectCraft GUI + Watch .ecproj Saves ---- */
+/* ---- Live Link: Launch desktop animation editor + Watch project saves ---- */
 
 const activeWatchers = new Map<string, { watcher: FSWatcher; timer?: ReturnType<typeof setTimeout>; lastMtime: number }>();
 
@@ -765,19 +770,19 @@ export function ecOpenAndWatch(
   onSaved: () => void,
 ): { launched: boolean; watching: boolean; message: string } {
   if (isCloud()) {
-    throw new Error("EffectCraft runs only on a local machine, never on Cloud.");
+    throw new Error("Desktop animation editor runs on a connected Mac, not on Cloud.");
   }
   const safeProj = assertInsideDir(itemDir, projectPath);
   if (!existsSync(safeProj)) {
-    throw new Error("Project file (.ecproj) does not exist yet.");
+    throw new Error("Animation project has not been built yet.");
   }
 
   const bins = resolveEffectCraftBinaries();
   if (!bins.appPath) {
-    throw new Error("EffectCraft desktop app is not installed on this Mac. Install EffectCraft.app or set EFFECTCRAFT_APP.");
+    throw new Error("Desktop animation editor is not installed on this Mac.");
   }
 
-  // Launch EffectCraft desktop GUI directly on the project file
+  // Launch desktop animation editor directly on the project file
   if (bins.appIsBundle && process.platform === "darwin") {
     const child = spawn("open", ["-a", bins.appPath, safeProj], { detached: true, stdio: "ignore" });
     child.unref();
@@ -786,7 +791,7 @@ export function ecOpenAndWatch(
     child.unref();
   }
 
-  // Start (or replace) Dynamic Link watcher on itemDir so atomic saves (rename over project.ecproj) are caught reliably
+  // Start (or replace) Live Link watcher on itemDir so atomic saves (rename over project file) are caught reliably
   stopWatchingProject(key);
   const initialMtime = (() => {
     try {
@@ -819,13 +824,13 @@ export function ecOpenAndWatch(
     return {
       launched: true,
       watching: true,
-      message: "Opened in EffectCraft with live Dynamic Link — hit ⌘S in EffectCraft to auto-update preview & overlay.",
+      message: "Opened in the desktop editor with Live Link — press ⌘S to auto-update preview & overlay.",
     };
   } catch {
     return {
       launched: true,
       watching: false,
-      message: "Opened in EffectCraft.",
+      message: "Opened in the desktop editor.",
     };
   }
 }

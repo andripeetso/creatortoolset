@@ -228,6 +228,8 @@ final class RelayRunner {
     private let consent: Consent
     /// This Mac's speech models (TranscribeJob.swift); nil: it takes no transcript.
     private let speech: SpeechLink?
+    /// Layered animation engine availability on this Mac (AnimatorJob.swift); defaults to none in tests.
+    private let animator: () -> EffectCraftInstallation
     /// under `lock`: the server is to hear of this Mac's models with a claim of its own (at start, after a change here)
     private var announce = false
     /// one claim at a time: one the server hinted at, and one that says what changed here
@@ -235,9 +237,11 @@ final class RelayRunner {
 
     init(base: URL, token: String, work: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
          prompt: @escaping ConsentPrompt = { _, _, _, _ in false }, speech: SpeechLink? = nil,
+         animator: @escaping () -> EffectCraftInstallation = { EffectCraftInstallation(appURL: nil, cliURL: nil, appIsBundle: false) },
          onStatus: @escaping (AIStatus) -> Void, onRevoked: @escaping () -> Void, onWork: @escaping () -> Bool = { false }) {
         api = DeviceAPI(base: base, token: token)
         self.speech = speech
+        self.animator = animator
         announce = speech != nil
         consent = Consent(host: [base.host, base.port.map(String.init)].compactMap { $0 }.joined(separator: ":"), prompt: prompt)
         self.home = home
@@ -415,10 +419,13 @@ final class RelayRunner {
     /// Transparent WebM VP9+alpha cards and shot descriptions need the app's ffmpeg (a build with its server).
     private var takes: [String] {
         let hasFFmpeg = ffmpegAvailable()
+        let anim = animator()
         return (cannotDraw ? [] : [cardsKind] + (hasFFmpeg ? [cardsAlphaKind] : []))
             + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderImportKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind]
             + (speech == nil ? [] : [transcribeKind])
             + (hasFFmpeg ? [libraryLookKind] : [])
+            + (anim.hasCLI ? [animatorCliKind] : [])
+            + (anim.hasApp ? [animatorAppKind] : [])
     }
 
     private func takeAnnounce() -> Bool {
@@ -547,12 +554,14 @@ final class RelayRunner {
             } else if step.kind == libraryCopyKind {
                 startCopy(step)
                 (end, more) = (.done, false)
+            } else if step.kind == animatorCliKind {
+                (end, more) = AnimatorJob(api: api, step: step, work: work, installation: animator()).run()
             } else {
                 if !shown { shown = true; publish { $0.drawing = true } }
                 (end, more) = CardJob(api: api, id: step.id, folder: work.appendingPathComponent("cards/\(step.id)"),
                                       stopped: { [weak self] in self?.isStopped ?? true }).run()
             }
-            if case .failed(let why) = end { AppLog.write("\(step.kind == cutoutKind ? "cut-out" : step.kind == splitKind ? "split" : step.kind == transcribeKind ? "transcript" : step.kind == faceBlurAutoKind ? "face blur" : step.kind == folderListKind ? "folder list" : step.kind == folderImportKind ? "folder import" : step.kind == folderBrowseKind ? "folder browse" : step.kind == helperCheckKind ? "computer check" : step.kind == lookAwayKind ? "look-away" : "cards"): step \(step.id) failed: \(why)") }
+            if case .failed(let why) = end { AppLog.write("\(step.kind == cutoutKind ? "cut-out" : step.kind == splitKind ? "split" : step.kind == transcribeKind ? "transcript" : step.kind == faceBlurAutoKind ? "face blur" : step.kind == folderListKind ? "folder list" : step.kind == folderImportKind ? "folder import" : step.kind == folderBrowseKind ? "folder browse" : step.kind == helperCheckKind ? "computer check" : step.kind == lookAwayKind ? "look-away" : step.kind == animatorCliKind ? "animator" : "cards"): step \(step.id) failed: \(why)") }
             if case .cannot = end { cannot = true }
             // without that word from the site the next step is seen on a later poll (the one in flight listed no kind)
             next = more && !cannot && !isStopped ? claimStep() : nil

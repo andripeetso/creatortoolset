@@ -33,6 +33,7 @@ export interface CreateAnimationInput {
 }
 
 export interface UpdateAnimationInput {
+  engine?: AnimationEngine;
   name?: string;
   text?: string;
   note?: string;
@@ -57,7 +58,7 @@ export const stopAnimation = (id: string) => send<AnimationDetailView>(`/api/ani
 export const likeAnimation = (id: string, styleId?: string) =>
   send<AnimationDetailView>(`/api/animator/${id}/like`, "POST", styleId ? { styleId } : {});
 
-/* ---- EffectCraft layered animation calls ---- */
+/* ---- Layered animation calls ---- */
 
 export const buildAnimation = (
   id: string,
@@ -82,7 +83,7 @@ export const previewAnimation = (
 export const renderAnimation = (id: string, body: { mode?: AnimationMode } = {}) =>
   send<AnimationDetailView & { bytes?: number; durationMs?: number }>(`/api/animator/${id}/render`, "POST", body);
 
-export const openAnimationInEffectCraft = (id: string) =>
+export const openAnimationInEditor = (id: string) =>
   send<AnimationDetailView & { launched: boolean; watching: boolean; message: string }>(`/api/animator/${id}/open`, "POST", {});
 
 export const animationClipUrl = (id: string, rev: number, download = false) =>

@@ -1,20 +1,30 @@
 import type { AnimationDetailView, AnimationListView } from "../../contracts/animator";
+import { animatorEngineStatus } from "../animator-relay";
 import { type Args, pick, str, ToolError, type ToolModule, when } from "./types";
 
 /**
- * AI-First Animator MCP tools (`api/mcp-tools/animator.ts`):
- * 5 focused, high-leverage tools backed by real layered EffectCraft `.ecproj` projects.
+ * Animator MCP tools (`api/mcp-tools/animator.ts`):
+ * 5 focused tools backed by layered motion-graphics compositions.
  *
  * Design principles:
- * - Never handcuff the AI with rigid template forms: give full ExtendScript freedom (`anim_build`)
- *   plus surgical non-destructive patching (`anim_patch`) that preserves human hand edits.
+ * - Full script freedom (`anim_build`) plus surgical non-destructive patching (`anim_patch`)
+ *   that preserves human hand edits.
  * - Always close the visual feedback loop (`_images`) over real footage (`backdrop_version`) or
  *   dark studio checkerboard so transparent white text/glow is immediately inspectable.
- * - For simple instant titles/callouts on an open timeline, prefer FilmCraft `nle_run` (`addGraphic`/`editGraphic`);
+ * - For simple instant titles/callouts on an open timeline, prefer `nle_run` (`addGraphic`/`editGraphic`);
  *   use these tools for full layered motion graphics, Bezier easing, 3D, glow, expressions, and custom overlays.
  */
 
 const enc = (v: unknown) => encodeURIComponent(String(v));
+
+const LAYERED_UNAVAILABLE_MCP =
+  "Layered animation engine is not available right now (no local engine or connected Mac running Creator Toolset). Use card_make for animated cards/overlays or visual_generate for visuals instead.";
+
+function requireLayered(username: string): void {
+  if (!animatorEngineStatus(username).cli) {
+    throw new ToolError(LAYERED_UNAVAILABLE_MCP);
+  }
+}
 
 interface FramePayload {
   time: number;
@@ -29,9 +39,9 @@ const toImages = (frames: FramePayload[] | undefined, backdropUsed?: boolean) =>
   }));
 
 const ANIM_BUILD_GUIDE = [
-  "Build or rebuild a real layered EffectCraft animation (.ecproj) from ExtendScript (.jsx), immediately returning fast GPU preview frames so you can visually inspect and iterate.",
-  "Use FilmCraft `nle_run` `addGraphic`/`editGraphic` for quick simple titles on an open timeline; use `anim_build` for full kinetic typography, shapes, Bezier easing, glow/effects, expressions, or 3D cards.",
-  "Verified ExtendScript tips: 2D rotation match name is `ADBE Rotate Z` (NOT `ADBE Rotation`); parented child `ADBE Position` is in parent-local coords (relative to parent top-left `[0,0]`, not comp center); text uses `ADBE Text Properties` -> `ADBE Text Document` (`td.fontSize`, `td.fillColor=[r,g,b]`, `td.justification=ParagraphJustification.CENTER_JUSTIFY`); shapes use `ADBE Root Vectors Group` -> `ADBE Vector Group` -> `ADBE Vectors Group` (`ADBE Vector Shape - Rect`/`Ellipse`, `ADBE Vector Graphic - Fill`/`Stroke`); effects include `ADBE Glo2` (Glow) and `ADBE Drop Shadow`; easing uses `new KeyframeEase(0, 75)` + `setTemporalEaseAtKey`.",
+  "Build or rebuild a layered Animator composition from a composition script, immediately returning fast preview frames so you can visually inspect and iterate.",
+  "Use `nle_run` `addGraphic`/`editGraphic` for quick simple titles on an open timeline; use `anim_build` for full kinetic typography, shapes, Bezier easing, glow/effects, expressions, or 3D cards.",
+  "Verified script tips: 2D rotation match name is `ADBE Rotate Z` (NOT `ADBE Rotation`); parented child `ADBE Position` is in parent-local coords (relative to parent top-left `[0,0]`, not comp center); text uses `ADBE Text Properties` -> `ADBE Text Document` (`td.fontSize`, `td.fillColor=[r,g,b]`, `td.justification=ParagraphJustification.CENTER_JUSTIFY`); shapes use `ADBE Root Vectors Group` -> `ADBE Vector Group` -> `ADBE Vectors Group` (`ADBE Vector Shape - Rect`/`Ellipse`, `ADBE Vector Graphic - Fill`/`Stroke`); effects include `ADBE Glo2` (Glow) and `ADBE Drop Shadow`; easing uses `new KeyframeEase(0, 75)` + `setTemporalEaseAtKey`.",
   "For `mode: \"overlay\"` (default, transparent VP9+alpha WebM), omit any full-frame background solid and keep 9:16 focal elements out of bottom 18% / right 14% social chrome. Pass `backdrop_version` + `backdrop_time` to preview directly over real Media Library footage.",
 ].join(" ");
 
@@ -53,8 +63,8 @@ export const animatorTools: ToolModule = {
           height: { type: "integer", description: "Canvas height (default 1920)" },
           fps: { type: "integer", enum: [30, 60], description: "Frame rate (default 30)" },
           seconds: { type: "number", description: "Duration in seconds (1.2–30, default 3)" },
-          script: { ...str, description: "ExtendScript (.jsx) that builds the EffectCraft comp, layers, keyframes, effects, and expressions" },
-          modify_existing: { type: "boolean", description: "Run `script` against the existing .ecproj instead of starting fresh (requires `id`)" },
+          script: { ...str, description: "Composition script that builds the comp, layers, keyframes, effects, and expressions" },
+          modify_existing: { type: "boolean", description: "Run `script` against the existing animation project instead of starting fresh (requires `id`)" },
           backdrop_version: { ...str, description: "Optional Media Library version id to composite preview frames over real footage" },
           backdrop_time: { type: "number", description: "Timestamp in seconds for the footage backdrop frame (default 0)" },
           times: { type: "array", items: { type: "number" }, description: "Up to 6 preview timestamps in seconds (default: 15%, 50%, 85%)" },
@@ -69,7 +79,7 @@ export const animatorTools: ToolModule = {
     {
       name: "anim_inspect",
       description:
-        "List the user's Animator animations (omit `id`), or inspect an EffectCraft `.ecproj` composition: exact layers, timing, 3D/visibility flags, safe-zone diagnostics, and optional per-layer property values (`layers: [\"Headline\", \"#2\"]`, `time`).",
+        "List the user's Animator animations (omit `id`), or inspect a layered composition: exact layers, timing, 3D/visibility flags, safe-zone diagnostics, and optional per-layer property values (`layers: [\"Headline\", \"#2\"]`, `time`).",
       inputSchema: {
         type: "object",
         properties: {
@@ -82,7 +92,7 @@ export const animatorTools: ToolModule = {
     {
       name: "anim_patch",
       description:
-        "Surgically edit an existing EffectCraft `.ecproj` animation without losing layers or human hand edits: set layer properties/keyframes/expressions (`edits`), run engine commands (`commands`), or run an incremental ExtendScript (`script`), then return fresh GPU preview stills.",
+        "Surgically edit an existing layered animation without losing layers or human hand edits: set layer properties/keyframes/expressions (`edits`), run engine commands (`commands`), or run an incremental script (`script`), then return fresh preview stills.",
       inputSchema: {
         type: "object",
         properties: {
@@ -104,10 +114,10 @@ export const animatorTools: ToolModule = {
           },
           commands: {
             type: "array",
-            description: "Optional EffectCraft engine commands (`[{ command, params? }]`)",
+            description: "Optional animation engine commands (`[{ command, params? }]`)",
             items: { type: "object", properties: { command: str, params: { type: "object" } }, required: ["command"] },
           },
-          script: { ...str, description: "Optional incremental ExtendScript (.jsx) executed against the existing project" },
+          script: { ...str, description: "Optional incremental script executed against the existing project" },
           backdrop_version: { ...str, description: "Optional Media Library version id for footage-composited preview" },
           backdrop_time: { type: "number", description: "Timestamp in seconds for the footage backdrop frame" },
           times: { type: "array", items: { type: "number" }, description: "Up to 6 preview timestamps in seconds" },
@@ -118,7 +128,7 @@ export const animatorTools: ToolModule = {
     {
       name: "anim_preview",
       description:
-        "Render fast GPU preview frames (6–15ms/frame) of an EffectCraft animation at chosen timestamps, composited over real Media Library footage (`backdrop_version` + `backdrop_time`) or a dark studio checkerboard so white text and glows are clearly visible.",
+        "Render fast preview frames of a layered animation at chosen timestamps, composited over real Media Library footage (`backdrop_version` + `backdrop_time`) or a dark studio checkerboard so white text and glows are clearly visible.",
       inputSchema: {
         type: "object",
         properties: {
@@ -134,7 +144,7 @@ export const animatorTools: ToolModule = {
     {
       name: "anim_render",
       description:
-        "Render an EffectCraft animation on the GPU into a finished transparent VP9+alpha WebM (`mode: \"overlay\"`) or H.264 MP4 (`mode: \"cutaway\"`), updating the clip on disk ready for playback, download, or timeline placement.",
+        "Render a layered animation into a finished transparent VP9+alpha WebM (`mode: \"overlay\"`) or H.264 MP4 (`mode: \"cutaway\"`), updating the clip on disk ready for playback, download, or timeline placement.",
       inputSchema: {
         type: "object",
         properties: {
@@ -147,6 +157,7 @@ export const animatorTools: ToolModule = {
   ],
   handlers: {
     anim_build: async (a, ctx) => {
+      requireLayered(ctx.user.username);
       let id = typeof a.id === "string" && a.id.trim() ? a.id.trim() : "";
       if (!id) {
         const created = await ctx.json<AnimationDetailView>("/api/animator", "POST", {
@@ -207,11 +218,11 @@ export const animatorTools: ToolModule = {
       if (!id) {
         const list = await ctx.json<AnimationListView>("/api/animator");
         return {
-          effectcraft: list.effectcraft,
+          layeredReady: !!list.effectcraft?.cli,
+          desktopEditor: !!list.effectcraft?.app,
           animations: list.items.map((it) => ({
             id: it.id,
             name: it.name,
-            engine: it.engine,
             mode: it.mode,
             size: `${it.width}×${it.height}`,
             seconds: it.seconds,
@@ -224,6 +235,7 @@ export const animatorTools: ToolModule = {
           })),
         };
       }
+      requireLayered(ctx.user.username);
       const q = new URLSearchParams();
       if (Array.isArray(a.layers) && a.layers.length > 0) {
         q.set("layers", a.layers.map(String).join(","));
@@ -249,6 +261,7 @@ export const animatorTools: ToolModule = {
     },
 
     anim_patch: async (a, ctx) => {
+      requireLayered(ctx.user.username);
       const id = typeof a.id === "string" ? a.id.trim() : "";
       if (!id) throw new ToolError("Give the animation's `id` (`anim_inspect` lists animations).");
       const res = await ctx.json<AnimationDetailView & { applied?: string[]; durationMs?: number; frames?: FramePayload[] }>(
@@ -277,6 +290,7 @@ export const animatorTools: ToolModule = {
     },
 
     anim_preview: async (a, ctx) => {
+      requireLayered(ctx.user.username);
       const id = typeof a.id === "string" ? a.id.trim() : "";
       if (!id) throw new ToolError("Give the animation's `id` (`anim_inspect` lists animations).");
       const res = await ctx.json<AnimationDetailView & { frames?: FramePayload[]; backdropUsed?: boolean; durationMs?: number }>(
@@ -300,6 +314,7 @@ export const animatorTools: ToolModule = {
     },
 
     anim_render: async (a, ctx) => {
+      requireLayered(ctx.user.username);
       const id = typeof a.id === "string" ? a.id.trim() : "";
       if (!id) throw new ToolError("Give the animation's `id` (`anim_inspect` lists animations).");
       const res = await ctx.json<AnimationDetailView & { bytes?: number; durationMs?: number }>(

@@ -61,7 +61,7 @@ import {
   getAnimation,
   likeAnimation,
   listAnimations,
-  openAnimationInEffectCraft,
+  openAnimationInEditor,
   patchAnimation,
   previewAnimation,
   renderAnimation,
@@ -168,15 +168,27 @@ function AnimatorList() {
     setCreating(true);
     setError(null);
     try {
-      const res = await createAnimation({
-        engine: "effectcraft",
-        mode: "overlay",
-        width: 1080,
-        height: 1920,
-        fps: 30,
-        seconds: 3,
-        build: true,
-      });
+      const useLayered = !!ec?.cli;
+      const res = await createAnimation(
+        useLayered
+          ? {
+              engine: "effectcraft",
+              mode: "overlay",
+              width: 1080,
+              height: 1920,
+              fps: 30,
+              seconds: 3,
+              build: true,
+            }
+          : {
+              engine: "kit",
+              mode: data?.macAlpha === "ok" ? "overlay" : "cutaway",
+              width: 1080,
+              height: 1920,
+              fps: 30,
+              seconds: 3,
+            },
+      );
       navigate(`/animator/${res.item.id}`);
     } catch (e) {
       setError(`Could not create animation: ${message(e)}`);
@@ -185,15 +197,15 @@ function AnimatorList() {
     }
   };
 
-  const quickOpenEffectCraft = async (item: AnimationSummary) => {
+  const quickOpenEditor = async (item: AnimationSummary) => {
     if (openingId) return;
     setOpeningId(item.id);
     setError(null);
     try {
-      await openAnimationInEffectCraft(item.id);
+      await openAnimationInEditor(item.id);
       await load();
     } catch (e) {
-      setError(`Could not open EffectCraft: ${message(e)}`);
+      setError(`Could not open desktop editor: ${message(e)}`);
     } finally {
       setOpeningId(null);
     }
@@ -225,12 +237,6 @@ function AnimatorList() {
   return (
     <div className="flex min-h-screen flex-col">
       <AppBar tool="Animator">
-        {ec?.cli && (
-          <Badge variant="secondary" className="hidden gap-1.5 text-[11px] sm:inline-flex">
-            <Layers className="h-3 w-3 text-violet-400" />
-            EffectCraft{ec.version ? ` v${ec.version}` : ""}
-          </Badge>
-        )}
         {tab === "styles" ? (
           editable && !!styles.data?.styles.length && (
             <Button size="sm" onClick={() => setOpenStyle("new")}>
@@ -252,7 +258,7 @@ function AnimatorList() {
         <ToolIntro
           icon={Layers}
           title="Animator"
-          line="Layered EffectCraft motion graphics & transparent overlays — co-editable by hand and AI"
+          line="Layered motion graphics and transparent overlays — editable by hand and AI"
         />
         <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mb-4">
           <TabsList>
@@ -262,7 +268,7 @@ function AnimatorList() {
         </Tabs>
 
         {error && (
-          <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400">
+          <div data-no-ask className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400">
             <span>{error}</span>
             <Button size="sm" variant="outline" onClick={() => void load()}>
               Retry
@@ -292,12 +298,12 @@ function AnimatorList() {
             ))}
           </div>
         ) : items.length === 0 ? (
-          <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-500/25 px-6 py-16 text-center">
+          <div data-no-ask className="flex select-none flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-500/25 px-6 py-16 text-center">
             <Layers className="h-8 w-8 text-muted-foreground" />
             <div className="space-y-1">
               <p className="text-sm font-medium">No animations yet</p>
               <p className="max-w-md text-xs text-muted-foreground">
-                Create a layered EffectCraft project you can edit directly by hand in EffectCraft (with live ⌘S sync) or ask the assistant to build and refine.
+                Create an animation you can customize and render with transparent or solid backgrounds, or ask the assistant to build and refine one.
               </p>
             </div>
             {editable && (
@@ -388,10 +394,10 @@ function AnimatorList() {
                       {isEc && ec?.app && (
                         <button
                           type="button"
-                          title="Open in EffectCraft"
-                          aria-label={`Open ${item.name} in EffectCraft`}
+                          title="Open in desktop editor"
+                          aria-label={`Open ${item.name} in desktop editor`}
                           disabled={openingId === item.id}
-                          onClick={() => void quickOpenEffectCraft(item)}
+                          onClick={() => void quickOpenEditor(item)}
                           className="rounded-md p-1.5 text-violet-400 hover:bg-violet-500/15 hover:text-violet-300"
                         >
                           {openingId === item.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
@@ -426,7 +432,7 @@ function AnimatorList() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Studio view (/animator/:id) — EffectCraft Layered Studio + Legacy Kit view */
+/* Studio view (/animator/:id) — Layered Studio + Standard Animator view      */
 /* -------------------------------------------------------------------------- */
 
 function AnimatorStudio({ id }: { id: string }) {
@@ -571,16 +577,34 @@ function AnimatorStudio({ id }: { id: string }) {
     }
   };
 
-  /* ---- EffectCraft actions ---- */
+  /* ---- Layered animation actions ---- */
 
-  const handleOpenEffectCraft = async () => {
+  const handleSwitchToStandard = async () => {
+    if (!editable || saving) return;
+    setSaving(true);
+    setActionError(null);
+    setStatusNotice(null);
+    try {
+      const res = await updateAnimation(id, { engine: "kit" });
+      setMac(res.mac);
+      setMacAlpha(res.macAlpha);
+      if (res.effectcraft) setEc(res.effectcraft);
+      hydrate(res.item, true);
+    } catch (e) {
+      setActionError(`Could not switch mode: ${message(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleOpenEditor = async () => {
     if (!editable || ecWorking) return;
     setEcWorking("open");
     setActionError(null);
     setStatusNotice(null);
     try {
       if (dirtyRef.current) await persistForm();
-      const res = await openAnimationInEffectCraft(id);
+      const res = await openAnimationInEditor(id);
       if (res.effectcraft) setEc(res.effectcraft);
       hydrate(res.item, false);
       setStatusNotice(res.message);
@@ -669,7 +693,7 @@ function AnimatorStudio({ id }: { id: string }) {
     }
   };
 
-  /* ---- Legacy kit actions ---- */
+  /* ---- Standard animation actions ---- */
 
   const handleDraw = async (drawMode: "ai" | "script", fix = false) => {
     if (!editable || saving) return;
@@ -746,7 +770,7 @@ function AnimatorStudio({ id }: { id: string }) {
     return (
       <div className="flex min-h-screen flex-col">
         <AppBar tool="Animator" />
-        <div className="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+        <div data-no-ask className="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
           <p className="text-sm text-red-400">{loadError}</p>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" onClick={() => navigate("/animator")}>
@@ -778,7 +802,7 @@ function AnimatorStudio({ id }: { id: string }) {
   const ext = clipMode === "overlay" ? "webm" : "mp4";
 
   /* ========================================================================== */
-  /* EffectCraft Layered Studio                                                 */
+  /* Layered Studio                                                             */
   /* ========================================================================== */
   if (isEc) {
     const layers = item.layers ?? [];
@@ -807,7 +831,7 @@ function AnimatorStudio({ id }: { id: string }) {
             <Button size="sm" variant="outline" asChild>
               <a href={animationProjectUrl(item.id)} download>
                 <Download className="h-4 w-4" />
-                .ecproj
+                Project
               </a>
             </Button>
           )}
@@ -822,14 +846,16 @@ function AnimatorStudio({ id }: { id: string }) {
                 {ecWorking === "render" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
                 {mode === "overlay" ? "Render WebM" : "Render MP4"}
               </Button>
-              <Button
-                size="sm"
-                disabled={ecWorking === "open" || !ec.app}
-                onClick={() => void handleOpenEffectCraft()}
-              >
-                {ecWorking === "open" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
-                Open in EffectCraft
-              </Button>
+              {ec.app && (
+                <Button
+                  size="sm"
+                  disabled={ecWorking === "open"}
+                  onClick={() => void handleOpenEditor()}
+                >
+                  {ecWorking === "open" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
+                  Open in desktop editor
+                </Button>
+              )}
             </>
           )}
         </AppBar>
@@ -838,23 +864,30 @@ function AnimatorStudio({ id }: { id: string }) {
           {/* Left: Dark studio preview stage + frame strip */}
           <section className="flex flex-col gap-4">
             {!ec.cli && (
-              <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
-                <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>EffectCraft CLI was not found on this machine. Install EffectCraft.app or set EFFECTCRAFT_CLI.</span>
+              <div data-no-ask className="flex select-none flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
+                <span className="flex items-center gap-2.5">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>Layered rendering requires a connected Mac running Creator Toolset.</span>
+                </span>
+                {editable && (
+                  <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleSwitchToStandard()}>
+                    Switch to standard Animator
+                  </Button>
+                )}
               </div>
             )}
 
             {item.watching && (
-              <div className="flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+              <div data-no-ask className="flex select-none items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
                 <Radio className="h-3.5 w-3.5 shrink-0 animate-pulse text-emerald-400" />
                 <span>
-                  Dynamic Link active — edit layers, keyframes, and effects in EffectCraft and press <strong>⌘S</strong> to auto-sync here.
+                  Live Link active — edit layers, keyframes, and effects in the desktop editor and press <strong>⌘S</strong> to auto-sync here.
                 </span>
               </div>
             )}
 
             {statusNotice && !actionError && (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-500/25 bg-violet-500/10 px-3.5 py-2 text-xs text-violet-200">
+              <div data-no-ask className="flex items-center justify-between gap-3 rounded-xl border border-violet-500/25 bg-violet-500/10 px-3.5 py-2 text-xs text-violet-200">
                 <span>{statusNotice}</span>
                 <button type="button" onClick={() => setStatusNotice(null)} className="text-violet-300 hover:underline">
                   Dismiss
@@ -863,7 +896,7 @@ function AnimatorStudio({ id }: { id: string }) {
             )}
 
             {(actionError || (item.status === "failed" && item.error)) && (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
+              <div data-no-ask className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
                 <span className="min-w-0 flex-1">{actionError ?? item.error}</span>
                 {actionError && (
                   <Button size="sm" variant="ghost" onClick={() => setActionError(null)}>
@@ -918,28 +951,35 @@ function AnimatorStudio({ id }: { id: string }) {
                       className="h-full w-full object-contain"
                     />
                   ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+                    <div data-no-ask className="flex h-full w-full select-none flex-col items-center justify-center gap-3 p-6 text-center">
                       <Layers className="h-8 w-8 text-violet-400/80" />
-                      <p className="text-sm font-medium text-white">No EffectCraft layers built yet</p>
+                      <p className="text-sm font-medium text-white">No layers built yet</p>
                       <p className="max-w-xs text-xs text-zinc-400">
-                        Build a starter layered comp, open EffectCraft directly, or ask the assistant to design this animation.
+                        {ec.cli
+                          ? "Build a starter composition, open the desktop editor, or ask the assistant to design this animation."
+                          : "Connect a Mac running Creator Toolset to render layered animations, or switch to standard Animator."}
                       </p>
                       {editable && ec.cli && (
                         <Button size="sm" onClick={() => void handleEcBuild()}>
                           Build starter layers
                         </Button>
                       )}
+                      {editable && !ec.cli && (
+                        <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleSwitchToStandard()}>
+                          Switch to standard Animator
+                        </Button>
+                      )}
                     </div>
                   )}
 
                   {busy && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65 backdrop-blur-[2px]">
+                    <div data-no-ask className="absolute inset-0 flex select-none flex-col items-center justify-center gap-2 bg-black/65 backdrop-blur-[2px]">
                       <Loader2 className="h-7 w-7 animate-spin text-violet-400" />
                       <span className="text-sm font-medium text-white">
                         {ecWorking === "render"
-                          ? "Rendering on GPU…"
+                          ? "Rendering…"
                           : ecWorking === "build"
-                            ? "Building .ecproj…"
+                            ? "Building composition…"
                             : ecWorking === "patch"
                               ? "Updating layer…"
                               : STATUS_LABEL[item.status]}
@@ -1019,7 +1059,7 @@ function AnimatorStudio({ id }: { id: string }) {
             </div>
           </section>
 
-          {/* Right: Real Layered Inspector + Export Settings + ExtendScript */}
+          {/* Right: Layered Inspector + Export Settings + Advanced Script */}
           <aside className="flex flex-col gap-4 rounded-2xl border border-zinc-500/20 bg-card p-4">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="anim-name">Name</Label>
@@ -1049,7 +1089,7 @@ function AnimatorStudio({ id }: { id: string }) {
                 {editable && ec.app && (
                   <button
                     type="button"
-                    onClick={() => void handleOpenEffectCraft()}
+                    onClick={() => void handleOpenEditor()}
                     className="text-xs text-violet-400 hover:underline"
                   >
                     Edit visually →
@@ -1058,8 +1098,10 @@ function AnimatorStudio({ id }: { id: string }) {
               </div>
 
               {layers.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-zinc-500/20 px-3 py-4 text-center text-xs text-muted-foreground">
-                  No layers yet. Click <strong>Open in EffectCraft</strong> or ask AI to build this animation.
+                <div data-no-ask className="select-none rounded-xl border border-dashed border-zinc-500/20 px-3 py-4 text-center text-xs text-muted-foreground">
+                  {ec.cli
+                    ? "No layers yet. Build starter layers or ask the assistant to design this animation."
+                    : "No layers yet. Switch to standard Animator or connect your Mac."}
                 </div>
               ) : (
                 <ul className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-0.5">
@@ -1156,7 +1198,7 @@ function AnimatorStudio({ id }: { id: string }) {
               </div>
             </div>
 
-            {/* Collapsible ExtendScript source */}
+            {/* Collapsible advanced script */}
             <div className="border-t border-zinc-500/15 pt-3">
               <button
                 type="button"
@@ -1165,7 +1207,7 @@ function AnimatorStudio({ id }: { id: string }) {
               >
                 <span className="flex items-center gap-1.5">
                   <Code2 className="h-3.5 w-3.5" />
-                  ExtendScript (<code className="font-mono text-[11px]">script.jsx</code>)
+                  Advanced script
                 </span>
                 <span>{showScript ? "Hide" : "View / edit"}</span>
               </button>
@@ -1177,7 +1219,7 @@ function AnimatorStudio({ id }: { id: string }) {
                     rows={10}
                     spellCheck={false}
                     value={script}
-                    placeholder="// EffectCraft ExtendScript (.jsx)"
+                    placeholder="// Animation composition script"
                     onChange={(e) => {
                       setScript(e.target.value);
                       scriptDirtyRef.current = true;
@@ -1193,7 +1235,7 @@ function AnimatorStudio({ id }: { id: string }) {
                       onClick={() => void handleEcBuild(script)}
                     >
                       {ecWorking === "build" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                      Rebuild .ecproj from script
+                      Rebuild from script
                     </Button>
                   )}
                 </div>
@@ -1220,7 +1262,7 @@ function AnimatorStudio({ id }: { id: string }) {
   }
 
   /* ========================================================================== */
-  /* Legacy kitFrame Studio (backward compatibility for older animations)       */
+  /* Standard Animator Studio                                                   */
   /* ========================================================================== */
 
   const macWarning = macNotice(mac, macAlpha, mode);
@@ -1268,14 +1310,14 @@ function AnimatorStudio({ id }: { id: string }) {
       <div className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_380px]">
         <section className="flex flex-col gap-4">
           {macWarning && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
+            <div data-no-ask className="flex select-none items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
               <span>{macWarning}</span>
             </div>
           )}
 
           {actionError && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-400">
+            <div data-no-ask className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-400">
               <span>{actionError}</span>
               <Button size="sm" variant="ghost" onClick={() => setActionError(null)}>
                 Dismiss
@@ -1284,7 +1326,7 @@ function AnimatorStudio({ id }: { id: string }) {
           )}
 
           {item.status === "failed" && item.error && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
+            <div data-no-ask className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
               <span className="min-w-0 flex-1">{item.error}</span>
               {editable && (
                 <div className="flex items-center gap-2">
@@ -1331,10 +1373,10 @@ function AnimatorStudio({ id }: { id: string }) {
                   className="h-full w-full object-contain"
                 />
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+                <div data-no-ask className="flex h-full w-full select-none flex-col items-center justify-center gap-3 p-6 text-center">
                   <Film className="h-6 w-6 text-zinc-500" />
                   <p className="max-w-[85%] text-xl font-bold tracking-tight text-white sm:text-2xl">
-                    {text.trim() || "Legacy kit card"}
+                    {text.trim() || "Untitled animation"}
                   </p>
                   <p className="text-xs text-zinc-400">
                     {width}×{height} · {seconds}s · {fps} fps · {mode === "overlay" ? "Transparent overlay" : "Solid card"}
@@ -1343,7 +1385,7 @@ function AnimatorStudio({ id }: { id: string }) {
               )}
 
               {busy && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 backdrop-blur-[2px]">
+                <div data-no-ask className="absolute inset-0 flex select-none flex-col items-center justify-center gap-2 bg-black/60 backdrop-blur-[2px]">
                   <Loader2 className="h-7 w-7 animate-spin text-violet-400" />
                   <span className="text-sm font-medium text-white">{STATUS_LABEL[item.status]}</span>
                 </div>
@@ -1394,20 +1436,17 @@ function AnimatorStudio({ id }: { id: string }) {
         </section>
 
         <aside className="flex flex-col gap-4 rounded-2xl border border-zinc-500/20 bg-card p-4">
-          <div className="flex items-center justify-between">
-            <Badge variant="secondary" className="text-[10px]">
-              Legacy kit card
-            </Badge>
-            {editable && ec.cli && (
+          {editable && ec.cli && (
+            <div className="flex items-center justify-end">
               <button
                 type="button"
                 onClick={() => void handleEcBuild("")}
                 className="text-xs text-violet-400 hover:underline"
               >
-                Convert to EffectCraft
+                Switch to layered mode
               </button>
-            )}
-          </div>
+            </div>
+          )}
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="anim-name">Name</Label>
@@ -1587,7 +1626,7 @@ function AnimatorStudio({ id }: { id: string }) {
             >
               <span className="flex items-center gap-1.5">
                 <Code2 className="h-3.5 w-3.5" />
-                Script (<code className="font-mono text-[11px]">kitFrame</code>)
+                Advanced script
               </span>
               <span>{showScript ? "Hide" : script.trim() ? "View / edit" : "Write custom"}</span>
             </button>

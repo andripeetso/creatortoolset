@@ -33,6 +33,13 @@ export const RESOLVE_KIND = "resolve";
 export const CARDS_DRAW_KIND = "cards-draw";
 /** Capability kind advertised by Mac apps that support transparent WebM VP9+alpha cards and per-card scripts. */
 export const CARDS_ALPHA_KIND = "cards-draw-alpha";
+/**
+ * Device job kind for layered Animator build/inspect/patch/preview/render/open on a connected Mac
+ * (api/animator-relay.ts; the Mac app's AnimatorJob.swift).
+ */
+export const ANIMATOR_CLI_KIND = "animator-cli";
+/** Capability kind advertised alongside ANIMATOR_CLI_KIND when the Mac also has the desktop animation editor installed. */
+export const ANIMATOR_APP_KIND = "animator-app";
 
 /**
  * The step kind that finds where the speaker's eyes leave the lens in a version's camera takes (api/editor/lookaway.ts;

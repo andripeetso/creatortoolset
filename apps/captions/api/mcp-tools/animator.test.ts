@@ -42,11 +42,55 @@ describe("AI-First Animator MCP tools & EffectCraft HTTP routes", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("registers all 5 anim_* tools with valid MCP annotations", () => {
+  it("registers all 5 anim_* tools with valid MCP annotations and no third-party branding", () => {
     const names = animatorTools.defs.map((d) => d.name);
     expect(names).toEqual(["anim_build", "anim_inspect", "anim_patch", "anim_preview", "anim_render"]);
-    for (const n of names) {
-      expect(LABELLED.has(n)).toBe(true);
+    for (const d of animatorTools.defs) {
+      expect(LABELLED.has(d.name)).toBe(true);
+      const serialized = JSON.stringify(d);
+      expect(serialized).not.toMatch(/effectcraft|filmcraft|\.ecproj|extendscript/i);
+    }
+  });
+
+  it("hides anim_* tools from session listing when layered engine is unavailable and fails fast without orphan drafts", async () => {
+    const { listToolsForSession } = await import("../mcp");
+    const { resetEffectCraftCache } = await import("../effectcraft");
+    const hidden = listToolsForSession({ domains: ["animator"], animator: false }).map((d) => d.name);
+    const shown = listToolsForSession({ domains: ["animator"], animator: true }).map((d) => d.name);
+    expect(hidden.filter((n) => n.startsWith("anim_"))).toEqual([]);
+    expect(shown.filter((n) => n.startsWith("anim_"))).toEqual([
+      "anim_build",
+      "anim_inspect",
+      "anim_patch",
+      "anim_preview",
+      "anim_render",
+    ]);
+
+    const prevServer = process.env.CT_SERVER;
+    process.env.CT_SERVER = "cloud";
+    resetEffectCraftCache();
+    try {
+      const before = ((await (await call("GET", "/api/animator")).json()) as { items: unknown[] }).items.length;
+      const ctx = {
+        user: { username: "motionmaker", role: "user" as const, off: [], read: [], cloud: true },
+        origin: "http://localhost:3000",
+        api: async (p: string, m = "GET", b?: unknown) => call(m, p, b),
+        json: async <T = Record<string, unknown>>(p: string, m = "GET", b?: unknown): Promise<T> => {
+          const res = await call(m, p, b);
+          const data = (await res.json()) as T & { error?: string };
+          if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+          return data;
+        },
+        sure: async () => {},
+        notTheirs: async () => false,
+      };
+      await expect(animatorTools.handlers.anim_build!({ name: "Should Not Persist", text: "Hi" }, ctx)).rejects.toThrow(/card_make/);
+      const after = ((await (await call("GET", "/api/animator")).json()) as { items: unknown[] }).items.length;
+      expect(after).toBe(before);
+    } finally {
+      if (prevServer === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = prevServer;
+      resetEffectCraftCache();
     }
   });
 
