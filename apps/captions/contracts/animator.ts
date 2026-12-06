@@ -40,6 +40,8 @@ export interface AnimationSummary {
   status: AnimationStatus;
   error?: string;
   hasClip: boolean;
+  /** Mode of the finished clip currently on disk (`cutaway` = MP4, `overlay` = WebM); may differ from `mode` until redrawn. */
+  clipMode?: AnimationMode;
   hasStill: boolean;
   rev: number;
   createdAt: number;

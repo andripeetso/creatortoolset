@@ -262,7 +262,7 @@ function AnimatorList() {
                   <Link to={`/animator/${item.id}`} className="flex flex-1 flex-col">
                     <div
                       className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-950"
-                      style={item.mode === "overlay" ? CHECKER_STYLE : undefined}
+                      style={(item.clipMode ?? item.mode) === "overlay" ? CHECKER_STYLE : undefined}
                     >
                       {item.hasStill ? (
                         <img
@@ -372,6 +372,9 @@ function AnimatorStudio({ id }: { id: string }) {
   const [liking, setLiking] = useState(false);
   const [justLiked, setJustLiked] = useState(false);
   const dirtyRef = useRef(false);
+  const scriptDirtyRef = useRef(false);
+  const customScriptRef = useRef(false);
+  customScriptRef.current = customScript;
   const initializedRef = useRef(false);
 
   const hydrate = useCallback((next: AnimationItem, forceForm: boolean) => {
@@ -391,11 +394,12 @@ function AnimatorStudio({ id }: { id: string }) {
       if (!initializedRef.current && next.customScript) setShowScript(true);
       initializedRef.current = true;
       dirtyRef.current = false;
-    } else if (next.script && !customScript) {
+      scriptDirtyRef.current = false;
+    } else if (next.script && !customScriptRef.current && !scriptDirtyRef.current) {
       // Always pull newly AI-generated script into the viewer when user hasn't switched to custom editing
       setScript(next.script);
     }
-  }, [customScript]);
+  }, []);
 
   const load = useCallback(
     (forceForm = false) =>
@@ -429,7 +433,7 @@ function AnimatorStudio({ id }: { id: string }) {
   const persistForm = async (overrides?: { customScript?: boolean; script?: string; styleId?: string | null }) => {
     const cleanName = name.trim() || "Untitled animation";
     const nextCustom = overrides?.customScript ?? customScript;
-    const nextScript = overrides?.script ?? script;
+    const sendScript = overrides?.script !== undefined || scriptDirtyRef.current;
     const nextStyle = overrides?.styleId !== undefined ? overrides.styleId : styleId || null;
     const res = await updateAnimation(id, {
       name: cleanName,
@@ -442,9 +446,10 @@ function AnimatorStudio({ id }: { id: string }) {
       seconds,
       mode,
       customScript: nextCustom,
-      script: nextScript,
+      ...(sendScript ? { script: overrides?.script ?? script } : {}),
     });
     dirtyRef.current = false;
+    scriptDirtyRef.current = false;
     setMac(res.mac);
     setMacAlpha(res.macAlpha);
     hydrate(res.item, true);
@@ -471,7 +476,10 @@ function AnimatorStudio({ id }: { id: string }) {
     try {
       const targetScript = drawMode === "script" && !script.trim() ? STARTER_SCRIPT : script;
       if (drawMode === "script" && !script.trim()) setScript(STARTER_SCRIPT);
-      await persistForm({ customScript: drawMode === "script", script: targetScript });
+      await persistForm({
+        customScript: drawMode === "script",
+        ...(drawMode === "script" ? { script: targetScript } : {}),
+      });
       const res = await drawAnimation(id, {
         mode: drawMode,
         ...(drawMode === "script" ? { script: targetScript } : {}),
@@ -535,7 +543,8 @@ function AnimatorStudio({ id }: { id: string }) {
   const busy = item ? isBusy(item.status) : false;
   const macWarning = macNotice(mac, macAlpha, mode);
   const activePreset = ANIMATION_PRESETS.find((p) => p.width === width && p.height === height)?.id ?? "custom";
-  const ext = mode === "overlay" ? "webm" : "mp4";
+  const clipMode = item?.clipMode ?? item?.mode ?? mode;
+  const ext = clipMode === "overlay" ? "webm" : "mp4";
 
   if (loadError) {
     return (
@@ -650,12 +659,14 @@ function AnimatorStudio({ id }: { id: string }) {
                 aspectRatio: `${width} / ${height}`,
                 height: height >= width ? "min(60vh, 560px)" : undefined,
                 width: width > height ? "100%" : undefined,
-                ...(mode === "overlay" ? CHECKER_STYLE : { backgroundColor: "#000" }),
+                ...(((previewFrame === "video" && item.hasClip) || (previewFrame !== "video" && item.hasStill) ? clipMode : mode) === "overlay"
+                  ? CHECKER_STYLE
+                  : { backgroundColor: "#000" }),
               }}
             >
               {previewFrame === "video" && item.hasClip ? (
                 <video
-                  key={`${item.id}:${item.rev}:${item.mode}`}
+                  key={`${item.id}:${item.rev}:${clipMode}`}
                   src={animationClipUrl(item.id, item.rev)}
                   controls
                   autoPlay
@@ -717,7 +728,7 @@ function AnimatorStudio({ id }: { id: string }) {
                     "relative h-16 w-24 overflow-hidden rounded-lg border bg-zinc-950 transition-colors",
                     previewFrame === which ? "border-violet-500 ring-1 ring-violet-500" : "border-zinc-500/20 hover:border-zinc-500/50",
                   )}
-                  style={mode === "overlay" ? CHECKER_STYLE : undefined}
+                  style={clipMode === "overlay" ? CHECKER_STYLE : undefined}
                 >
                   <img
                     src={animationStillUrl(item.id, which, item.rev)}
@@ -938,7 +949,10 @@ function AnimatorStudio({ id }: { id: string }) {
                       checked={customScript}
                       onChange={(e) => {
                         setCustomScript(e.target.checked);
-                        if (e.target.checked && !script.trim()) setScript(STARTER_SCRIPT);
+                        if (e.target.checked && !script.trim()) {
+                          setScript(STARTER_SCRIPT);
+                          scriptDirtyRef.current = true;
+                        }
                         markDirty();
                       }}
                     />
@@ -950,6 +964,7 @@ function AnimatorStudio({ id }: { id: string }) {
                       onClick={() => {
                         setScript(STARTER_SCRIPT);
                         setCustomScript(true);
+                        scriptDirtyRef.current = true;
                         markDirty();
                       }}
                       className="text-xs text-violet-400 hover:underline"
@@ -967,6 +982,7 @@ function AnimatorStudio({ id }: { id: string }) {
                   onChange={(e) => {
                     setScript(e.target.value);
                     setCustomScript(true);
+                    scriptDirtyRef.current = true;
                     markDirty();
                   }}
                   className="font-mono text-xs leading-relaxed"

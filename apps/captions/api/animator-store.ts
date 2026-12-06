@@ -23,10 +23,6 @@ import { libraryDb } from "./library/db";
 export const ANIMATOR_USER = /^[a-zA-Z0-9._-]{1,64}$/;
 export const ANIMATOR_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ANIMATOR_PREFIX = "animator:";
-const CLIP_MAX = 40 * 1024 * 1024;
-const STILL_MAX = 5 * 1024 * 1024;
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-const WEBM = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
 
 export interface AnimatorMeta {
   id: string;
@@ -41,6 +37,10 @@ export interface AnimatorMeta {
   fps: number;
   seconds: number;
   mode: AnimationMode;
+  /** Mode of the finished clip currently on disk (may differ from `mode` if toggled before redrawing). */
+  clipMode?: AnimationMode;
+  /** Mode snapshotted when the active Mac draw was queued, so a mid-draw mode toggle cannot reject the upload. */
+  drawMode?: AnimationMode;
   customScript: boolean;
   status: AnimationStatus;
   error?: string;
@@ -116,7 +116,7 @@ export function readAnimatorScript(owner: string, id: string): string {
 export function animatorNeedsAlpha(vid: string): boolean {
   const ref = parseAnimatorVersion(vid);
   const meta = ref && readAnimatorMeta(ref.owner, ref.id);
-  return meta?.mode === "overlay";
+  return (meta?.drawMode ?? meta?.mode) === "overlay";
 }
 
 export function animatorExists(vid: string): boolean {
@@ -132,6 +132,7 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
   const script = readAnimatorScript(ref.owner, ref.id);
   if (!script.trim()) return null;
   const seconds = clampAnimatorSeconds(meta.seconds);
+  const mode = meta.drawMode ?? meta.mode;
   return {
     width: meta.width,
     height: meta.height,
@@ -141,7 +142,7 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
       {
         id: "c1",
         seconds,
-        ...(meta.mode === "overlay" ? { transparent: true } : {}),
+        ...(mode === "overlay" ? { transparent: true } : {}),
         content: {
           id: "c1",
           text: meta.text,
@@ -151,7 +152,7 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
           height: meta.height,
           fps: meta.fps,
           words: [],
-          mode: meta.mode,
+          mode,
           ...(meta.note ? { note: meta.note } : {}),
         },
       },
@@ -159,27 +160,19 @@ export function animatorCardsDraw(vid: string): CardsDraw | null {
   };
 }
 
-/** POST /api/devices/relay/editor/job/:id/cards/:cardId for a standalone Animator job. */
-export async function saveAnimatorCard(vid: string, cardId: string, clip: unknown, stills: unknown): Promise<string | null> {
+/** Expected mode for a standalone Animator card upload, or null when the animation/card does not exist. */
+export function animatorUploadMode(vid: string, cardId: string): AnimationMode | null {
+  if (cardId !== "c1") return null;
   const ref = parseAnimatorVersion(vid);
   const meta = ref && readAnimatorMeta(ref.owner, ref.id);
-  if (!ref || !meta || cardId !== "c1") return "Not found";
-  const three = [stills].flat();
-  if (!(clip instanceof File) || three.length !== STILLS.length || !three.every((s): s is File => s instanceof File)) {
-    return "Send clip, and still three times";
-  }
-  if (!clip.size || clip.size > CLIP_MAX || three.some((s) => !s.size || s.size > STILL_MAX)) {
-    return "A file is empty or too big";
-  }
-  const film = Buffer.from(await clip.arrayBuffer());
-  const pictures = await Promise.all(three.map(async (s) => Buffer.from(await s.arrayBuffer())));
-  if (meta.mode === "overlay") {
-    if (!film.subarray(0, 4).equals(WEBM)) return "clip is not a webm";
-  } else {
-    if (film.subarray(4, 8).toString("latin1") !== "ftyp") return "clip is not an mp4";
-  }
-  if (!pictures.every((p) => p.subarray(0, 4).equals(PNG))) return "A still is not a PNG";
-  const target = animatorClipPath(ref.owner, ref.id, meta.mode, true);
+  return meta ? (meta.drawMode ?? meta.mode) : null;
+}
+
+/** Writes already-validated clip and still buffers for a standalone Animator job (`editor/cards/device.ts`). */
+export async function saveAnimatorCard(vid: string, mode: AnimationMode, film: Buffer, pictures: Buffer[]): Promise<string | null> {
+  const ref = parseAnimatorVersion(vid);
+  if (!ref || !readAnimatorMeta(ref.owner, ref.id)) return "Not found";
+  const target = animatorClipPath(ref.owner, ref.id, mode, true);
   await mkdir(path.dirname(target), { recursive: true });
   await writeFile(target, film);
   for (const [k, s] of STILLS.entries()) {
@@ -193,19 +186,22 @@ export function finishAnimatorDraw(vid: string): void {
   const ref = parseAnimatorVersion(vid);
   const meta = ref && readAnimatorMeta(ref.owner, ref.id);
   if (!ref || !meta) return;
-  const drawClip = animatorClipPath(ref.owner, ref.id, meta.mode, true);
+  const mode = meta.drawMode ?? meta.mode;
+  const drawClip = animatorClipPath(ref.owner, ref.id, mode, true);
   const allStills = STILLS.every((s) => existsSync(animatorStillPath(ref.owner, ref.id, s, true)));
   if (!existsSync(drawClip) || !allStills) {
     failAnimatorDraw(vid, "The Mac finished without sending the finished clip.");
     return;
   }
-  renameSync(drawClip, animatorClipPath(ref.owner, ref.id, meta.mode, false));
+  renameSync(drawClip, animatorClipPath(ref.owner, ref.id, mode, false));
   for (const s of STILLS) {
     renameSync(animatorStillPath(ref.owner, ref.id, s, true), animatorStillPath(ref.owner, ref.id, s, false));
   }
-  const staleMode: AnimationMode = meta.mode === "overlay" ? "cutaway" : "overlay";
+  const staleMode: AnimationMode = mode === "overlay" ? "cutaway" : "overlay";
   rmSync(animatorClipPath(ref.owner, ref.id, staleMode, false), { force: true });
   rmSync(path.join(animatorItemDir(ref.owner, ref.id), "draw"), { recursive: true, force: true });
+  meta.clipMode = mode;
+  delete meta.drawMode;
   meta.status = "done";
   meta.error = undefined;
   meta.rev += 1;
@@ -220,6 +216,7 @@ export function failAnimatorDraw(vid: string, why: string): void {
   const meta = ref && readAnimatorMeta(ref.owner, ref.id);
   if (!ref || !meta) return;
   rmSync(path.join(animatorItemDir(ref.owner, ref.id), "draw"), { recursive: true, force: true });
+  delete meta.drawMode;
   meta.status = "failed";
   meta.error = why.slice(0, 500) || "The draw failed";
   meta.updatedAt = Date.now();
@@ -233,7 +230,11 @@ export async function removeAnimatorFolder(owner: string, id: string): Promise<v
   await rm(animatorItemDir(owner, id), { recursive: true, force: true, maxRetries: 3 });
 }
 
-export async function workspaceAnimations(owner: string, has: (stamp?: string) => boolean): Promise<{ n: number; drop: () => Promise<void> }> {
+export async function workspaceAnimations(
+  owner: string,
+  has: (stamp?: string) => boolean,
+  remove: (id: string) => Promise<void> = (id) => removeAnimatorFolder(owner, id),
+): Promise<{ n: number; drop: () => Promise<void> }> {
   if (!ANIMATOR_USER.test(owner)) return { n: 0, drop: async () => {} };
   const ids = await readdir(animatorOwnerDir(owner)).catch(() => [] as string[]);
   const hit: string[] = [];
@@ -244,7 +245,7 @@ export async function workspaceAnimations(owner: string, has: (stamp?: string) =
   return {
     n: hit.length,
     drop: async () => {
-      await Promise.all(hit.map((id) => removeAnimatorFolder(owner, id)));
+      await Promise.all(hit.map(remove));
     },
   };
 }

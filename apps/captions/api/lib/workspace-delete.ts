@@ -201,7 +201,11 @@ export const STORES: WorkspaceStore[] = [
   },
   {
     name: ["animation", "animations"],
-    find: async (a, ws) => (await import("../animator-store")).workspaceAnimations(a.username, ws.has),
+    find: async (a, ws) =>
+      (await import("../animator-store")).workspaceAnimations(a.username, ws.has, async (id) => {
+        const { dropAnimation } = await import("../animator");
+        await dropAnimation(a.username, id);
+      }),
   },
   {
     name: ["carousel style", "carousel styles"],

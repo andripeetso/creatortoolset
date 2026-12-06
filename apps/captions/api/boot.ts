@@ -46,7 +46,7 @@ import { packsApp } from "./packs";
 import { skillsApp } from "./skills";
 import { projectsApp } from "./projects";
 import { designsApp } from "./designs";
-import { animatorApp } from "./animator";
+import { animatorApp, animatorWritesAtRisk } from "./animator";
 import { storiesApp } from "./stories";
 import { accountProfileApp } from "./account-profile";
 import { reportCrash, startTelemetry, telemetryApp } from "./lib/telemetry";
@@ -365,7 +365,7 @@ app.get("/api/health", (c) =>
     // assistant's go on over a restart: lib/mac-claude.ts), and renders, voice enhances, caption jobs, and the
     // library's and the AI Editor's jobs running here (a restart would start them again from the beginning)
     answering: answersAtRisk(),
-    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk(),
+    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk() + animatorWritesAtRisk(),
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
   }),
 );

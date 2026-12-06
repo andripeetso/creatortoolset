@@ -246,9 +246,11 @@ export function releaseQuietDevices(db: DatabaseSync, isOnline: (device: string)
   let released = 0;
   for (const { device } of held) {
     if (isOnline(device)) continue;
-    // whose steps these are: their edit lists change (a step back in the queue, or failed)
-    const actors = db.prepare("SELECT DISTINCT actor FROM edit_jobs WHERE state = 'running' AND device = ?").all(device) as { actor: string | null }[];
-    for (const { actor } of actors) if (actor) announce(actor, "editor");
+    // whose steps these are: their edit or animator lists change (a step back in the queue, or failed)
+    const actors = db
+      .prepare("SELECT DISTINCT actor, version_id FROM edit_jobs WHERE state = 'running' AND device = ?")
+      .all(device) as { actor: string | null; version_id: string | null }[];
+    for (const { actor, version_id } of actors) if (actor) announce(actor, version_id?.startsWith("animator:") ? "animator" : "editor");
     const core = coreKinds();
     released += Number(
       db

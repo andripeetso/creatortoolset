@@ -176,11 +176,15 @@ describe("standalone Animator API", () => {
 
     const dlRes = await call("maker", "GET", `/api/animator/${item.id}/clip?download=1`);
     expect(dlRes.status).toBe(200);
-    expect(dlRes.headers.get("content-disposition")).toContain("Intro-Card.mp4");
+    expect(dlRes.headers.get("content-disposition")).toBe('attachment; filename="Intro Card.mp4"');
+    expect(dlRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(dlRes.headers.get("content-security-policy")).toBe("sandbox");
+    expect(dlRes.headers.get("cache-control")).toBe("no-store");
 
     const stillRes = await call("maker", "GET", `/api/animator/${item.id}/still/middle`);
     expect(stillRes.status).toBe(200);
     expect(stillRes.headers.get("content-type")).toBe("image/png");
+    expect(stillRes.headers.get("x-content-type-options")).toBe("nosniff");
 
     // Like saves middle.png into the chosen Animation style's Made & liked
     const liked = await call("maker", "POST", `/api/animator/${item.id}/like`, {});
@@ -262,5 +266,120 @@ describe("standalone Animator API", () => {
     const webmRes = await call("maker", "GET", `/api/animator/${item.id}/clip`);
     expect(webmRes.status).toBe(200);
     expect(webmRes.headers.get("content-type")).toBe("video/webm");
+  });
+
+  it("keeps finished clips playable and completes in-flight draws when switching background mode, and encodes non-ASCII download names", async () => {
+    touchDevice(macBasic.device.id);
+    await claim(macBasic.token, [CARDS_DRAW_KIND]);
+
+    const created = await call("maker", "POST", "/api/animator", {
+      name: "Ääni & Titel",
+      text: "Switch mode test",
+      mode: "cutaway",
+    });
+    const { item } = (await created.json()) as { item: { id: string } };
+
+    // Queue a cutaway draw and claim it on the Mac
+    expect((await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT })).status).toBe(200);
+    const claimed = await claim(macBasic.token, [CARDS_DRAW_KIND]);
+    expect(claimed.job).not.toBeNull();
+    const jobId = claimed.job!.id;
+
+    // While the Mac is drawing MP4, the user switches mode to overlay for the next draw
+    const switchedMidDraw = await call("maker", "PATCH", `/api/animator/${item.id}`, { mode: "overlay" });
+    expect(switchedMidDraw.status).toBe(200);
+
+    // Mac finishes uploading the MP4 that was actually drawn -> succeeds and records clipMode: "cutaway"
+    expect((await uploadCard(macBasic.token, jobId, "c1", FAKE_MP4, "mp4")).status).toBe(200);
+    expect(
+      (
+        await app.request(`/api/devices/relay/editor/job/${jobId}/done`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${macBasic.token}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    const detail = (await (await call("maker", "GET", `/api/animator/${item.id}`)).json()) as {
+      item: { status: string; mode: string; clipMode?: string; hasClip: boolean; rev: number };
+    };
+    expect(detail.item).toMatchObject({ status: "done", mode: "overlay", clipMode: "cutaway", hasClip: true, rev: 1 });
+
+    // Clip still plays as MP4 even though mode is now overlay, and download preserves UTF-8 filename
+    const dlRes = await call("maker", "GET", `/api/animator/${item.id}/clip?download=1`);
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-type")).toBe("video/mp4");
+    expect(dlRes.headers.get("content-disposition")).toContain("filename*=UTF-8''");
+    expect(dlRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(dlRes.headers.get("content-security-policy")).toBe("sandbox");
+  });
+
+  it("handles POST /:id/stop, restart-interrupted writing state, AI input validation, and workspace cleanup", async () => {
+    const { readAnimatorMeta, writeAnimatorMetaSync, workspaceAnimations } = await import("./animator-store");
+    const { dropAnimation } = await import("./animator");
+
+    touchDevice(macBasic.device.id);
+    await claim(macBasic.token, [CARDS_DRAW_KIND]);
+
+    // AI draw requires either text or note
+    const emptyRes = await call("maker", "POST", "/api/animator", { name: "Empty", mode: "cutaway" });
+    const { item: emptyItem } = (await emptyRes.json()) as { item: { id: string } };
+    const noText = await call("maker", "POST", `/api/animator/${emptyItem.id}/draw`, { mode: "ai" });
+    expect(noText.status).toBe(400);
+
+    // Queue a draft draw, then stop -> withdraws job and reverts to draft
+    expect((await call("maker", "POST", `/api/animator/${emptyItem.id}/draw`, { mode: "script", script: VALID_SCRIPT })).status).toBe(200);
+    const stoppedDraft = (await (await call("maker", "POST", `/api/animator/${emptyItem.id}/stop`)).json()) as {
+      item: { status: string; hasClip: boolean };
+    };
+    expect(stoppedDraft.item).toMatchObject({ status: "draft", hasClip: false });
+    expect((await claim(macBasic.token, [CARDS_DRAW_KIND])).job).toBeNull();
+
+    // Complete a draw, queue a second draw, then stop -> reverts to done with clip intact
+    expect((await call("maker", "POST", `/api/animator/${emptyItem.id}/draw`, { mode: "script", script: VALID_SCRIPT })).status).toBe(200);
+    const c1 = await claim(macBasic.token, [CARDS_DRAW_KIND]);
+    expect((await uploadCard(macBasic.token, c1.job!.id, "c1", FAKE_MP4, "mp4")).status).toBe(200);
+    expect(
+      (
+        await app.request(`/api/devices/relay/editor/job/${c1.job!.id}/done`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${macBasic.token}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect((await call("maker", "POST", `/api/animator/${emptyItem.id}/draw`, { mode: "script", script: VALID_SCRIPT })).status).toBe(200);
+    const stoppedDone = (await (await call("maker", "POST", `/api/animator/${emptyItem.id}/stop`)).json()) as {
+      item: { status: string; hasClip: boolean };
+    };
+    expect(stoppedDone.item).toMatchObject({ status: "done", hasClip: true });
+
+    // Simulate server restart while status === "writing" (no live AbortController in writing Map)
+    const meta = readAnimatorMeta("maker", emptyItem.id)!;
+    meta.status = "writing";
+    meta.error = undefined;
+    writeAnimatorMetaSync(meta);
+    const afterRestart = (await (await call("maker", "GET", `/api/animator/${emptyItem.id}`)).json()) as {
+      item: { status: string; error?: string };
+    };
+    expect(afterRestart.item.status).toBe("failed");
+    expect(afterRestart.item.error).toContain("server restart");
+
+    // Workspace cleanup drops only animations belonging to the deleted workspace
+    const wsA = "aaaaaaaa-0000-4000-8000-000000000001";
+    const wsB = "aaaaaaaa-0000-4000-8000-000000000002";
+    const mA = readAnimatorMeta("maker", emptyItem.id)!;
+    mA.projectId = wsA;
+    writeAnimatorMetaSync(mA);
+    const keepRes = await call("maker", "POST", "/api/animator", { name: "Keep Me", mode: "cutaway" });
+    const { item: keepItem } = (await keepRes.json()) as { item: { id: string } };
+    const mB = readAnimatorMeta("maker", keepItem.id)!;
+    mB.projectId = wsB;
+    writeAnimatorMetaSync(mB);
+
+    const found = await workspaceAnimations("maker", (p) => p === wsA, (id) => dropAnimation("maker", id));
+    expect(found.n).toBe(1);
+    await found.drop();
+    expect(readAnimatorMeta("maker", emptyItem.id)).toBeNull();
+    expect(readAnimatorMeta("maker", keepItem.id)).not.toBeNull();
   });
 });

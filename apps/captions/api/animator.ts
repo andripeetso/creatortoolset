@@ -1,8 +1,7 @@
-import { createReadStream, existsSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { Hono } from "hono";
 import {
   ANIMATOR_FPS,
@@ -41,6 +40,7 @@ import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
 import { answer, macStatus, MAKE_PICTURES, stylePictures, withdraw } from "./editor/cards/step";
 import { plainWhy } from "./editor/store";
 import { wakeEditorPolls } from "./lib/mac-claude";
+import { FILE_HEADERS, sendFile } from "./lib/send-file";
 import { announce } from "./lib/sync";
 import { resolveProjectId } from "./lib/workshop/workspace";
 import { inCurrentWorkspace } from "./lib/workspace-scope";
@@ -59,6 +59,9 @@ const MAX_SIDE = 3840;
 const writing = new Map<string, AbortController>();
 const keyOf = (owner: string, id: string) => `${owner}:${id}`;
 
+/** Count of AI script calls currently in flight (for `/api/health` deploy-wait checks). */
+export const animatorWritesAtRisk = (): number => writing.size;
+
 const clampEven = (n: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(n / 2) * 2));
 
 function liveJob(owner: string, id: string): { state: string; error: string | null } | undefined {
@@ -68,7 +71,7 @@ function liveJob(owner: string, id: string): { state: string; error: string | nu
 }
 
 function hasFinalClip(meta: AnimatorMeta): boolean {
-  return existsSync(animatorClipPath(meta.owner, meta.id, meta.mode));
+  return existsSync(animatorClipPath(meta.owner, meta.id, meta.clipMode ?? meta.mode));
 }
 
 function toSummary(meta: AnimatorMeta): AnimationSummary {
@@ -88,13 +91,18 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
     } else if (job?.state === "failed" && (status === "queued" || status === "drawing")) {
       status = "failed";
       error = job.error ?? "The draw failed";
+    } else if (status === "writing") {
+      status = "failed";
+      error = "Interrupted by a server restart. Try again.";
     }
   }
+  const hasClip = hasFinalClip(meta);
   return {
     id: meta.id,
     name: meta.name,
     text: meta.text,
     mode: meta.mode,
+    ...(hasClip ? { clipMode: meta.clipMode ?? meta.mode } : {}),
     ...(meta.styleId ? { styleId: meta.styleId } : {}),
     width: meta.width,
     height: meta.height,
@@ -102,7 +110,7 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
     seconds: meta.seconds,
     status,
     ...(error ? { error } : {}),
-    hasClip: hasFinalClip(meta),
+    hasClip,
     hasStill: existsSync(animatorStillPath(meta.owner, meta.id, "middle")),
     rev: meta.rev,
     createdAt: meta.createdAt,
@@ -145,11 +153,12 @@ function queueMacDraw(meta: AnimatorMeta): void {
   const vid = animatorVersionId(meta.owner, meta.id);
   withdraw(db, vid);
   rmSync(path.join(animatorItemDir(meta.owner, meta.id), "draw"), { recursive: true, force: true });
-  enqueueJob(db, "animator", vid, CARDS_DRAW_KIND, meta.owner, true, "edit_jobs");
+  meta.drawMode = meta.mode;
   meta.status = "queued";
   meta.error = undefined;
   meta.updatedAt = Date.now();
   writeAnimatorMetaSync(meta);
+  enqueueJob(db, "animator", vid, CARDS_DRAW_KIND, meta.owner, true, "edit_jobs");
   announce(meta.owner, "animator");
   void wakeEditorPolls();
 }
@@ -250,22 +259,33 @@ animatorApp.get("/:id", (c) => {
 animatorApp.patch("/:id", async (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
-  const meta = readAnimatorMeta(owner, id);
-  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (!readAnimatorMeta(owner, id)) return c.json({ error: "Not found" }, 404);
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!b) return c.json({ error: "Expected JSON body" }, 400);
 
+  let cleanName: string | undefined;
   if (typeof b.name === "string") {
-    const clean = b.name.trim().slice(0, ANIMATOR_NAME_MAX);
-    if (!clean) return c.json({ error: "Name cannot be empty" }, 400);
-    meta.name = clean;
+    cleanName = b.name.trim().slice(0, ANIMATOR_NAME_MAX);
+    if (!cleanName) return c.json({ error: "Name cannot be empty" }, 400);
   }
+  if (typeof b.styleId === "string" && b.styleId && !findAnimation(owner, b.styleId)) {
+    return c.json({ error: "Animation style not found" }, 400);
+  }
+  if (typeof b.script === "string") {
+    if (b.script.length > SCRIPT_MAX) return c.json({ error: `Script is over ${SCRIPT_MAX.toLocaleString("en-US")} characters` }, 400);
+    await mkdir(animatorItemDir(owner, id), { recursive: true });
+    await writeFile(animatorScriptPath(owner, id), b.script);
+  }
+
+  // Re-read after awaits so we never overwrite a Mac draw completion, rev bump, or concurrent update.
+  const meta = readAnimatorMeta(owner, id);
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (cleanName !== undefined) meta.name = cleanName;
   if (typeof b.text === "string") meta.text = b.text.trim().slice(0, ANIMATOR_TEXT_MAX);
   if (typeof b.note === "string") meta.note = b.note.trim().slice(0, ANIMATOR_NOTE_MAX);
   if (b.styleId === null || b.styleId === "") {
     delete meta.styleId;
   } else if (typeof b.styleId === "string") {
-    if (!findAnimation(owner, b.styleId)) return c.json({ error: "Animation style not found" }, 400);
     meta.styleId = b.styleId;
   }
   if (typeof b.width === "number" && Number.isFinite(b.width)) meta.width = clampEven(b.width, MIN_SIDE, MAX_SIDE);
@@ -274,13 +294,8 @@ animatorApp.patch("/:id", async (c) => {
   if (typeof b.seconds === "number" && Number.isFinite(b.seconds)) meta.seconds = clampAnimatorSeconds(b.seconds);
   if (b.mode === "cutaway" || b.mode === "overlay") meta.mode = b.mode;
   if (typeof b.customScript === "boolean") meta.customScript = b.customScript;
-  if (typeof b.script === "string") {
-    if (b.script.length > SCRIPT_MAX) return c.json({ error: `Script is over ${SCRIPT_MAX.toLocaleString("en-US")} characters` }, 400);
-    await mkdir(animatorItemDir(owner, id), { recursive: true });
-    await writeFile(animatorScriptPath(owner, id), b.script);
-  }
   meta.updatedAt = Date.now();
-  await writeAnimatorMeta(meta);
+  writeAnimatorMetaSync(meta);
   return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
 });
 
@@ -296,9 +311,10 @@ animatorApp.delete("/:id", async (c) => {
 animatorApp.post("/:id/draw", async (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
+  if (!readAnimatorMeta(owner, id)) return c.json({ error: "Not found" }, 404);
+  const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const meta = readAnimatorMeta(owner, id);
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 
   const useScript = b.mode === "script" || (b.mode !== "ai" && meta.customScript);
   const fix = b.fix === true;
@@ -321,9 +337,11 @@ animatorApp.post("/:id/draw", async (c) => {
     }
     await mkdir(animatorItemDir(owner, id), { recursive: true });
     await writeFile(animatorScriptPath(owner, id), checked);
-    meta.customScript = true;
-    queueMacDraw(meta);
-    return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
+    const fresh = readAnimatorMeta(owner, id);
+    if (!fresh) return c.json({ error: "Not found" }, 404);
+    fresh.customScript = true;
+    queueMacDraw(fresh);
+    return c.json({ item: toItem(fresh), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
   }
 
   if (!meta.text.trim() && !meta.note.trim()) {
@@ -336,11 +354,12 @@ animatorApp.post("/:id/draw", async (c) => {
   const ctl = new AbortController();
   writing.set(key, ctl);
   withdraw(libraryDb(), animatorVersionId(owner, id));
+  delete meta.drawMode;
   meta.customScript = false;
   meta.status = "writing";
   meta.error = undefined;
   meta.updatedAt = Date.now();
-  await writeAnimatorMeta(meta);
+  writeAnimatorMetaSync(meta);
   announce(owner, "animator");
 
   // Run AI generation in the background so the HTTP response returns immediately without proxy timeouts
@@ -358,12 +377,14 @@ animatorApp.post("/:id/draw", async (c) => {
         const prompt = makePrompt({ ...frame, made: pics.made, inspirations: pics.inspirations });
         script = await answer(owner, prompt, pics.images, parseScript, ctl.signal);
       }
-      if (ctl.signal.aborted) return;
-      const fresh = readAnimatorMeta(owner, id);
-      if (!fresh) return;
+      if (ctl.signal.aborted || writing.get(key) !== ctl) return;
+      if (!readAnimatorMeta(owner, id)) return;
       await mkdir(animatorItemDir(owner, id), { recursive: true });
       await writeFile(animatorScriptPath(owner, id), script);
+      if (ctl.signal.aborted || writing.get(key) !== ctl) return;
       writing.delete(key);
+      const fresh = readAnimatorMeta(owner, id);
+      if (!fresh) return;
       const macErr = macProblem(owner, fresh.mode);
       if (macErr) {
         fresh.status = "failed";
@@ -375,7 +396,7 @@ animatorApp.post("/:id/draw", async (c) => {
       }
       queueMacDraw(fresh);
     } catch (e) {
-      if (ctl.signal.aborted) return;
+      if (ctl.signal.aborted || writing.get(key) !== ctl) return;
       writing.delete(key);
       const fresh = readAnimatorMeta(owner, id);
       if (!fresh) return;
@@ -390,7 +411,7 @@ animatorApp.post("/:id/draw", async (c) => {
   return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView, 202);
 });
 
-animatorApp.post("/:id/stop", async (c) => {
+animatorApp.post("/:id/stop", (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
   const meta = readAnimatorMeta(owner, id);
@@ -399,10 +420,11 @@ animatorApp.post("/:id/stop", async (c) => {
   writing.get(key)?.abort();
   writing.delete(key);
   withdraw(libraryDb(), animatorVersionId(owner, id));
+  delete meta.drawMode;
   meta.status = hasFinalClip(meta) ? "done" : "draft";
   meta.error = undefined;
   meta.updatedAt = Date.now();
-  await writeAnimatorMeta(meta);
+  writeAnimatorMetaSync(meta);
   announce(owner, "animator");
   return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
 });
@@ -410,10 +432,10 @@ animatorApp.post("/:id/stop", async (c) => {
 animatorApp.post("/:id/like", async (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
-  const meta = readAnimatorMeta(owner, id);
-  if (!meta) return c.json({ error: "Not found" }, 404);
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const styleId = typeof b.styleId === "string" && b.styleId ? b.styleId : meta.styleId;
+  const styleId = typeof b.styleId === "string" && b.styleId ? b.styleId : initial.styleId;
   if (!styleId || !findAnimation(owner, styleId)) {
     return c.json({ error: "Pick an animation style first to save liked stills to it." }, 400);
   }
@@ -422,9 +444,11 @@ animatorApp.post("/:id/like", async (c) => {
   const saved = await addPicture(owner, styleId, stillFile, "made");
   if (!saved) return c.json({ error: "Animation style not found" }, 404);
   if (typeof saved === "string") return c.json({ error: saved }, 400);
+  const meta = readAnimatorMeta(owner, id);
+  if (!meta) return c.json({ error: "Not found" }, 404);
   meta.likedAt = Date.now();
   meta.updatedAt = Date.now();
-  await writeAnimatorMeta(meta);
+  writeAnimatorMetaSync(meta);
   return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
 });
 
@@ -435,62 +459,19 @@ animatorApp.get("/:id/still/:which", async (c) => {
   if (!meta || !(STILLS as readonly string[]).includes(which)) return c.json({ error: "Not found" }, 404);
   const bytes = await readFile(animatorStillPath(owner, meta.id, which as (typeof STILLS)[number])).catch(() => null);
   if (!bytes) return c.json({ error: "Not found" }, 404);
-  return new Response(bytes, { headers: { "Content-Type": "image/png", "Cache-Control": "no-store" } });
+  return new Response(bytes, { headers: { ...FILE_HEADERS, "Content-Type": "image/png", "Cache-Control": "no-store" } });
 });
 
 animatorApp.get("/:id/clip", async (c) => {
   const owner = c.get("user").username;
   const meta = readAnimatorMeta(owner, c.req.param("id"));
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const file = animatorClipPath(owner, meta.id, meta.mode);
-  const info = await stat(file).catch(() => null);
-  if (!info?.isFile()) return c.json({ error: "Not found" }, 404);
-  const size = info.size;
-  const ext = animatorExtOf(meta.mode);
+  const clipMode = meta.clipMode ?? meta.mode;
+  const file = animatorClipPath(owner, meta.id, clipMode);
+  if (!existsSync(file)) return c.json({ error: "Not found" }, 404);
+  const ext = animatorExtOf(clipMode);
   const contentType = ext === "webm" ? "video/webm" : "video/mp4";
-  const safeName = (meta.name.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "animation").slice(0, 64);
-  const baseHeaders: Record<string, string> = {
-    "Content-Type": contentType,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "no-store",
-    ...(c.req.query("download") === "1" ? { "Content-Disposition": `attachment; filename="${safeName}.${ext}"` } : {}),
-  };
-  const range = c.req.header("range");
-  if (range) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!m || (!m[1] && !m[2]) || size === 0) {
-      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
-    }
-    let start: number;
-    let end: number;
-    if (!m[1]) {
-      const suffix = parseInt(m[2]!, 10);
-      if (!(suffix > 0)) return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
-      start = Math.max(0, size - suffix);
-      end = size - 1;
-    } else {
-      start = parseInt(m[1], 10);
-      end = m[2] ? Math.min(parseInt(m[2], 10), size - 1) : size - 1;
-    }
-    if (start >= size || start > end) {
-      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
-    }
-    const stream = Readable.toWeb(createReadStream(file, { start, end })) as unknown as ReadableStream;
-    return new Response(stream, {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": String(end - start + 1),
-      },
-    });
-  }
-  const body = size === 0 ? new Uint8Array(0) : (Readable.toWeb(createReadStream(file)) as unknown as ReadableStream);
-  return new Response(body, {
-    status: 200,
-    headers: {
-      ...baseHeaders,
-      "Content-Length": String(size),
-    },
-  });
+  const baseName = meta.name.replace(/[\\/\x00-\x1f]+/g, " ").trim().slice(0, 64) || "animation";
+  const download = c.req.query("download") === "1" ? `${baseName}.${ext}` : undefined;
+  return sendFile(c, file, contentType, download, "no-store");
 });

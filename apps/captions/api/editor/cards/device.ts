@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CARDS_DRAW_KIND, type CardsDraw } from "../../../contracts/devices";
-import { animatorCardsDraw, isAnimatorVersion, saveAnimatorCard } from "../../animator-store";
+import { animatorCardsDraw, animatorUploadMode, isAnimatorVersion, saveAnimatorCard } from "../../animator-store";
 import { libraryDb } from "../../library/db";
 import { wordsFor } from "../revise";
 import { timelineWords, type TimelineWord } from "../rhythm";
@@ -143,6 +143,22 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
   };
 }
 
+/** Validates clip + 3 PNG still uploads shared by Editor cards and standalone Animator jobs. */
+async function parseCardUpload(clip: unknown, stills: unknown, overlay: boolean): Promise<{ film: Buffer; pictures: Buffer[] } | string> {
+  const three = [stills].flat();
+  if (!(clip instanceof File) || three.length !== STILLS.length || !three.every((s): s is File => s instanceof File)) return "Send clip, and still three times";
+  if (!clip.size || clip.size > CLIP_MAX || three.some((s) => !s.size || s.size > STILL_MAX)) return "A file is empty or too big";
+  const film = Buffer.from(await clip.arrayBuffer());
+  const pictures = await Promise.all(three.map(async (s) => Buffer.from(await s.arrayBuffer())));
+  if (overlay) {
+    if (!film.subarray(0, 4).equals(WEBM)) return "clip is not a webm";
+  } else {
+    if (film.subarray(4, 8).toString("latin1") !== "ftyp") return "clip is not an mp4";
+  }
+  if (!pictures.every((p) => p.subarray(0, 4).equals(PNG))) return "A still is not a PNG";
+  return { film, pictures };
+}
+
 /**
  * POST …/job/:id/cards/:cardId: one card's clip and its three stills (first, middle, last). The id must be a card of
  * the plan: it names the files, and nothing else of the request does. A card sent again (a draw tried again draws
@@ -151,24 +167,21 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
  */
 export async function saveCard(device: string, job: number, cardId: string, clip: unknown, stills: unknown): Promise<string | null> {
   const vid = heldVersion(device, job);
-  if (isAnimatorVersion(vid)) return saveAnimatorCard(vid!, cardId, clip, stills);
+  if (isAnimatorVersion(vid)) {
+    const mode = animatorUploadMode(vid!, cardId);
+    if (!mode) return "Not found";
+    const parsed = await parseCardUpload(clip, stills, mode === "overlay");
+    if (typeof parsed === "string") return parsed;
+    return saveAnimatorCard(vid!, mode, parsed.film, parsed.pictures);
+  }
   const at = held(device, job);
   const card = at && readCards(at.editId, at.variant)?.cards?.find((c) => c.id === cardId);
   if (!at || !card) return "Not found";
-  const three = [stills].flat();
-  if (!(clip instanceof File) || three.length !== STILLS.length || !three.every((s): s is File => s instanceof File)) return "Send clip, and still three times";
-  if (!clip.size || clip.size > CLIP_MAX || three.some((s) => !s.size || s.size > STILL_MAX)) return "A file is empty or too big";
-  const film = Buffer.from(await clip.arrayBuffer());
-  const pictures = await Promise.all(three.map(async (s) => Buffer.from(await s.arrayBuffer())));
-  if (card.mode === "overlay") {
-    if (!film.subarray(0, 4).equals(WEBM)) return "clip is not a webm";
-  } else {
-    if (film.subarray(4, 8).toString("latin1") !== "ftyp") return "clip is not an mp4";
-  }
-  if (!pictures.every((p) => p.subarray(0, 4).equals(PNG))) return "A still is not a PNG";
+  const parsed = await parseCardUpload(clip, stills, card.mode === "overlay");
+  if (typeof parsed === "string") return parsed;
   const file = cardClipFile(at.editId, at.variant, card, true)!;
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, film);
-  for (const [k, s] of STILLS.entries()) await writeFile(cardFile(at.editId, at.variant, card.id, s, true)!, pictures[k]!);
+  await writeFile(file, parsed.film);
+  for (const [k, s] of STILLS.entries()) await writeFile(cardFile(at.editId, at.variant, card.id, s, true)!, parsed.pictures[k]!);
   return null;
 }
