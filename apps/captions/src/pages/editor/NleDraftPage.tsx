@@ -50,6 +50,7 @@ import { versionTitle } from "./ProjectView";
 import { TakePicker } from "./TakePicker";
 import { dropOf, useDraftFiles } from "./DraftFiles";
 import { LocalIngestFunnel, type IngestReason } from "./LocalIngestFunnel";
+import { EditorLoader } from "./EditorLoader";
 import { fileLine } from "@/pages/library/ClipCards";
 
 /**
@@ -898,7 +899,14 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                   <p className="text-sm text-muted-foreground">Could not open the editor</p>
                   <Button type="button" size="sm" variant="outline" onClick={() => setNativeRetry((n) => n + 1)}>Retry</Button>
                 </>
-              ) : !showNative && <Loader2 role="status" aria-label="Opening" className="h-5 w-5 animate-spin text-muted-foreground" />}
+              ) : !showNative && (
+                <EditorLoader
+                  stage={nativePhase === "checking" ? "starting" : draft ? "preparing" : "loading"}
+                  editName={e?.name}
+                  draftLabel={e ? draftName(e, name) : title}
+                  timeline={draft?.timeline}
+                />
+              )}
             </div>
           </>
         ) : initial && draft ? (
@@ -984,8 +992,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               )
               : null
             } />
-        ) : (
+        ) : loadError || edit.error ? (
           <p className="px-3 py-2 text-xs text-red-400">{loadError || edit.error}</p>
+        ) : (
+          <EditorLoader stage="loading" editName={e?.name} draftLabel={e ? draftName(e, name) : title} />
         )}
       </div>
     </div>

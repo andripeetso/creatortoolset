@@ -132,10 +132,33 @@
 .processing-progress-shimmer {
   animation: processing-progress-shimmer 1.6s ease-in-out infinite;
 }
+@keyframes editor-playhead-sweep {
+  0% { left: 6%; }
+  50% { left: 92%; }
+  100% { left: 6%; }
+}
+@keyframes editor-loader-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(340%); }
+}
+.editor-playhead-sweep {
+  animation: editor-playhead-sweep 2.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+.editor-loader-sweep {
+  animation: editor-loader-sweep 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
 @media (prefers-reduced-motion: reduce) {
   .processing-progress-shimmer {
     animation: none;
     left: 33.333%;
+  }
+  .editor-playhead-sweep {
+    animation: none;
+    left: 38%;
+  }
+  .editor-loader-sweep {
+    animation: none;
+    transform: translateX(80%);
   }
 }
 

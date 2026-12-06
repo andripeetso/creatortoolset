@@ -687,4 +687,48 @@ describe("in a Mac app that draws the editor in its window", () => {
       rects.mockRestore();
     }
   });
+
+  it("shows the custom editor loader through opening stages and clears it once open", async () => {
+    const defer = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const statusGate = defer<object>();
+    const bundleGate = defer<Response>();
+    const openGate = defer<object>();
+    document.documentElement.dataset.macNativeEditor = "1";
+    const postMessage = async (m: string) => {
+      if (m === "native-editor:status") return statusGate.promise;
+      if (m.startsWith("native-editor:open:")) return openGate.promise;
+      return { ok: true };
+    };
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+    vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/native-bundle") ? bundleGate.promise : new Response(null, { status: 404 })));
+    const rects = layout();
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+      expect(host.querySelector('[role="status"]')?.textContent).toContain("Opening editor");
+
+      statusGate.resolve({ available: true, embedded: true });
+      await flush();
+      expect(host.querySelector('[role="status"]')?.textContent).toContain("Loading timeline");
+
+      bundleGate.resolve(Response.json({ draft: fake.draft }));
+      await flush();
+      const preparing = host.querySelector('[role="status"]')?.textContent ?? "";
+      expect(preparing).toContain("Preparing");
+      expect(preparing).toContain("1080×1920");
+
+      openGate.resolve({ ok: true });
+      await flush();
+      await frame();
+      expect(host.querySelector('[data-editor-slot="open"]')?.childElementCount).toBe(0);
+    } finally {
+      act(() => root.unmount());
+      rects.mockRestore();
+    }
+  });
 });
