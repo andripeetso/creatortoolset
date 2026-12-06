@@ -133,11 +133,14 @@ export function isTerminalTimeout(e: unknown): boolean {
   return false;
 }
 
+const expired = (job: JobRow) =>
+  isAnimatorVersion(job.version_id) ? failAnimatorDraw(job.version_id!, job.error ?? "The draw failed") : moved(job);
+
 /** Runs one queued step, if there is one. Returns false when the queue is empty. */
 export async function tick(now = Date.now()): Promise<boolean> {
   const db = libraryDb();
-  requeueExpired(db, now, T, moved);
-  releaseQuietDevices(db, isOnline, moved);
+  requeueExpired(db, now, T, expired);
+  releaseQuietDevices(db, isOnline, expired);
   // a step that reads video or sound is left to one of the asker's computers while one that can take it is online (work/place.ts)
   const job = claimStep(db, "server", LEASE_S, now, T, undefined, serverMayTake);
   if (!job) return false;

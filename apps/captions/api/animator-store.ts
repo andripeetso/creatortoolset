@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import {
@@ -90,16 +90,13 @@ export function writeAnimatorMetaSync(meta: AnimatorMeta): void {
   const file = animatorMetaFile(meta.owner, meta.id);
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(meta));
-  renameSync(tmp, file);
-}
-
-export async function writeAnimatorMeta(meta: AnimatorMeta): Promise<void> {
-  const file = animatorMetaFile(meta.owner, meta.id);
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(meta));
-  await rename(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify(meta));
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 export function readAnimatorScript(owner: string, id: string): string {

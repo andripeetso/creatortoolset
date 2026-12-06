@@ -1,8 +1,19 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type CardsDraw } from "../contracts/devices";
+
+const aiMock = vi.hoisted(() => ({
+  impl: null as ((actor: string, prompt: { system: string; user: string }, images: unknown[], parse: (text: string) => unknown, signal?: AbortSignal) => Promise<unknown>) | null,
+}));
+vi.mock("./editor/cards/step", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./editor/cards/step")>();
+  return {
+    ...real,
+    answer: (...args: Parameters<typeof real.answer>) => (aiMock.impl ? (aiMock.impl(...args) as ReturnType<typeof real.answer>) : real.answer(...args)),
+  };
+});
 
 const dir = mkdtempSync(path.join(tmpdir(), "animator-test-"));
 process.env.DATA_DIR = dir;
@@ -381,5 +392,96 @@ describe("standalone Animator API", () => {
     await found.drop();
     expect(readAnimatorMeta("maker", emptyItem.id)).toBeNull();
     expect(readAnimatorMeta("maker", keepItem.id)).not.toBeNull();
+  });
+
+  it("runs AI generation, preserves active writes on invalid draw, records lease-expired errors for fix:true, and ignores late replies after stop", async () => {
+    const { libraryDb } = await import("./library/db");
+    const { MAX_ATTEMPTS } = await import("./library/jobs");
+    const { tick } = await import("./editor/worker");
+    const { readAnimatorMeta, readAnimatorScript } = await import("./animator-store");
+
+    touchDevice(macBasic.device.id);
+    await claim(macBasic.token, [CARDS_DRAW_KIND]);
+
+    const created = await call("maker", "POST", "/api/animator", {
+      name: "AI Card",
+      text: "Hello AI",
+      mode: "cutaway",
+    });
+    const { item } = (await created.json()) as { item: { id: string } };
+
+    const prompts: { system: string; user: string }[] = [];
+    let releaseFirst!: (script: string) => void;
+    let firstSignal: AbortSignal | undefined;
+    aiMock.impl = async (_actor, prompt, _images, parse, signal) => {
+      prompts.push(prompt);
+      firstSignal = signal;
+      const out = await new Promise<string>((resolve) => {
+        releaseFirst = resolve;
+      });
+      return parse(out);
+    };
+
+    try {
+      const startRes = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "ai" });
+      expect(startRes.status).toBe(202);
+      expect(((await startRes.json()) as { item: { status: string } }).item.status).toBe("writing");
+
+      // An invalid custom-script request while AI is writing must return 400 without aborting the live write
+      const badWhileWriting = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: "function kitFrame( { bad" });
+      expect(badWhileWriting.status).toBe(400);
+      expect(firstSignal?.aborted).toBe(false);
+      const stillWriting = (await (await call("maker", "GET", `/api/animator/${item.id}`)).json()) as { item: { status: string } };
+      expect(stillWriting.item.status).toBe("writing");
+
+      // Resolve the AI call -> writes script and queues a Mac draw job
+      const generated = `function kitFrame(t, card) { document.getElementById("stage").textContent = "v1 " + card.text; }`;
+      releaseFirst(generated);
+      await vi.waitFor(() => {
+        expect(readAnimatorMeta("maker", item.id)?.status).toBe("queued");
+      });
+      expect(readAnimatorScript("maker", item.id)).toContain("v1 ");
+
+      // Simulate lease expiry after MAX_ATTEMPTS -> worker tick marks meta failed with error recorded
+      const claimed = await claim(macBasic.token, [CARDS_DRAW_KIND]);
+      expect(claimed.job).not.toBeNull();
+      libraryDb()
+        .prepare("UPDATE edit_jobs SET attempts = ?, lease_until = ? WHERE id = ?")
+        .run(MAX_ATTEMPTS, Date.now() - 10_000, claimed.job!.id);
+      await tick();
+
+      const afterExpire = readAnimatorMeta("maker", item.id)!;
+      expect(afterExpire.status).toBe("failed");
+      expect(afterExpire.error).toBe("lease expired");
+
+      // fix: true passes the recorded error into fixPrompt, and stop aborts a late AI reply
+      let releaseFix!: (script: string) => void;
+      let fixSignal: AbortSignal | undefined;
+      aiMock.impl = async (_actor, prompt, _images, parse, signal) => {
+        prompts.push(prompt);
+        fixSignal = signal;
+        const out = await new Promise<string>((resolve) => {
+          releaseFix = resolve;
+        });
+        return parse(out);
+      };
+
+      const fixRes = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "ai", fix: true });
+      expect(fixRes.status).toBe(202);
+      await vi.waitFor(() => expect(prompts.length).toBe(2));
+      expect(prompts[1]!.user).toContain("lease expired");
+
+      // Stop aborts the in-flight AI write; a late resolution must not overwrite script.js or re-queue
+      const stopRes = await call("maker", "POST", `/api/animator/${item.id}/stop`);
+      expect(stopRes.status).toBe(200);
+      expect(fixSignal?.aborted).toBe(true);
+      releaseFix(`function kitFrame(t, card) { document.getElementById("stage").textContent = "late"; }`);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(readAnimatorScript("maker", item.id)).toContain("v1 ");
+      expect(readAnimatorMeta("maker", item.id)?.status).toBe("draft");
+      expect((await claim(macBasic.token, [CARDS_DRAW_KIND])).job).toBeNull();
+    } finally {
+      aiMock.impl = null;
+    }
   });
 });

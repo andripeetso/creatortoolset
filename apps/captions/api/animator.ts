@@ -29,7 +29,6 @@ import {
   readAnimatorMeta,
   readAnimatorScript,
   removeAnimatorFolder,
-  writeAnimatorMeta,
   writeAnimatorMetaSync,
   type AnimatorMeta,
 } from "./animator-store";
@@ -232,7 +231,7 @@ animatorApp.post("/", async (c) => {
     createdAt: now,
     updatedAt: now,
   };
-  await writeAnimatorMeta(meta);
+  writeAnimatorMetaSync(meta);
   if (typeof b.script === "string" && b.script.length <= SCRIPT_MAX) {
     await writeFile(animatorScriptPath(owner, id), b.script);
   }
@@ -322,10 +321,7 @@ animatorApp.post("/:id/draw", async (c) => {
   const needMac = macProblem(owner, meta.mode);
   if (needMac) return c.json({ error: needMac }, 409);
 
-  // Cancel any earlier in-flight generation for this item
   const key = keyOf(owner, id);
-  writing.get(key)?.abort();
-  writing.delete(key);
 
   if (useScript) {
     const raw = typeof b.script === "string" ? b.script : readAnimatorScript(owner, id);
@@ -335,6 +331,8 @@ animatorApp.post("/:id/draw", async (c) => {
     } catch (e) {
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
     }
+    writing.get(key)?.abort();
+    writing.delete(key);
     await mkdir(animatorItemDir(owner, id), { recursive: true });
     await writeFile(animatorScriptPath(owner, id), checked);
     const fresh = readAnimatorMeta(owner, id);
@@ -347,6 +345,10 @@ animatorApp.post("/:id/draw", async (c) => {
   if (!meta.text.trim() && !meta.note.trim()) {
     return c.json({ error: "Add words on screen or a description first." }, 400);
   }
+
+  // Cancel any earlier in-flight generation for this item now that the new request is valid
+  writing.get(key)?.abort();
+  writing.delete(key);
 
   const style = meta.styleId ? findAnimation(owner, meta.styleId) : undefined;
   const existingScript = readAnimatorScript(owner, id);
