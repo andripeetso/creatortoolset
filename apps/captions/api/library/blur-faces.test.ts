@@ -286,8 +286,7 @@ describe("the public AI Editor prefers blurred renders when ready and never bloc
     expect(editLeaves(e.id, "")).toEqual({ ok: true, mark: "asFilmed" }); // mixed yes(blurred) + no(asFilmed)
     const started = async (edit: typeof e) => {
       await saveDraft(edit.id, "v1", { timeline: { ...(TIMELINE as object), sources: Object.fromEntries(edit.sources.map((id) => [id, {}])) }, notes: [] } as never);
-      const left = editLeaves(edit.id, "v1");
-      if (left.ok) markStart(edit.id, "v1", left.mark);
+      markStart(edit.id, "v1", editLeaves(edit.id, "v1").mark);
     };
     const filed = async (edit: typeof e) => {
       mkdirSync(path.dirname(previewFile(edit.id, "v1")), { recursive: true });

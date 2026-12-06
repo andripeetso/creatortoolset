@@ -14,7 +14,7 @@ import { defer, enqueueJob, type JobRow, parkJob } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
 import { runEnded } from "../editor/ended";
 import { coreSteps } from "../editor/engine";
-import { editLeaves, fileInReview } from "../editor/preview";
+import { fileInReview } from "../editor/preview";
 import { editDir, readDraft, readEdit, readStep, saveDraft, saveStep, type DraftFile } from "../editor/store";
 import { doneForDevice, failForDevice } from "../editor/worker";
 import { CACHE_EXTS, keptPath, readKept, splitJob } from "./package";
@@ -68,13 +68,7 @@ export async function acceptUpload(jobId: number, deviceId: string, rel: string,
   if (!job) return BAD_UPLOAD;
   const ok = allowed(jobId, rel);
   if (!ok) return BAD_UPLOAD;
-  // no media of a step whose sources include a file marked Blur faces with no blurred render yet (editor/preview.ts
-  // editLeaves), read by the job's own version, never by the file's name (a preview's sheets are previews/<v>.sheets/<n>.jpg)
   const { variant } = splitJob(job);
-  if (rel.startsWith(`editor/${ok.editId}/`)) {
-    const left = editLeaves(ok.editId, variant);
-    if (!left.ok) return { ok: false, status: 409, error: left.body.message };
-  }
   // a version's step sends only its own version's preview files (previews/<v>.mp4, .wave.json, .sheets/<n>.jpg)
   const preview = `editor/${ok.editId}/previews/`;
   if (variant && rel.startsWith(preview) && !rel.slice(preview.length).startsWith(`${variant}.`)) return BAD_UPLOAD;
@@ -163,11 +157,9 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
     landed.add(rel);
   }
 
-  // an older Mac app reports a preview done even when the server refused its file: check right after uploads land,
-  // before step 4's fileInReview moves previews/<variant>.mp4 into Review and before downstream steps are queued
+  // verify the preview file actually landed before step 4's fileInReview moves previews/<variant>.mp4 into Review
   if ("done" in r.outcome && job.kind === "preview" && !landed.has(`editor/${editId}/previews/${variant}.mp4`)) {
-    const left = editLeaves(editId, variant);
-    failForDevice(deviceId, jobId, left.ok ? "The preview did not reach the server" : left.body.message);
+    failForDevice(deviceId, jobId, "The preview did not reach the server");
     await rm(inc, { recursive: true, force: true });
     await rm(keptPath(jobId), { force: true });
     return true;

@@ -92,10 +92,9 @@ export async function buildPackage(job: JobRow, device: { id: string; owner: str
   // own account only: a computer never runs another person's step (design 4.3)
   if (!job.actor || job.actor !== device.owner) throw new Error("This step is not this computer's account's");
   const ids = jobFiles(edit, variant);
-  // the editor source rule: no path or copy of a file marked Blur faces goes out before its blurred render is in
+  // Record the cut's honest mark (blurred vs asFilmed) and queue background blur if needed; never blocks packaging.
   const left = editLeaves(editId, variant);
-  if (!left.ok) throw new Error(left.body.message);
-  markStart(editId, variant, left.mark); // what the computer's step starts from (the cut's honest mark, editor/preview.ts)
+  markStart(editId, variant, left.mark);
   // the access rule the worker checks at every step (worker.ts stillReadable), over every file the step may read
   // and the library's own per-clip check for a teammate (store.ts seesEdit: a clip a library policy hides from them never goes down)
   if (sourcesWorkspace(ownerOf(edit), ids) !== edit.workspaceId || !(await editRole(job.actor, edit)) || !(await seesEdit(job.actor, edit))) throw new Error("Some footage was deleted or cannot be read by this account");

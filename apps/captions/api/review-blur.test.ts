@@ -5,9 +5,8 @@ import { Hono } from "hono";
 import { afterAll, expect, it, vi } from "vitest";
 import type { AuthVars } from "./auth";
 
-// A cut whose footage nobody has blurred yet (an editor files it with notBlurred): Review says so, only its owner
-// approves it, as filmed, and in a workspace with Blur faces on no share link or download goes on for it. Under Blur faces
-// Review keeps only a cut its filer blurred (upload-gate.ts mayLeave).
+// Blur-state marks on Review versions (notBlurred / blurred / asFilmed) are informational only:
+// Review never blocks filing, approval, viewing, share links, or downloads based on face-blur state.
 const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "review-blur-"));
 process.env.DATA_DIR = dataDir;
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));

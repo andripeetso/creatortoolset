@@ -230,8 +230,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
   const step = STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
   // what this version's pictures are made of as the step starts (editor/preview.ts markStart: the cut's honest mark)
-  const left = editLeaves(edit.id, variant);
-  if (left.ok) markStart(edit.id, variant, left.mark);
+  markStart(edit.id, variant, editLeaves(edit.id, variant).mark);
 
   const beat = setInterval(() => extendLease(db, job.id, LEASE_S, Date.now(), T), BEAT_MS);
   beat.unref();

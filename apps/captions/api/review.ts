@@ -178,16 +178,13 @@ interface Version {
   localDeviceId?: string;
   /** Its sound in parts (v<n>/stems/, see attachStems): the player's voice controls. */
   stems?: StemSet;
-  /** Its cut plays footage nobody has blurred yet, faces as filmed (whoever files it sets it: an editor, a plug-in). Only its
-   *  owner may approve it, as filmed; in a workspace a plug-in serves, no share link or download is turned on for it. */
+  /** Informational mark: cut includes footage not yet blurred (never blocks approval, viewing, sharing, or downloads). */
   notBlurred?: boolean;
-  /** Its filer blurred every face in it (an editor that blurs): under Blur faces only such a version is shared or shown. */
+  /** Informational mark: every picture source in this cut was a blurred render. */
   blurred?: true;
-  /** Nothing in it is left to blur, and some of it plays as filmed (a file kept as filmed), as the server worked out (an
-   *  AI Editor cut, editor/preview.ts editLeaves; a plug-in's editor that checked the same): under Blur faces a signed-in
-   *  teammate who may see the edit sees it (viewer); a share link, a download link or a public page never (only `blurred`). */
+  /** Informational mark: at least one picture source in this cut played as filmed (computed by editor/preview.ts editLeaves; never blocks viewing, sharing, or downloads). */
   asFilmed?: true;
-  /** Its owner approved it with the faces as filmed. */
+  /** Legacy record of an owner approving a version marked as filmed. */
   approvedAsFilmed?: { by: string; at: number };
   /** What approving it starts, in a word ("B-roll", "cards"): an edit in passes sets it on each pass's cut but the last. */
   next?: string;

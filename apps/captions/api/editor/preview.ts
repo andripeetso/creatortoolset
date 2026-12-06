@@ -30,7 +30,6 @@ import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
-import { refuse, type Received } from "../library/upload-gate";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
 import { emitEvent } from "../lib/events";
@@ -1244,15 +1243,14 @@ export const previewFile = (editId: string, variant: string) => path.join(editDi
 export type CutMark = "blurred" | "asFilmed";
 
 /**
- * The editor source rule (owner, 2026-11-20) for one cut of an edit: a source marked Blur faces is read as its blurred
- * render (playOf); while any has none yet the cut stops, named for the first, is never rendered from an original nor kept
- * here, and Face Blur is asked for each (library.version.blur: an old file, or one from before Face Blur was on, gets its
- * job; each is queued once). Every other file plays as filmed; a sound has no picture (db.ts BLUR_SQL reads it no). This
- * editor runs no face detection of its own. A cut that may go answers its mark, read from the cut's own sources (its
- * draft's, else the edit's): "blurred" only when every picture source is a Library file read as its blurred render;
- * anything else with a picture (a file kept as filmed, one of the edit's own, a clip no longer in the Library) "asFilmed".
+ * Computes the informational mark (`blurred` vs `asFilmed`) for one cut of an edit and triggers background Face Blur
+ * (`library.version.blur`) for any source marked Blur faces that does not have a blurred render yet.
+ *
+ * Face blur is strictly background-only and NEVER blocks rendering, packaging, uploading, or publishing to Review:
+ * it is the user's choice when to check and publish. Sources with a blurred render are preferred via `playOf`; any
+ * source without one plays as filmed and the cut is marked `asFilmed`.
  */
-export function editLeaves(editId: string, variant: string): { ok: true; mark: CutMark } | Extract<Received, { ok: false }> {
+export function editLeaves(editId: string, variant: string): { ok: true; mark: CutMark } {
   const db = libraryDb();
   const waiting = jobFiles({ version_id: `${editId}:${variant}` }).filter((r) => {
     const f = fileBlur(r.id);
@@ -1305,17 +1303,13 @@ export function markStart(editId: string, variant: string, mark: CutMark): void 
 /** The mark a cut is filed with: blurred only when its steps started blurred and it still is (no start known: as filmed). */
 const markOf = (editId: string, variant: string): { blurred?: true; asFilmed?: true } => {
   const left = editLeaves(editId, variant);
-  if (!left.ok) return {};
   const start = (libraryDb().prepare("SELECT mark FROM render_marks WHERE edit_id = ? AND variant = ?").get(editId, variant) as { mark: CutMark } | undefined)?.mark;
   return left.mark === "blurred" && start === "blurred" ? { blurred: true } : { asFilmed: true };
 };
 
 export async function previewStep({ edit, job, variant, signal }: StepContext): Promise<void> {
-  // on the server only: a computer's render is refused where its files arrive (work/result.ts)
-  if (!onComputer.on) {
-    const left = editLeaves(edit.id, variant);
-    if (!left.ok) throw new Error(left.body.message);
-  }
+  // Queue background blur for any unblurred sources on direct calls; never blocks rendering or publishing.
+  if (!onComputer.on) editLeaves(edit.id, variant);
   let d = readDraft(edit.id, variant);
   if (!d) throw new Error(`Draft ${variant || "the versions"} first`);
   // a preview from an older run's copies would be filed in Review as this cut (faces unblurred, say)
