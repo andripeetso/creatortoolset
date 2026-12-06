@@ -45,6 +45,8 @@ enum Markdown {
             if run.inlinePresentationIntent?.contains(.softBreak) == true { piece = AttributedString("\n") }
             piece.imageURL = nil
             piece.presentationIntent = nil
+            // inline backticks render as normal prose (as on the website); fenced code blocks set .monospaced() in MarkdownBlockView
+            piece.inlinePresentationIntent?.remove(.code)
             let parts = run.presentationIntent?.components ?? []
 
             if let table = parts.first(where: { if case .table = $0.kind { true } else { false } }) {

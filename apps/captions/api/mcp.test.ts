@@ -63,6 +63,7 @@ describe("Creator Toolset as a remote MCP server", () => {
     const init = (await (await rpc("initialize", { protocolVersion: "2025-06-18" })).json()) as { result: { protocolVersion: string; instructions: string } };
     expect(init.result.protocolVersion).toBe("2025-06-18");
     expect(init.result.instructions).toContain("Content Workshop");
+    expect(init.result.instructions).toContain("plain, everyday language for content creators");
     const note = await app.request("/api/mcp", {
       method: "POST",
       headers: { authorization: full, "content-type": "application/json" },

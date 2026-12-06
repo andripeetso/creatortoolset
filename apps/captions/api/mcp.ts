@@ -131,6 +131,7 @@ own and cuts each as a video of its own; editor_get then lists them with each on
 script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
+Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.
 
 Content Workshop: the same workspaces, projects, pieces and chat the user sees on the site and the iPhone app, so whatever
 you do here shows there at once. A workspace is one brand (audience, voice, CTA): workshop_projects, workshop_set_project and workshop_project_update work on it (the API calls workspaces projects). A project is one video, reel, carousel or ad being made (the API calls it a session): its sources,

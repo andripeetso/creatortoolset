@@ -68,6 +68,12 @@ final class MarkdownTests: XCTestCase {
             "0|-|Next", "1|3.|third", "1|-|still the third", "1|4.|fourth", "1|☐|open", "1|☑|done", "0|-|", "0|-|quoted", "0|-|let a = 1",
         ])
         XCTAssertEqual(blocks.map(\.quoted), [false, false, false, false, false, false, false, true, false])
+
+        // inline backticks render as plain prose, matching the web/Mac chat renderer
+        let inline = Markdown.blocks("Switched to `natural` pacing (`9:16`).")
+        XCTAssertEqual(inline.map(\.kind), [.paragraph])
+        XCTAssertEqual(String(inline[0].text.characters), "Switched to natural pacing (9:16).")
+        XCTAssertTrue(inline[0].text.runs.allSatisfy { $0.inlinePresentationIntent?.contains(.code) != true })
     }
 
     func testATableKeepsItsRowsAndAnEmptyCellItsPlace() {
