@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const DARK_CHECKER_STYLE = {
+export const DARK_CHECKER_STYLE = {
   backgroundColor: "#14161e",
   backgroundImage:
     "linear-gradient(45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(-45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.055) 75%), linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.055) 75%)",
@@ -36,13 +36,18 @@ export const STYLE_WORDS = {
 
 export type OpenAnimation = AnimationStyle | "new" | null;
 
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
 /**
  * Visual stage for a style card or sheet: plays a looping video preview when one exists, cycles through the style's
  * pictures as a looping visual reel when multiple stills exist, shows a single still/image preview, or a quiet empty stage.
  */
-function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; kind: StyleKind; base?: string; className?: string }) {
+function StyleVisual({ style, kind, base, paused = false, className }: { style: AnimationStyle; kind: StyleKind; base?: string; paused?: boolean; className?: string }) {
   const [videoFailed, setVideoFailed] = useState(false);
   const [frame, setFrame] = useState(0);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const reducedMotion = prefersReducedMotion();
 
   const orderedPictures = useMemo(() => {
     const made = style.pictures.filter((p) => p.kind === "made").sort((a, b) => b.at - a.at);
@@ -55,15 +60,23 @@ function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; 
   }, [style.id, style.preview?.rev]);
 
   const showClip = style.preview?.kind === "clip" && !videoFailed;
+  const shouldPlay = showClip && !paused && !reducedMotion;
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (shouldPlay) void el.play().catch(() => {});
+    else el.pause();
+  }, [shouldPlay, style.id, style.preview?.rev]);
+
   const cycleCount = !showClip ? orderedPictures.length : 0;
 
   useEffect(() => {
     setFrame(0);
-    if (cycleCount <= 1) return;
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    if (cycleCount <= 1 || paused || reducedMotion) return;
     const t = window.setInterval(() => setFrame((n) => (n + 1) % cycleCount), 1600);
     return () => window.clearInterval(t);
-  }, [cycleCount, style.id]);
+  }, [cycleCount, paused, reducedMotion, style.id]);
 
   if (showClip && style.preview) {
     const poster = orderedPictures[0] ? stylePictureUrl(style.id, orderedPictures[0].id, kind, base) : undefined;
@@ -73,9 +86,10 @@ function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; 
         style={style.preview.alpha ? DARK_CHECKER_STYLE : undefined}
       >
         <video
+          ref={videoRef}
           src={stylePreviewUrl(style.id, style.preview.rev, kind, base)}
           poster={poster}
-          autoPlay
+          autoPlay={shouldPlay}
           loop
           muted
           playsInline
@@ -127,7 +141,11 @@ function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; 
     <div className={cn("flex aspect-[4/3] w-full flex-col items-center justify-center gap-1.5 border-b border-zinc-500/15 bg-zinc-500/[0.05] px-4 text-center", className)}>
       <EmptyIcon className="h-5 w-5 text-zinc-400" />
       <span className="text-[11px] text-zinc-500">
-        {kind === "animation" ? "No preview yet — add pictures or render with this style" : "No preview yet — add pictures"}
+        {videoFailed
+          ? "Preview could not play in this browser"
+          : kind === "animation"
+            ? "No preview yet — add pictures or render with this style"
+            : "No preview yet — add pictures"}
       </span>
     </div>
   );
@@ -135,6 +153,7 @@ function StyleVisual({ style, kind, base, className }: { style: AnimationStyle; 
 
 /** `editable` false (the app is set to Read): styles open to look at; no new one, no delete, nothing saved. */
 export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind = "animation", base, editable = true }: { styles: AnimationStyle[]; open: OpenAnimation; onOpen: (s: OpenAnimation) => void; onChanged: () => Promise<unknown>; onChat?: () => void; kind?: StyleKind; base?: string; editable?: boolean }) {
+  const sheetOpen = open !== null;
   return (
     <>
       {styles.length === 0 ? (
@@ -153,25 +172,25 @@ export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind 
         <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {styles.map((s) => (
             <li key={s.id} className="relative flex flex-col overflow-hidden rounded-xl border border-zinc-500/20 bg-card transition-colors hover:border-violet-500/60">
+              <StyleVisual style={s} kind={kind} base={base} paused={sheetOpen} />
+              <div className="flex flex-1 flex-col gap-1 p-3.5 pr-10">
+                <span className="w-full truncate text-sm font-medium">{s.name}</span>
+                {s.brief && <span className="line-clamp-2 whitespace-pre-line text-xs text-zinc-500">{s.brief}</span>}
+                {s.preview?.kind === "clip" && s.pictures.length > 0 && (
+                  <span className="mt-1.5 flex gap-1.5">
+                    {s.pictures.slice(-4).map((p) => (
+                      <img key={p.id} src={stylePictureUrl(s.id, p.id, kind, base)} alt="" className="h-8 w-8 rounded bg-zinc-800 object-cover" />
+                    ))}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => onOpen(s)}
-                className="flex flex-1 flex-col text-left"
-              >
-                <StyleVisual style={s} kind={kind} base={base} />
-                <div className="flex flex-1 flex-col gap-1 p-3.5 pr-10">
-                  <span className="w-full truncate text-sm font-medium">{s.name}</span>
-                  {s.brief && <span className="line-clamp-2 whitespace-pre-line text-xs text-zinc-500">{s.brief}</span>}
-                  {s.preview?.kind === "clip" && s.pictures.length > 0 && (
-                    <span className="mt-1.5 flex gap-1.5">
-                      {s.pictures.slice(-4).map((p) => (
-                        <img key={p.id} src={stylePictureUrl(s.id, p.id, kind, base)} alt="" className="h-8 w-8 rounded bg-zinc-800 object-cover" />
-                      ))}
-                    </span>
-                  )}
-                </div>
-              </button>
-              <div className="absolute bottom-2.5 right-2">
+                aria-label={`Open ${s.name}`}
+                className="absolute inset-0 z-10 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-violet-500"
+              />
+              <div className="absolute bottom-2.5 right-2 z-20">
                 {editable && <RowMenu
                   label={`More for ${s.name}`}
                   items={[{ label: "Delete", destructive: true, confirm: { title: `Delete “${s.name}”?` }, onSelect: () => deleteAnimationStyle(s.id, kind, base).then(onChanged) }]}

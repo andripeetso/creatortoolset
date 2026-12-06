@@ -276,6 +276,7 @@ export async function deleteAnimation(username: string, id: string, kind: StyleK
         });
       }
       if (ID.test(id)) await rm(wsDirOf(targetWs, id), { recursive: true, force: true });
+      clearPreviewCache();
       return true;
     }
   }
@@ -285,7 +286,10 @@ export async function deleteAnimation(username: string, id: string, kind: StyleK
     if (kind === "animation") for (const s of f.editing) if (s.animation === id) s.animation = null;
     return left.length < n;
   });
-  if (gone && USER.test(username) && ID.test(id)) await rm(dirOf(username, id), { recursive: true, force: true });
+  if (gone && USER.test(username) && ID.test(id)) {
+    await rm(dirOf(username, id), { recursive: true, force: true });
+    clearPreviewCache(username);
+  }
   return gone;
 }
 
@@ -419,14 +423,37 @@ interface ResolvedPreview {
 }
 
 const CARD_ID = /^[a-zA-Z0-9_-]{1,32}$/;
-const statMtime = (p: string): number | null => {
+/** Cap auto-saved style previews so 4K/long renders do not bloat the styles grid. */
+const PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
+const PREVIEW_CACHE_TTL_MS = 30_000;
+const PREVIEW_CACHE_MAX = 200;
+const CLIP_FORMATS = [
+  ["webm", "video/webm", true],
+  ["mp4", "video/mp4", false],
+] as const;
+
+const fallbackCache = new Map<string, { at: number; byStyle: Map<string, ResolvedPreview> }>();
+
+export function clearPreviewCache(owner?: string): void {
+  if (!owner) {
+    fallbackCache.clear();
+    return;
+  }
+  const needle = `\0${owner}\0`;
+  for (const k of fallbackCache.keys()) {
+    if (k.includes(needle)) fallbackCache.delete(k);
+  }
+}
+
+const statFile = (p: string): { size: number; rev: number } | null => {
   try {
     const st = statSync(p);
-    return st.isFile() && st.size > 0 ? Math.floor(st.mtimeMs) : null;
+    return st.isFile() && st.size > 0 ? { size: st.size, rev: Math.floor(st.mtimeMs) } : null;
   } catch {
     return null;
   }
 };
+const statMtime = (p: string): number | null => statFile(p)?.rev ?? null;
 const readJsonSync = <T>(p: string): T | null => {
   try {
     return JSON.parse(readFileSync(p, "utf8")) as T;
@@ -435,19 +462,30 @@ const readJsonSync = <T>(p: string): T | null => {
   }
 };
 
-function savedPreviewDir(username: string, styleId: string, ws?: string): string | null {
+function probeClip(dir: string, stem: string, rank: number): ResolvedPreview | null {
+  for (const [ext, type, alpha] of CLIP_FORMATS) {
+    const file = path.join(dir, `${stem}.${ext}`);
+    const rev = statMtime(file);
+    if (rev) return { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank };
+  }
+  return null;
+}
+
+function savedPreviewDir(username: string, styleId: string, ws?: string, write = false): string | null {
   if (!USER.test(username) || !ID.test(styleId)) return null;
   const targetWs = animWorkspaceFor(username, styleId, ws);
   if (targetWs) return wsDirOf(targetWs, styleId);
   const owner = isSafeWs(ws) ? (workspaceOwnerFor(username, ws) ?? username) : username;
-  if (inFile(read(owner), styleId)) return dirOf(owner, styleId);
+  // A non-owner member in a shared workspace may read the owner's legacy style preview, never overwrite it globally.
+  if (inFile(read(owner), styleId)) return !write || username === owner ? dirOf(owner, styleId) : null;
   if (owner !== username && inFile(read(username), styleId)) return dirOf(username, styleId);
   return null;
 }
 
 /**
  * Best-effort copies a rendered sample clip into the style's own folder so its looping preview survives
- * card redraws, edit re-runs, and trashing. Never throws.
+ * card redraws, edit re-runs, and trashing. Preserves an existing saved preview unless `overwrite` is true,
+ * skips oversized raw renders, and never throws.
  */
 export async function saveStylePreview(
   username: string,
@@ -455,21 +493,27 @@ export async function saveStylePreview(
   clipPath: string,
   alpha: boolean,
   workspaceId?: string,
+  overwrite = false,
 ): Promise<void> {
+  let tmp: string | null = null;
   try {
     const ws = workspaceId ?? workspaceScope.getStore()?.id;
-    const dir = savedPreviewDir(username, styleId, ws);
-    if (!dir || !statMtime(clipPath)) return;
+    const dir = savedPreviewDir(username, styleId, ws, true);
+    const info = statFile(clipPath);
+    if (!dir || !info || info.size > PREVIEW_MAX_BYTES) return;
+    if (!overwrite && probeClip(dir, "preview", 1)) return;
     await mkdir(dir, { recursive: true });
     const ext = alpha ? "webm" : "mp4";
     const stale = alpha ? "mp4" : "webm";
     const dest = path.join(dir, `preview.${ext}`);
-    const tmp = `${dest}.${randomUUID()}.tmp`;
+    tmp = `${dest}.${randomUUID()}.tmp`;
     await copyFile(clipPath, tmp);
     await rename(tmp, dest);
+    tmp = null;
     await rm(path.join(dir, `preview.${stale}`), { force: true });
+    clearPreviewCache();
   } catch {
-    // preview caching is best-effort; never fail a render
+    if (tmp) await rm(tmp, { force: true }).catch(() => {});
   }
 }
 
@@ -481,41 +525,18 @@ function consider(best: Map<string, ResolvedPreview>, styleId: string, cand: Res
 }
 
 /**
- * Resolves the best visual preview for each animation style id in one pass:
- * 1. Saved style preview clip (`preview.webm` / `preview.mp4`)
- * 2. Standalone Animator renders matching `styleId`
- * 3. Drawn Editor card clips matching `style`
- * 4. Filed Review videos for edits using that style
- * 5. Still fallbacks (Animator / card / Review thumbnails)
+ * Scans standalone Animator items, Editor drawn cards, and animated filed Review videos for `owner`.
+ * When `restrictWs` is set (non-owner viewing a shared workspace), only items explicitly belonging to `restrictWs` qualify.
  */
-function resolveStylePreviews(username: string, styleIds: string[], ws?: string): Map<string, ResolvedPreview> {
+function scanFallbackPreviews(owner: string, restrictWs: string | null): Map<string, ResolvedPreview> {
+  const key = `${env.dataDir}\0${owner}\0${restrictWs ?? ""}`;
+  const now = Date.now();
+  const cached = fallbackCache.get(key);
+  if (cached && now - cached.at < PREVIEW_CACHE_TTL_MS) return cached.byStyle;
+
   const best = new Map<string, ResolvedPreview>();
-  if (!USER.test(username) || !styleIds.length) return best;
-  const owner = (isSafeWs(ws) ? workspaceOwnerFor(username, ws) : null) ?? username;
-  const restrictWs = isSafeWs(ws) && username !== owner ? ws : null;
-  const missing = new Set<string>();
 
-  for (const id of styleIds) {
-    if (!ID.test(id)) continue;
-    const dir = savedPreviewDir(username, id, ws);
-    if (dir) {
-      for (const [ext, type, alpha] of [
-        ["webm", "video/webm", true],
-        ["mp4", "video/mp4", false],
-      ] as const) {
-        const file = path.join(dir, `preview.${ext}`);
-        const rev = statMtime(file);
-        if (rev) {
-          consider(best, id, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: 1 });
-          break;
-        }
-      }
-    }
-    if (!best.has(id)) missing.add(id);
-  }
-  if (!missing.size) return best;
-
-  // 2. Standalone Animator items for owner
+  // Standalone Animator items for owner
   const animRoot = path.join(env.dataDir, "animator", owner);
   let animIds: string[] = [];
   try {
@@ -527,37 +548,27 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
     if (!ID.test(itemId)) continue;
     const itemDir = path.join(animRoot, itemId);
     const meta = readJsonSync<{ styleId?: string; projectId?: string }>(path.join(itemDir, "meta.json"));
-    if (!meta?.styleId || !missing.has(meta.styleId)) continue;
-    if (restrictWs && meta.projectId && meta.projectId !== restrictWs) continue;
-    let clipFound = false;
-    for (const [name, type, alpha] of [
-      ["clip.webm", "video/webm", true],
-      ["clip.mp4", "video/mp4", false],
+    if (!meta?.styleId || !ID.test(meta.styleId)) continue;
+    if (restrictWs && meta.projectId !== restrictWs) continue;
+    const clip = probeClip(itemDir, "clip", 2);
+    if (clip) {
+      consider(best, meta.styleId, clip);
+      continue;
+    }
+    for (const [name, type] of [
+      ["middle.png", "image/png"],
+      ["preview.jpg", "image/jpeg"],
     ] as const) {
       const file = path.join(itemDir, name);
       const rev = statMtime(file);
       if (rev) {
-        consider(best, meta.styleId, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: 2 });
-        clipFound = true;
+        consider(best, meta.styleId, { file, type, kind: "image", rev, rank: 5 });
         break;
-      }
-    }
-    if (!clipFound) {
-      for (const [name, type] of [
-        ["middle.png", "image/png"],
-        ["preview.jpg", "image/jpeg"],
-      ] as const) {
-        const file = path.join(itemDir, name);
-        const rev = statMtime(file);
-        if (rev) {
-          consider(best, meta.styleId, { file, type, kind: "image", rev, rank: 5 });
-          break;
-        }
       }
     }
   }
 
-  // 3 & 4. Editor drawn cards and filed Review videos owned by owner
+  // Editor drawn cards and animated filed Review videos owned by owner
   const editorRoot = path.join(env.dataDir, "editor");
   let editIds: string[] = [];
   try {
@@ -577,7 +588,7 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
       trashedAt?: number;
     }>(path.join(editDir, "edit.json"));
     if (!edit?.createdBy || ownerOf({ createdBy: edit.createdBy, workspaceId: edit.workspaceId }) !== owner) continue;
-    if (restrictWs && edit.projectId && edit.projectId !== restrictWs) continue;
+    if (restrictWs && edit.projectId !== restrictWs) continue;
 
     const cardsRoot = path.join(editDir, "cards");
     let cardEntries: string[] = [];
@@ -592,24 +603,15 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
       const variant = entry.slice(0, -5);
       if (!SAFE_WS.test(variant) || variant.includes("..")) continue;
       const st = readJsonSync<{ style?: string; drawn?: unknown }>(path.join(cardsRoot, entry));
-      if (!st?.style || !missing.has(st.style) || !Array.isArray(st.drawn) || !st.drawn.length) continue;
+      if (!st?.style || !ID.test(st.style) || !Array.isArray(st.drawn) || !st.drawn.length) continue;
       const vdir = path.join(cardsRoot, variant);
       for (const cid of st.drawn) {
         if (typeof cid !== "string" || !CARD_ID.test(cid)) continue;
-        let hitClip = false;
-        for (const [ext, type, alpha] of [
-          ["webm", "video/webm", true],
-          ["mp4", "video/mp4", false],
-        ] as const) {
-          const file = path.join(vdir, `${cid}.${ext}`);
-          const rev = statMtime(file);
-          if (rev) {
-            consider(best, st.style, { file, type, kind: "clip", ...(alpha ? { alpha: true } : {}), rev, rank: cardRank });
-            hitClip = true;
-            break;
-          }
+        const clip = probeClip(vdir, cid, cardRank);
+        if (clip) {
+          consider(best, st.style, clip);
+          break;
         }
-        if (hitClip) break;
         const still = path.join(vdir, `${cid}.middle.png`);
         const rev = statMtime(still);
         if (rev) consider(best, st.style, { file: still, type: "image/png", kind: "image", rev, rank: 5 });
@@ -617,7 +619,7 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
     }
 
     const editAnim = edit.animation || edit.style?.animation;
-    if (editAnim && missing.has(editAnim)) {
+    if (editAnim && ID.test(editAnim)) {
       const revMap = readJsonSync<Record<string, { assetId?: string; n?: number }>>(path.join(editDir, "review.json"));
       if (revMap && typeof revMap === "object") {
         const revRank = edit.trashedAt ? 4.5 : 4;
@@ -632,10 +634,16 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
           const vdir = path.join(env.dataDir, "review", entry.assetId, `v${entry.n}`);
           const proxy = path.join(vdir, "proxy.mp4");
           const source = path.join(vdir, "source");
-          const clipFile = statMtime(proxy) ? proxy : statMtime(source) ? source : null;
-          if (clipFile) {
-            const rev = statMtime(clipFile)!;
-            consider(best, editAnim, { file: clipFile, type: "video/mp4", kind: "clip", rev, rank: revRank });
+          const proxyRev = statMtime(proxy);
+          const sourceRev = proxyRev ? null : statMtime(source);
+          if (proxyRev || sourceRev) {
+            consider(best, editAnim, {
+              file: proxyRev ? proxy : source,
+              type: "video/mp4",
+              kind: "clip",
+              rev: (proxyRev ?? sourceRev)!,
+              rank: revRank,
+            });
           } else {
             const thumb = path.join(vdir, "thumb.jpg");
             const rev = statMtime(thumb);
@@ -646,6 +654,37 @@ function resolveStylePreviews(username: string, styleIds: string[], ws?: string)
     }
   }
 
+  if (fallbackCache.size >= PREVIEW_CACHE_MAX) fallbackCache.clear();
+  fallbackCache.set(key, { at: now, byStyle: best });
+  return best;
+}
+
+/**
+ * Resolves the best visual preview for each animation style id:
+ * 1. Saved style preview clip (`preview.webm` / `preview.mp4`)
+ * 2–5. Cached fallback scan of Animator renders, drawn Editor cards, animated Review videos, and stills.
+ */
+function resolveStylePreviews(username: string, styleIds: string[], ws?: string): Map<string, ResolvedPreview> {
+  const best = new Map<string, ResolvedPreview>();
+  if (!USER.test(username) || !styleIds.length) return best;
+  const missing: string[] = [];
+
+  for (const id of styleIds) {
+    if (!ID.test(id)) continue;
+    const dir = savedPreviewDir(username, id, ws);
+    const saved = dir ? probeClip(dir, "preview", 1) : null;
+    if (saved) best.set(id, saved);
+    else missing.push(id);
+  }
+  if (!missing.length) return best;
+
+  const owner = (isSafeWs(ws) ? workspaceOwnerFor(username, ws) : null) ?? username;
+  const restrictWs = isSafeWs(ws) && username !== owner ? ws : null;
+  const fallbacks = scanFallbackPreviews(owner, restrictWs);
+  for (const id of missing) {
+    const hit = fallbacks.get(id);
+    if (hit) best.set(id, hit);
+  }
   return best;
 }
 

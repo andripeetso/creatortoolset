@@ -33,7 +33,8 @@ const app = (await import("../boot")).default;
 // A loaded plug-in that replaces /api/editor answers the root itself, so these tests (which drive the built-in root) run only without one.
 const rootReplaced = (await import("../lib/plugin")).pluginReplaces("/api/editor");
 const { libraryDb } = await import("../library/db");
-const { addPicture, pictureFile, saveStylePreview } = await import("./animation-styles");
+const { addMember, createWorkspace } = await import("../lib/workspaces");
+const { addPicture, clearPreviewCache, pictureFile, saveStylePreview } = await import("./animation-styles");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -256,6 +257,7 @@ describe.skipIf(rootReplaced)("animation styles", () => {
     expect((await list("maker")).find((x) => x.id === revStyle.id)?.preview).toBeUndefined();
 
     writeFileSync(path.join(dir, "editor", revEditId, "filed", `${revAssetId}.1.json`), JSON.stringify({ variant: "v1", timeline: { sources: { "card-c1": {} } } }));
+    clearPreviewCache("maker");
 
     const found = await list("maker");
     expect(found.find((x) => x.id === cardStyle.id)?.preview).toMatchObject({ kind: "clip" });
@@ -274,9 +276,11 @@ describe.skipIf(rootReplaced)("animation styles", () => {
     // Another user cannot read maker's preview
     expect((await call("other", "GET", `${base}/${cardStyle.id}/preview`)).status).toBe(404);
 
-    // 3. Saved transparent WebM preview takes priority and survives edit removal
+    // 3. Saved transparent WebM preview takes priority, survives edit removal, and is preserved unless overwrite is true
     const sampleWebm = path.join(dir, "sample.webm");
+    const sampleMp4 = path.join(dir, "sample.mp4");
     writeFileSync(sampleWebm, Buffer.from("webm-alpha-bytes"));
+    writeFileSync(sampleMp4, Buffer.from("mp4-replacement-bytes"));
     await saveStylePreview("maker", cardStyle.id, sampleWebm, true);
     rmSync(path.join(dir, "editor", editId), { recursive: true, force: true });
 
@@ -287,8 +291,73 @@ describe.skipIf(rootReplaced)("animation styles", () => {
     expect(webmRes.headers.get("content-type")).toBe("video/webm");
     expect(await webmRes.text()).toBe("webm-alpha-bytes");
 
+    // Default saveStylePreview preserves existing saved preview; overwrite=true replaces it and cleans stale ext
+    await saveStylePreview("maker", cardStyle.id, sampleMp4, false);
+    expect(await (await call("maker", "GET", `${base}/${cardStyle.id}/preview`)).text()).toBe("webm-alpha-bytes");
+    await saveStylePreview("maker", cardStyle.id, sampleMp4, false, undefined, true);
+    const mp4Res = await call("maker", "GET", `${base}/${cardStyle.id}/preview`);
+    expect(mp4Res.headers.get("content-type")).toBe("video/mp4");
+    expect(await mp4Res.text()).toBe("mp4-replacement-bytes");
+
     await call("maker", "DELETE", `${base}/${cardStyle.id}`);
     await call("maker", "DELETE", `${base}/${revStyle.id}`);
+  });
+
+  it("isolates shared-workspace previews from the owner's unscoped edits and prevents non-owner overwrites of legacy styles", async () => {
+    const wsId = "cccccccc-0000-4000-8000-000000000099";
+    const projectFile = path.join(dir, "workshop", "projects", `${wsId}.json`);
+    await login("wsowner");
+    await login("guest");
+
+    // Create a legacy account-level style before any workspace exists
+    const legacy = await make("wsowner", { name: "Legacy global style" });
+
+    mkdirSync(path.join(dir, "workshop", "projects"), { recursive: true });
+    writeFileSync(projectFile, JSON.stringify({ id: wsId, owner: "wsowner", name: "Client Brand", notes: "", createdAt: 1, updatedAt: 1 }));
+    const team = createWorkspace("wsowner", "Team", { id: "team-preview-test" });
+    addMember(team, "guest", { workspaces: [wsId] });
+
+    try {
+      // Owner has a private unscoped edit (no projectId) using the legacy style
+      const privateEditId = "44444444-4444-4444-8444-444444444444";
+      const privateCardDir = path.join(dir, "editor", privateEditId, "cards", "v1");
+      mkdirSync(privateCardDir, { recursive: true });
+      writeFileSync(path.join(dir, "editor", privateEditId, "edit.json"), JSON.stringify({ id: privateEditId, createdBy: "wsowner", animation: legacy.id }));
+      writeFileSync(path.join(dir, "editor", privateEditId, "cards", "v1.json"), JSON.stringify({ style: legacy.id, drawn: ["c1"] }));
+      writeFileSync(path.join(privateCardDir, "c1.mp4"), Buffer.from("private-unscoped-clip"));
+      clearPreviewCache();
+
+      // Invited member in wsId sees the legacy style itself, but must NOT see the owner's unscoped edit clip
+      const wsReq = (user: string, url: string) =>
+        app.request(url, { method: "GET", headers: { cookie: cookies[user]!, "x-ct-workspace": wsId } });
+      const guestList = await json<AnimationStylesView>(wsReq("guest", "/api/animator/styles"));
+      const guestLegacy = guestList.styles.find((s) => s.id === legacy.id);
+      expect(guestLegacy).toBeDefined();
+      expect(guestLegacy?.preview).toBeUndefined();
+      expect((await wsReq("guest", `/api/animator/styles/${legacy.id}/preview`)).status).toBe(404);
+
+      // A non-owner render must NOT overwrite the owner's legacy global style preview
+      const guestClip = path.join(dir, "guest-clip.mp4");
+      writeFileSync(guestClip, Buffer.from("guest-override-attempt"));
+      await saveStylePreview("guest", legacy.id, guestClip, false, wsId, true);
+      expect(existsSync(path.join(dir, "editor-styles", "wsowner", legacy.id, "preview.mp4"))).toBe(false);
+
+      // Once an edit explicitly belongs to wsId, guest CAN see its preview
+      const sharedEditId = "55555555-5555-4555-8555-555555555555";
+      const sharedCardDir = path.join(dir, "editor", sharedEditId, "cards", "v1");
+      mkdirSync(sharedCardDir, { recursive: true });
+      writeFileSync(path.join(dir, "editor", sharedEditId, "edit.json"), JSON.stringify({ id: sharedEditId, createdBy: "wsowner", projectId: wsId, animation: legacy.id }));
+      writeFileSync(path.join(dir, "editor", sharedEditId, "cards", "v1.json"), JSON.stringify({ style: legacy.id, drawn: ["c1"] }));
+      writeFileSync(path.join(sharedCardDir, "c1.mp4"), Buffer.from("shared-ws-clip"));
+      clearPreviewCache();
+
+      const sharedRes = await wsReq("guest", `/api/animator/styles/${legacy.id}/preview`);
+      expect(sharedRes.status).toBe(200);
+      expect(await sharedRes.text()).toBe("shared-ws-clip");
+    } finally {
+      rmSync(projectFile, { force: true });
+      await call("wsowner", "DELETE", `${base}/${legacy.id}`);
+    }
   });
 });
 
@@ -301,7 +370,10 @@ describe.skipIf(rootReplaced)("carousel styles", () => {
   it("are kept apart from animation styles: each list's routes find only their own, and the brief may be a pasted guide", async () => {
     const mine = await json<AnimationStyle>(call("maker", "POST", at, { name: "Paper slides", brief: "Cream paper, one loud word." }));
     expect(mine).toMatchObject({ name: "Paper slides", pictures: [] });
-    expect((await carousels("maker")).map((s) => s.name)).toEqual(["Paper slides"]);
+    const listedCarousels = await carousels("maker");
+    expect(listedCarousels.map((s) => s.name)).toEqual(["Paper slides"]);
+    expect(listedCarousels[0]?.preview).toBeUndefined();
+    expect((await call("maker", "GET", `${at}/${mine.id}/preview`)).status).toBe(404);
     expect((await carousels("other")).map((s) => s.name)).toEqual([]);
     expect((await json<AnimationStylesView>(call("maker", "GET", "/api/editor/animation-styles"))).styles.map((s) => s.id)).not.toContain(mine.id);
     expect((await call("maker", "PUT", `${at}/${mine.id}`, { brief: "g".repeat(CAROUSEL_BRIEF_MAX) })).status).toBe(200);
