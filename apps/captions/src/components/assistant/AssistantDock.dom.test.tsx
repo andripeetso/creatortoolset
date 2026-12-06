@@ -376,5 +376,70 @@ it("renders preserved partial text above approval cards and m.error below when a
   expect(errorIdx).toBeGreaterThan(approvalIdx);
 });
 
+it("waits for an earlier thinking reply to finish before probing a pending Mac send, and preserves line breaks in merged errors", async () => {
+  useChatMode.setState({ on: true });
+  (window as { webkit?: unknown }).webkit = { messageHandlers: { thisMac: { postMessage: () => {} } } };
+  const probed: string[] = [];
+  const answers: Array<{ url: string; body: unknown }> = [];
+  let replyDone = false;
+  const viewNow = () => ({
+    id: "c5",
+    workspace: "ws_demo",
+    provider: "claude",
+    aiName: "Claude Code",
+    tools: true,
+    chats: true,
+    messages: [
+      { id: "u1", role: "user", text: "Add sfx", at: 1 },
+      { id: "r1", role: "assistant", text: "Uploading sounds.", at: 2, status: replyDone ? "done" : "thinking" },
+      { id: "r2", role: "assistant", text: "", at: 3, status: "thinking", send: { path: "/tmp/whoosh.wav", name: "whoosh.wav", to: "Review" }, wait: { for: "videos", videos: 1, text: 'Sending "whoosh.wav" to Review' } },
+    ],
+    past: [],
+    pending: null,
+    navigate: null,
+  });
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const s = String(url);
+    if (s === "/api/assistant") return Response.json(viewNow());
+    if (s === "/api/assistant/chats") return Response.json({ chats: [] });
+    if (s.startsWith("ctlocal://media/")) {
+      probed.push(s);
+      return new Response(null, { status: 403 });
+    }
+    if (s === "/api/assistant/sends/r2" && init?.method === "POST") {
+      answers.push({ url: s, body: JSON.parse(String(init.body)) });
+      return Response.json({
+        ...viewNow(),
+        messages: [
+          { id: "u1", role: "user", text: "Add sfx", at: 1 },
+          { id: "r1", role: "assistant", text: "Uploading sounds.", at: 2, status: "done" },
+          { id: "r2", role: "assistant", text: `"whoosh.wav": denied\n"pop.wav": denied`, at: 4, status: "error" },
+        ],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  useAuth.setState({ me: { username: "admin" } as never });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  try {
+    await act(async () => root.render(<MemoryRouter><AssistantDock /></MemoryRouter>));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 25))));
+    // r1 is still thinking, so r2 must not probe yet
+    expect(probed).toHaveLength(0);
+    expect(answers).toHaveLength(0);
 
+    // once r1 finishes, topic refresh triggers the probe and renders merged error with whitespace-pre-line
+    replyDone = true;
+    await act(async () => {
+      for (const fn of topicListeners.get("assistant") ?? []) fn();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+  } finally {
+    delete (window as { webkit?: unknown }).webkit;
+  }
 
+  expect(probed).toHaveLength(1);
+  expect(answers).toHaveLength(1);
+  const errP = [...document.querySelectorAll("p")].find((p) => p.textContent?.includes('"whoosh.wav": denied'));
+  expect(errP?.className).toContain("whitespace-pre-line");
+});
