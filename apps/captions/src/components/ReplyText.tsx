@@ -57,7 +57,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   return (
     <div className="relative my-2">
-      <pre ref={ref} className="rounded-md bg-muted p-2 pr-9 text-xs whitespace-pre-wrap [overflow-wrap:anywhere] [&_code]:bg-transparent [&_code]:p-0">
+      <pre ref={ref} className="rounded-md bg-muted p-2 pr-9 text-xs whitespace-pre-wrap [overflow-wrap:anywhere] [&_code]:font-mono">
         {children}
       </pre>
       <CopyButton
@@ -84,7 +84,8 @@ const REPLY: Components = {
   // carries, and an AI can be talked into writing one (a pasted source, a page it read). It shows as a link.
   img: ({ src, alt }) => (inApp(src) ? <img src={src} alt={alt ?? ""} className="my-2 max-w-full rounded-md" /> : <ReplyLink href={src}>{alt || src}</ReplyLink>),
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-  code: ({ children }) => <code className="rounded bg-muted px-1 py-0.5 text-[0.9em]">{children}</code>,
+  // Inline backticks in chat replies are usually stray model formatting, not code: render as normal prose; fenced blocks stay monospace in CodeBlock.
+  code: ({ children }) => <code className="font-sans">{children}</code>,
   blockquote: ({ children }) => <blockquote className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>,
   table: ({ children }) => (
     <div className="my-2 overflow-x-auto">

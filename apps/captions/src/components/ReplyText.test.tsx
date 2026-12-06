@@ -36,10 +36,14 @@ it("a picture from another site is not loaded: it shows as a link, and one of th
   expect(html).toMatch(/<img src="\/api\/review\/r1\/thumb" alt="a still"/);
 });
 
-it("a code block wraps its long lines and has a Copy button", () => {
+it("a code block wraps its long lines and has a Copy button, while inline backticks render as plain prose", () => {
   const html = renderToStaticMarkup(<ReplyText text={"```\nYou write as Tiny Acrobatics, in first person.\n```"} />);
-  expect(html).toMatch(/<pre class="[^"]*whitespace-pre-wrap[^"]*">/);
+  expect(html).toMatch(/<pre class="[^"]*whitespace-pre-wrap[^"]*\[&amp;_code\]:font-mono[^"]*">/);
   expect(html).toContain('aria-label="Copy"');
+
+  const inline = renderToStaticMarkup(<ReplyText text={"Switched to `natural` pacing (`9:16`)."} />);
+  expect(inline).toContain('<code class="font-sans">natural</code>');
+  expect(inline).not.toContain("bg-muted");
 });
 
 it("finds the addresses in plain text, without the full stop or bracket after them", () => {
