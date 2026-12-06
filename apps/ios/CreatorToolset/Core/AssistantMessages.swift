@@ -71,8 +71,9 @@ struct AssistantUserMessage: View {
 /// videos and what it asks, and at the end of the chat the buttons that answer it.
 struct AssistantReply: View {
     let message: AssistantMessage
-    /// Sends the question again: only on a failed reply at the end of the chat.
+    /// Sends the question again in place: only on a failed reply at the end of the chat.
     var retry: (() -> Void)?
+    var retrying = false
     /// Sends one of the offered answers: only on the newest reply.
     var choose: ((String) -> Void)?
     /// Ends this reply before it starts: only on one that waits for its videos or its turn.
@@ -133,7 +134,7 @@ struct AssistantReply: View {
             ForEach((message.confirms ?? []).filter { $0.status != "waiting" }) { AssistantConfirmCard(confirm: $0) }
             if let action = message.action { AssistantActionCard(action: action) }
             if let retry {
-                WideButton(title: "Try again", systemImage: "arrow.clockwise", kind: .plain, action: retry)
+                WideButton(title: "Try again", systemImage: "arrow.clockwise", kind: .plain, busy: retrying, action: retry)
             }
             if let choose {
                 ForEach(message.choices ?? [], id: \.self) { choice in

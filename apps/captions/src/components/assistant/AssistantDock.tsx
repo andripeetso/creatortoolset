@@ -1522,12 +1522,14 @@ export function AssistantDock() {
         {chatting && !empty && (
           <div className="flex flex-col gap-3">
             {view.messages.map((m, i, all) => {
-              const asked = all[i - 1];
               // a reply a usage limit stopped is said by the bar over the message box, not in the chat; only when the
               // person sends again into the limit is it said here too, in grey (owner, 11-14: "the inside the chat error
               // makes it feel broken")
               const quiet = quietLimit(all, i);
-              // the last reply failed or was cut off (a restart, the Mac gone): send the question again
+              // the last reply failed or was cut off (a restart, the Mac gone): send the question again in place
+              let askAt = i - 1;
+              while (askAt >= 0 && all[askAt]!.role === "assistant" && all[askAt]!.status === "error") askAt--;
+              const asked = all[askAt];
               const retry =
                 !quiet && i === all.length - 1 && m.status === "error" && asked?.role === "user" && !thinking && !busy
                   ? () => void send({ text: asked.text, ...(asked.quote ? { quote: asked.quote } : {}), ...(asked.refs?.length ? { refs: asked.refs } : {}) }, true)

@@ -274,7 +274,7 @@ describe("Retry", () => {
     await finish((await claim()).id);
   });
 
-  it("keeps a failed reply that holds a card of work it started, and still says the question once", async () => {
+  it("keeps a failed reply that holds a card of work it started, and still says the question once even if retried twice", async () => {
     const cookie = await cookieOf("ana");
     const t = await turn(cookie, "Edit the tiny reel");
     await tool(t.token, "tiny_card", { id: "e40" });
@@ -284,7 +284,24 @@ describe("Retry", () => {
     const end = (await viewOf(cookie)).messages.slice(-3);
     expect(end.map((m: AssistantMessage) => [m.role, m.status ?? null])).toEqual([["user", null], ["assistant", "error"], ["assistant", "thinking"]]);
     expect(end[1]!.work?.length).toBeGreaterThan(0);
+    // a stale retry while already thinking is 404, never a second user bubble
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "Edit the tiny reel", again: true }, { cookie }) })).status).toBe(404);
+    const second = await claim();
+    await app.request(`/api/devices/relay/${second.id}/fail`, { method: "POST", ...json({ error: "Timed out again" }, { authorization: `Bearer ${mac.token}` }) });
+    await vi.waitFor(async () => expect((await viewOf(cookie)).messages.at(-1)).toMatchObject({ status: "error", text: expect.stringContaining("Timed out again") }));
+    // retrying again walks back past the kept error reply to the same user prompt (even with empty text)
+    expect((await app.request("/api/assistant/turn", { method: "POST", ...json({ text: "", again: true }, { cookie }) })).status).toBe(202);
+    const afterSecond = (await viewOf(cookie)).messages.slice(-3);
+    expect(afterSecond.map((m: AssistantMessage) => [m.role, m.status ?? null])).toEqual([["user", null], ["assistant", "error"], ["assistant", "thinking"]]);
     await finish((await claim()).id);
+    // a rejected 404 retry on a snoozed finished chat must not unsnooze it in memory
+    const chatId = (await viewOf(cookie)).id;
+    const until = Date.now() + 60_000;
+    expect((await app.request(`/api/assistant/chats/${chatId}/snooze`, { method: "POST", ...json({ until }, { cookie }) })).status).toBe(200);
+    expect((await app.request(`/api/assistant/chats/${chatId}/turn`, { method: "POST", ...json({ text: "Edit the tiny reel", again: true }, { cookie }) })).status).toBe(404);
+    const chats = ((await (await app.request("/api/assistant/chats", { headers: { cookie } })).json()) as { chats: Array<{ id: string; snoozed?: number }> }).chats;
+    expect(chats.find((x) => x.id === chatId)?.snoozed).toBe(until);
+    await app.request(`/api/assistant/chats/${chatId}/snooze`, { method: "POST", ...json({ until: null }, { cookie }) });
   });
 });
 

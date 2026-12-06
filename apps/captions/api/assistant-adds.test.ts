@@ -115,6 +115,7 @@ async function person(s: Server, name: string) {
       start,
       finish,
       send: (text: string, uploads: string[]) => on.app.request("/api/assistant/turn", post({ text, uploads }, phone)),
+      retry: (text = "") => on.app.request("/api/assistant/turn", post({ text, again: true }, phone)),
       messages: async () => (await view()).messages,
       reply: async () => (await view()).messages.at(-1)!,
       stop: () => on.app.request("/api/assistant/stop", post({}, phone)),
@@ -127,6 +128,7 @@ async function person(s: Server, name: string) {
         return r.status === 200 ? ((await r.json()) as Job) : null;
       },
       done: (job: string, text: string) => on.app.request(`/api/devices/relay/${job}/done`, post({ text, usage: { input: 1, output: 1, cost_usd: 0 } }, device)),
+      fail: (job: string, error: string) => on.app.request(`/api/devices/relay/${job}/fail`, post({ error }, device)),
       keepAsFilmed: (assetId: string) => on.app.request(`/api/library/${LIB}/assets/${assetId}/blur`, { method: "PUT", headers: { "content-type": "application/json", ...phone }, body: JSON.stringify({ blur: "no" }) }),
     };
   };
@@ -309,5 +311,27 @@ describe("a message sent from the phone with files that are not ready", () => {
     const job = (await me.claim())!;
     await me.done(job.id, "Edited.");
     await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Edited." }));
+  });
+
+  it("retrying a failed turn with Media Library adds reuses the ask without duplicating its clips", async () => {
+    const s = await boot();
+    const me = tiny(s);
+    await me.newChat();
+    const up = await me.start("retry-clip.mov", "a clip that retries");
+    expect((await me.send("", [up])).status).toBe(202);
+    const clip = await me.finish(up, "a clip that retries");
+    const firstJob = (await me.claim())!;
+    expect((await me.messages()).at(-2)!.clips).toHaveLength(1);
+
+    await me.fail(firstJob.id, "Timed out");
+    await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "error" }));
+
+    expect((await me.retry()).status).toBe(202);
+    const secondJob = (await me.claim())!;
+    const msgs = await me.messages();
+    expect(msgs.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(msgs.at(-2)!.clips).toEqual([{ id: clip.assetId, versionId: clip.versionId, title: "retry-clip" }]);
+    await me.done(secondJob.id, "Done on retry.");
+    await vi.waitFor(async () => expect(await me.reply()).toMatchObject({ status: "done", text: "Done on retry." }));
   });
 });

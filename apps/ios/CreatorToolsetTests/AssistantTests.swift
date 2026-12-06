@@ -222,6 +222,10 @@ final class AssistantTests: XCTestCase {
         let plain = AssistantModel.body(QueuedMessage(text: "Hello"), timezone: "Europe/Tallinn")
         XCTAssertNil(plain["images"])
         XCTAssertNil(plain["files"])
+        XCTAssertNil(plain["again"])
+        let retried = AssistantModel.body(QueuedMessage(text: "Hello", quote: "a line"), again: true, timezone: "Europe/Tallinn")
+        XCTAssertEqual(retried["again"] as? Bool, true)
+        XCTAssertEqual((retried["context"] as? [String: String])?["selection"], "a line")
         XCTAssertTrue(JSONSerialization.isValidJSONObject(body))
     }
 
@@ -599,7 +603,6 @@ final class AssistantTests: XCTestCase {
                        ["Waiting for a video to upload", "Waiting for the reply before it", "Waiting for the reply before it"])
         // none is being written: the working line is about the first that waits, and counts nothing
         XCTAssertEqual(view.thinking?.id, "294c7820-b888-4028-a7ba-c511b911c298")
-        XCTAssertEqual(view.asked(view.messages[3]), 1794448591807)
         XCTAssertTrue(view.sendNow)
         // an older server sends none of it: the phone holds a message until its videos are up
         let older = try self.view(Self.seeded)
@@ -684,7 +687,13 @@ final class AssistantTests: XCTestCase {
             switch (method, path) {
             case ("POST", "/api/assistant/turn"):
                 turns.append(body)
-                take(body["text"] as? String ?? "", files: body["files"] as? [String] ?? [])
+                if body["again"] as? Bool == true {
+                    let n = messages.count + 1
+                    messages.append(["id": "r\(n)", "role": "assistant", "text": "", "at": 1794444151906 + n, "started": 1794444151906 + n, "status": "thinking"])
+                    settle()
+                } else {
+                    take(body["text"] as? String ?? "", files: body["files"] as? [String] ?? [])
+                }
             case ("POST", "/api/assistant/stop"):
                 let named = body["reply"] as? String
                 guard let index = messages.firstIndex(where: {
@@ -752,7 +761,6 @@ final class AssistantTests: XCTestCase {
         XCTAssertNil(model.view?.messages[0].files?.first?.uploading)
         XCTAssertNil(model.view?.messages[1].wait)
         XCTAssertEqual(model.view?.thinking?.id, "r1")
-        XCTAssertEqual(model.view.flatMap { $0.asked($0.messages[3]) }, model.view?.messages[2].at)
         XCTAssertEqual(stand.turns.count, 3)
     }
 
@@ -892,6 +900,49 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual(model.outbox.items.first?.failed, "Clip.mov can no longer be read: take it back and add it again")
         XCTAssertEqual(model.view?.messages.map(\.text), ["One with a clip", "*Stopped.*", "Two", ""])
         XCTAssertNil(model.view?.thinking?.wait)
+    }
+
+    func testTryAgainResendsInPlaceWithoutRepeatingThePrompt() async {
+        let stand = Stand()
+        stand.messages = [
+            ["id": "u1", "role": "user", "text": "Do a fresh edit", "at": 1794444151900],
+            ["id": "r1", "role": "assistant", "text": "Claude took over 20 minutes", "at": 1794444151901, "status": "error", "steps": ["Checked files"]],
+        ]
+        let gate = Gate()
+        let model = AssistantModel()
+        model.server = {
+            AssistantServer(queue: nil, call: { @MainActor path, method, json in
+                if method == "POST", path == "/api/assistant/turn" { await gate.pass() }
+                return try stand.call(path, method, json)
+            })
+        }
+        await model.load()
+        guard let asked = model.view?.retryQuestion(at: 1) else { return XCTFail("expected retryable question") }
+        XCTAssertEqual(asked.id, "u1")
+
+        let first = Task { await model.retry(asked: asked) }
+        await until("retry is in flight") { gate.waiting != nil && model.retrying }
+        // nothing added to outbox (no duplicate user bubble), and a second tap while in flight is ignored
+        XCTAssertTrue(model.outbox.items.isEmpty)
+        await model.retry(asked: asked)
+        gate.open()
+        await first.value
+
+        XCTAssertFalse(model.retrying)
+        XCTAssertTrue(model.outbox.items.isEmpty)
+        XCTAssertEqual(stand.turns.count, 1)
+        XCTAssertEqual(stand.turns[0]["again"] as? Bool, true)
+        XCTAssertEqual(stand.turns[0]["text"] as? String, "Do a fresh edit")
+        XCTAssertEqual(model.view?.messages.map(\.role), ["user", "assistant", "assistant"])
+        XCTAssertEqual(model.view?.thinking?.started, 1794444151909)
+
+        // if the retried reply also fails, retryQuestion still walks back to u1, but never past a done reply
+        stand.messages[2]["status"] = "error"
+        await model.load()
+        XCTAssertEqual(model.view?.retryQuestion(at: 2)?.id, "u1")
+        stand.messages[1]["status"] = "done"
+        await model.load()
+        XCTAssertNil(model.view?.retryQuestion(at: 2))
     }
 
     // MARK: A video goes up from the moment it is picked

@@ -50,10 +50,12 @@ struct AssistantView: Decodable, Equatable {
         return open.first { $0.wait == nil } ?? open.first
     }
 
-    /// When the message a reply answers was written: the one before it.
-    func asked(_ reply: AssistantMessage) -> Double? {
-        guard let index = messages.firstIndex(where: { $0.id == reply.id }) else { return nil }
-        return messages[..<index].last { $0.role == "user" }?.at
+    /// The user message a failed reply at `index` answers, walking past earlier failed tries of the same question.
+    func retryQuestion(at index: Int) -> AssistantMessage? {
+        guard messages.indices.contains(index), messages[index].role == "assistant", messages[index].status == "error" else { return nil }
+        var i = index - 1
+        while i >= 0, messages[i].role == "assistant", messages[i].status == "error" { i -= 1 }
+        return i >= 0 && messages[i].role == "user" ? messages[i] : nil
     }
 }
 
@@ -64,6 +66,8 @@ struct AssistantMessage: Decodable, Equatable, Identifiable {
     var text: String
     /// Milliseconds since 1970.
     var at: Double
+    /// When a reply began working (ms since 1970); absent on older servers or while waiting.
+    var started: Double?
     /// An assistant reply: "thinking" until it is "done" or "error".
     var status: String?
     var steps: [String]?
@@ -303,6 +307,8 @@ final class AssistantModel: ObservableObject {
     @Published var error: String?
     /// The last read got no answer: the phone has no connection, or the computer is off.
     @Published private(set) var offline = false
+    /// A failed reply's Try again is in flight.
+    @Published private(set) var retrying = false
     /// Messages written on the phone that have not gone yet.
     let outbox = AssistantOutbox()
     /// What is in the message box: it stays while the screen is closed, and a video keeps uploading.
@@ -410,6 +416,7 @@ final class AssistantModel: ObservableObject {
         view = nil
         error = nil
         offline = false
+        retrying = false
     }
 
     // MARK: Writing
@@ -483,6 +490,15 @@ final class AssistantModel: ObservableObject {
     func retry(_ id: String) {
         outbox.retry(id)
         carryOn()
+    }
+
+    /// A failed reply's question, asked again in place (`again: true`): no second user bubble is sent.
+    func retry(asked: AssistantMessage) async {
+        guard !retrying else { return }
+        retrying = true
+        let generation = resets
+        defer { if generation == resets { retrying = false } }
+        await write("/api/assistant/turn", json: Self.body(QueuedMessage(text: asked.text, quote: asked.quote), again: true))
     }
 
     /// A waiting message back into the box, to change it: a video half way up carries on from there
@@ -660,10 +676,11 @@ final class AssistantModel: ObservableObject {
     }
 
     /// What `POST /api/assistant/turn` takes.
-    nonisolated static func body(_ message: QueuedMessage, timezone: String = TimeZone.current.identifier) -> [String: Any] {
+    nonisolated static func body(_ message: QueuedMessage, again: Bool = false, timezone: String = TimeZone.current.identifier) -> [String: Any] {
         var context: [String: Any] = ["path": "/m", "title": "iPhone app", "timezone": timezone]
         if let quote = message.quote { context["selection"] = quote }
         var body: [String: Any] = ["text": message.text, "context": context]
+        if again { body["again"] = true }
         if !message.images.isEmpty {
             body["images"] = message.images.map { ["name": $0.name, "type": "image/jpeg", "data": $0.jpeg.base64EncodedString()] }
         }

@@ -160,7 +160,7 @@ struct AssistantChatView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         default:
-            AssistantReply(message: message, retry: retry(at: index), choose: choose(at: index),
+            AssistantReply(message: message, retry: retry(at: index), retrying: model.retrying, choose: choose(at: index),
                            stop: message.status == "thinking" && message.wait != nil ? { Task { await model.stop(reply: message.id) } } : nil)
         }
     }
@@ -170,11 +170,13 @@ struct AssistantChatView: View {
         index == messages.count - 1 && outbox.shown.isEmpty
     }
 
-    /// A failed reply at the end: its question can be sent again.
+    /// A failed reply at the end: its question can be sent again in place, without repeating the prompt bubble.
     private func retry(at index: Int) -> (() -> Void)? {
-        guard newest(index), messages[index].status == "error", index > 0, messages[index - 1].role == "user" else { return nil }
-        let asked = messages[index - 1]
-        return { say(asked.text, quote: asked.quote) }
+        guard newest(index), thinking == nil, let asked = model.view?.retryQuestion(at: index) else { return nil }
+        return {
+            atBottom = true
+            Task { await model.retry(asked: asked) }
+        }
     }
 
     private func choose(at index: Int) -> ((String) -> Void)? {
@@ -220,7 +222,7 @@ struct AssistantChatView: View {
             if let thinking {
                 // a reply held until its videos are in, or behind another: no clock until it is being written
                 WorkingCapsule(label: thinking.wait == nil ? "Working" : "Waiting",
-                               since: thinking.wait == nil ? model.view?.asked(thinking).map { date(ms: $0) } : nil) { Task { await model.stop() } }
+                               since: thinking.wait == nil ? date(ms: thinking.started ?? thinking.at) : nil) { Task { await model.stop() } }
             }
             // while a reply is being written the round button is a red Stop as long as the box is empty
             // (owner, 2026-11-11: he could find no way to stop, typed "Stop", and it went as a message)
@@ -256,10 +258,10 @@ struct AssistantChatView: View {
         model.send(message)
     }
 
-    /// A starter, a choice or a question asked again: its words go as his message.
-    private func say(_ text: String, quote: String? = nil) {
+    /// A starter or a choice: its words go as his message.
+    private func say(_ text: String) {
         atBottom = true
-        model.send(QueuedMessage(text: text, quote: quote))
+        model.send(QueuedMessage(text: text))
     }
 
     /// A page the assistant opened for the person: go there once, and tell the server it was opened.

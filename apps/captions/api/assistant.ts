@@ -489,7 +489,7 @@ function parseTurn(raw: unknown): TurnInput {
     throw new Error(`Add up to ${MAX_CLIPS} library clips at a time.`);
   const clipIds = [...new Set((b.clips ?? []) as string[])];
   const refInputs = parseRefs(b.refs);
-  if (!text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length && !refInputs.length) throw new Error("Write a message, or add a picture or pasted text.");
+  if (b.again !== true && !text && !images.length && !pasted.length && !fileIds.length && !uploadIds.length && !paths.length && !local.length && !clipIds.length && !refInputs.length) throw new Error("Write a message, or add a picture or pasted text.");
   const c = (b.context && typeof b.context === "object" ? b.context : null) as Record<string, unknown> | null;
   const where = c && capped(c.path, CONTEXT_CAPS.path);
   const context: AssistantContext | undefined = c && where
@@ -2228,7 +2228,8 @@ async function pumpOnce(username: string): Promise<void> {
         continue;
       }
       const title = libraryDb().prepare("SELECT title FROM assets WHERE id = ?");
-      asked.clips = [...(asked.clips ?? []), ...asked.adds.map((a) => adds.get(a.id) as Intake).map((i) => ({ id: i.assetId, versionId: i.versionId, title: (title.get(i.assetId) as { title: string }).title }))];
+      const have = new Set((asked.clips ?? []).map((c) => c.versionId));
+      asked.clips = [...(asked.clips ?? []), ...asked.adds.map((a) => adds.get(a.id) as Intake).filter((i) => !have.has(i.versionId)).map((i) => ({ id: i.assetId, versionId: i.versionId, title: (title.get(i.assetId) as { title: string }).title }))];
     }
     // one that can't start ends there, and the next may start in its place
     const started = startHeld(username, conv, list, i, h, h.files.flatMap((id) => inNow(id) ?? []));
@@ -2731,6 +2732,14 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   // read after the last await: a New chat meanwhile swaps what the open chat is
   const chat = target();
   if (!chat) return c.json({ error: "Chat not found" }, 404);
+  // Retry: the question is asked again as it stands, not said a second time; the failed reply goes only when it holds
+  // nothing (a card of work it started, its steps or a question stay)
+  const failed = chat.messages.at(-1);
+  let askAt = chat.messages.length - 2;
+  while (askAt >= 0 && chat.messages[askAt]!.role === "assistant" && chat.messages[askAt]!.status === "error") askAt--;
+  const lastAsk = failed?.role === "assistant" && failed.status === "error" && chat.messages[askAt]?.role === "user" ? chat.messages[askAt] : undefined;
+  const again = input.again ? lastAsk : undefined;
+  if (input.again && !again) return c.json({ error: "Nothing to retry" }, 404);
   if (input.ai !== undefined) chat.ai = input.ai ?? undefined;
   const now = Date.now();
   // whoever sends has seen the chat up to here: the reply to this is unread until they look again
@@ -2738,10 +2747,6 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   chat.workspace ??= ws;
   // and is back at work in it: a chat put away till later is no longer away
   chat.snooze = undefined;
-  // Retry: the question is asked again as it stands, not said a second time; the failed reply goes only when it holds
-  // nothing (a card of work it started, its steps or a question stay)
-  const [lastAsk, failed] = chat.messages.slice(-2);
-  const again = input.again && lastAsk?.role === "user" && failed?.role === "assistant" && failed.status === "error" ? lastAsk : undefined;
   if (again && !failed!.work?.length && !failed!.steps?.length && !failed!.action) chat.messages.pop();
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
   const asked: AssistantMessage = again ?? {
