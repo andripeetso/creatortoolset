@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { Check, CircleStop, Link2, Loader2, X } from "lucide-react";
 import type { AssistantMessage, AssistantWork } from "@contracts/assistant";
+import type { Edit } from "@contracts/editor";
+import { getEdit } from "@/lib/editor";
+import { editLiveStatus } from "@/lib/editor-pipeline";
+import { useCachedLoad } from "@/lib/local-cache";
 import { cn } from "@/lib/utils";
 import { WORK_ICONS } from "./work-icons";
 
@@ -13,22 +17,15 @@ function runningEditId(w: AssistantWork): string | null {
   return m?.[1] ?? null;
 }
 
-function WorkCardRow({ w }: { w: AssistantWork }) {
-  const navigate = useNavigate();
+function RunningEditCard({ w, editId, open }: { w: AssistantWork; editId: string; open: (e: React.MouseEvent) => void }) {
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    if (w.status !== "running") {
-      setStopping(false);
-      setError("");
-    }
-  }, [w.status]);
+  const edit = useCachedLoad<Edit>(`/api/editor/${editId}`, () => getEdit(editId), { own: true });
+  const live = editLiveStatus(edit.data);
+  const statusText = live ? [live.headline, live.shortCounter, live.subtitle].filter(Boolean).join(" · ") : w.detail;
   const Icon = WORK_ICONS[w.kind] ?? Link2;
-  const external = /^https?:\/\//.test(w.href);
-  const editId = runningEditId(w);
 
   const stop = async () => {
-    if (!editId) return;
     setStopping(true);
     setError("");
     try {
@@ -43,29 +40,35 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
     }
   };
 
-  const open = (e: React.MouseEvent) => {
-    // in the app: move there with the dock still open (a modified click still opens a tab)
-    if (external || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-    e.preventDefault();
-    navigate(w.href);
-  };
-
-  if (editId) {
-    return (
-      <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
-        <div className="flex items-center gap-2 rounded-xl border border-border bg-background/60 pr-2.5 transition-colors hover:bg-muted">
+  return (
+    <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">
+      <div className="rounded-xl border border-border bg-background/60 transition-colors hover:bg-muted">
+        <div className="flex items-center gap-2 pr-2.5">
           <a
             href={w.href}
             onClick={open}
-            className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
-            title="Open"
+            className={cn(
+              "flex min-w-0 flex-1 items-center gap-2.5 px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]",
+              live?.stages.length ? "pt-2 pb-1.5" : "py-2",
+            )}
+            title={statusText ? `${w.title} — ${statusText}` : "Open"}
           >
             <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
               <Icon className="size-3.5" />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium text-foreground">{w.title}</span>
-              {w.detail && <span className="block truncate text-xs text-muted-foreground">{w.detail}</span>}
+              {statusText && (
+                <span
+                  aria-live="polite"
+                  className={cn(
+                    "block truncate text-xs tabular-nums",
+                    live?.mode === "sheet" ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground",
+                  )}
+                >
+                  {statusText}
+                </span>
+              )}
             </span>
           </a>
           <button
@@ -79,10 +82,62 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
           </button>
           <Status status={w.status} />
         </div>
-        {error && <p className="mt-1 px-1 text-xs text-destructive">{error}</p>}
-      </li>
-    );
-  }
+        {live && live.stages.length > 0 && (
+          <ol className="grid auto-cols-fr grid-flow-col gap-1 px-3 pb-2" aria-label="Edit progress">
+            {live.stages.map((s) => (
+              <li
+                key={s.key}
+                title={s.label}
+                aria-label={`${s.label}: ${s.state}`}
+                aria-current={s.state === "active" || s.state === "waiting" ? "step" : undefined}
+                className={cn(
+                  "relative h-1 overflow-hidden rounded-full",
+                  s.state === "done"
+                    ? "bg-emerald-500"
+                    : s.state === "active"
+                      ? "bg-[color-mix(in_srgb,var(--tint)_25%,transparent)]"
+                      : s.state === "waiting"
+                        ? "bg-amber-500"
+                        : s.state === "failed"
+                          ? "bg-red-500"
+                          : s.state === "stopped"
+                            ? "bg-zinc-400/60"
+                            : "bg-zinc-500/20",
+                )}
+              >
+                {s.state === "active" &&
+                  (live.activePct !== null ? (
+                    <div
+                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--tint)] transition-[width] duration-500"
+                      style={{ width: `${live.activePct}%` }}
+                    />
+                  ) : (
+                    <div className="absolute inset-y-0 w-1/3 rounded-full bg-[var(--tint)] motion-safe:animate-[processing-progress-shimmer_1.6s_ease-in-out_infinite] motion-reduce:left-1/3 motion-reduce:animate-pulse" />
+                  ))}
+              </li>
+            ))}
+          </ol>
+        )}
+      </div>
+      {error && <p className="mt-1 px-1 text-xs text-destructive">{error}</p>}
+    </li>
+  );
+}
+
+function WorkCardRow({ w }: { w: AssistantWork }) {
+  const navigate = useNavigate();
+  const Icon = WORK_ICONS[w.kind] ?? Link2;
+  const external = /^https?:\/\//.test(w.href);
+  const editId = runningEditId(w);
+
+  const open = (e: React.MouseEvent) => {
+    // in the app: move there with the dock still open (a modified click still opens a tab)
+    if (external || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(w.href);
+  };
+
+  if (editId) return <RunningEditCard w={w} editId={editId} open={open} />;
 
   return (
     <li className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-300">

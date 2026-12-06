@@ -7,6 +7,7 @@ import type { AssistantWork } from "@contracts/assistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+import { editLiveStatus } from "@/lib/editor-pipeline";
 import { WorkCards, servedWork } from "./WorkCards";
 
 let root: Root | undefined;
@@ -45,13 +46,19 @@ describe("WorkCards stop control", () => {
     await act(async () => {
       btns[0]!.click();
     });
-    expect(calls).toEqual([{ url: "/api/editor/e1/stop", method: "POST" }]);
+    expect(calls).toEqual([
+      { url: "/api/editor/e1", method: "GET" },
+      { url: "/api/editor/e1/stop", method: "POST" },
+    ]);
     expect(btns[0]!.textContent).toBe("Stopping");
     expect(btns[0]!.disabled).toBe(true);
   });
 
   it("re-enables Stop and shows the error when stopping fails", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Already finished" }), { status: 409 })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/stop")) return new Response(JSON.stringify({ error: "Already finished" }), { status: 409 });
+      return new Response("{}");
+    }));
     const el = show([
       { id: "edit:e1", kind: "edit", title: "Tiny tumbles — Video 1", href: "/editor/e1", status: "running" },
     ]);
@@ -77,10 +84,128 @@ describe("WorkCards stop control", () => {
     act(() => root!.render(<MemoryRouter><WorkCards work={[{ ...runningCard, status: "stopped" }]} /></MemoryRouter>));
     expect(el.querySelector("button")).toBeNull();
 
-    act(() => root!.render(<MemoryRouter><WorkCards work={[runningCard]} /></MemoryRouter>));
+    await act(async () => {
+      root!.render(<MemoryRouter><WorkCards work={[runningCard]} /></MemoryRouter>);
+      await Promise.resolve();
+    });
     const restarted = el.querySelector("button")!;
     expect(restarted.textContent).toBe("Stop");
     expect(restarted.disabled).toBe(false);
+  });
+});
+
+describe("WorkCards live edit status", () => {
+  it("replaces static detail with live step status and a minimized stage bar", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      id: "e1",
+      name: "Costa Rica Vlog 2",
+      animation: null,
+      jobs: [
+        { id: 1, kind: "analyze", variant: "", state: "done", attempts: 1, error: null },
+        { id: 2, kind: "script", variant: "", state: "done", attempts: 1, error: null },
+        { id: 3, kind: "draft", variant: "v1", state: "done", attempts: 1, error: null },
+        { id: 4, kind: "broll", variant: "v1", state: "done", attempts: 1, error: null },
+        { id: 5, kind: "sound", variant: "v1", state: "done", attempts: 1, error: null },
+        { id: 6, kind: "preview", variant: "v1", state: "running", attempts: 1, error: null, progress: { device: "Andri's Mac Studio (6)" } },
+      ],
+    }))));
+
+    const el = show([
+      { id: "edit:e1:rebuild:6", kind: "edit", title: "Costa Rica Vlog 2", detail: "Making the edit again", href: "/editor/e1", status: "running" },
+    ]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain("Rendering preview · 6/6 · Andri's Mac Studio (6)");
+    expect(el.textContent).not.toContain("Making the edit again");
+    const steps = [...el.querySelectorAll('ol[aria-label="Edit progress"] > li')];
+    expect(steps).toHaveLength(6);
+    expect(steps.map((s) => s.getAttribute("aria-label"))).toEqual([
+      "Analyze: done",
+      "Script: done",
+      "Cut: done",
+      "B-roll: done",
+      "Sound: done",
+      "Preview: active",
+    ]);
+    expect(steps[5]!.getAttribute("aria-current")).toBe("step");
+  });
+
+  it("shows exact progress width when numeric progress is reported", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      id: "e2",
+      name: "Vlog",
+      animation: null,
+      jobs: [
+        { id: 1, kind: "analyze", variant: "", state: "running", attempts: 1, error: null, line: "downloading proxies", progress: { device: "Mac Studio", done: 500_000_000, total: 1_000_000_000, leftS: 120 } },
+      ],
+    }))));
+
+    const el = show([
+      { id: "edit:e2:new", kind: "edit", title: "Vlog", detail: "Starting", href: "/editor/e2", status: "running" },
+    ]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain("Analyzing footage · 1/6 · Mac Studio: downloading proxies");
+    const activeFill = el.querySelector('ol[aria-label="Edit progress"] li[aria-current="step"] > div') as HTMLDivElement | null;
+    expect(activeFill?.style.width).toBe("50%");
+  });
+
+  it("falls back to static card detail when live edit fetch fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Not found" }), { status: 404 })));
+
+    const el = show([
+      { id: "edit:missing:rebuild", kind: "edit", title: "Costa Rica Vlog 2", detail: "Making the edit again", href: "/editor/missing", status: "running" },
+    ]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain("Making the edit again");
+    expect(el.querySelector('ol[aria-label="Edit progress"]')).toBeNull();
+  });
+
+  it("handles look sheets, queued/waiting jobs, multi-version runs, and idle edits", () => {
+    const job = (over: Record<string, unknown>) => ({ id: 1, kind: "draft", variant: "v1", state: "queued", attempts: 0, error: null, ...over }) as never;
+
+    expect(editLiveStatus({ animation: null, jobs: [job({ kind: "analyze", variant: "", state: "done" }), job({ kind: "cards", state: "running", sheet: 123 })] })).toMatchObject({
+      mode: "sheet",
+      headline: "Review look sheet",
+      shortCounter: "5/7",
+    });
+
+    expect(editLiveStatus({ animation: null, jobs: [job({ kind: "draft", state: "queued" })] })).toMatchObject({
+      mode: "running",
+      headline: "Queued · Cut",
+      shortCounter: "1/4",
+      subtitle: undefined,
+    });
+
+    expect(editLiveStatus({ animation: null, jobs: [job({ kind: "draft", state: "queued", line: "Only Mac Studio can read Footage" })] })).toMatchObject({
+      mode: "running",
+      headline: "Waiting · Cut",
+      subtitle: "Only Mac Studio can read Footage",
+    });
+
+    expect(editLiveStatus({
+      animation: null,
+      jobs: [
+        job({ id: 1, kind: "analyze", variant: "", state: "done" }),
+        job({ id: 2, kind: "preview", variant: "v1", state: "running" }),
+        job({ id: 3, kind: "draft", variant: "v2", state: "queued" }),
+      ],
+    })).toMatchObject({
+      mode: "running",
+      headline: "Making 2 versions",
+      shortCounter: "",
+      focusIdx: -1,
+      subtitle: "1 running · 1 queued",
+    });
+
+    expect(editLiveStatus({ animation: null, jobs: [job({ kind: "preview", state: "done" })] })).toBeNull();
   });
 });
 

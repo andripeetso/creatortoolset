@@ -10,7 +10,6 @@ import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { LanguageSelect } from "@/components/LanguageSelect";
-import { aboutTime, gbOf } from "@/components/LibraryProcessing";
 import { Picture } from "@/components/Picture";
 import { ExportGapsNote, gapsLine } from "@/components/ExportGapsNote";
 import { APPROVAL, type Approval, type ReviewView } from "@/lib/review";
@@ -18,6 +17,22 @@ import { ENGINES, getAvailability, type EnhanceAvailability } from "@/lib/enhanc
 import { openAssistant } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
 import { promptDialog } from "@/lib/dialogs";
+import {
+  ACTIVE_VERB,
+  STAGE_LABEL,
+  STEP_NAME,
+  busyJob,
+  editLiveStatus,
+  editPipeline,
+  isFailedJob,
+  isStoppedJob,
+  liveJobs,
+  primaryFailedJob,
+  stageKeyOf,
+  stepLine,
+  type PipelineStage,
+  type StageKey,
+} from "@/lib/editor-pipeline";
 import {
   cardStillUrl, carryOn, createStyle, deleteEdit, duplicateVersion, exportUrl, getEdit, goJob, likeCard, sheetUrl, makeCardsAgain, markVersion, reviseDraft, sendBack,
   listStyles, patchEdit, putLines, restoreCut, restoreEdit, retryJob, reviewDraft, runEdit, setEyeline, stopEdit, swapTake,
@@ -46,172 +61,9 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const editUrl = (id: string) => `/api/editor/${id}`;
 /** One edit, its saved copy first; every part of the page that shows it reads the same copy and stays current with it. */
 const useEdit = (id: string) => useCachedLoad<Edit>(editUrl(id), () => getEdit(id), { own: true });
-const busyJob = (j: EditJob) => j.state === "queued" || j.state === "running";
-const isFailedJob = (j: EditJob) => (j.state === "failed" || j.state === "needs_key") && j.error !== "Stopped";
-const isStoppedJob = (j: EditJob) => j.state === "failed" && j.error === "Stopped";
-const STEP_NAME: Record<string, string> = { revise: "Revise from comments", analyze: "Analyze", script: "Script", draft: "Draft", preview: "Preview", critique: "Check the cut", file: "File in Review", broll: "B-roll", lookaway: "Eye contact", cards: "Animate", "cards-draw": "Render animations", post: "Post-processing", sound: "Sound" };
-const ACTIVE_VERB: Record<string, string> = {
-  analyze: "Analyzing footage",
-  script: "Writing script",
-  draft: "Cutting timeline",
-  revise: "Revising from comments",
-  broll: "Picking B-roll",
-  lookaway: "Checking eye contact",
-  cards: "Animating",
-  "cards-draw": "Rendering animations",
-  post: "Post-processing",
-  sound: "Mixing sound",
-  preview: "Rendering preview",
-  critique: "Checking the cut",
-  file: "Filing in Review",
-};
+export { editPipeline, stepLine, type PipelineStage };
 /** The setting a needs-key message names: a key in API keys, else (a provider, a Mac that is off) AI providers. */
 const settingFor = (why: string) => (/Settings → API keys/.test(why) && !/Settings → Providers/.test(why) ? "/settings/keys" : "/settings/providers");
-
-type StageKey = "analyze" | "script" | "draft" | "revise" | "broll" | "cards" | "sound" | "preview";
-type StageState = "done" | "active" | "waiting" | "failed" | "stopped" | "upcoming";
-export interface PipelineStage {
-  key: string;
-  label: string;
-  state: StageState;
-}
-
-const STAGE_LABEL: Record<StageKey, string> = {
-  analyze: "Analyze",
-  script: "Script",
-  draft: "Cut",
-  revise: "Revise",
-  broll: "B-roll",
-  cards: "Animate",
-  sound: "Sound",
-  preview: "Preview",
-};
-
-function stageKeyOf(kind: string): string {
-  if (kind === "lookaway") return "broll";
-  if (kind === "cards-draw") return "cards";
-  if (kind === "post") return "sound";
-  if (kind === "critique" || kind === "file") return "preview";
-  return kind;
-}
-
-const KIND_ORDER: Record<string, number> = {
-  analyze: 0,
-  script: 1,
-  draft: 2,
-  broll: 3,
-  lookaway: 3,
-  cards: 4,
-  "cards-draw": 4,
-  revise: 5,
-  post: 6,
-  sound: 7,
-  preview: 8,
-  critique: 9,
-  file: 9,
-};
-
-const isIncompleteState = (s: StageState) => s === "active" || s === "waiting" || s === "failed" || s === "stopped";
-const isIncompleteJob = (j: EditJob) => !!j.sheet || busyJob(j) || isFailedJob(j) || isStoppedJob(j);
-
-/**
- * Drops stale downstream rows left over from an earlier run (edit_jobs updates rows in place on reruns via
- * UNIQUE(version_id, kind)). Any non-active downstream job covered by an earlier incomplete whole-edit or same-variant
- * step is stale until that upstream step finishes and reaches it again.
- */
-function liveJobs(jobs: EditJob[]): EditJob[] {
-  const blockers = jobs.filter(isIncompleteJob);
-  if (!blockers.length) return jobs;
-  return jobs.filter((j) => {
-    if (busyJob(j) || j.sheet) return true;
-    const jOrder = KIND_ORDER[j.kind];
-    if (jOrder === undefined) return true;
-    return !blockers.some((b) => {
-      const bOrder = KIND_ORDER[b.kind];
-      if (bOrder === undefined) return false;
-      if (bOrder < jOrder) return !b.variant || b.variant === j.variant;
-      return bOrder === jOrder && !b.variant && !!j.variant;
-    });
-  });
-}
-
-/**
- * Projects the user-facing stages for the edit's current run, collapsing internal sub-steps (draft fan-out, lookaway,
- * cards-draw, post/sound, preview/critique/file). Because edit_jobs updates rows in place on reruns (UNIQUE(version_id,
- * kind)), stale downstream rows from an earlier run are filtered out and any remaining downstream done stage is shown
- * as upcoming once an earlier stage is incomplete.
- */
-export function editPipeline(e: Pick<Edit, "jobs" | "animation" | "style" | "moments" | "handMade" | "passes">): PipelineStage[] {
-  const jobs = liveJobs(e.jobs);
-  if (!jobs.length) return [];
-  const hasKind = (k: string) => jobs.some((j) => stageKeyOf(j.kind) === k);
-  const revisingNow = jobs.some((j) => j.kind === "revise" && (busyJob(j) || isFailedJob(j) || isStoppedJob(j)));
-  const wantsCards = hasKind("cards") || (e.animation !== null && !!(e.animation || e.style?.animation) && !e.moments && !e.style?.passes);
-  const wantsBroll = hasKind("broll") || (!e.moments && !e.style?.passes);
-  const wantsSound = hasKind("sound") || !e.handMade;
-
-  const keys: string[] = [];
-  if (revisingNow) {
-    keys.push("revise");
-    if (wantsSound) keys.push("sound");
-    keys.push("preview");
-  } else {
-    const firstKind = stageKeyOf(jobs[0]!.kind);
-    if (firstKind === "analyze" || firstKind === "script" || firstKind === "draft") {
-      if (firstKind === "analyze") keys.push("analyze");
-      if (firstKind === "analyze" || firstKind === "script") keys.push("script");
-      keys.push("draft");
-      if (wantsBroll) keys.push("broll");
-      if (wantsCards) keys.push("cards");
-      if (wantsSound) keys.push("sound");
-      keys.push("preview");
-    } else if (firstKind === "broll") {
-      keys.push("broll");
-      if (wantsCards) keys.push("cards");
-      if (wantsSound) keys.push("sound");
-      keys.push("preview");
-    } else if (firstKind === "cards") {
-      keys.push("cards");
-      if (wantsSound) keys.push("sound");
-      keys.push("preview");
-    } else if (firstKind === "sound") {
-      keys.push("sound", "preview");
-    } else if (firstKind === "preview") {
-      keys.push("preview");
-    } else {
-      keys.push(firstKind);
-    }
-    for (const j of jobs) {
-      const k = stageKeyOf(j.kind);
-      if (k !== "revise" && !keys.includes(k)) keys.push(k);
-    }
-  }
-
-  const stages: PipelineStage[] = keys.map((key) => {
-    const group = jobs.filter((j) => stageKeyOf(j.kind) === key);
-    let state: StageState = "upcoming";
-    if (group.some((j) => !!j.sheet)) state = "waiting";
-    else if (group.some(busyJob)) state = "active";
-    else if (group.some(isFailedJob)) state = "failed";
-    else if (group.some(isStoppedJob)) state = "stopped";
-    else if (group.length > 0) state = "done";
-    return { key, label: STAGE_LABEL[key as StageKey] ?? STEP_NAME[key] ?? key, state };
-  });
-
-  const firstIncomplete = stages.findIndex((s) => isIncompleteState(s.state));
-  if (firstIncomplete >= 0) {
-    for (let i = firstIncomplete + 1; i < stages.length; i++) {
-      if (stages[i]!.state === "done") stages[i] = { ...stages[i]!, state: "upcoming" };
-    }
-  }
-  return stages;
-}
-
-/** Primary actionable failed/needs_key job when nothing is actively running. */
-function primaryFailedJob(e: Pick<Edit, "jobs">): EditJob | undefined {
-  if (e.jobs.some(busyJob)) return undefined;
-  return [...liveJobs(e.jobs)].reverse().find(isFailedJob);
-}
 
 /** Status tone for an edit chip in a multi-edit project switcher. */
 function editStatusTone(e: Edit | null | undefined): "running" | "waiting" | "failed" | null {
@@ -221,19 +73,6 @@ function editStatusTone(e: Edit | null | undefined): "running" | "waiting" | "fa
   if (primaryFailedJob(e)) return "failed";
   if (e.passes?.waiting && e.passes.next && !liveJobs(e.jobs).some(isStoppedJob)) return "waiting";
   return null;
-}
-
-/**
- * The line beside a step: why it waits, or what it does now, led by the computer working on it with the download's bytes
- * and time left ("Mac Studio: downloading proxies, 340 MB of 1.2 GB, about 3 min left").
- */
-export function stepLine(j: EditJob): string | undefined {
-  const p = j.state === "running" ? j.progress : undefined;
-  if (!p) return j.line;
-  const bytes = p.total ? `${p.done ? gbOf(p.done) : "0 MB"} of ${gbOf(p.total)}` : "";
-  const left = p.leftS != null ? `${aboutTime(p.leftS)} left` : "";
-  const what = [j.line, bytes, left].filter(Boolean).join(", ");
-  return what ? `${p.device}: ${what}` : p.device;
 }
 
 /** Trims a repeated project name from an edit's label ("Son's café corner – 1:30" → "1:30"). */
@@ -1155,16 +994,15 @@ function EditRunPanel({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<"stop" | "retry" | "carry" | "run" | null>(null);
 
-  const stages = editPipeline(e);
+  const live = editLiveStatus(e);
+  const stages = live?.stages ?? editPipeline(e);
 
-  const sheetJob = e.jobs.find((j) => !!j.sheet);
-  const busyJobs = e.jobs.filter((j) => busyJob(j) && !j.sheet);
-  const failedJob = !busyJobs.length && !sheetJob ? primaryFailedJob(e) : undefined;
-  const stoppedJobs = !busyJobs.length && !sheetJob && !failedJob ? liveJobs(e.jobs).filter(isStoppedJob) : [];
+  const failedJob = !live ? primaryFailedJob(e) : undefined;
+  const stoppedJobs = !live && !failedJob ? liveJobs(e.jobs).filter(isStoppedJob) : [];
   const stoppedJob = [...stoppedJobs].reverse().find((j) => j.kind !== "cards-draw") ?? stoppedJobs.at(-1);
-  const waitingPass = !busyJobs.length && !sheetJob && !failedJob && !stoppedJobs.length && e.passes?.waiting && e.passes.next ? e.passes.next : null;
+  const waitingPass = !live && !failedJob && !stoppedJobs.length && e.passes?.waiting && e.passes.next ? e.passes.next : null;
 
-  if (!sheetJob && !busyJobs.length && !failedJob && !stoppedJob && !waitingPass) return null;
+  if (!live && !failedJob && !stoppedJob && !waitingPass) return null;
 
   const runAction = (kind: NonNullable<typeof pending>, call: () => Promise<Edit>) => {
     setPending(kind);
@@ -1178,70 +1016,44 @@ function EditRunPanel({ e, onEdit }: { e: Edit; onEdit: (e: Edit) => void }) {
     return updated;
   };
 
-  const mode = sheetJob ? "sheet" : busyJobs.length > 0 ? "running" : failedJob ? "failed" : stoppedJob ? "stopped" : "pass";
-  const now = busyJobs.find((j) => j.state === "running") ?? busyJobs[0];
-
-  // Per-version breakdown when more than one version is working concurrently.
-  const activeByVersion = new Map<string, EditJob>();
-  for (const j of busyJobs) {
-    if (!j.variant) continue;
-    const prev = activeByVersion.get(j.variant);
-    if (!prev || (prev.state !== "running" && j.state === "running")) activeByVersion.set(j.variant, j);
-  }
-  const activeVersions = [...activeByVersion.values()];
+  const mode = live ? live.mode : failedJob ? "failed" : stoppedJob ? "stopped" : "pass";
+  const activeVersions = live?.activeVersions ?? [];
   const multiVersion = mode === "running" && activeVersions.length > 1;
-
-  const focusStageKey =
-    mode === "sheet" ? stageKeyOf(sheetJob!.kind)
-      : mode === "running" && now ? stageKeyOf(now.kind)
-        : mode === "failed" && failedJob ? stageKeyOf(failedJob.kind)
-          : mode === "stopped" && stoppedJob ? stageKeyOf(stoppedJob.kind)
-            : null;
-  const focusIdx = focusStageKey ? stages.findIndex((s) => s.key === focusStageKey) : -1;
-  const focusLabel = (focusIdx >= 0 ? stages[focusIdx]!.label : undefined) ?? (focusStageKey ? STEP_NAME[focusStageKey] ?? focusStageKey : "");
   const doneStages = stages.filter((s) => s.state === "done").length;
 
   let headline = "";
   let stepCounter = "";
   let subtitle: string | undefined;
 
-  if (mode === "sheet") {
-    headline = "Review look sheet";
-    stepCounter = stages.length > 1 && focusIdx >= 0 ? `Step ${focusIdx + 1} of ${stages.length}` : "";
-    subtitle = "Approve the animation style or leave a note above to finish";
-  } else if (mode === "running" && now) {
-    if (multiVersion) {
-      const runningCount = activeVersions.filter((j) => j.state === "running").length;
-      const queuedCount = activeVersions.length - runningCount;
-      headline = `Making ${activeVersions.length} versions`;
-      subtitle = [runningCount ? `${runningCount} running` : "", queuedCount ? `${queuedCount} queued` : ""].filter(Boolean).join(" · ");
-    } else if (now.state === "queued") {
-      headline = `${now.line ? "Waiting" : "Queued"} · ${focusLabel || STEP_NAME[now.kind] || now.kind}`;
-      subtitle = stepLine(now) ?? (now.variant && versionsOf(e).length > 1 ? versionTitle(e, now.variant) : undefined);
-    } else {
-      headline = ACTIVE_VERB[now.kind] ?? STEP_NAME[now.kind] ?? now.kind;
-      subtitle = stepLine(now) ?? (now.variant && versionsOf(e).length > 1 ? versionTitle(e, now.variant) : undefined);
-    }
-    stepCounter = stages.length > 1 && focusIdx >= 0 ? `Step ${focusIdx + 1} of ${stages.length}` : "";
+  if (live) {
+    headline = live.headline;
+    stepCounter = stages.length > 1 && live.focusIdx >= 0 ? `Step ${live.focusIdx + 1} of ${stages.length}` : "";
+    subtitle =
+      live.mode === "sheet"
+        ? "Approve the animation style or leave a note above to finish"
+        : live.subtitle ?? (!multiVersion && live.now?.variant && versionsOf(e).length > 1 ? versionTitle(e, live.now.variant) : undefined);
   } else if (mode === "pass" && waitingPass) {
     const passWord = waitingPass === "broll" ? "B-roll" : "animations";
     headline = `Next pass: ${passWord}`;
     stepCounter = stages.length > 1 ? `${doneStages} of ${stages.length} stages done` : "";
     subtitle = `Current cut is ready — carry on when you want to add ${passWord}`;
-  } else if (mode === "failed" && failedJob) {
-    headline = `${focusLabel || STEP_NAME[failedJob.kind] || failedJob.kind} ${failedJob.state === "needs_key" ? "needs setup" : "failed"}`;
-    stepCounter = stages.length > 1 && focusIdx >= 0 ? `Stopped at step ${focusIdx + 1} of ${stages.length}` : "";
-    subtitle = failedJob.error ?? "Failed";
-  } else if (mode === "stopped" && stoppedJob) {
-    headline = `Stopped at ${focusLabel || STEP_NAME[stoppedJob.kind] || stoppedJob.kind}`;
-    stepCounter = stages.length > 1 ? `${doneStages} of ${stages.length} stages done` : "";
-    subtitle = !e.handMade ? "Resume from here or start a fresh run from the beginning" : "Resume from where it stopped";
+  } else {
+    const idleJob = failedJob ?? stoppedJob;
+    const focusStageKey = idleJob ? stageKeyOf(idleJob.kind) : null;
+    const focusIdx = focusStageKey ? stages.findIndex((s) => s.key === focusStageKey) : -1;
+    const focusLabel = (focusIdx >= 0 ? stages[focusIdx]!.label : undefined) ?? (focusStageKey ? STEP_NAME[focusStageKey] ?? focusStageKey : "");
+    if (mode === "failed" && failedJob) {
+      headline = `${focusLabel || STEP_NAME[failedJob.kind] || failedJob.kind} ${failedJob.state === "needs_key" ? "needs setup" : "failed"}`;
+      stepCounter = stages.length > 1 && focusIdx >= 0 ? `Stopped at step ${focusIdx + 1} of ${stages.length}` : "";
+      subtitle = failedJob.error ?? "Failed";
+    } else if (mode === "stopped" && stoppedJob) {
+      headline = `Stopped at ${focusLabel || STEP_NAME[stoppedJob.kind] || stoppedJob.kind}`;
+      stepCounter = stages.length > 1 ? `${doneStages} of ${stages.length} stages done` : "";
+      subtitle = !e.handMade ? "Resume from here or start a fresh run from the beginning" : "Resume from where it stopped";
+    }
   }
 
-  const activePct =
-    mode === "running" && !multiVersion && now?.state === "running" && now.progress?.total
-      ? Math.min(100, Math.max(6, Math.round(((now.progress.done ?? 0) / now.progress.total) * 100)))
-      : null;
+  const activePct = live?.activePct ?? null;
 
   return (
     <section
