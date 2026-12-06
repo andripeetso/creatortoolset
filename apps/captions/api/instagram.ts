@@ -165,7 +165,7 @@ import { LOCAL_USER, bumpUsage, canSee, findUser, type SessionUser } from "./use
 import type { LibraryPost, OwnPost } from "./lib/workshop/folder";
 import { announceSoon } from "./lib/announce-soon";
 import { okId } from "./lib/ids";
-import { writeJsonAtomic } from "./lib/write-json";
+import { renameAtomic, writeJsonAtomic } from "./lib/write-json";
 
 /**
  * Instagram Analyzer — library of accounts and posts. Jobs (stats, media,
@@ -665,7 +665,7 @@ async function persist(meta: PostMeta): Promise<void> {
     const tmp = `${metaPath(meta.id)}.tmp-${randomUUID()}`;
     try {
       await writeFile(tmp, JSON.stringify(meta));
-      await rename(tmp, metaPath(meta.id));
+      await renameAtomic(tmp, metaPath(meta.id));
     } catch {
       await rm(tmp, { force: true }).catch(() => {}); /* deleted mid-job */
     }

@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isPhoneSession, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { appendBody, freeBytes, gbSetting, sha256File, shortOfReserve } from "../lib/uploads";
-import { blurAtIntake, hasMembers, mayReceive, mayServe, REFUSED_COMPUTER_OFF, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
+import { blurAtIntake, mayReceive, mayServe, REFUSED_COMPUTER_OFF, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
 import { intakeOf, retryHeld, settleHeldIn, settleHeldOf } from "./held";
 import { readerOf } from "./reader";
 import { accountOf, addRole, ensureLibrary, givenLibrary, homeOf, inAskedWorkspace, librariesHere, libraryChanged, libraryRole, mayAdd, mayWrite, mediaReady } from "./access";
@@ -1144,17 +1144,14 @@ libraryApp.get("/", async (c) => {
   // a workspace a plug-in serves (its catalog) is set up before the page reads it: no setup dialog over the catalog
   await mediaReady(user.username, workspaceScope.getStore()?.id);
   const rows = await librariesHere(user.username);
-  const libraries: LibrarySummary[] = await Promise.all(
-    rows.map(async (r) => ({
-      id: r.id,
-      name: r.name,
-      storage: r.storage_kind as LibrarySummary["storage"],
-      settings: settingsOf(r.settings),
-      ...(given ? { readOnly: true as const, ...(mayChange(user, "media") ? { canAdd: true as const } : {}) } : {}),
-      ...((await hasMembers(r.id)) ? { shared: true as const } : {}),
-      mayKeepAsFilmed: true,
-    })),
-  );
+  const libraries: LibrarySummary[] = rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    storage: r.storage_kind as LibrarySummary["storage"],
+    settings: settingsOf(r.settings),
+    ...(given ? { readOnly: true as const, ...(mayChange(user, "media") ? { canAdd: true as const } : {}) } : {}),
+    mayKeepAsFilmed: true,
+  }));
   // uploadTakes: an upload start here takes what a phone made of a video itself (derived.ts Made)
   return c.json({ libraries, uploadTakes: UPLOAD_TAKES });
 });

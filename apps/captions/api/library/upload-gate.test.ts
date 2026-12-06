@@ -635,6 +635,14 @@ describe("A11: nothing streams an original under none (decision 5, R2)", () => {
     const play = mediaFile("vs_orig_p", "play");
     expect(play).toMatchObject({ key: "src_k", what: "original" });
     expect((await serveGate("vs_orig_p", "play", play!)).ok).toBe(true);
+
+    // if the original was dropped while the library was proxies-only (source_key === proxy key), it stays classified as a proxy and is refused
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a_orig_shared', 'lib_orig', 'video', 'SharedOrig', 'tinyacrobatics', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, mime, bytes, sha256, created_by, created_at, state) VALUES ('vs_orig_shared', 'a_orig_shared', 1, 'pk', 'video/mp4', 900, 'x', 'tinyacrobatics', 0, 'ready')").run();
+    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key) VALUES ('vs_orig_shared', 'proxy', 'pk')").run();
+    const sharedPlay = mediaFile("vs_orig_shared", "play");
+    expect(sharedPlay).toMatchObject({ key: "pk", what: "proxy" });
+    expect((await serveGate("vs_orig_shared", "play", sharedPlay!)).ok).toBe(false);
   });
 
   // the prevention test: a route that reads a clip's file from the server must ask mayServe, or be named here with its reason

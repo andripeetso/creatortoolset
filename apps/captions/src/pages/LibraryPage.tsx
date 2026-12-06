@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Activity, FolderCog, Instagram, MoreHorizontal, Music, RefreshCw, Search, Settings2, Trash2, Upload, X } from "lucide-react";
 import type { AssetCard, AssetKind, AssetPage, Collection, LibrarySort, LibrarySummary, SearchHit, WatchStatus } from "@contracts/library";
-import { hostsOriginals, hostsProxies, LIBRARY_WORDS, uploadSent } from "@contracts/library";
+import { hostsNone, hostsOriginals, hostsProxies, LIBRARY_WORDS, uploadSent } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -1544,7 +1544,13 @@ export default function LibraryPage() {
               libraryId={libId}
               asset={preview}
               startAt={startAt}
-              serverPlays={serverKind === "mac" || !library || hostsOriginals(library.settings.upload) || hostsProxies(library.settings.upload) || !!preview.finished}
+              serverPlays={
+                serverKind === "mac" ||
+                !library ||
+                !hostsNone(library.settings.upload) ||
+                !!preview.review ||
+                (!!preview.finished && !hostsNone(library.settings.finalsUpload ?? "all"))
+              }
               inTrash={trash}
               readOnly={readOnly}
               mayKeepAsFilmed={!!library?.mayKeepAsFilmed}
