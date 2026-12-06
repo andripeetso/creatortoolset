@@ -459,4 +459,96 @@ final class ImportTests: XCTestCase {
             "Not a folder this app copies into.",
         ])
     }
+
+    @MainActor
+    func testAssistantFolderMediaAllowedForOwnServerOnly() throws {
+        let prevHome = Imports.home
+        let prevDefaults = MediaFiles.defaults
+        let suite = "import-assistant-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        Imports.home = root
+        MediaFiles.defaults = defaults
+        defer {
+            Imports.home = prevHome
+            MediaFiles.defaults = prevDefaults
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let server = "studio.example.test"
+        let localServer = "127.0.0.1:58039"
+        XCTAssertNil(assistantFolderPath(server: "", home: root))
+        XCTAssertEqual(assistantFolderPath(server: server, home: root), assistantFolder(host: server, home: root).path)
+        XCTAssertEqual(assistantFolderPath(server: localServer, home: root), assistantFolder(host: "127.0.0.1-58039", home: root).path)
+
+        let ownDir = assistantFolder(host: server, home: root).appendingPathComponent("sfx", isDirectory: true)
+        let otherDir = assistantFolder(host: "other.example.test", home: root).appendingPathComponent("sfx", isDirectory: true)
+        try FileManager.default.createDirectory(at: ownDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        let wav = ownDir.appendingPathComponent("paper whoosh.wav").path
+        let note = ownDir.appendingPathComponent("secret.txt").path
+        let symlinkWav = ownDir.appendingPathComponent("fake.wav").path
+        let otherWav = otherDir.appendingPathComponent("theirs.wav").path
+        try Data(repeating: 7, count: 64).write(to: URL(fileURLWithPath: wav))
+        try Data("secret".utf8).write(to: URL(fileURLWithPath: note))
+        try FileManager.default.createSymbolicLink(atPath: symlinkWav, withDestinationPath: note)
+        try Data(repeating: 9, count: 64).write(to: URL(fileURLWithPath: otherWav))
+
+        // ProjectScheme.defaultGranted grants only this server's assistant folder, without polluting MediaFiles.granted
+        XCTAssertEqual(MediaFiles.granted(server: server, workspace: nil), [])
+        let pageGrants = ProjectScheme.defaultGranted(page: URL(string: "https://\(server)/chat"), workspace: "ws-1", home: root)
+        if case .file = MediaFiles.gate(wav, granted: pageGrants, roots: []) {} else { XCTFail("expected own assistant wav to pass gate") }
+        XCTAssertEqual(MediaFiles.gate(note, granted: pageGrants, roots: []), .status(415))
+        XCTAssertEqual(MediaFiles.gate(symlinkWav, granted: pageGrants, roots: []), .status(415))
+        XCTAssertEqual(MediaFiles.gate(otherWav, granted: pageGrants, roots: []), .status(403))
+
+        // import:print and import:hash allow media in own assistant folder, reject non-media, symlinks to non-media, and other server's assistant folder
+        let printPayload = try JSONSerialization.data(withJSONObject: ["paths": [wav, note, symlinkWav, otherWav]])
+        let printAsk = "import:print:" + String(decoding: printPayload, as: UTF8.self)
+        let printExp = expectation(description: "print own assistant wav")
+        Imports().answer(printAsk, sources: [], server: server) { reply in
+            let prints = reply["prints"] as? [String: String] ?? [:]
+            XCTAssertNotNil(prints[wav])
+            XCTAssertNil(prints[note])
+            XCTAssertNil(prints[symlinkWav])
+            XCTAssertNil(prints[otherWav])
+            printExp.fulfill()
+        }
+        wait(for: [printExp], timeout: 5)
+
+        let hashAsk = "import:hash:" + String(decoding: printPayload, as: UTF8.self)
+        let hashExp = expectation(description: "hash own assistant wav")
+        Imports().answer(hashAsk, sources: [], server: server) { reply in
+            let hashes = reply["hashes"] as? [String: String] ?? [:]
+            XCTAssertNotNil(hashes[wav])
+            XCTAssertNil(hashes[note])
+            XCTAssertNil(hashes[symlinkWav])
+            XCTAssertNil(hashes[otherWav])
+            hashExp.fulfill()
+        }
+        wait(for: [hashExp], timeout: 5)
+
+        // import:copy copies media from own assistant folder into Imports/ even without a workspace grant, and refuses other server's
+        let mine = at("Library")
+        try FileManager.default.createDirectory(atPath: mine, withIntermediateDirectories: true)
+        MediaFiles.setServerFolders([.init(id: "f1", path: mine, workspaces: ["*"], use: "media")], server: server)
+        MediaFiles.allow(mine, server: server)
+        let copyPayload = try JSONSerialization.data(withJSONObject: [
+            "id": "asst-copy-1",
+            "files": [
+                ["from": wav, "to": mine + "/Imports/SFX/paper whoosh.wav"],
+                ["from": otherWav, "to": mine + "/Imports/SFX/theirs.wav"],
+            ],
+        ])
+        let copyAsk = "import:copy:" + String(decoding: copyPayload, as: UTF8.self)
+        let copyExp = expectation(description: "copy own assistant wav")
+        Imports().answer(copyAsk, sources: [], server: server) { reply in
+            let copied = reply["copied"] as? [[String: String]] ?? []
+            let failed = reply["failed"] as? [[String: String]] ?? []
+            XCTAssertEqual(copied.map { $0["from"] }, [wav])
+            XCTAssertEqual(failed.map { $0["from"] }, [otherWav])
+            copyExp.fulfill()
+        }
+        wait(for: [copyExp], timeout: 5)
+    }
 }

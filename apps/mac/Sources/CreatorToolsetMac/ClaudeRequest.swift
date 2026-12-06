@@ -431,6 +431,19 @@ func assistantFolder(host: String, home: URL = FileManager.default.homeDirectory
     home.appendingPathComponent("Library/Application Support/Creator Toolset\(AppIdentity.tag())/assistant").appendingPathComponent(safeName(host.isEmpty ? "site" : host))
 }
 
+/// The server's own assistant working folder path (matching Relay.swift's host-port key), or nil when `server` is empty.
+func assistantFolderPath(server: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+    guard !server.isEmpty else { return nil }
+    let host: String
+    if let colon = server.lastIndex(of: ":") {
+        let port = server[server.index(after: colon)...]
+        host = !port.isEmpty && port.allSatisfy(\.isNumber) ? "\(server[..<colon])-\(port)" : server
+    } else {
+        host = server
+    }
+    return assistantFolder(host: host, home: home).path
+}
+
 /// The prompt: the folder note first when there is a folder (the Mac relay request_text).
 func requestText(_ user: String, folder: Bool) -> String {
     (folder ? folderNote + "\n\n" : "") + user

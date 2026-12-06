@@ -745,8 +745,12 @@ export function AssistantDock() {
   useEffect(() => {
     // only the Mac app can read local files by their path: a browser window shows inline guidance + Cancel instead
     if (!thisMacBridge()) return;
-    for (const m of view?.messages ?? []) {
+    const msgs = view?.messages ?? [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i]!;
       if (m.status !== "thinking" || !m.send || m.send.id || sends.current.has(m.id)) continue;
+      // wait for the reply before this send to finish first so upload progress/errors never appear above or with an earlier timestamp than it
+      if (msgs.slice(0, i).some((prev) => prev.status === "thinking" && !prev.send)) continue;
       const reply = m.id;
       const path = m.send.path;
       const sendTo = m.send.to;
@@ -1984,7 +1988,7 @@ export function Message({
           <ApprovalCards approvals={answered(m.approvals)} />
           <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
           {quiet ? null : (
-            <p className={cn(m.error && m.text.trim() && "mt-2", m.limit || isLimitLine(errLine) ? "text-muted-foreground" : "text-destructive")}>
+            <p className={cn("whitespace-pre-line", m.error && m.text.trim() && "mt-2", m.limit || isLimitLine(errLine) ? "text-muted-foreground" : "text-destructive")}>
               <LinkedText text={errLine} />
             </p>
           )}

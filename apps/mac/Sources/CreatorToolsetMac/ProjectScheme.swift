@@ -58,8 +58,15 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// (not private: the tests set their own)
     var gateKept: CFTimeInterval = 1
 
+    /// Folders the page of `page` may read media from: its granted folders plus that server's own assistant working folder.
+    @MainActor
+    static func defaultGranted(page: URL?, workspace: String?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        let server = MediaFiles.serverKey(page)
+        return MediaFiles.granted(server: server, workspace: workspace) + (assistantFolderPath(server: server, home: home).map { [$0] } ?? [])
+    }
+
     init(root: @escaping @MainActor () -> URL,
-         granted: @escaping @MainActor (URL?, String?) -> [String] = { MediaFiles.granted(server: MediaFiles.serverKey($0), workspace: $1) }) {
+         granted: @escaping @MainActor (URL?, String?) -> [String] = { ProjectScheme.defaultGranted(page: $0, workspace: $1) }) {
         self.root = root
         self.granted = granted
         super.init()

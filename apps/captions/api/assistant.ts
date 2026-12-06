@@ -129,7 +129,7 @@ You also run on the user's own Mac, in a folder of your own there (the current f
 
 ${LINK_LOCAL}
 
-Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
+Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. If you generate audio or media locally to pass to use_file, save it in your current working folder or <Media folder>/Imports/<chat name> (never /tmp, which the Mac app cannot read); for editor sound effects, try sfx_add before synthesizing files locally. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
 Use folder_list and the Creator Toolset MCP tools as the primary way to find workspace files and mutate Creator Toolset state (edits, renders, library imports, styles, reviews). Read-only local file inspection (Read, Glob, Grep, or folder_list) and lightweight local JS syntax/dry-run verification (e.g. checking a script before sending it) are fine when helpful, while actual renders, animations, and app mutations must always go through Creator Toolset MCP tools (such as card_make, editor_render, and editor_look) rather than ad-hoc local renders. Prefer folder_list (match: words from what they said) over shell directory scans so you avoid unnecessary approval prompts.`;
 
@@ -401,6 +401,10 @@ interface Held {
   /** The send answered by the dock with the file read where it is on the user's computer (a Media Library clip's version):
    *  nothing uploads (POST /sends/:reply { added }). */
   added?: string;
+  /** The turn that called askSend: sibling sends from the same turn settle into one resumed reply (or one error). */
+  fromTurn?: string;
+  /** Failure lines carried over from sibling askSend calls in the same `fromTurn`. */
+  sendErrors?: string[];
   /** Starts without waiting for its videos (the turn's `later`): the client keeps uploading them after it ends. */
   later?: true;
   /** Its chat's own AI when it was sent (Chat.ai); one that can't run any more falls back to the default (startHeld). */
@@ -2285,7 +2289,7 @@ function attend(username: string, reply: string, kind: Attention["kind"], body: 
  * video never arrived, the file it was to send isn't in the window any more (gone), or a Media Library add of its message
  * is not in the library (removed: its upload failed or was dropped, or its clip was deleted). The next one may start.
  */
-function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled" | "failed", removed: string[] = [], detail?: string): void {
+function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" | "gone" | "removed" | "stalled" | "failed", removed: string[] = [], detail?: string): boolean {
   const conv = load(username);
   const h = conv.held?.[m.id];
   const asked = everyChat(conv).flat().find((x) => x.id === h?.ask);
@@ -2307,11 +2311,29 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
               : m.send
                 ? `${lost[0]} was not uploaded: drop it in the chat again.`
                 : `${lost.length > 1 ? `${lost.join(" and ")} were not uploaded` : `${lost[0] ?? "A video"} was not uploaded`}, so this message got no reply: add ${lost.length > 1 ? "them" : "it"} again and send the message again.`;
-  Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" || how === "failed" ? "error" : "done", text, wait: undefined });
+  // sibling sends from the same turn settle together: fold this failure/cancel into a remaining sibling instead of emitting one bubble per file
+  const labeled = (line: string) => (m.send?.name && !line.includes(m.send.name) ? `"${m.send.name}": ${line}` : line);
+  if (h?.fromTurn && (how === "failed" || how === "gone" || how === "lost" || how === "stopped")) {
+    const list = everyChat(conv).find((l) => l.includes(m));
+    const siblingId = list && Object.keys(conv.held ?? {}).find((sid) => conv.held?.[sid]?.fromTurn === h.fromTurn && list.some((x) => x.id === sid));
+    if (list && siblingId) {
+      const sibling = conv.held![siblingId]!;
+      const note = how === "stopped" ? `${lost[0] ?? "A file"} was cancelled by the user.` : labeled(text);
+      sibling.sendErrors = [...(sibling.sendErrors ?? []), ...(h.sendErrors ?? []), note];
+      const idx = list.indexOf(m);
+      if (idx >= 0) list.splice(idx, 1);
+      save(username);
+      tell(username);
+      return true;
+    }
+  }
+  const finalText = how !== "stopped" && h?.sendErrors?.length ? [...new Set([...h.sendErrors, labeled(text)])].join("\n") : text;
+  Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" || how === "failed" ? "error" : "done", text: finalText, wait: undefined, at: Date.now() });
   sayLater(username, m.id);
   save(username);
   tell(username);
-  if (how !== "stopped") attend(username, m.id, "failed", text);
+  if (how !== "stopped") attend(username, m.id, "failed", finalText);
+  return false;
 }
 
 // the uploads a waiting turn names stay through the orphan sweep: WAIT_MS ends that turn instead
@@ -2508,23 +2530,25 @@ async function pumpOnce(username: string): Promise<void> {
     delete held[id];
     changed = true;
   }
+  const inNow = (fid: string) => {
+    const f = files.get(fid);
+    return f && "file" in f ? f.file : null;
+  };
+  const missingOf = (h: Held) => (h.send && !h.files.length && !h.added ? [""] : h.later ? [] : h.files.filter((fid) => !inNow(fid)));
   // in the order they were sent, in whatever chat each is now (New chat and opening an earlier one don't move them)
   for (const id of Object.keys(held)) {
-    const h = held[id]!;
+    const h = held[id];
+    if (!h) continue;
     const list = everyChat(conv).find((l) => l.some((m) => m.id === id))!;
     const i = list.findIndex((m) => m.id === id);
     const m = list[i]!;
     const asked = list.find((x) => x.id === h.ask);
-    const inNow = (id: string) => {
-      const f = files.get(id);
-      return f && "file" in f ? f.file : null;
-    };
     for (const f of asked?.files ?? []) if (f.uploading && inNow(f.id)) {
       delete f.uploading;
       changed = true;
     }
     // a send waits for the dock to start its upload first; a `later` turn starts while its videos go on uploading
-    const missing = h.send && !h.files.length && !h.added ? [""] : h.later ? [] : h.files.filter((id) => !inNow(id));
+    const missing = missingOf(h);
     // a scheduled run being written in its own chat goes first there too
     const runningBefore = list.slice(0, i).some((x) => x.status === "thinking" && !held[x.id]);
     let wait: AssistantMessage["wait"];
@@ -2535,7 +2559,7 @@ async function pumpOnce(username: string): Promise<void> {
         return f && "at" in f ? f.at : 0;
       }));
       if (t - last >= WAIT_MS) {
-        endHeld(username, m, "lost");
+        if (endHeld(username, m, "lost")) void pump(username);
         changed = true;
         continue;
       }
@@ -2543,7 +2567,18 @@ async function pumpOnce(username: string): Promise<void> {
       wait = m.send
         ? { for: "videos", videos: 1, text: `Sending "${m.send.name}" to ${m.send.to}` }
         : { for: "videos", videos: missing.length, text: `Waiting for ${missing.length === 1 ? "a video" : `${missing.length} videos`} to upload` };
-    } else if (asked?.adds?.length) {
+    } else if (h.fromTurn) {
+      // sibling sends from the same turn settle together into one resumed reply
+      const waitingSiblings = Object.keys(held).filter((sid) => sid !== id && held[sid]?.fromTurn === h.fromTurn && list.some((x) => x.id === sid) && missingOf(held[sid]!).length > 0);
+      if (waitingSiblings.length) {
+        wait = {
+          for: "videos",
+          videos: waitingSiblings.length,
+          text: waitingSiblings.length === 1 ? "Waiting for the last file to finish sending" : `Waiting for ${waitingSiblings.length} more files to finish sending`,
+        };
+      }
+    }
+    if (!wait && !missing.length && asked?.adds?.length) {
       // its Media Library adds: one that is gone ends it; else it waits, with no clock, until every one is ready
       const gone = asked.adds.filter((a) => adds.get(a.id) === "gone");
       if (gone.length) {
@@ -2597,8 +2632,22 @@ async function pumpOnce(username: string): Promise<void> {
       const have = new Set((asked.clips ?? []).map((c) => c.versionId));
       asked.clips = [...(asked.clips ?? []), ...asked.adds.map((a) => adds.get(a.id) as Intake).filter((i) => !have.has(i.versionId)).map((i) => ({ id: i.assetId, versionId: i.versionId, title: (title.get(i.assetId) as { title: string }).title }))];
     }
+    // merge any ready sibling sends from the same turn into this single resumed reply
+    const extraSends: Array<{ reply: AssistantMessage; h: Held; files: AssistantFile[] }> = [];
+    if (h.fromTurn) {
+      for (const sid of Object.keys(held)) {
+        if (sid === id || held[sid]?.fromTurn !== h.fromTurn) continue;
+        const sm = list.find((x) => x.id === sid);
+        if (!sm) continue;
+        const sh = held[sid]!;
+        extraSends.push({ reply: sm, h: sh, files: sh.files.flatMap((fid) => inNow(fid) ?? []) });
+        delete held[sid];
+        const sIdx = list.indexOf(sm);
+        if (sIdx >= 0) list.splice(sIdx, 1);
+      }
+    }
     // one that can't start ends there, and the next may start in its place
-    const started = startHeld(username, conv, list, i, h, h.files.flatMap((id) => inNow(id) ?? []));
+    const started = startHeld(username, conv, list, list.indexOf(m), h, h.files.flatMap((fid) => inNow(fid) ?? []), extraSends);
     if (started) {
       busy++;
       starting.push(started);
@@ -2618,11 +2667,33 @@ async function pumpOnce(username: string): Promise<void> {
   await Promise.allSettled(starting);
 }
 
+/** One landed send's resume instruction line for the AI. */
+function sentLine(reply: AssistantMessage, h: Held, file?: AssistantFile): string | undefined {
+  const sendArgs = [
+    h.sound ? `sound: ${h.sound}` : "",
+    h.sendName ? `name: ${JSON.stringify(h.sendName)}` : "",
+    h.versionOf ? `version_of: ${JSON.stringify(h.versionOf)}` : "",
+  ].filter(Boolean);
+  return h.added
+    ? `"${reply.send?.name ?? "The file"}" is in the Media Library now${h.sound ? ` (in ${SOUNDS[h.sound].folder})` : ""}, read where it is on the user's computer (version_id ${h.added}): don't use_file it again; carry on with the rest of what the user asked.`
+    : h.send && file
+      ? `"${file.name}" is on this server now, file id ${file.id}: carry on, use_file with it to ${h.send}${sendArgs.length ? ` (${sendArgs.join(", ")})` : ""}, then the rest of what the user asked.`
+      : undefined;
+}
+
 /**
  * A waiting turn starts, with what it was sent with: its prompt is the chat up to its own message. What it knows of its
  * workspace is read now (turnKnows), and that read is what it returns. false: it ended instead.
  */
-function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: number, h: Held, files: AssistantFile[]): Promise<unknown> | false {
+function startHeld(
+  username: string,
+  conv: Conv,
+  list: AssistantMessage[],
+  i: number,
+  h: Held,
+  files: AssistantFile[],
+  extraSends: Array<{ reply: AssistantMessage; h: Held; files: AssistantFile[] }> = [],
+): Promise<unknown> | false {
   const reply = list[i]!;
   const asked = list.find((x) => x.id === h.ask);
   delete conv.held![reply.id];
@@ -2639,20 +2710,20 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
     const f = imageFile(username, im.id);
     return f ? [{ name: im.name, type: f.type, data: readFileSync(f.file).toString("base64"), bytes: Buffer.alloc(0) }] : [];
   });
-  const landed = reply.send?.path;
-  const local = (asked.localFiles ?? []).filter((p) => p !== landed);
-  const sendArgs = [
-    h.sound ? `sound: ${h.sound}` : "",
-    h.sendName ? `name: ${JSON.stringify(h.sendName)}` : "",
-    h.versionOf ? `version_of: ${JSON.stringify(h.versionOf)}` : "",
-  ].filter(Boolean);
-  const sent = h.added
-    ? `"${reply.send?.name ?? "The file"}" is in the Media Library now${h.sound ? ` (in ${SOUNDS[h.sound].folder})` : ""}, read where it is on the user's computer (version_id ${h.added}): don't use_file it again; carry on with the rest of what the user asked.`
-    : h.send && files[0]
-      ? `"${files[0].name}" is on this server now, file id ${files[0].id}: carry on, use_file with it to ${h.send}${sendArgs.length ? ` (${sendArgs.join(", ")})` : ""}, then the rest of what the user asked.`
-      : undefined;
+  const sendBatch = [{ reply, h, files }, ...extraSends];
+  const landed = new Set(sendBatch.map((s) => s.reply.send?.path).filter((p): p is string => !!p));
+  const local = (asked.localFiles ?? []).filter((p) => !landed.has(p));
+  const allFiles = sendBatch.flatMap((s) => s.files);
+  const allFileIds = sendBatch.flatMap((s) => s.h.files);
+  const sentLines = sendBatch.flatMap((s) => {
+    const line = sentLine(s.reply, s.h, s.files[0]);
+    return line ? [line] : [];
+  });
+  const sendErrors = [...new Set(sendBatch.flatMap((s) => s.h.sendErrors ?? []))];
+  if (sendErrors.length) sentLines.push(`Some files could not be sent:\n${sendErrors.map((e) => `- ${e}`).join("\n")}`);
+  const sent = sentLines.length ? sentLines.join("\n") : undefined;
   const uploading = (asked.files ?? []).filter((f) => f.uploading).map(({ id, name }) => ({ id, name }));
-  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: h.files, files, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
+  const input: TurnInput = { text: asked.text, images, pasted: h.pasted, fileIds: allFileIds, files: allFiles, uploading, paths: asked.folders ?? [], local, clipIds: [], clips: asked.clips ?? [], refInputs: [], refs: asked.refs ?? [], dir: placeOf(username, reply.id), context: h.context, note: [sent, h.fit].filter(Boolean).join("\n") || undefined };
   if (h.context?.mac) fromMac.add(reply.id);
   if (h.context) pages.set(reply.id, h.context);
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
@@ -2717,6 +2788,7 @@ export async function askSend(
     admin: user.role === "admin",
     at: reply.at,
     send: to,
+    fromTurn: turn,
     ...(sound ? { sound } : {}),
     ...(customName ? { sendName: customName } : {}),
     ...(versionOf ? { versionOf } : {}),

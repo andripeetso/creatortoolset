@@ -708,6 +708,98 @@ describe("a video dropped in the Mac app goes as its path", () => {
     // nothing waits any more
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
   });
+
+  it("multiple use_file(path) calls in one turn settle into one resumed reply (or one merged error when all fail)", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { ensureLibrary } = await import("./library/access");
+    const { libraryDb } = await import("./library/db");
+    const p = await person("sfx");
+    const libId = await ensureLibrary("sfx");
+    libraryDb().prepare(`UPDATE libraries SET settings = '{"upload":"proxies","setupAt":"2026-12-01T00:00:00Z"}' WHERE id = ?`).run(libId);
+    mkdirSync(path.join(process.env.DATA_DIR!, "storage"), { recursive: true });
+    writeFileSync(path.join(process.env.DATA_DIR!, "storage", "sfx.json"), JSON.stringify({ schemaVersion: 3, folders: [{ id: "f1", role: "footage", name: "Media", origin: { host: "this-computer", path: "/Volumes/Work/Media" }, make: true, createdAt: 0, reach: {} }] }));
+    const now = Date.now();
+    libraryDb().prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, ?, 'audio', ?, 'ver_w', 'sfx', ?)").run("ast_w", libId, "whoosh.wav", now);
+    libraryDb().prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, ?, 'audio', ?, 'ver_p', 'sfx', ?)").run("ast_p", libId, "pop.wav", now);
+
+    // 1) All succeed: waits for every sibling, collapses into ONE resumed turn carrying all version_ids
+    await p.send({ text: "Add both sounds", context: { path: "/", mac: true } });
+    const job1 = await p.claim();
+    await tool(job1.mcp.token, "use_file", { path: "/tmp/sfx/whoosh.wav", to: "library", sound: "effect" });
+    await tool(job1.mcp.token, "use_file", { path: "/tmp/sfx/pop.wav", to: "library", sound: "effect" });
+    await p.answer(job1.id, "Sending both sounds.");
+    const sends1 = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
+    expect(sends1).toHaveLength(2);
+    const next1 = p.claim();
+    expect((await app.request(`/api/assistant/sends/${sends1[0]!.id}`, { method: "POST", ...json({ added: "ast_w" }, { cookie: p.cookie }) })).status).toBe(200);
+    expect(await stillWaiting(next1)).toBe(true);
+    expect((await app.request(`/api/assistant/sends/${sends1[1]!.id}`, { method: "POST", ...json({ added: "ast_p" }, { cookie: p.cookie }) })).status).toBe(200);
+    const carry1 = await next1;
+    expect(carry1.user).toContain(`"whoosh.wav" is in the Media Library now (in Sound effects)`);
+    expect(carry1.user).toContain(`version_id ver_w`);
+    expect(carry1.user).toContain(`"pop.wav" is in the Media Library now (in Sound effects)`);
+    expect(carry1.user).toContain(`version_id ver_p`);
+    await p.answer(carry1.id, "Placed both sounds.");
+    const after1 = await settled(p);
+    expect(after1.messages.filter((m) => m.text === "Placed both sounds.")).toHaveLength(1);
+    expect(after1.messages.filter((m) => m.status === "error")).toHaveLength(0);
+
+    // 2) Partial failure: surviving sibling resumes once and reports the failed file to the AI (no orphan red bubble)
+    await p.send({ text: "Add two more", context: { path: "/", mac: true } });
+    const job2 = await p.claim();
+    await tool(job2.mcp.token, "use_file", { path: "/tmp/sfx/whoosh2.wav", to: "library", sound: "effect" });
+    await tool(job2.mcp.token, "use_file", { path: "/tmp/sfx/missing.wav", to: "library", sound: "effect" });
+    await p.answer(job2.id, "Sending two more.");
+    const sends2 = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
+    expect(sends2).toHaveLength(2);
+    const next2 = p.claim();
+    expect((await app.request(`/api/assistant/sends/${sends2[0]!.id}`, { method: "POST", ...json({ added: "ast_w" }, { cookie: p.cookie }) })).status).toBe(200);
+    expect(await stillWaiting(next2)).toBe(true);
+    expect((await app.request(`/api/assistant/sends/${sends2[1]!.id}`, { method: "POST", ...json({ error: `Could not send "missing.wav": not found` }, { cookie: p.cookie }) })).status).toBe(200);
+    const carry2 = await next2;
+    expect(carry2.user).toContain(`version_id ver_w`);
+    expect(carry2.user).toContain(`Could not send "missing.wav": not found`);
+    await p.answer(carry2.id, "Used whoosh2; missing.wav failed.");
+    expect((await settled(p)).messages.filter((m) => m.status === "error")).toHaveLength(0);
+
+    // 3) All fail with identical raw errors: collapses into ONE red error message with per-file lines (not one bubble per file)
+    await p.send({ text: "Add three bad files", context: { path: "/", mac: true } });
+    const job3 = await p.claim();
+    await tool(job3.mcp.token, "use_file", { path: "/tmp/sfx/a.wav", to: "library", sound: "effect" });
+    await tool(job3.mcp.token, "use_file", { path: "/tmp/sfx/b.wav", to: "library", sound: "effect" });
+    await tool(job3.mcp.token, "use_file", { path: "/tmp/sfx/c.wav", to: "library", sound: "effect" });
+    await p.answer(job3.id, "Sending three.");
+    const sends3 = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
+    expect(sends3).toHaveLength(3);
+    expect((await app.request(`/api/assistant/sends/${sends3[0]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) })).status).toBe(200);
+    expect((await app.request(`/api/assistant/sends/${sends3[1]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) })).status).toBe(200);
+    const lastFail = await app.request(`/api/assistant/sends/${sends3[2]!.id}`, { method: "POST", ...json({ error: "denied" }, { cookie: p.cookie }) });
+    expect(lastFail.status).toBe(200);
+    const v3 = (await lastFail.json()) as View;
+    const errs = v3.messages.filter((m) => m.status === "error");
+    expect(errs).toHaveLength(1);
+    expect(errs[0]!.text).toBe(`"a.wav": denied\n"b.wav": denied\n"c.wav": denied`);
+
+    // 4) Cancelling one sibling while another is ready folds cancellation into the surviving turn (no dangling *Stopped.* below it)
+    await p.send({ text: "Add two and cancel second", context: { path: "/", mac: true } });
+    const job4 = await p.claim();
+    await tool(job4.mcp.token, "use_file", { path: "/tmp/sfx/keep.wav", to: "library", sound: "effect" });
+    await tool(job4.mcp.token, "use_file", { path: "/tmp/sfx/drop.wav", to: "library", sound: "effect" });
+    await p.answer(job4.id, "Sending two.");
+    const sends4 = (await p.view()).messages.filter((m) => m.status === "thinking" && m.send);
+    expect(sends4).toHaveLength(2);
+    const next4 = p.claim();
+    expect((await app.request(`/api/assistant/sends/${sends4[0]!.id}`, { method: "POST", ...json({ added: "ast_w" }, { cookie: p.cookie }) })).status).toBe(200);
+    expect(await stillWaiting(next4)).toBe(true);
+    expect((await app.request("/api/assistant/stop", { method: "POST", ...json({ reply: sends4[1]!.id }, { cookie: p.cookie }) })).status).toBe(200);
+    const carry4 = await next4;
+    expect(carry4.user).toContain(`version_id ver_w`);
+    expect(carry4.user).toContain(`"drop.wav" was cancelled by the user.`);
+    await p.answer(carry4.id, "Used keep.wav only.");
+    const after4 = await settled(p);
+    expect(after4.messages.some((m) => m.text === "*Stopped.*")).toBe(false);
+    expect(after4.messages.at(-1)?.text).toBe("Used keep.wav only.");
+  });
 });
 
 describe("an upload's X and Stop delete the server copy; nobody's upload stays", () => {

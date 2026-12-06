@@ -144,6 +144,7 @@ final class Imports: @unchecked Sendable {
     /// main thread, and `done` is called on the main thread.
     func answer(_ ask: String, sources: [String], server: String = "", workspace: String? = nil, done: @escaping ([String: Any]) -> Void) {
         let main = { (reply: [String: Any]) in DispatchQueue.main.async { done(reply) } }
+        let assistant = assistantFolderPath(server: server, home: Self.home).map { [$0] } ?? []
         switch importAsk(ask) {
         case .copy(let id, let files, let askWorkspace)?:
             lock.lock()
@@ -153,7 +154,7 @@ final class Imports: @unchecked Sendable {
             if taken { return done(["error": "That copy is running already."]) }
             let effectiveWorkspace = (askWorkspace ?? workspace).flatMap { !$0.isEmpty && $0.count <= 200 ? $0 : nil }
             DispatchQueue.global(qos: .userInitiated).async {
-                let granted = (!server.isEmpty && effectiveWorkspace != nil) ? MediaFiles.granted(server: server, workspace: effectiveWorkspace!) : []
+                let granted = ((!server.isEmpty && effectiveWorkspace != nil) ? MediaFiles.granted(server: server, workspace: effectiveWorkspace!) : []) + assistant
                 main(self.copy(id: id, files, sources: sources, granted: granted, destinations: Self.copyDestinations(server: server),
                                waiting: MediaFiles.importsFolders(server: server, allowed: false), media: MediaFiles.signedInMediaFolders(), grant: { MediaFiles.add($0, server: server) }))
             }
@@ -169,14 +170,14 @@ final class Imports: @unchecked Sendable {
                 let granted = MediaFiles.granted(server: server, workspace: nil)
                 var prints: [String: String] = [:]
                 // a file on a network disk that doesn't answer gets no print (Places.swift)
-                for p in paths where Places.shared.reachable(p) && Self.inside(p, granted) != nil { prints[p] = Self.quickPrint(p) }
+                for p in paths where Places.shared.reachable(p) && (Self.inside(p, granted) != nil || Self.isAssistantMedia(p, assistant)) { prints[p] = Self.quickPrint(p) }
                 main(["prints": prints])
             }
         case .hash(let paths)?:
             DispatchQueue.global(qos: .utility).async {
                 let granted = MediaFiles.granted(server: server, workspace: nil)
                 var hashes: [String: String] = [:]
-                for p in paths where Places.shared.reachable(p) && Self.inside(p, granted) != nil {
+                for p in paths where Places.shared.reachable(p) && (Self.inside(p, granted) != nil || Self.isAssistantMedia(p, assistant)) {
                     hashes[p] = try? LibraryCopyJob.sha256(of: URL(fileURLWithPath: p))
                 }
                 main(["hashes": hashes])
@@ -189,13 +190,20 @@ final class Imports: @unchecked Sendable {
                 main(Self.make(in: folder, names: names, allowed: mine + sources, folders: mine.filter(Self.isFolder)))
             }
         case .thumb(let path, let max)?:
-            DispatchQueue.global(qos: .userInitiated).async { main(Self.thumb(path, max: max, allowed: MediaFiles.granted(server: server, workspace: nil) + Self.destinations + sources)) }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let allowed = MediaFiles.granted(server: server, workspace: nil) + (Self.isAssistantMedia(path, assistant) ? assistant : []) + Self.destinations + sources
+                main(Self.thumb(path, max: max, allowed: allowed))
+            }
         case .chosen(let workspace, let paths)?:
             let kept = paths.map { URL(fileURLWithPath: $0).path }.filter(sources.contains)   // the window's drops are kept as URL paths
             if !server.isEmpty, !kept.isEmpty { MediaFiles.chosen(kept, server: server, workspace: workspace) }
             done(["kept": kept.count])
         case nil: done(["error": "Not an import this app knows."])
         }
+    }
+
+    private static func isAssistantMedia(_ path: String, _ assistant: [String]) -> Bool {
+        MediaFiles.isMedia(path) && MediaFiles.isMedia(resolved(path)) && inside(path, assistant) != nil
     }
 
     /// Resolves a copy source `from`: either inside this window's ephemeral `sources` (recent drops and picks), or — when
