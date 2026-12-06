@@ -206,7 +206,7 @@ export function toolForPath(p: string): Tool | null {
   const first = p.split("/")[1] ?? "";
   const by: Record<string, Tool> = {
     instagram: "instagram", analyzer: "instagram", workshop: "workshop", enhance: "enhance", captions: "captions", review: "review",
-    library: "media", editor: "editor", stories: "stories", design: "design", clips: "notes", "video-notes": "notes", documents: "guides", guides: "guides",
+    library: "media", editor: "editor", stories: "stories", design: "design", animator: "animator", clips: "notes", "video-notes": "notes", documents: "guides", guides: "guides",
   };
   return by[first] ?? null;
 }

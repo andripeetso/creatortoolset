@@ -200,6 +200,10 @@ export const STORES: WorkspaceStore[] = [
     },
   },
   {
+    name: ["animation", "animations"],
+    find: async (a, ws) => (await import("../animator-store")).workspaceAnimations(a.username, ws.has),
+  },
+  {
     name: ["carousel style", "carousel styles"],
     find: async (a, ws) => {
       const { deleteAnimation, stylesOf } = await import("../editor/animation-styles");

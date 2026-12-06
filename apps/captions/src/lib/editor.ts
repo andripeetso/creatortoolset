@@ -114,21 +114,21 @@ export const dismissProposal = (id: string) => send<{ ok: true }>(`/api/editor/s
  * a brief and pictures, kept alike at two places.
  */
 export type StyleKind = "animation" | "carousel";
-const stylesAt = (kind: StyleKind) => (kind === "carousel" ? "/api/designs/styles" : "/api/editor/animation-styles");
-export const listAnimationStyles = (kind: StyleKind = "animation") => send<AnimationStylesView>(stylesAt(kind));
-export const createAnimationStyle = (body: { name: string; brief: string }, kind: StyleKind = "animation") => send<AnimationStyle>(stylesAt(kind), "POST", body);
-export const updateAnimationStyle = (id: string, body: { name?: string; brief?: string }, kind: StyleKind = "animation") => send<AnimationStyle>(`${stylesAt(kind)}/${id}`, "PUT", body);
+const stylesAt = (kind: StyleKind, base?: string) => base ?? (kind === "carousel" ? "/api/designs/styles" : "/api/editor/animation-styles");
+export const listAnimationStyles = (kind: StyleKind = "animation", base?: string) => send<AnimationStylesView>(stylesAt(kind, base));
+export const createAnimationStyle = (body: { name: string; brief: string }, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(stylesAt(kind, base), "POST", body);
+export const updateAnimationStyle = (id: string, body: { name?: string; brief?: string }, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(`${stylesAt(kind, base)}/${id}`, "PUT", body);
 /** An earlier brief of the style (AnimationStyle.earlier, by when it was replaced) as its brief again. */
-export const restoreStyleBrief = (id: string, at: number, kind: StyleKind = "animation") => send<AnimationStyle>(`${stylesAt(kind)}/${id}/restore`, "POST", { at });
-export const deleteAnimationStyle = (id: string, kind: StyleKind = "animation") => send<{ ok: true }>(`${stylesAt(kind)}/${id}`, "DELETE");
-export const stylePictureUrl = (id: string, pictureId: string, kind: StyleKind = "animation") => `${stylesAt(kind)}/${id}/pictures/${pictureId}`;
-export const removeStylePicture = (id: string, pictureId: string, kind: StyleKind = "animation") => send<AnimationStyle>(stylePictureUrl(id, pictureId, kind), "DELETE");
+export const restoreStyleBrief = (id: string, at: number, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(`${stylesAt(kind, base)}/${id}/restore`, "POST", { at });
+export const deleteAnimationStyle = (id: string, kind: StyleKind = "animation", base?: string) => send<{ ok: true }>(`${stylesAt(kind, base)}/${id}`, "DELETE");
+export const stylePictureUrl = (id: string, pictureId: string, kind: StyleKind = "animation", base?: string) => `${stylesAt(kind, base)}/${id}/pictures/${pictureId}`;
+export const removeStylePicture = (id: string, pictureId: string, kind: StyleKind = "animation", base?: string) => send<AnimationStyle>(stylePictureUrl(id, pictureId, kind, base), "DELETE");
 /** Adds pictures to a style, each as an inspiration. */
-export async function addStylePictures(id: string, files: File[], kind: StyleKind = "animation", made = false): Promise<AnimationStyle> {
+export async function addStylePictures(id: string, files: File[], kind: StyleKind = "animation", made = false, base?: string): Promise<AnimationStyle> {
   const form = new FormData();
   for (const f of files) form.append("file", f);
   if (made) form.append("made", "1");
-  const r = await fetch(`${stylesAt(kind)}/${id}/pictures`, { method: "POST", body: form });
+  const r = await fetch(`${stylesAt(kind, base)}/${id}/pictures`, { method: "POST", body: form });
   const out = (await bodyOf(r)) as AnimationStyle & { error?: string };
   if (!r.ok) throw new Error(out.error ?? `Request failed (${r.status})`);
   return out;

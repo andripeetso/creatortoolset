@@ -11,6 +11,7 @@ import { defer, enqueueJob, extendLease, finishJob, heldBy, type JobRow, parkJob
 import { NEEDS_DISK } from "../work/cache";
 import { NeedsKey } from "../library/transcribe";
 import type { SessionUser } from "../users";
+import { animatorExists, failAnimatorDraw, finishAnimatorDraw, isAnimatorVersion } from "../animator-store";
 import { Waiting } from "./analyze";
 import { scriptThrew } from "./cards/device";
 import { readCards } from "./cards/state";
@@ -48,8 +49,8 @@ const running = new Map<number, { edit: string; ctl: AbortController }>();
 /** Steps this server is running: an update waits for them (/api/health, server-update.ts draining). */
 export const editorStepsAtRisk = (): number => running.size;
 
-/** A step moved (claimed, done, failed, parked): the account's open AI Editor pages and Home's to-do refetch (api/lib/sync.ts), and a run that ended is said in the chat that started it (ended.ts). */
-const moved = (job: JobRow) => void (job.actor && (announce(job.actor, "editor"), runEnded(job)));
+/** A step moved (claimed, done, failed, parked): the account's open AI Editor (or Animator) pages and Home's to-do refetch (api/lib/sync.ts), and a run that ended is said in the chat that started it (ended.ts). */
+const moved = (job: JobRow) => void (job.actor && (isAnimatorVersion(job.version_id) ? announce(job.actor, "animator") : (announce(job.actor, "editor"), runEnded(job))));
 
 const fail = (db: DatabaseSync, job: JobRow, why: string) => {
   db.prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = ? WHERE id = ?`).run(why, job.id);
@@ -223,6 +224,10 @@ export async function claimForDevice(device: { id: string; owner: string }, kind
   const job = claimStep(db, claimableBy(kinds), LEASE_S, now, T, { actor: device.owner, device: device.id }, fits);
   if (!job) return null;
   moved(job);
+  if (job.kind === CARDS_DRAW_KIND && isAnimatorVersion(job.version_id)) {
+    if (!animatorExists(job.version_id!)) return fail(db, job, "Animation not found"), null;
+    return { id: job.id, kind: job.kind, editId: "animator", variant: job.version_id! };
+  }
   const { editId, variant } = splitVersion(job);
   const edit = readEdit(editId);
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), null;
@@ -300,6 +305,10 @@ export function doneForDevice(device: string, id: number): boolean {
   if (!job) return false;
   db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(id);
   finishJob(db, id, true, undefined, Date.now(), T);
+  if (isAnimatorVersion(job.version_id)) {
+    finishAnimatorDraw(job.version_id!);
+    return true;
+  }
   const { editId, variant } = splitVersion(job);
   const edit = readEdit(editId);
   if (edit) queueNext(db, job, edit, variant);
@@ -314,11 +323,21 @@ export function failForDevice(device: string, id: number, why: string, terminal 
   if (!job) return false;
   db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(id);
   // a card script that threw would throw again: no retry, the card step asks the AI to fix it (cards/step.ts)
-  if (job.kind === CARDS_DRAW_KIND && scriptThrew(why)) return fail(db, job, why.slice(0, 500)), true;
+  if (job.kind === CARDS_DRAW_KIND && scriptThrew(why)) {
+    fail(db, job, why.slice(0, 500));
+    if (isAnimatorVersion(job.version_id)) failAnimatorDraw(job.version_id!, why);
+    return true;
+  }
   // its Download location's disk is not connected, and the step needed a proxy there: a wait, never a failed try (it
   // comes back in ten minutes with the try given back, where three such answers failed the step for good)
   if (why.includes(NEEDS_DISK)) return defer(db, id, 600, Date.now(), T), moved(job), true;
   finishJob(db, id, false, why.slice(0, 500), Date.now(), T, undefined, terminal);
+  if (isAnimatorVersion(job.version_id)) {
+    const row = db.prepare(`SELECT state FROM ${T} WHERE id = ?`).get(id) as { state?: string } | undefined;
+    if (row?.state === "failed") failAnimatorDraw(job.version_id!, why);
+    else moved(job);
+    return true;
+  }
   moved(job);
   return true;
 }

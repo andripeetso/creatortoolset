@@ -29,7 +29,7 @@ export const STYLE_WORDS = {
 export type OpenAnimation = AnimationStyle | "new" | null;
 
 /** `editable` false (the app is set to Read): styles open to look at; no new one, no delete, nothing saved. */
-export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind = "animation", editable = true }: { styles: AnimationStyle[]; open: OpenAnimation; onOpen: (s: OpenAnimation) => void; onChanged: () => Promise<unknown>; onChat?: () => void; kind?: StyleKind; editable?: boolean }) {
+export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind = "animation", base, editable = true }: { styles: AnimationStyle[]; open: OpenAnimation; onOpen: (s: OpenAnimation) => void; onChanged: () => Promise<unknown>; onChat?: () => void; kind?: StyleKind; base?: string; editable?: boolean }) {
   return (
     <>
       {styles.length === 0 ? (
@@ -58,7 +58,7 @@ export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind 
                 {s.pictures.length > 0 && (
                   <span className="mt-1 flex gap-1.5">
                     {s.pictures.slice(-4).map((p) => (
-                      <img key={p.id} src={stylePictureUrl(s.id, p.id, kind)} alt="" className="h-14 w-14 rounded-md bg-zinc-800 object-cover" />
+                      <img key={p.id} src={stylePictureUrl(s.id, p.id, kind, base)} alt="" className="h-14 w-14 rounded-md bg-zinc-800 object-cover" />
                     ))}
                   </span>
                 )}
@@ -66,14 +66,14 @@ export function AnimationStyles({ styles, open, onOpen, onChanged, onChat, kind 
               <div className="absolute right-2 top-2.5">
                 {editable && <RowMenu
                   label={`More for ${s.name}`}
-                  items={[{ label: "Delete", destructive: true, confirm: { title: `Delete “${s.name}”?` }, onSelect: () => deleteAnimationStyle(s.id, kind).then(onChanged) }]}
+                  items={[{ label: "Delete", destructive: true, confirm: { title: `Delete “${s.name}”?` }, onSelect: () => deleteAnimationStyle(s.id, kind, base).then(onChanged) }]}
                 />}
               </div>
             </li>
           ))}
         </ul>
       )}
-      {open && <AnimationSheet editable={editable} key={open === "new" ? "new" : `${open.id}:${open.updatedAt}`} kind={kind} style={open === "new" ? null : open} onClose={() => onOpen(null)} onSaved={onChanged} />}
+      {open && <AnimationSheet editable={editable} key={open === "new" ? "new" : `${open.id}:${open.updatedAt}`} kind={kind} base={base} style={open === "new" ? null : open} onClose={() => onOpen(null)} onSaved={onChanged} />}
     </>
   );
 }
@@ -88,7 +88,7 @@ interface Waiting {
  * One style's sheet. Pictures dropped anywhere on it are added: on a saved style at once, on a new one when it is
  * saved. A picture added here is an inspiration; "Made & liked" fills from the 👍 on an edit's cards.
  */
-export function AnimationSheet({ style, onClose, onSaved, kind = "animation", editable = true }: { style: AnimationStyle | null; onClose: () => void; onSaved: (saved: AnimationStyle) => Promise<unknown>; kind?: StyleKind; editable?: boolean }) {
+export function AnimationSheet({ style, onClose, onSaved, kind = "animation", base, editable = true }: { style: AnimationStyle | null; onClose: () => void; onSaved: (saved: AnimationStyle) => Promise<unknown>; kind?: StyleKind; base?: string; editable?: boolean }) {
   const words = STYLE_WORDS[kind];
   const [saved, setSaved] = useState(style);
   const [name, setName] = useState(style?.name ?? "");
@@ -122,7 +122,7 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ed
       return;
     }
     void run(async () => {
-      const s = await addStylePictures(saved.id, files, kind);
+      const s = await addStylePictures(saved.id, files, kind, false, base);
       setSaved(s);
       await onSaved(s);
     });
@@ -130,15 +130,15 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ed
 
   const save = () =>
     run(async () => {
-      const s = saved ? await updateAnimationStyle(saved.id, { name, brief }, kind) : await createAnimationStyle({ name, brief }, kind);
+      const s = saved ? await updateAnimationStyle(saved.id, { name, brief }, kind, base) : await createAnimationStyle({ name, brief }, kind, base);
       setSaved(s);
       const files = waiting.map((w) => w.file);
       setWaiting([]);
       try {
-        if (files.length) await addStylePictures(s.id, files, kind);
+        if (files.length) await addStylePictures(s.id, files, kind, false, base);
       } catch (e) {
         // the style is there now, with the pictures that were taken before the one refused: the sheet stays on it
-        setSaved((await listAnimationStyles(kind)).styles.find((x) => x.id === s.id) ?? s);
+        setSaved((await listAnimationStyles(kind, base)).styles.find((x) => x.id === s.id) ?? s);
         await onSaved(s);
         throw e;
       }
@@ -148,7 +148,7 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ed
 
   const take = (p: StylePicture) =>
     run(async () => {
-      const s = await removeStylePicture(saved!.id, p.id, kind);
+      const s = await removeStylePicture(saved!.id, p.id, kind, base);
       setSaved(s);
       await onSaved(s);
     });
@@ -194,7 +194,7 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ed
                     <li key={e.at} className="flex items-start gap-2">
                       <p className="min-w-0 flex-1 whitespace-pre-wrap">{e.brief}</p>
                       <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void run(async () => {
-                        const s = await restoreStyleBrief(saved.id, e.at, kind);
+                        const s = await restoreStyleBrief(saved.id, e.at, kind, base);
                         setSaved(s);
                         setBrief(s.brief);
                         await onSaved(s);
@@ -208,14 +208,14 @@ export function AnimationSheet({ style, onClose, onSaved, kind = "animation", ed
           {made.length > 0 && (
             <section aria-label="Made & liked" className="flex flex-col gap-2">
               <h3 className="text-sm font-medium">Made &amp; liked</h3>
-              <Pictures styleId={saved!.id} kind={kind} pictures={made} busy={busy} onTake={editable ? take : undefined} />
+              <Pictures styleId={saved!.id} kind={kind} base={base} pictures={made} busy={busy} onTake={editable ? take : undefined} />
             </section>
           )}
           <section aria-label="Inspirations" className="flex flex-col gap-2">
             <h3 className="text-sm font-medium">Inspirations</h3>
             {(inspirations.length > 0 || waiting.length > 0) && (
               <ul className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-                <Pictures styleId={saved?.id ?? ""} kind={kind} pictures={inspirations} busy={busy} onTake={editable ? take : undefined} bare />
+                <Pictures styleId={saved?.id ?? ""} kind={kind} base={base} pictures={inspirations} busy={busy} onTake={editable ? take : undefined} bare />
                 {waiting.map((w) => (
                   <Tile key={w.url} src={w.url} label="Remove this picture" disabled={busy} onTake={() => setWaiting((all) => all.filter((x) => x !== w))} />
                 ))}
@@ -264,7 +264,7 @@ function Tile({ src, label, disabled, onTake }: { src: string; label: string; di
 }
 
 /** A style's saved pictures as tiles; `bare` leaves the list around them to the caller. */
-function Pictures({ styleId, kind, pictures, busy, onTake, bare }: { styleId: string; kind: StyleKind; pictures: StylePicture[]; busy: boolean; onTake?: (p: StylePicture) => void; bare?: boolean }) {
-  const tiles = pictures.map((p) => <Tile key={p.id} src={stylePictureUrl(styleId, p.id, kind)} label="Remove this picture" disabled={busy} onTake={onTake && (() => onTake(p))} />);
+function Pictures({ styleId, kind, base, pictures, busy, onTake, bare }: { styleId: string; kind: StyleKind; base?: string; pictures: StylePicture[]; busy: boolean; onTake?: (p: StylePicture) => void; bare?: boolean }) {
+  const tiles = pictures.map((p) => <Tile key={p.id} src={stylePictureUrl(styleId, p.id, kind, base)} label="Remove this picture" disabled={busy} onTake={onTake && (() => onTake(p))} />);
   return bare ? <>{tiles}</> : <ul className="grid grid-cols-3 gap-2 sm:grid-cols-4">{tiles}</ul>;
 }

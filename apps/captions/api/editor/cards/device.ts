@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CARDS_DRAW_KIND, type CardsDraw } from "../../../contracts/devices";
+import { animatorCardsDraw, isAnimatorVersion, saveAnimatorCard } from "../../animator-store";
 import { libraryDb } from "../../library/db";
 import { wordsFor } from "../revise";
 import { timelineWords, type TimelineWord } from "../rhythm";
@@ -33,14 +34,20 @@ export const scriptTimedOut = (why: string | null | undefined) => /\bCard \d+ of
  */
 export const scriptThrew = (why: string | null | undefined) => /\bCard \d+ of \d+ has a script that failed \(/.test(why ?? "") || scriptTimedOut(why);
 
-/** The cards-draw step this device holds, as its edit and version; null when it holds no such step. */
-function held(device: string, job: number): { editId: string; variant: string } | null {
+/** The cards-draw step this device holds, as its raw version_id; null when it holds no such step. */
+function heldVersion(device: string, job: number): string | null {
   const row = libraryDb().prepare("SELECT version_id FROM edit_jobs WHERE id = ? AND device = ? AND state = 'running' AND kind = ?").get(job, device, CARDS_DRAW_KIND) as
     | { version_id: string }
     | undefined;
-  if (!row) return null;
-  const cut = row.version_id.indexOf(":");
-  return { editId: row.version_id.slice(0, cut), variant: row.version_id.slice(cut + 1) };
+  return row?.version_id ?? null;
+}
+
+/** The cards-draw step this device holds, as its edit and version; null when it holds no such step. */
+function held(device: string, job: number): { editId: string; variant: string } | null {
+  const vid = heldVersion(device, job);
+  if (!vid || isAnimatorVersion(vid)) return null;
+  const cut = vid.indexOf(":");
+  return { editId: vid.slice(0, cut), variant: vid.slice(cut + 1) };
 }
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
@@ -64,6 +71,8 @@ function cardWordsIn(allWords: TimelineWord[], startS: number, endS: number, car
 
 /** GET …/job/:id/cards: the shared/per-card scripts and the cards to draw. */
 export function cardsDraw(device: string, job: number): CardsDraw | null {
+  const vid = heldVersion(device, job);
+  if (isAnimatorVersion(vid)) return animatorCardsDraw(vid!);
   const at = held(device, job);
   const st = at && readCards(at.editId, at.variant);
   const todo = (st && st.cards?.filter((c) => !st.kept?.includes(c.id))) || [];
@@ -141,6 +150,8 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
  * Returns what is wrong, or null when it was kept; "Not found" when the device holds no such step or card.
  */
 export async function saveCard(device: string, job: number, cardId: string, clip: unknown, stills: unknown): Promise<string | null> {
+  const vid = heldVersion(device, job);
+  if (isAnimatorVersion(vid)) return saveAnimatorCard(vid!, cardId, clip, stills);
   const at = held(device, job);
   const card = at && readCards(at.editId, at.variant)?.cards?.find((c) => c.id === cardId);
   if (!at || !card) return "Not found";

@@ -24,6 +24,7 @@ import WorkshopSharePage from "./pages/WorkshopSharePage";
 import StorySplitterPage from "./pages/StorySplitterPage";
 import DesignPage from "./pages/DesignPage";
 import DesignsPage from "./pages/DesignsPage";
+import AnimatorPage from "./pages/AnimatorPage";
 import LibraryPage from "./pages/LibraryPage";
 import FinalsPage from "./pages/FinalsPage";
 import FinalsPiecePage from "./pages/FinalsPiece";
@@ -428,6 +429,8 @@ export default function App() {
           {/* a design belongs to the piece or the video it was made from: opened from there, with no tile of its own */}
           <Route path="/design" element={<AppRoute tool="design"><DesignsPage /></AppRoute>} />
           <Route path="/design/:id" element={<AppRoute tool="design"><DesignPage /></AppRoute>} />
+          <Route path="/animator" element={<AppRoute tool="animator"><AnimatorPage /></AppRoute>} />
+          <Route path="/animator/:id" element={<AppRoute tool="animator"><AnimatorPage /></AppRoute>} />
           <Route path="/editor" element={<AppRoute tool="editor"><EditorScreen /></AppRoute>} />
           <Route path="/editor/:id" element={<AppRoute tool="editor"><EditorEditScreen /></AppRoute>} />
           {/* a project (a folder of the list: every edit of one video) and a version's timeline; a plug-in that replaces the editor pages reads the same params */}

@@ -67,7 +67,7 @@ describe("home order and need copy", () => {
       ["instagram", "workshop"],
       ["media", "editor", "review"],
       [],
-      ["enhance", "captions", "design", "stories", "notes", "guides"],
+      ["enhance", "captions", "design", "animator", "stories", "notes", "guides"],
     ]);
     expect(TOOL_GROUPS.flatMap((g) => g.tools).sort()).toEqual([...TOOLS].sort());
   });

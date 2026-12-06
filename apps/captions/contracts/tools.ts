@@ -9,7 +9,7 @@ import type { CliId } from "./local-ai";
 export const TOOLS = [
   "instagram", "workshop",
   "enhance", "captions", "review", "media", "editor",
-  "stories", "design",
+  "stories", "design", "animator",
   "notes", "guides",
 ] as const;
 export type Tool = (typeof TOOLS)[number];
@@ -47,6 +47,7 @@ export const TOOL_NAMES: Record<Tool, string> = {
   editor: "Editor",
   stories: "Story Splitter",
   design: "Designer",
+  animator: "Animator",
   notes: "Video Notes",
   guides: "Guide Builder",
 };
@@ -62,6 +63,7 @@ export const TOOL_LINES: Record<Tool, string> = {
   editor: "Raw takes in, draft timelines out.",
   stories: "One video in, stories of about 20 s out.",
   design: "Carousels, covers and thumbnails, designed in layers you can edit.",
+  animator: "Animated cards and transparent motion overlays, drawn to clip.",
   notes: "A recording in: transcript, summary, chapters.",
   guides: "Turn recordings into guides and SOPs.",
 };
@@ -72,7 +74,7 @@ export const TOOL_GROUPS: ReadonlyArray<{ id: "plan" | "make" | "distribute" | "
   { id: "make", label: "Make", tools: ["media", "editor", "review"] },
   // Finals is a view of the library, not a Tool: Home draws it in this box (ToolsetHome)
   { id: "distribute", label: "Distribute", tools: [] },
-  { id: "tools", label: "Extras", tools: ["enhance", "captions", "design", "stories", "notes", "guides"] },
+  { id: "tools", label: "Extras", tools: ["enhance", "captions", "design", "animator", "stories", "notes", "guides"] },
 ];
 
 /** A tile Home can show or hide: every tool, and the Screen Recorder (the Mac app's recorder: a tile, not a tool of its own). */
@@ -188,6 +190,8 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   stories: [],
   // the app asks no AI anything here: the person's AI designs through the assistant's tools
   design: [],
+  // custom scripts run on the Mac app directly without an AI provider; AI generation uses an AI provider if connected
+  animator: [],
   notes: [
     { what: "A Deepgram key", anyOf: ["DEEPGRAM_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },

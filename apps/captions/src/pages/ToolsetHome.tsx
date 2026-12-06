@@ -44,6 +44,7 @@ const PAGE: Record<Key, { to: string; phoneTo?: string; desc: string }> = {
   captions: { to: "/captions?view=projects", phoneTo: "/m/captions", desc: "Transcribe, caption and export." },
   stories: { to: "/stories", desc: "One video in, stories of about 20 s out." },
   design: { to: "/design", desc: "Carousels, covers and thumbnails, designed in layers you can edit." },
+  animator: { to: "/animator", desc: "Animated cards and transparent motion overlays, drawn to clip." },
   notes: { to: "/clips", desc: "A recording in: transcript, summary, chapters." },
   guides: { to: "/documents", desc: "Turn recordings into guides and SOPs." },
   // the Mac app's recorder (apps/mac Recorder.swift); Review and Video Notes start it too

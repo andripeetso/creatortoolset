@@ -13,6 +13,7 @@ import { triesOn } from "../library/places";
 import { needsProxy } from "../library/media/proxy";
 import type { ProbeSummary } from "../library/media/probe";
 import { heldBy, type JobRow } from "../library/jobs";
+import { animatorNeedsAlpha, isAnimatorVersion } from "../animator-store";
 import { readCards } from "./cards/state";
 import { usesFootage } from "./device-kinds";
 import { readDraft, readEdit } from "./store";
@@ -257,7 +258,9 @@ export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow
   return (job) => {
     if (job.kind === CARDS_DRAW_KIND) {
       let needsAlpha = false;
-      if (job.version_id) {
+      if (isAnimatorVersion(job.version_id)) {
+        needsAlpha = animatorNeedsAlpha(job.version_id!);
+      } else if (job.version_id) {
         const cut = job.version_id.indexOf(":");
         if (cut > 0) {
           const st = readCards(job.version_id.slice(0, cut), job.version_id.slice(cut + 1));

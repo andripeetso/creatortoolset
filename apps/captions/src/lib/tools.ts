@@ -4,6 +4,7 @@ import {
   Captions,
   Clapperboard,
   FileText,
+  Film,
   Library,
   Star,
   MessageSquareText,
@@ -122,6 +123,13 @@ const BUILTIN_OTHER: Tool[] = [
     name: "Designer",
     desc: "Carousels, covers and thumbnails, designed in layers you can edit.",
     can: (me) => canUse(me, "design"),
+  },
+  {
+    to: "/animator",
+    icon: Film,
+    name: "Animator",
+    desc: "Animated cards and transparent motion overlays, drawn to clip.",
+    can: (me) => canUse(me, "animator"),
   },
   {
     to: "/clips",

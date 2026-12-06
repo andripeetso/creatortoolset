@@ -1,0 +1,266 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type CardsDraw } from "../contracts/devices";
+
+const dir = mkdtempSync(path.join(tmpdir(), "animator-test-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "animator-test-secret";
+
+const { createUser, setOff, setRead } = await import("./users");
+const app = (await import("./boot")).default;
+const { pairDevice, touchDevice } = await import("./lib/devices");
+
+const cookies: Record<string, string> = {};
+async function login(username: string, opts: { off?: string[]; read?: string[] } = {}) {
+  const u = createUser(username, "password1", { role: "user" });
+  setOff(u, opts.off ?? []);
+  if (opts.read) setRead(u, opts.read);
+  const res = await app.request("/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username, password: "password1" }),
+  });
+  cookies[username] = res.headers.get("set-cookie")!.split(";")[0]!;
+}
+
+const call = (user: string, method: string, url: string, body?: unknown, extraHeaders: Record<string, string> = {}) =>
+  app.request(url, {
+    method,
+    headers: {
+      cookie: cookies[user]!,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...extraHeaders,
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+const FAKE_MP4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00]);
+const FAKE_WEBM = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01]);
+// Minimal valid 1×1 PNG
+const FAKE_PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082",
+  "hex",
+);
+
+const VALID_SCRIPT = `function kitFrame(t, card) {
+  document.getElementById("stage").textContent = card.text + " " + t.toFixed(2);
+}`;
+
+async function claim(token: string, kinds: string[]) {
+  const res = await app.request("/api/devices/relay/editor/claim", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ kinds }),
+  });
+  return (await res.json()) as { job: { id: number; kind: string; editId: string; variant: string } | null };
+}
+
+async function uploadCard(token: string, jobId: number, cardId: string, clip: Buffer, ext: "mp4" | "webm") {
+  const form = new FormData();
+  form.append("clip", new File([clip], `clip.${ext}`, { type: ext === "webm" ? "video/webm" : "video/mp4" }));
+  form.append("still", new File([FAKE_PNG], "first.png", { type: "image/png" }));
+  form.append("still", new File([FAKE_PNG], "middle.png", { type: "image/png" }));
+  form.append("still", new File([FAKE_PNG], "last.png", { type: "image/png" }));
+  return app.request(`/api/devices/relay/editor/job/${jobId}/cards/${cardId}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: form,
+  });
+}
+
+describe("standalone Animator API", () => {
+  let macBasic: ReturnType<typeof pairDevice>;
+  let macAlpha: ReturnType<typeof pairDevice>;
+
+  beforeAll(async () => {
+    await login("maker", { off: ["editor"] }); // Editor switched off, Animator stays on
+    await login("reader", { read: ["animator"] });
+    await login("blocked", { off: ["animator"] });
+    macBasic = pairDevice("maker", "Mac Basic");
+    macAlpha = pairDevice("maker", "Mac Alpha");
+  });
+
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("enforces tool gates, read-only mode, and exposes Animation styles even when Editor is off", async () => {
+    expect((await call("blocked", "GET", "/api/animator")).status).toBe(403);
+    expect((await call("reader", "GET", "/api/animator")).status).toBe(200);
+    expect((await call("reader", "POST", "/api/animator", { name: "Blocked write" })).status).toBe(403);
+
+    // maker has editor turned off, yet /api/animator/styles still works
+    expect((await call("maker", "GET", "/api/editor")).status).toBe(403);
+    const styleRes = await call("maker", "POST", "/api/animator/styles", { name: "Tiny Acrobatics Kinetic", brief: "Bold high-contrast cards" });
+    expect(styleRes.status).toBe(200);
+    const style = (await styleRes.json()) as { id: string; name: string };
+    expect(style.name).toBe("Tiny Acrobatics Kinetic");
+  });
+
+  it("supports CRUD, script validation, Mac cards-draw MP4 render, Range playback, and liking stills", async () => {
+    const styleRes = await call("maker", "POST", "/api/animator/styles", { name: "Bold Type", brief: "Crisp sans-serif" });
+    const style = (await styleRes.json()) as { id: string };
+
+    const created = await call("maker", "POST", "/api/animator", {
+      name: "Intro Card",
+      text: "Tiny Acrobatics",
+      note: "Pop in with clean easing",
+      styleId: style.id,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      seconds: 2.5,
+      mode: "cutaway",
+    });
+    expect(created.status).toBe(201);
+    const { item } = (await created.json()) as { item: { id: string; name: string; status: string } };
+    expect(item.name).toBe("Intro Card");
+    expect(item.status).toBe("draft");
+
+    // Offline Mac is rejected before queuing
+    const noMac = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT });
+    expect(noMac.status).toBe(409);
+
+    // Bring basic Mac online by advertising CARDS_DRAW_KIND on a claim
+    touchDevice(macBasic.device.id);
+    await claim(macBasic.token, [CARDS_DRAW_KIND]);
+
+    // Invalid JS syntax is rejected without executing on server
+    const badScript = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: "function kitFrame(t { broken" });
+    expect(badScript.status).toBe(400);
+
+    // Valid custom script queues a Mac cards-draw job
+    const queued = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT });
+    expect(queued.status).toBe(200);
+    expect(((await queued.json()) as { item: { status: string } }).item.status).toBe("queued");
+
+    // Mac claims the job, reads cards payload, uploads MP4 + 3 stills, marks done
+    const claimed = await claim(macBasic.token, [CARDS_DRAW_KIND]);
+    expect(claimed.job).toMatchObject({ kind: CARDS_DRAW_KIND, editId: "animator" });
+    const jobId = claimed.job!.id;
+
+    const payloadRes = await app.request(`/api/devices/relay/editor/job/${jobId}/cards`, {
+      headers: { authorization: `Bearer ${macBasic.token}` },
+    });
+    expect(payloadRes.status).toBe(200);
+    const payload = (await payloadRes.json()) as CardsDraw;
+    expect(payload.width).toBe(1080);
+    expect(payload.height).toBe(1920);
+    expect(payload.script).toContain("kitFrame");
+    expect(payload.cards).toHaveLength(1);
+    expect(payload.cards[0]!.id).toBe("c1");
+    expect(payload.cards[0]!.transparent).toBeUndefined();
+
+    const up = await uploadCard(macBasic.token, jobId, "c1", FAKE_MP4, "mp4");
+    expect(up.status).toBe(200);
+
+    const done = await app.request(`/api/devices/relay/editor/job/${jobId}/done`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${macBasic.token}` },
+    });
+    expect(done.status).toBe(200);
+
+    // Animation is now done with clip + stills
+    const detail = (await (await call("maker", "GET", `/api/animator/${item.id}`)).json()) as {
+      item: { status: string; hasClip: boolean; hasStill: boolean; rev: number };
+    };
+    expect(detail.item).toMatchObject({ status: "done", hasClip: true, hasStill: true, rev: 1 });
+
+    // Range request + download header work
+    const rangeRes = await call("maker", "GET", `/api/animator/${item.id}/clip`, undefined, { range: "bytes=0-7" });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-type")).toBe("video/mp4");
+    expect(Buffer.from(await rangeRes.arrayBuffer()).length).toBe(8);
+
+    const dlRes = await call("maker", "GET", `/api/animator/${item.id}/clip?download=1`);
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-disposition")).toContain("Intro-Card.mp4");
+
+    const stillRes = await call("maker", "GET", `/api/animator/${item.id}/still/middle`);
+    expect(stillRes.status).toBe(200);
+    expect(stillRes.headers.get("content-type")).toBe("image/png");
+
+    // Like saves middle.png into the chosen Animation style's Made & liked
+    const liked = await call("maker", "POST", `/api/animator/${item.id}/like`, {});
+    expect(liked.status).toBe(200);
+    const stylesAfter = (await (await call("maker", "GET", "/api/animator/styles")).json()) as {
+      styles: { id: string; pictures: { kind: string }[] }[];
+    };
+    const foundStyle = stylesAfter.styles.find((s) => s.id === style.id);
+    expect(foundStyle?.pictures.some((p) => p.kind === "made")).toBe(true);
+
+    // Delete removes the animation
+    expect((await call("maker", "DELETE", `/api/animator/${item.id}`)).status).toBe(200);
+    expect((await call("maker", "GET", `/api/animator/${item.id}`)).status).toBe(404);
+  });
+
+  it("routes transparent overlay animations only to alpha-capable Macs and records script errors immediately", async () => {
+    const created = await call("maker", "POST", "/api/animator", {
+      name: "Lower Third",
+      text: "Host Name",
+      mode: "overlay",
+      width: 1920,
+      height: 1080,
+    });
+    const { item } = (await created.json()) as { item: { id: string } };
+
+    // Only basic Mac is online -> needs_update 409
+    const needsUpdate = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT });
+    expect(needsUpdate.status).toBe(409);
+    expect(((await needsUpdate.json()) as { error: string }).error).toContain("Update Creator Toolset");
+
+    // Bring alpha-capable Mac online
+    touchDevice(macAlpha.device.id);
+    await claim(macAlpha.token, [CARDS_DRAW_KIND, CARDS_ALPHA_KIND]);
+
+    const queued = await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT });
+    expect(queued.status).toBe(200);
+
+    // Basic Mac cannot claim transparent overlay job
+    expect((await claim(macBasic.token, [CARDS_DRAW_KIND])).job).toBeNull();
+
+    // Alpha Mac claims it and receives transparent: true
+    const claimed = await claim(macAlpha.token, [CARDS_DRAW_KIND, CARDS_ALPHA_KIND]);
+    expect(claimed.job).not.toBeNull();
+    const jobId = claimed.job!.id;
+    const payload = (await (
+      await app.request(`/api/devices/relay/editor/job/${jobId}/cards`, {
+        headers: { authorization: `Bearer ${macAlpha.token}` },
+      })
+    ).json()) as CardsDraw;
+    expect(payload.cards[0]!.transparent).toBe(true);
+
+    // Simulate script throwing on Mac -> immediately fails animation with clear error
+    const failRes = await app.request(`/api/devices/relay/editor/job/${jobId}/fail`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${macAlpha.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ error: "Card 1 of 1 has a script that failed (ReferenceError: x is not defined)." }),
+    });
+    expect(failRes.status).toBe(200);
+    const failedDetail = (await (await call("maker", "GET", `/api/animator/${item.id}`)).json()) as {
+      item: { status: string; error?: string };
+    };
+    expect(failedDetail.item.status).toBe("failed");
+    expect(failedDetail.item.error).toContain("ReferenceError");
+
+    // Re-queue and complete with valid WebM
+    expect((await call("maker", "POST", `/api/animator/${item.id}/draw`, { mode: "script", script: VALID_SCRIPT })).status).toBe(200);
+    const claimed2 = await claim(macAlpha.token, [CARDS_DRAW_KIND, CARDS_ALPHA_KIND]);
+    expect(claimed2.job).not.toBeNull();
+    expect((await uploadCard(macAlpha.token, claimed2.job!.id, "c1", FAKE_WEBM, "webm")).status).toBe(200);
+    expect(
+      (
+        await app.request(`/api/devices/relay/editor/job/${claimed2.job!.id}/done`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${macAlpha.token}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    const webmRes = await call("maker", "GET", `/api/animator/${item.id}/clip`);
+    expect(webmRes.status).toBe(200);
+    expect(webmRes.headers.get("content-type")).toBe("video/webm");
+  });
+});

@@ -46,6 +46,7 @@ import { packsApp } from "./packs";
 import { skillsApp } from "./skills";
 import { projectsApp } from "./projects";
 import { designsApp } from "./designs";
+import { animatorApp } from "./animator";
 import { storiesApp } from "./stories";
 import { accountProfileApp } from "./account-profile";
 import { reportCrash, startTelemetry, telemetryApp } from "./lib/telemetry";
@@ -287,6 +288,7 @@ export const TOOL_GATES: [string, Tool[]][] = [
   // the Designer's designs, and with them its two AI tools (they call these routes as the account)
   ["/api/designs", ["design"]],
   ["/api/folders/design", ["design"]],
+  ["/api/animator", ["animator"]],
 ];
 
 // Apps set to Read for an account (users.ts `read`): it opens them, but nothing but GET and HEAD reaches their routes.
@@ -311,6 +313,7 @@ export const WRITE_GATES: [string, Tool][] = [
   ["/api/folders/design", "design"],
   ["/api/stories", "stories"],
   ["/api/designs", "design"],
+  ["/api/animator", "animator"],
   ["/api/clips", "notes"],
   ["/api/documents", "guides"],
   ["/api/exports", "captions"],
@@ -706,6 +709,8 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
 app.route("/api/stories", storiesApp);
 // designs: carousel slides, covers and thumbnails as pages of layers (contracts/design.ts); each route checks what the design is made from
 app.route("/api/designs", designsApp);
+// standalone Animator: animated cards and transparent overlays, drawn on the account's Mac app
+app.route("/api/animator", animatorApp);
 app.route("/api/folders", foldersApp);
 app.route("/api/account-profile", accountProfileApp);
 app.route("/api/telemetry", telemetryApp);
